@@ -1609,6 +1609,7 @@ pub async fn build_prepared(
         None => AgentHarness::create(options).await,
     }
     .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
+    harness.set_compaction_model_overrides(saved_settings.compaction_model_overrides());
     harness_create.finish();
 
     if args.native_durable {

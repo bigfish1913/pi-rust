@@ -9,7 +9,7 @@
 //! rest (serde `default` ignores unknown fields), so a copied pi `settings.json`
 //! parses clean.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::config::{self, strip_line_comments, ConfigError};
@@ -43,8 +43,10 @@ pub struct CompactionSettingsJson {
     pub reserve_tokens: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_recent_tokens: Option<i64>,
-    /// Per-model overrides. Kept for round-tripping; the harness has no
-    /// per-model compaction override.
+    /// Per-model overrides keyed by exact `"provider/modelId"` strings
+    /// (`reserveTokens`, `keepRecentTokens`). Stored as raw JSON so unknown
+    /// keys round-trip cleanly; parsed via
+    /// [`Settings::compaction_model_overrides`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_overrides: Option<serde_json::Value>,
 }
@@ -137,8 +139,8 @@ pub struct Settings {
     #[serde(default)]
     pub retry: Option<RetrySettings>,
 
-    /// Compaction settings. Mirrors upstream `compaction` (minus its
-    /// `modelOverrides`, which the harness has no equivalent for).
+    /// Compaction settings. Mirrors upstream `compaction`, including
+    /// per-model `modelOverrides`.
     #[serde(default)]
     pub compaction: Option<CompactionSettingsJson>,
 
@@ -320,6 +322,48 @@ impl Settings {
         settings
     }
 
+    /// Per-model compaction overrides parsed from `compaction.modelOverrides`,
+    /// keyed by exact `"provider/modelId"` strings.
+    ///
+    /// Mirrors upstream's `CompactionModelOverride` (`reserveTokens` and
+    /// `keepRecentTokens`, non-negative integers). Non-object entries and
+    /// negative or non-integer values are ignored so malformed entries do not
+    /// break settings loading.
+    pub fn compaction_model_overrides(
+        &self,
+    ) -> BTreeMap<String, rpi_harness::types::CompactionModelOverride> {
+        let mut overrides = BTreeMap::new();
+        let Some(entries) = self
+            .compaction
+            .as_ref()
+            .and_then(|c| c.model_overrides.as_ref())
+            .and_then(|v| v.as_object())
+        else {
+            return overrides;
+        };
+        for (model_key, entry) in entries {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let reserve_tokens = obj
+                .get("reserveTokens")
+                .and_then(parse_non_negative_token_count);
+            let keep_recent_tokens = obj
+                .get("keepRecentTokens")
+                .and_then(parse_non_negative_token_count);
+            if reserve_tokens.is_some() || keep_recent_tokens.is_some() {
+                overrides.insert(
+                    model_key.clone(),
+                    rpi_harness::types::CompactionModelOverride {
+                        reserve_tokens,
+                        keep_recent_tokens,
+                    },
+                );
+            }
+        }
+        overrides
+    }
+
     /// Tokens reserved for a branch summary's prompt + output.
     ///
     /// Not consumed yet: `AgentLane::navigate_tree` ignores `summarize`, so no
@@ -370,6 +414,10 @@ impl Settings {
                 .and_then(|t| t.show_terminal_progress)
         })
     }
+}
+
+fn parse_non_negative_token_count(value: &serde_json::Value) -> Option<i64> {
+    value.as_i64().filter(|&n| n >= 0)
 }
 
 /// Load `~/.rpi/agent/settings.json`. Missing file ⇒ `Settings::default()`
@@ -1069,6 +1117,41 @@ mod scoped_tests {
         let retry = partial.retry_policy();
         assert_eq!(retry.max_retries, 9);
         assert_eq!(retry.base_delay_ms, default_retry.base_delay_ms);
+    }
+
+    #[test]
+    fn compaction_model_overrides_parse_and_ignore_invalid_entries() {
+        use rpi_harness::types::CompactionModelOverride as Ov;
+        let ov = |r, k| Ov {
+            reserve_tokens: r,
+            keep_recent_tokens: k,
+        };
+        let settings: Settings = serde_json::from_str(
+            r#"{ "compaction": { "modelOverrides": {
+                "anthropic/claude-opus-4-6": { "reserveTokens": 40000, "keepRecentTokens": 60000 },
+                "openai/gpt-5-mini": { "reserveTokens": 8000 },
+                "openai/gpt-5": { "keepRecentTokens": 0 },
+                "bad/not-object": 123,
+                "bad/invalid": { "reserveTokens": -1, "keepRecentTokens": 12.5 },
+                "bad/mixed": { "reserveTokens": "9000", "keepRecentTokens": 25000 }
+            } } }"#,
+        )
+        .expect("settings parse");
+
+        let overrides = settings.compaction_model_overrides();
+        assert_eq!(
+            overrides,
+            BTreeMap::from([
+                (
+                    "anthropic/claude-opus-4-6".into(),
+                    ov(Some(40_000), Some(60_000))
+                ),
+                ("openai/gpt-5-mini".into(), ov(Some(8_000), None)),
+                ("openai/gpt-5".into(), ov(None, Some(0))),
+                ("bad/mixed".into(), ov(None, Some(25_000))),
+            ])
+        );
+        assert!(Settings::default().compaction_model_overrides().is_empty());
     }
 
     /// upstream's key names must be accepted, not only rpi's.

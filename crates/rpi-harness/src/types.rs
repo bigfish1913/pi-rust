@@ -336,6 +336,35 @@ impl Default for CompactionSettings {
     }
 }
 
+/// Per-model overrides for [`CompactionSettings`], keyed by exact
+/// `"provider/modelId"` strings. Mirrors TS `CompactionModelOverride`.
+///
+/// Only non-`None` fields replace the base [`CompactionSettings`]; `enabled`
+/// remains global and is not overridden per model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactionModelOverride {
+    /// Override for [`CompactionSettings::reserve_tokens`].
+    pub reserve_tokens: Option<i64>,
+    /// Override for [`CompactionSettings::keep_recent_tokens`].
+    pub keep_recent_tokens: Option<i64>,
+}
+
+impl CompactionSettings {
+    /// Apply a per-model override onto these base compaction settings.
+    ///
+    /// Fields set to `Some(...)` in `override_` replace the corresponding base
+    /// value; `None` fields keep the base value. `enabled` is unchanged.
+    pub fn with_override(self, override_: &CompactionModelOverride) -> Self {
+        Self {
+            enabled: self.enabled,
+            reserve_tokens: override_.reserve_tokens.unwrap_or(self.reserve_tokens),
+            keep_recent_tokens: override_
+                .keep_recent_tokens
+                .unwrap_or(self.keep_recent_tokens),
+        }
+    }
+}
+
 /// How the harness drives the loop. Mirrors TS `drive` option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DrivingMode {
