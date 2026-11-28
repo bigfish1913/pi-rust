@@ -721,6 +721,7 @@ fn prepare_extensions_inner(
     };
     let cwd_str = cwd.to_string_lossy().to_string();
     let tool_context = rpi_extensions::ToolCallContext::new(cwd_str.clone());
+    tool_context.set_project_resources_allowed(project_trusted);
     if !project_trusted && args.verbose {
         eprintln!(
             "warning: current-project settings, resources, and discovered extensions are explicitly disabled (use --approve or /trust yes to re-enable)"
@@ -2374,6 +2375,9 @@ where
     }
     let cwd_str = ctx.cwd.to_string_lossy().to_string();
     let project_trusted = resolve_project_trust_for(&ctx.home, &effective_args, &ctx.cwd);
+    if !project_trusted {
+        ctx.tool_context.set_project_resources_allowed(false);
+    }
     let prepared =
         match prepare_reload_inputs_for(&ctx.home, &effective_args, &ctx.cwd, project_trusted) {
             Ok(prepared) => prepared,
@@ -2877,6 +2881,8 @@ where
         let _ = harness.lane("main").set_model(resolved.model.clone()).await;
     }
 
+    ctx.tool_context
+        .set_project_resources_allowed(project_trusted);
     let _ = harness.set_tools(tools, Some(active)).await;
 
     let summary = format!(
