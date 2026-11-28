@@ -513,6 +513,7 @@ async fn pure_capability_negotiation_never_starts_resources_or_reads_credentials
                     profile["management"]["kinds"],
                     json!(["package", "skill", "extension"])
                 );
+                assert_eq!(profile["management"]["command"], "resource");
                 assert_eq!(
                     profile["management"]["commands"],
                     json!({"package": "package", "skill": "skill", "extension": "extension"})

@@ -19,7 +19,7 @@ const MAX_FILE: u64 = 64 * 1024 * 1024;
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// Static protocol description only: never resolves a root or opens metadata.
 pub(crate) fn capabilities() -> Value {
-    json!({"version":1,"commands":{"package":"package","skill":"skill","extension":"extension"},
+    json!({"version":1,"command":"resource","commands":{"package":"package","skill":"skill","extension":"extension"},
         "recoveryCommand":["package","recover"],"kinds":["package","skill","extension"],
         "scopes":["project","global"],"explicitScopeRequired":true,
         "operations":["list","inspect","install","update","reinstall","remove","recover"],
@@ -1048,10 +1048,10 @@ struct Options {
     source: Option<PathBuf>,
     version: Option<String>,
 }
-fn parse(kind: Kind, args: &[String]) -> Result<Options> {
+fn parse(kind: Option<Kind>, args: &[String]) -> Result<Options> {
     let mut o = Options {
         op: args.first().ok_or("missing resource operation")?.clone(),
-        kind: Some(kind),
+        kind,
         ..Default::default()
     };
     let mut pos = Vec::new();
@@ -1105,7 +1105,7 @@ fn parse(kind: Kind, args: &[String]) -> Result<Options> {
             return Err("unexpected list/recover arguments".into());
         }
         if o.op == "recover" {
-            if kind != Kind::Package {
+            if kind.is_some_and(|kind| kind != Kind::Package) {
                 return Err("use rpi package recover with this scope".into());
             }
             o.kind = None;
@@ -1114,14 +1114,18 @@ fn parse(kind: Kind, args: &[String]) -> Result<Options> {
         o.op.as_str(),
         "inspect" | "install" | "update" | "reinstall" | "remove"
     ) {
-        if pos.len() != 1 {
-            return Err("expected NAME".into());
-        }
+        let (kind, name) = match (kind, pos.as_slice()) {
+            (Some(kind), [name]) => (kind, name),
+            (None, [kind, name]) => (Kind::parse(kind)?, name),
+            (Some(_), _) => return Err("expected NAME".into()),
+            (None, _) => return Err("expected KIND NAME".into()),
+        };
         if o.op == "inspect" && kind == Kind::Package {
-            legacy_package_identity(&pos[0])?;
+            legacy_package_identity(name)?;
         } else {
-            identifier(&pos[0])?;
+            identifier(name)?;
         }
+        o.kind = Some(kind);
         o.name = pos.pop();
         let mutation = matches!(o.op.as_str(), "install" | "update" | "reinstall");
         if mutation != o.source.is_some() || (!mutation && o.version.is_some()) {
@@ -1568,14 +1572,22 @@ pub(crate) fn run(kind: Kind, args: &[String]) -> i32 {
         print_snapshot_help(kind);
         return 0;
     }
-    run_with_release(kind, args, None)
+    run_with_release(Some(kind), args, None)
+}
+
+pub(crate) fn run_legacy(args: &[String]) -> i32 {
+    if args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        println!("rpi resource list|inspect|install|update|reinstall|remove|recover --scope project|global\nMutations: KIND NAME --path PATH [--version TEXT]; remove/inspect: KIND NAME.\nLocal snapshots only; no builds or native registration. JSON v1, 256 KiB bound.");
+        return 0;
+    }
+    run_with_release(None, args, None)
 }
 
 pub(crate) fn publish_release(args: &[String], url: &str) -> i32 {
-    run_with_release(Kind::Package, args, Some(url))
+    run_with_release(Some(Kind::Package), args, Some(url))
 }
 
-fn run_with_release(kind: Kind, args: &[String], release: Option<&str>) -> i32 {
+fn run_with_release(kind: Option<Kind>, args: &[String], release: Option<&str>) -> i32 {
     let result: Result<Value> = (|| {
         let o = parse(kind, args)?;
         let cwd = std::env::current_dir().map_err(err)?;

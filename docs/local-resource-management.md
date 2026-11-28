@@ -46,8 +46,10 @@ Inspection is read-only and never runs Cargo or opens a native library. Unmanage
 native files are reported but are not adopted, overwritten, or removed.
 Success envelopes carry `operation`, `scope`, `kind`, `name`, and
 `data.outcome`. List results have a null `name`. Recovery results have a
-null `kind` and `name`. Errors have
-`success:false` and bounded diagnostics, with parsed request context when valid.
+null `kind` and `name`. Existing integrations can continue using
+`rpi resource list --scope project|global` for a single all-kind catalog with
+a null `kind`. The other v1 `rpi resource` operations also remain available.
+Errors have `success:false` and bounded diagnostics, with parsed request context when valid.
 Limits per scope/request: 128 owned resources, 256 KiB metadata/result, 2048
 inventory entries, depth 32, 64 MiB per file and 256 MiB total observed bytes.
 Catalog shares the entry/byte budget across all owned and unmanaged observations.

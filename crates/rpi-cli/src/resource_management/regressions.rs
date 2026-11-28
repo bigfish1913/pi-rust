@@ -34,12 +34,12 @@ fn safe_legacy_registry_names_do_not_relax_managed_or_metadata_validation() {
     for name in ["_legacy", ".tools"] {
         assert!(identifier(name).is_err(), "managed grammar widened");
         assert!(parse(
-            Kind::Package,
+            Some(Kind::Package),
             &["inspect", name, "--scope", "project"].map(str::to_owned)
         )
         .is_ok());
         assert!(parse(
-            Kind::Package,
+            Some(Kind::Package),
             &["remove", name, "--scope", "project"].map(str::to_owned)
         )
         .is_err());

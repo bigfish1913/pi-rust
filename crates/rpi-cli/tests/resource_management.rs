@@ -206,6 +206,62 @@ fn main() {
 }
 
 #[tokio::test]
+async fn legacy_resource_v1_and_scoped_commands_share_the_same_snapshots() {
+    let cli = Cli::new();
+    cli.install_package().await;
+    let skill = cli.root.join("standalone");
+    put(
+        skill.join("SKILL.md"),
+        "---\nname: standalone\ndescription: fixture\n---\nfixture",
+    );
+    let skill = skill.to_str().unwrap();
+
+    cli.ok(&[
+        "resource",
+        "install",
+        "skill",
+        "standalone",
+        "--path",
+        skill,
+        "--scope",
+        "project",
+    ])
+    .await;
+    let catalog = cli.ok(&["resource", "list", "--scope", "project"]).await;
+    let catalog: Value = serde_json::from_slice(&catalog.stdout).unwrap();
+    assert_eq!(catalog["version"], 1);
+    assert_eq!(catalog["kind"], Value::Null);
+    let items = catalog["data"]["resources"].as_array().unwrap();
+    assert!(items
+        .iter()
+        .any(|item| item["kind"] == "package" && item["name"] == "demo"));
+    assert!(items
+        .iter()
+        .any(|item| item["kind"] == "skill" && item["name"] == "standalone"));
+
+    let legacy = cli
+        .ok(&[
+            "resource",
+            "inspect",
+            "skill",
+            "standalone",
+            "--scope",
+            "project",
+        ])
+        .await;
+    let scoped = cli
+        .ok(&["skill", "inspect", "standalone", "--scope", "project"])
+        .await;
+    assert_eq!(legacy.stdout, scoped.stdout);
+    cli.ok(&["skill", "remove", "standalone", "--scope", "project"])
+        .await;
+
+    let legacy = cli.ok(&["resource", "recover", "--scope", "project"]).await;
+    let scoped = cli.ok(&["package", "recover", "--scope", "project"]).await;
+    assert_eq!(legacy.stdout, scoped.stdout);
+}
+
+#[tokio::test]
 async fn published_package_install_update_and_remove_use_the_same_registry() {
     use sha2::{Digest, Sha256};
     use std::io::Cursor;

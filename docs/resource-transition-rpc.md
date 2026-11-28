@@ -19,7 +19,10 @@
    64-KiB configuration / 256-KiB observation bounds. `management` describes
    local snapshot kinds and commands, explicit project/global scopes,
    list/inspect/install/update/reinstall/remove/recover and their native bounds.
+   `management.commands` adds per-kind entry points, and
    `management.recoveryCommand` identifies the shared recovery entry point.
+   The v1 `management.command: "resource"` entry point remains available,
+   including a single aggregate catalog across all three kinds.
    `transition` describes its v1 request fields, expected state,
    target schema, operation ID constraint and 64-KiB request bound.
    `loadedFacts: false` is deliberate: the profile makes **no installed resource
