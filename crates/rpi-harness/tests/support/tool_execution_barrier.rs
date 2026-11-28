@@ -227,6 +227,7 @@ async fn prepared_parameters_are_persisted_and_replayed_without_preparing_again(
         )
         .await
         .unwrap();
+        let inner = Arc::new(inner);
         let entered = Arc::new(Notify::new());
         let mut assistant = faux_assistant_message("text before the call", StopReason::ToolUse);
         assistant.content.push(faux_tool_call(
@@ -240,7 +241,7 @@ async fn prepared_parameters_are_persisted_and_replayed_without_preparing_again(
             mode,
             None,
             Some(Arc::new(PauseAtEnd(entered.clone()))),
-            Arc::new(inner),
+            inner.clone(),
         )
         .await;
         let active = harness.clone();
@@ -257,9 +258,12 @@ async fn prepared_parameters_are_persisted_and_replayed_without_preparing_again(
             "journal must record execute arguments, not raw provider arguments"
         );
         run.abort();
-        let _ = run.await;
+        assert!(run.await.unwrap_err().is_cancelled());
         drop(harness);
         drop(storage);
+        // The forced stop leaves a replayable operation, just as a process
+        // exit would. Retire its writer before opening the same journal.
+        inner.release_writer_lease();
         for _ in 0..2 {
             let reopened = JsonlSessionStorage::load(
                 fs.clone(),
@@ -289,6 +293,11 @@ async fn prepared_parameters_are_persisted_and_replayed_without_preparing_again(
                 matches!(result, Entry::Message(entry) if matches!(&entry.message,
                 AgentMessage::ToolResult(result) if !result.is_error))
             );
+            let restored_storage = restored.session().storage();
+            drop(restored);
+            // Storage clones can outlive the harness. Release the settled
+            // binding explicitly before the next restore.
+            restored_storage.release_writer_lease();
         }
         assert_eq!(
             tool.preparations.load(Ordering::SeqCst),
