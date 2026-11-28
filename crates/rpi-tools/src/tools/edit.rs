@@ -37,7 +37,7 @@ use crate::tools::edit_diff::{
 };
 use crate::tools::tool_context::ExecutionToolContext;
 
-/// Input for the edit tool. Mirrors TS `EditToolInput`.
+// Input for the edit tool. Mirrors TS `EditToolInput`.
 #[derive(Debug, Clone, JsonSchema, Deserialize)]
 pub struct EditInput {
     /// Path to the file to edit (relative or absolute).
@@ -46,7 +46,7 @@ pub struct EditInput {
     pub edits: Vec<ReplaceEditJson>,
 }
 
-/// JSON-schema-facing edit shape (camelCase to match the TS wire contract).
+// JSON-schema-facing edit shape (camelCase to match the TS wire contract).
 #[derive(Debug, Clone, JsonSchema, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplaceEditJson {

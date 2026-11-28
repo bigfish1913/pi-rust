@@ -38,10 +38,10 @@ const BASH_UPDATE_THROTTLE_MS: u64 = 2_000;
 /// Default Bash deadline when neither the caller nor the host specifies one.
 pub const DEFAULT_BASH_TIMEOUT_SECONDS: f64 = 120.0;
 
-/// Input for the bash tool. Mirrors TS `BashToolInput` plus a host-side
-/// extension: `description` (optional) lets the model state the command's
-/// intent in 5–10 words. Collapsed tool rows show it instead of the raw
-/// command (ZCode's Bash row reads `input.description` the same way).
+// Input for the bash tool. Mirrors TS `BashToolInput` plus a host-side
+// extension: `description` (optional) lets the model state the command's
+// intent in 5–10 words. Collapsed tool rows show it instead of the raw
+// command (ZCode's Bash row reads `input.description` the same way).
 #[derive(Debug, Clone, JsonSchema, Deserialize)]
 pub struct BashInput {
     /// Bash command to execute.
