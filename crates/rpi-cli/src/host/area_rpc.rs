@@ -331,6 +331,11 @@ fn fit_terminal_history(response: &mut Value) -> Result<(), Failure> {
     else {
         return Ok(());
     };
+    let older_cursor = if response["data"]["hasMore"] == true {
+        response["data"]["firstId"].as_str().map(str::to_owned)
+    } else {
+        None
+    };
     response["data"] = json!({"messages": [], "skippedOversized": false});
     let frame_len = encode_frame(response, MAX_FRAME_BYTES)?.len();
     // Encoding the empty array accounts for the envelope and the brackets.
@@ -357,8 +362,18 @@ fn fit_terminal_history(response: &mut Value) -> Result<(), Failure> {
         available -= size;
         selected.push(message);
     }
+    let next_before = older_cursor.filter(|_| selected.is_empty());
     selected.reverse();
     response["data"] = json!({"messages": selected, "skippedOversized": skipped_oversized});
+    if let Some(before) = next_before {
+        response["data"]["nextBeforeId"] = json!(before);
+        if encode_frame(response, MAX_FRAME_BYTES).is_err() {
+            response["data"]
+                .as_object_mut()
+                .unwrap()
+                .remove("nextBeforeId");
+        }
+    }
     Ok(())
 }
 
@@ -387,6 +402,22 @@ mod tests {
             .collect();
         assert_eq!(ids, ["recent", "latest"]);
         assert_eq!(response["data"]["skippedOversized"], true);
+        assert!(encode_frame(&response, MAX_FRAME_BYTES).is_ok());
+    }
+
+    #[test]
+    fn terminal_history_can_continue_before_a_full_page_of_oversized_rows() {
+        let mut response = json!({
+            "type":"response","success":true,"command":"get_messages","id":"history",
+            "data":{"firstId":"older", "hasMore":true, "messages":[
+                {"role":"user", "entryId":"older", "content":"o".repeat(MAX_FRAME_BYTES)},
+                {"role":"assistant", "entryId":"newer", "content":"x".repeat(MAX_FRAME_BYTES)},
+            ]}
+        });
+        fit_terminal_history(&mut response).unwrap();
+        assert_eq!(response["data"]["messages"], json!([]));
+        assert_eq!(response["data"]["skippedOversized"], true);
+        assert_eq!(response["data"]["nextBeforeId"], "older");
         assert!(encode_frame(&response, MAX_FRAME_BYTES).is_ok());
     }
 }

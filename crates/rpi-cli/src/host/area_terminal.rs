@@ -95,7 +95,9 @@ pub(super) async fn run(connection: Connection, rpc: bool) -> Result<(), String>
     let mut status = status(&ready["state"]);
     let _ = tx.send(DriverEvent::Status(status.clone()));
     let reader = tokio::spawn(async move {
+        let mut warned_oversized = false;
         while let Ok(frame) = read_frame::<_, Value>(&mut read, MAX_FRAME_BYTES).await {
+            let mut retry_history = false;
             let event = match frame["type"].as_str() {
                 Some("response")
                     if frame["id"] == "history"
@@ -106,8 +108,9 @@ pub(super) async fn run(connection: Connection, rpc: bool) -> Result<(), String>
                         .as_str()
                         .filter(|before| Some(*before) != history_before.as_deref())
                     {
-                        if history_before.is_none() {
+                        if !warned_oversized {
                             let _ = tx.send(DriverEvent::Notice(OVERSIZED_HISTORY_NOTICE.into()));
+                            warned_oversized = true;
                         }
                         history_before = Some(before.to_owned());
                         history_limit = HISTORY_LIMIT;
@@ -117,14 +120,7 @@ pub(super) async fn run(connection: Connection, rpc: bool) -> Result<(), String>
                         let _ = tx.send(DriverEvent::Notice(RESPONSE_TOO_LARGE.into()));
                         continue;
                     }
-                    let mut writer = history_writer.lock().await;
-                    if let Err(error) =
-                        request_history(&mut *writer, history_limit, history_before.as_deref())
-                            .await
-                    {
-                        let _ = tx.send(DriverEvent::Notice(error.to_string()));
-                        break;
-                    }
+                    retry_history = true;
                     None
                 }
                 Some("response") if frame["success"] != true => frame["error"]
@@ -135,10 +131,20 @@ pub(super) async fn run(connection: Connection, rpc: bool) -> Result<(), String>
                     Some(DriverEvent::Status(status.clone()))
                 }
                 Some("response") if frame["id"] == "history" => {
-                    if frame["data"]["skippedOversized"] == true && history_before.is_none() {
+                    let data = &frame["data"];
+                    if data["skippedOversized"] == true && !warned_oversized {
                         let _ = tx.send(DriverEvent::Notice(OVERSIZED_HISTORY_NOTICE.into()));
+                        warned_oversized = true;
                     }
-                    if let Some(messages) = frame["data"]["messages"].as_array() {
+                    if let Some(before) = data["nextBeforeId"]
+                        .as_str()
+                        .filter(|before| Some(*before) != history_before.as_deref())
+                    {
+                        history_before = Some(before.to_owned());
+                        history_limit = HISTORY_LIMIT;
+                        retry_history = true;
+                    }
+                    if let Some(messages) = data["messages"].as_array() {
                         for message in messages {
                             if let Some(event) = history_event(message) {
                                 let _ = tx.send(event);
@@ -168,6 +174,15 @@ pub(super) async fn run(connection: Connection, rpc: bool) -> Result<(), String>
             };
             if event.is_some_and(|event| tx.send(event).is_err()) {
                 break;
+            }
+            if retry_history {
+                let mut writer = history_writer.lock().await;
+                if let Err(error) =
+                    request_history(&mut *writer, history_limit, history_before.as_deref()).await
+                {
+                    let _ = tx.send(DriverEvent::Notice(error.to_string()));
+                    break;
+                }
             }
         }
         let _ = tx.send(DriverEvent::Ended);
