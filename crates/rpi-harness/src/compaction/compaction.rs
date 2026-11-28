@@ -555,6 +555,9 @@ pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
         "ended without",
         "stream ended before message_stop",
         "stream ended before a terminal response event",
+        "error reading sse body",
+        "error reading a body from connection",
+        "unexpected eof",
         "http2 request did not get a response",
         "retry delay",
         "you can retry your request",
@@ -1009,5 +1012,35 @@ mod tests {
             is_retryable_assistant_error(&error(timed_out)),
             "{timed_out}"
         );
+    }
+
+    #[test]
+    fn interrupted_sse_body_errors_are_retryable() {
+        let error = |text: &str| {
+            let mut message = AssistantMessage::empty(rpi_ai::types::Api::Faux, "p", "m", 0);
+            message.stop_reason = StopReason::Error;
+            message.error_message = Some(text.to_string());
+            message
+        };
+
+        let retryable = [
+            "sse error: error reading sse body: stream closed",
+            "error reading a body from connection: connection reset by peer",
+            "TLS stream closed: Unexpected EOF",
+            "sse error: error reading sse body: error decoding response body (caused by: error reading a body from connection: unexpected EOF)",
+        ];
+        for text in retryable {
+            assert!(is_retryable_assistant_error(&error(text)), "{text}");
+        }
+
+        let non_retryable = [
+            "error decoding response body",
+            "sse error: Could not parse Anthropic SSE event content_block_delta: EOF while parsing a value; data={\"type\":; raw=data: {\"type\":",
+            "invalid_request_error: messages: field required",
+            "quota exceeded: error reading sse body",
+        ];
+        for text in non_retryable {
+            assert!(!is_retryable_assistant_error(&error(text)), "{text}");
+        }
     }
 }
