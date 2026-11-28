@@ -27,6 +27,8 @@ use tokio::{
 };
 
 const HISTORY_LIMIT: usize = 100;
+const OVERSIZED_HISTORY_NOTICE: &str =
+    "Skipped oversized saved messages while loading Host history.";
 
 pub(super) async fn run(connection: Connection, rpc: bool) -> Result<(), String> {
     use std::io::IsTerminal;
@@ -105,10 +107,7 @@ pub(super) async fn run(connection: Connection, rpc: bool) -> Result<(), String>
                         .filter(|before| Some(*before) != history_before.as_deref())
                     {
                         if history_before.is_none() {
-                            let _ = tx.send(DriverEvent::Notice(
-                                "Skipped oversized saved messages while loading Host history."
-                                    .into(),
-                            ));
+                            let _ = tx.send(DriverEvent::Notice(OVERSIZED_HISTORY_NOTICE.into()));
                         }
                         history_before = Some(before.to_owned());
                         history_limit = HISTORY_LIMIT;
@@ -136,6 +135,9 @@ pub(super) async fn run(connection: Connection, rpc: bool) -> Result<(), String>
                     Some(DriverEvent::Status(status.clone()))
                 }
                 Some("response") if frame["id"] == "history" => {
+                    if frame["data"]["skippedOversized"] == true && history_before.is_none() {
+                        let _ = tx.send(DriverEvent::Notice(OVERSIZED_HISTORY_NOTICE.into()));
+                    }
                     if let Some(messages) = frame["data"]["messages"].as_array() {
                         for message in messages {
                             if let Some(event) = history_event(message) {
@@ -192,7 +194,7 @@ async fn request_history(
 ) -> io::Result<()> {
     write_value(
         writer,
-        &json!({"type":"get_messages","id":"history","limit":limit,"beforeId":before}),
+        &json!({"type":"get_messages","id":"history","limit":limit,"beforeId":before,"terminalHistory":true}),
     )
     .await
 }

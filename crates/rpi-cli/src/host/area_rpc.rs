@@ -237,7 +237,7 @@ impl Session {
                     Err("Host command timed out; inspect the Session before retrying".into())
                 });
             let id = &command["id"];
-            let response = match result {
+            let mut response = match result {
                 Ok(data) => {
                     json!({"type":"response","id":id,"command":kind,"success":true,"data":data})
                 }
@@ -245,6 +245,9 @@ impl Session {
                     json!({"type":"response","id":id,"command":kind,"success":false,"error":error})
                 }
             };
+            if kind == "get_messages" && command["terminalHistory"] == true {
+                fit_terminal_history(&mut response)?;
+            }
             match send(&mut write, &response).await {
                 Err(Failure::FrameTooLarge) => {
                     let mut error = json!({
@@ -316,6 +319,75 @@ impl Session {
             "get_commands" => Ok(json!({"commands":[]})),
             _ => self.client.area_command(kind, msg).await,
         }
+    }
+}
+
+fn fit_terminal_history(response: &mut Value) -> Result<(), Failure> {
+    let Some(messages) = response
+        .get_mut("data")
+        .and_then(|data| data.get_mut("messages"))
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+    else {
+        return Ok(());
+    };
+    response["data"] = json!({"messages": [], "skippedOversized": false});
+    let frame_len = encode_frame(response, MAX_FRAME_BYTES)?.len();
+    // Encoding the empty array accounts for the envelope and the brackets.
+    // Each additional row also needs a comma after the first row.
+    let capacity = MAX_FRAME_BYTES - frame_len;
+    let mut available = capacity;
+    let mut selected = Vec::new();
+    let mut skipped_oversized = false;
+    for message in messages.into_iter().rev() {
+        if !matches!(message["role"].as_str(), Some("user" | "assistant")) {
+            continue;
+        }
+        let size = match encode_frame(&message, capacity) {
+            Ok(bytes) => bytes.len() + usize::from(!selected.is_empty()),
+            Err(Failure::FrameTooLarge) => {
+                skipped_oversized = true;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if size > available {
+            break;
+        }
+        available -= size;
+        selected.push(message);
+    }
+    selected.reverse();
+    response["data"] = json!({"messages": selected, "skippedOversized": skipped_oversized});
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_history_keeps_the_newest_renderable_rows_in_one_frame() {
+        let mut response = json!({
+            "type":"response","success":true,"command":"get_messages","id":"history",
+            "data":{"messages":[
+                {"role":"user", "entryId":"older", "content":"o".repeat(MAX_FRAME_BYTES / 2)},
+                {"role":"toolResult", "entryId":"hidden", "content":"h".repeat(MAX_FRAME_BYTES)},
+                {"role":"assistant", "entryId":"oversized", "content":"x".repeat(MAX_FRAME_BYTES)},
+                {"role":"user", "entryId":"recent", "content":"r".repeat(MAX_FRAME_BYTES / 2)},
+                {"role":"assistant", "entryId":"latest", "content":"latest"},
+            ]}
+        });
+        fit_terminal_history(&mut response).unwrap();
+        let ids: Vec<_> = response["data"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["entryId"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["recent", "latest"]);
+        assert_eq!(response["data"]["skippedOversized"], true);
+        assert!(encode_frame(&response, MAX_FRAME_BYTES).is_ok());
     }
 }
 
