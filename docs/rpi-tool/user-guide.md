@@ -158,7 +158,9 @@ ANTHROPIC_AUTH_TOKEN=token
 --mode text|json|rpc    输出模式
 --continue, -c          继续最近会话
 --resume, -r            选择历史会话
---session <id|path>     指定会话
+--session <id|path>     恢复已保存的会话
+--session-id <id>       使用完整会话 ID，不存在时创建
+--fork <id|path>        从已保存的历史创建新会话
 --session-dir <dir>     指定会话目录
 --name, -n <name>       设置会话显示名称
 --tools <list>          只允许指定工具
@@ -185,6 +187,8 @@ ANTHROPIC_AUTH_TOKEN=token
 --connect <host:port>   远程客户端 TUI（零本地资源）
 --token <token>         远程认证 token（也支持环境变量 RPI_SERVER_TOKEN）
 ```
+
+按名称查找已保存的会话时，优先匹配完整会话 ID。会话 ID 前缀或文件名片段必须只匹配一场会话。若匹配到多场，请传入准确的 JSONL 文件路径。相对路径以启动目录为基准。`--session` 的文件须位于配置的会话目录下，`--fork` 也可以读取该目录之外的会话文件。
 
 子命令：
 
@@ -220,11 +224,9 @@ Windows 会暂存更新，等待当前进程退出后完成替换。稳定版不
 
 ### TUI 历史消息滚动
 
-交互式 TUI 默认使用 alternate screen，并由应用自己管理 transcript 滚动。可以使用 `PageUp` / `PageDown`、`Home` / `End`，或鼠标和触控板滚轮浏览历史消息。
+macOS 默认使用 `regular` 模式，由终端提供原生滚动和文本选择。其他平台默认使用 `fullscreen` 模式，由 TUI 在备用屏幕管理滚动。可用 `--tui-mode regular|fullscreen` 切换。
 
-macOS 的行为与 main-screen 的终端原生 scrollback 不同：alternate-screen TUI 必须接收鼠标追踪事件，滚轮和触控板才能滚动历史消息。进入 raw mode 后，TUI 会在 alternate-screen 模式显式重新启用鼠标追踪；main-screen 模式则继续关闭鼠标追踪，以保留终端原生滚动和文本选择。
-
-如果 macOS 上滚轮无法滚动历史消息，应检查 `TuiAltScreen::start_readerless` 是否包含 alternate-screen 的鼠标追踪初始化，不要直接修改 macOS 的全局默认值。
+两种模式都可以用 `/history older`、`/history newer` 和 `/history latest` 翻页。全屏模式支持 `PageUp` / `PageDown` 和鼠标滚轮。在全屏模式按 `Ctrl+Shift+F` 搜索当前历史页，按 Enter 或 Shift+Enter 跳到下一条或上一条命中。
 
 ### macOS 键盘与插件面板
 

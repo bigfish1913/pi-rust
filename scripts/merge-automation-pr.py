@@ -29,7 +29,8 @@ RELEASE_COPIES = {
     "crates/rpi-cli/embedded-docs/README.md": "docs/rpi-tool/README.md",
     "crates/rpi-cli/embedded-docs/changelog.md": "CHANGELOG.md",
 }
-RELEASE_FILES = RELEASE_READMES | RELEASE_COPIES.keys() | {"Cargo.toml", "Cargo.lock", "CHANGELOG.md"}
+PARITY_LOCK = "scripts/fixtures/codemode-parity/Cargo.lock"
+RELEASE_FILES = RELEASE_READMES | RELEASE_COPIES.keys() | {"Cargo.toml", "Cargo.lock", "CHANGELOG.md", PARITY_LOCK}
 SHA = re.compile(r"[0-9a-f]{40}")
 VERSION_ROW = re.compile(r"(?m)^(\| (?:Current release|当前版本) \| \*\*\[)\d+\.\d+\.\d+")
 
@@ -79,6 +80,17 @@ def validate_images(base, head):
         raise ValueError("Both READMEs must use the same WeChat image date")
 
 
+def validate_parity_lock(base, head, version):
+    expected = tomllib.loads(blob(base, PARITY_LOCK))
+    sdk_packages = [package for package in expected["package"]
+                    if package["name"] == "rpi-plugin-sdk" and "source" not in package]
+    if len(sdk_packages) != 1:
+        raise ValueError("Expected one local rpi-plugin-sdk package in the parity fixture lock")
+    sdk_packages[0]["version"] = version
+    if tomllib.loads(blob(head, PARITY_LOCK)) != expected:
+        raise ValueError(f"{PARITY_LOCK} must only update the local rpi-plugin-sdk version to {version}")
+
+
 def validate_release(base, head):
     paths = validate_scope(base, head, RELEASE_FILES, {"Cargo.toml", "Cargo.lock", "CHANGELOG.md"})
     expected = tomllib.loads(blob(base, "Cargo.toml"))
@@ -99,6 +111,7 @@ def validate_release(base, head):
         package = tomllib.loads(blob(base, f"{member}/Cargo.toml"))["package"]
         if package["version"] == {"workspace": True} and locked.get(package["name"]) != version:
             raise ValueError(f"Cargo.lock must contain {package['name']} {version}")
+    validate_parity_lock(base, head, version)
     if not re.search(rf"^## \[?{re.escape(version)}\]?(?:\(|\s|$)", blob(head, "CHANGELOG.md"), re.M):
         raise ValueError("CHANGELOG.md is missing the release version")
     for path in paths & RELEASE_READMES:

@@ -19,11 +19,15 @@ pub fn visible_width(s: &str) -> usize {
 
 /// Strip ANSI escape sequences from a string.
 pub fn strip_ansi(s: &str) -> String {
-    // Simple ANSI stripping - removes escape sequences
     let mut result = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
+    for_each_visible_char(s, |_, ch| result.push(ch));
+    result
+}
 
-    while let Some(c) = chars.next() {
+/// Visit visible characters with their byte offsets in the original line.
+pub(crate) fn for_each_visible_char(s: &str, mut visit: impl FnMut(usize, char)) {
+    let mut chars = s.char_indices().peekable();
+    while let Some((offset, c)) = chars.next() {
         if c == '\x1b' {
             // Cursor markers are private escape sequences, not ANSI CSI/OSC
             // sequences. Treat the complete marker as zero-width; otherwise
@@ -33,19 +37,18 @@ pub fn strip_ansi(s: &str) -> String {
             let marker = ['_', 'p', 'i', ':', 'c', '\x07'];
             let is_cursor_marker = marker
                 .iter()
-                .all(|expected| marker_tail.next() == Some(*expected));
+                .all(|expected| marker_tail.next().is_some_and(|(_, ch)| ch == *expected));
             if is_cursor_marker {
                 chars = marker_tail;
                 continue;
             }
 
             // Start of escape sequence
-            match chars.peek() {
+            match chars.peek().map(|&(_, ch)| ch) {
                 Some('[') => {
                     chars.next(); // consume '['
                                   // CSI sequence: skip until final byte (0x40-0x7E)
-                    while let Some(&c) = chars.peek() {
-                        chars.next();
+                    for (_, c) in chars.by_ref() {
                         if (c as u8) >= 0x40 && (c as u8) <= 0x7E {
                             break;
                         }
@@ -54,13 +57,12 @@ pub fn strip_ansi(s: &str) -> String {
                 Some(']' | '_' | 'P' | '^') => {
                     chars.next(); // consume ']'
                                   // OSC sequence: skip until BEL (0x07) or ST (ESC \)
-                    while let Some(&c) = chars.peek() {
-                        chars.next();
+                    while let Some((_, c)) = chars.next() {
                         if c == '\x07' {
                             break;
                         }
                         if c == '\x1b' {
-                            if let Some('\\') = chars.peek() {
+                            if chars.peek().is_some_and(|&(_, ch)| ch == '\\') {
                                 chars.next();
                                 break;
                             }
@@ -79,11 +81,9 @@ pub fn strip_ansi(s: &str) -> String {
                 None => break,
             }
         } else {
-            result.push(c);
+            visit(offset, c);
         }
     }
-
-    result
 }
 
 /// Slice a string by visible column positions.

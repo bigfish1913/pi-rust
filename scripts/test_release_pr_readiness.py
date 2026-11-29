@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -113,6 +114,16 @@ class ReadinessWorkflowTests(unittest.TestCase):
         # Do not weaken the actual consistency check or workspace tests.
         self.assertIn("git diff --exit-code -- crates/rpi-cli/embedded-docs", self.ci)
         self.assertIn("run: cargo test --workspace --locked", self.ci)
+
+    def test_parity_fixture_lock_matches_the_workspace_sdk(self):
+        with (ROOT / "Cargo.toml").open("rb") as file:
+            version = tomllib.load(file)["workspace"]["package"]["version"]
+        with (ROOT / "scripts/fixtures/codemode-parity/Cargo.lock").open("rb") as file:
+            local_sdk_versions = [
+                package["version"] for package in tomllib.load(file)["package"]
+                if package["name"] == "rpi-plugin-sdk" and "source" not in package
+            ]
+        self.assertEqual(local_sdk_versions, [version])
 
 
 class DraftReleasePrTests(unittest.TestCase):
@@ -229,6 +240,11 @@ class SyncReleasePrTests(unittest.TestCase):
                 branch = "release-plz-new" if number == 456 else "release-plz-old"
                 self.assertIn(f"git fetch origin {branch}", log)
                 self.assertIn(f"gh pr ready {number}", log)
+                fixture = "scripts/fixtures/codemode-parity/"
+                update = f"cargo update --manifest-path {fixture}Cargo.toml -p rpi-plugin-sdk"
+                staged = next(line for line in log.splitlines() if line.startswith("git add "))
+                self.assertIn(f"{fixture}Cargo.lock", staged)
+                self.assertLess(log.index(update), log.index("validate"))
                 self.assertLess(log.index("git rev-parse FETCH_HEAD"), log.index("git switch"))
                 self.assertLess(log.index("sync docs"), log.index("validate"))
                 self.assertLess(log.index("validate"), log.index("git commit"))

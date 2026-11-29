@@ -40,6 +40,28 @@ class ScopeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Only the WeChat image cache date"):
                 merge_pr.validate_images(BASE, HEAD)
 
+    def test_release_fixture_lock_can_only_bump_the_local_sdk(self):
+        previous = """
+version = 4
+[[package]]
+name = "rpi-plugin-sdk"
+version = "0.32.0"
+dependencies = ["serde_json"]
+[[package]]
+name = "serde_json"
+version = "1.0.150"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"""
+        updated = previous.replace('"0.32.0"', '"0.33.0"')
+        self.assertIn(merge_pr.PARITY_LOCK, merge_pr.RELEASE_FILES)
+        with patch.object(merge_pr, "blob", side_effect=[previous, updated]):
+            merge_pr.validate_parity_lock(BASE, HEAD, "0.33.0")
+        for invalid in (previous, updated.replace('"1.0.150"', '"1.0.151"')):
+            with self.subTest(invalid=invalid), \
+                    patch.object(merge_pr, "blob", side_effect=[previous, invalid]):
+                with self.assertRaisesRegex(ValueError, "only update the local rpi-plugin-sdk"):
+                    merge_pr.validate_parity_lock(BASE, HEAD, "0.33.0")
+
 
 class MergeTests(unittest.TestCase):
     def setUp(self):

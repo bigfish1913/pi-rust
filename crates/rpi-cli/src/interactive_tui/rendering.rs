@@ -513,13 +513,6 @@ pub(super) fn add_user_message(container: &Arc<Container>, text: &str) {
     container.add_child(Arc::new(Spacer::new(1)));
 }
 
-/// Add an error message to the chat container.
-/// Collect all rendered lines from the chat container for search.
-pub(super) fn collect_transcript_lines(chat_container: &Arc<Container>) -> Vec<String> {
-    let width = 80; // Default width for search; actual width varies by terminal
-    chat_container.render(width)
-}
-
 /// Build the shell command that resumes `session_id` in this project, or
 /// `None` when there is nothing to resume. Mirrors upstream's
 /// `formatResumeCommand`: `rpi --session <id>`, prefixing

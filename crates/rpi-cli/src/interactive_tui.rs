@@ -1962,6 +1962,7 @@ pub(crate) async fn interactive_tui_with_terminal(
         let mut last_input = std::time::Instant::now();
         let mut editing = false;
         let mut last_escape_time = None;
+        let mut last_search_document = std::sync::Weak::new();
         // upstream's `handleCtrlC` "press twice to exit" window: the instant of
         // the last lone Ctrl+C. Shares the 500ms with Esc's double-escape.
         let mut last_sigint_time: Option<std::time::Instant> = None;
@@ -2883,61 +2884,59 @@ pub(crate) async fn interactive_tui_with_terminal(
                 state_for_key.search_bar.set_visible(true);
                 state_for_key.search_bar.set_query("");
                 state_for_key.search_bar.set_match_info(0, 0);
-                tui_for_key.request_render(false);
+                last_search_document = std::sync::Weak::new();
+                tui_for_key.request_render_reusing_scroll_content();
                 continue;
             }
 
             // Handle search mode input
             if state_for_key.search.is_active() {
-                let search_bar = state_for_key.search_bar.clone();
+                let search = &state_for_key.search;
+                let search_bar = &state_for_key.search_bar;
                 match key.code {
                     KeyCode::Esc => {
-                        state_for_key.search.deactivate();
+                        search.deactivate();
                         search_bar.set_visible(false);
-                        tui_for_key.request_render(false);
+                        tui_for_key.request_render_reusing_scroll_content();
                         continue;
                     }
-                    KeyCode::Enter => {
-                        if key.modifiers.contains(KeyModifiers::SHIFT) {
-                            state_for_key.search.previous_match();
-                        } else {
-                            state_for_key.search.next_match();
-                        }
-                        // Update search bar with current match info
-                        let match_index = state_for_key.search.get_match_index();
-                        let match_count = state_for_key.search.get_match_count();
-                        search_bar.set_match_info(match_index, match_count);
-                        tui_for_key.request_render(false);
-                        continue;
-                    }
-                    KeyCode::Backspace => {
-                        state_for_key.search.backspace();
-                        // Re-search with updated query
-                        let lines = collect_transcript_lines(&state_for_key.chat_container);
-                        state_for_key.search.find_matches(&lines);
-                        // Update search bar
-                        let query = state_for_key.search.get_query();
-                        let match_count = state_for_key.search.get_match_count();
-                        search_bar.set_query(&query);
-                        search_bar.set_match_info(0, match_count);
-                        tui_for_key.request_render(false);
-                        continue;
-                    }
-                    KeyCode::Char(c) => {
-                        state_for_key.search.append_char(c);
-                        // Re-search with updated query
-                        let lines = collect_transcript_lines(&state_for_key.chat_container);
-                        state_for_key.search.find_matches(&lines);
-                        // Update search bar
-                        let query = state_for_key.search.get_query();
-                        let match_count = state_for_key.search.get_match_count();
-                        search_bar.set_query(&query);
-                        search_bar.set_match_info(0, match_count);
-                        tui_for_key.request_render(false);
-                        continue;
-                    }
+                    KeyCode::Enter => {}
+                    KeyCode::Backspace => search.backspace(),
+                    KeyCode::Char(c) => search.append_char(c),
                     _ => continue,
                 }
+
+                let navigating = key.code == KeyCode::Enter;
+                let document = scroll_for_key.rendered_document();
+                if let Some(document) = &document {
+                    if !navigating || !last_search_document.ptr_eq(&Arc::downgrade(document)) {
+                        search.update_matches(
+                            (0..document.len()).filter_map(|row| document.line(row)),
+                        );
+                        last_search_document = Arc::downgrade(document);
+                    }
+                } else if !navigating {
+                    let lines = state_for_key.chat_container.render(tui_for_key.width());
+                    search.update_matches(lines.iter().map(String::as_str));
+                }
+                if navigating {
+                    let matched = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                        search.previous_match()
+                    } else {
+                        search.next_match()
+                    };
+                    if let (Some(matched), Some(_)) = (matched, &document) {
+                        let centered = matched
+                            .line
+                            .saturating_sub(scroll_for_key.viewport_height() / 2);
+                        scroll_for_key.scroll_to(centered);
+                    }
+                } else {
+                    search_bar.set_query(&search.get_query());
+                }
+                search_bar.set_match_info(search.get_match_index(), search.get_match_count());
+                tui_for_key.request_render_reusing_scroll_content();
+                continue;
             }
 
             // 3. Ctrl+L: open the model selector. Routed through the `/model`
