@@ -377,7 +377,7 @@ artifact hashes verified. SDK/agent/extensions/harness passed **1,128 tests,
 0 failed, 6 ignored, twice**; focused CLI protocol tests passed **8** (not the
 full CLI suite). Package **124 tests and strict all-target Clippy remain passing**
 from unchanged package evidence; **native strict Clippy is blocked**, not green.
-See the [latest matrix checkpoint](../../../rpi-package-codemode/docs/codemode-full-parity-matrix.md#historical-native-result-codec-checkpoint)
+See the [latest matrix checkpoint](https://github.com/pi-rust/rpi-extension/blob/main/docs/codemode-full-parity-matrix.md#historical-native-result-codec-checkpoint)
 for hashes, logs, focused codec checks and native lint blockers. The earlier
 third-increment 59-case / 1,123-test evidence and `5dba…` host hash are
 historical, not qualification of the rebuilt host.

@@ -12,6 +12,30 @@
 | `reserve_tokens` | `16384` | 提前于上下文窗口上限触发 |
 | `keep_recent_tokens` | `20000` | 切分时保留最近消息的近似预算 |
 
+CLI 从 `settings.json` 读取 `compaction`。可以用 `modelOverrides` 为特定模型调整预算：
+
+```json
+{
+  "compaction": {
+    "reserveTokens": 16384,
+    "keepRecentTokens": 20000,
+    "modelOverrides": {
+      "anthropic/claude-opus-4-6": {
+        "reserveTokens": 40000,
+        "keepRecentTokens": 60000
+      },
+      "openai/gpt-5-mini": {
+        "reserveTokens": 8000
+      }
+    }
+  }
+}
+```
+
+键精确匹配 `provider/modelId`。切换模型时按新模型计算预算；省略或无效的字段
+各自沿用基础值。`reserveTokens` 至少为 2，给分段摘要留出非零输出预算。
+`keepRecentTokens` 接受非负整数，包括 0。`enabled` 控制全部模型的自动压缩。
+
 触发条件为 `context_tokens > context_window - reserve_tokens`，达到等号时不触发。模型窗口为 0 时不做自动检查。
 
 [AgentHarness](../../crates/rpi-harness/src/agent_harness.rs) 提供三条路径：
@@ -38,7 +62,8 @@
 - 普通压缩生成一份结构化摘要：目标、约束、进度、关键决策、下一步、关键上下文。旧摘要通过更新提示词合并。
 - 切分一轮对话时，历史与本轮前缀分别总结后拼接；没有较早历史时仅调用前缀总结，并使用 `No prior history.` 占位。
 - 历史摘要输出预算为 `floor(0.8 * reserve_tokens)`，前缀摘要为 `floor(0.5 * reserve_tokens)`，分别受模型输出上限约束。
-- 对话转为纯文本输入，工具结果每条保留约 2000 字符；图片内容不进入文本摘要。
+- 对话转为纯文本输入，普通工具结果每条保留约 2000 字符。图片及带有
+  [临时保留指令](../extensions/authoring.md#模型上下文中的临时工具结果)的工具结果正文不进入文本摘要。
 - 提取 `read`、`write`、`edit` 工具调用中的路径，并附加已读取和已修改文件列表。
 
 摘要使用当前模型、单独的系统提示词、不提供工具。请求关闭缓存保留，并使用新的 session ID。

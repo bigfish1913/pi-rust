@@ -18,8 +18,10 @@ rpi package remove NAME --scope global
 
 The installer resolves the release, verifies and extracts its archive, and
 validates the packaged agent manifest before publishing it as a global snapshot.
-Published updates require an existing published installation. Use `--manifest`
-again when updating from a custom release URL.
+Published updates check for an existing published installation before contacting
+the registry. The installer rechecks ownership under the mutation lease before
+publishing the downloaded package. Use `--manifest` again when updating from a
+custom release URL.
 
 ## Commands and observations
 

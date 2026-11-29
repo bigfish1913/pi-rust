@@ -16,7 +16,7 @@
 
 常驻的是索引及 `(reader generation, offset, length, digest, identity)` 引用，而非全部正文。读取先验证 digest/identity，再应用 replay 的 parent 规范化。新 append 中少量 presence-sensitive null 字段有 typed 小修正位/retained-tail 索引，以保留原 live eager 行为；不会为此保留整条 JSON，也不改变旧 reopen 对这些字段的既有反序列化语义。
 
-查询在锁内选引用、锁外 hydrate，不设置无限增长的 warm cache。payload-only tool/outbox 过滤在 limit 前执行；summaries、window、context、log 与 fork 使用真实 payload。普通 context 仅 hydrate 最新 compaction 及后续内容，模型/thinking/tools facts 从完整分支 metadata 提取；需要完整分支的 hooks、导出和全量查询仍可读完整历史。
+查询在锁内选引用、锁外 hydrate，不设置无限增长的 warm cache。全会话的精确 ID 查询直接使用索引；只依赖 metadata 的全会话查询选满 `limit` 即停止。依赖 payload 的 tool/outbox 过滤先匹配正文，再计入 `limit`；summaries、window、context、log 与 fork 使用真实 payload。普通 context 仅 hydrate 最新 compaction 及后续内容，模型/thinking/tools facts 从完整分支 metadata 提取；需要完整分支的 hooks、导出和全量查询仍可读完整历史。
 
 `ReadFile::byte_len` 与 `AppendFile::append_with_receipt` 均有兼容默认实现。没有稳定能力的自定义 filesystem 使用明确的 eager 回退；真实 I/O 错误不会伪装成“不支持”。OS receipt 绑定实际写入的 generation，并在同 generation 内共享 reader；Windows 用 `same-file` 的安全 handle identity 避免每条 append 永久保留一个新 reader。缺少 receipt 的成功写入保持真实 resident payload，不猜 offset，也不把已成功写入改报失败。
 

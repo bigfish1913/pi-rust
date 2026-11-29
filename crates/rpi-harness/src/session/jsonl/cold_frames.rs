@@ -678,12 +678,8 @@ impl ResidentState {
         query: &EntryQuery,
         branch: Option<(&BranchBounds, &str)>,
     ) -> SessionResult<EntryPlan> {
-        let mut indices = self.reducer.select_entry_indices(query, branch)?;
-        if query.tool_call_id.is_none() && query.outbox_key.is_none() {
-            indices.truncate(query.limit.unwrap_or(usize::MAX));
-        }
         Ok(EntryPlan {
-            selected: self.refs(indices),
+            selected: self.refs(self.reducer.select_entry_indices(query, branch)?),
             query: query.clone(),
         })
     }
