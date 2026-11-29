@@ -191,9 +191,8 @@ impl<P: Clone> IndexedState<P> {
             .collect())
     }
 
-    /// Ordered metadata candidates. Deliberately does NOT enforce query.limit:
-    /// callers must hydrate and run matches_entry_query before counting matches.
-    /// This is essential for tool_call_id and outbox_key predicates.
+    /// Ordered metadata candidates. Payload-only tool/outbox filters defer
+    /// the limit until callers can count fully matched entries.
     pub(crate) fn select_entry_indices(
         &self,
         query: &EntryQuery,
@@ -201,7 +200,14 @@ impl<P: Clone> IndexedState<P> {
     ) -> SessionResult<Vec<usize>> {
         validate_limit(query.limit)?;
         let order = query.order.unwrap_or_default();
-        let mut indices = if let Some((bounds, start)) = branch {
+        let matches = |&index: &usize| self.metadata[index].matches_query(query);
+        let limit = if query.tool_call_id.is_some() || query.outbox_key.is_some() {
+            usize::MAX
+        } else {
+            query.limit.unwrap_or(usize::MAX)
+        };
+
+        if let Some((bounds, start)) = branch {
             let mut path = self.walk_to_root(Some(start), bounds)?;
             if order == EntryOrder::OldestFirst {
                 path.reverse();
@@ -214,16 +220,20 @@ impl<P: Clone> IndexedState<P> {
                     path.truncate(end + 1);
                 }
             }
-            path
-        } else {
-            let mut indices: Vec<_> = (0..self.metadata.len()).collect();
-            if order == EntryOrder::NewestFirst {
-                indices.reverse();
-            }
-            indices
-        };
-        indices.retain(|&index| self.metadata[index].matches_query(query));
-        Ok(indices)
+            path.retain(matches);
+            path.truncate(limit);
+            return Ok(path);
+        }
+
+        if let Some(id) = query.entry_id.as_deref() {
+            return Ok(self.entry_index(id).filter(matches).into_iter().collect());
+        }
+
+        let indices = 0..self.metadata.len();
+        Ok(match order {
+            EntryOrder::OldestFirst => indices.filter(matches).take(limit).collect(),
+            EntryOrder::NewestFirst => indices.rev().filter(matches).take(limit).collect(),
+        })
     }
 
     pub(crate) fn log_items(&self, options: &LogOptions) -> SessionResult<Vec<&StoredLogItem>> {
