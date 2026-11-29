@@ -1,11 +1,6 @@
-//! Mirrors `packages/agent/src/harness/tools/write.ts` — the built-in `write`
-//! `AgentTool`. Writes content to a file (creating parent dirs), serialized per
-//! canonical path via the file-mutation-queue, with pre/post abort bracketing.
-//!
-//! Invariant (plan §5.4): abort does NOT unblock the queue — the caller still
-//! waits for its turn, then the closure observes the token and returns
-//! `Err(Aborted)`. The pre/post abort checks around `write_file` mirror the TS
-//! `if (signal?.aborted) throw` lines.
+//! Built-in `write` tool. Writes content to a file (creating parent directories),
+//! serialized per canonical path. Cancellation keeps the queue held until the
+//! write returns. A successful write can still skip the optional diff preview.
 
 use std::sync::Arc;
 
@@ -27,9 +22,7 @@ use crate::file_io::{
 };
 use crate::file_mutation_queue::MutatingEnv;
 use crate::path_utils::resolve_tool_path;
-use crate::tools::edit_diff::{
-    generate_diff_string_budgeted, generate_unified_patch_budgeted, DIFF_TIME_BUDGET,
-};
+use crate::tools::edit_diff::{diff_skipped, mutation_diff_details, MAX_DIFF_INPUT_BYTES};
 use crate::tools::tool_context::ExecutionToolContext;
 
 // Input for the write tool. Mirrors TS `WriteToolInput`.
@@ -137,10 +130,8 @@ impl AgentTool for WriteTool {
             &abs_str,
             &signal,
             move |cancel: &CancellationToken| -> BoxFuture<'_, Result<PreImage, FileError>> {
-                let env = env.clone();
-                let client = client.clone();
-                let abs_str = abs_for_closure.clone();
-                let content = write_content.clone();
+                let abs_str = abs_for_closure;
+                let content = write_content;
                 async move {
                     check_abort(cancel)?;
                     // Absent file = empty pre-image (a real "create" diff).
@@ -156,9 +147,15 @@ impl AgentTool for WriteTool {
                             text: None,
                             read_error: Some("client_backend".to_string()),
                         }
+                    } else if content.len() > MAX_DIFF_INPUT_BYTES {
+                        PreImage {
+                            text: None,
+                            read_error: Some("content_too_large".to_string()),
+                        }
                     } else {
+                        let max_old_size = (MAX_DIFF_INPUT_BYTES - content.len()) as u64;
                         match env.as_env().file_info(&abs_str, Some(cancel)).await {
-                            Ok(info) if info.size as usize <= MAX_DIFF_INPUT_BYTES => {
+                            Ok(info) if info.size <= max_old_size => {
                                 match env.as_env().read_text_file(&abs_str, Some(cancel)).await {
                                     Ok(text) => PreImage {
                                         text: Some(text),
@@ -195,7 +192,6 @@ impl AgentTool for WriteTool {
                             .write_file(&abs_str, FileContent::Text(content), Some(cancel))
                             .await?;
                     }
-                    check_abort(cancel)?;
                     Ok(pre)
                 }
                 .boxed()
@@ -204,32 +200,18 @@ impl AgentTool for WriteTool {
         .await;
 
         let pre = pre_image.map_err(file_err_to_agent)?;
-        // Diff generation is CPU-bound (two Myers passes). Run it on the
-        // blocking pool so a large write never occupies an async worker, and
-        // give each pass a hard wall-clock budget (spawn_blocking alone does
-        // not bound runtime): over budget the result is an explicit
-        // `diff_skipped: timeout`, never a suboptimal/fabricated diff.
-        check_abort(&signal).map_err(file_err_to_agent)?;
-        let path_for_diff = path_for_msg.clone();
-        let diff_cancel = signal.clone();
-        let pre_text = pre.text.clone();
-        let pre_read_error = pre.read_error.clone();
-        let new_text = content.clone();
-        let details = tokio::task::spawn_blocking(move || {
-            let pre = PreImage {
-                text: pre_text,
-                read_error: pre_read_error,
-            };
-            write_diff_details(&path_for_diff, &pre, &new_text, &diff_cancel)
-        })
-        .await
-        .map_err(|e| AgentError::Tool(format!("write diff task failed: {e}")))?
-        .map_err(file_err_to_agent)?;
+        let message = format!("Successfully wrote to {path_for_msg}");
+        let details = if signal.is_cancelled() {
+            diff_skipped("cancelled")
+        } else if let Some(reason) = pre.read_error {
+            diff_skipped(&reason)
+        } else {
+            mutation_diff_details(path_for_msg, pre.text.unwrap_or_default(), content, &signal)
+                .await
+        };
 
         Ok(AgentToolResult {
-            content: vec![TextContentOrImage::text(format!(
-                "Successfully wrote to {path_for_msg}"
-            ))],
+            content: vec![TextContentOrImage::text(message)],
             details,
             ..Default::default()
         })
@@ -245,46 +227,6 @@ struct PreImage {
     read_error: Option<String>,
 }
 
-/// Cap for old+new content fed to the differ. Larger writes still succeed;
-/// only `details.diff` is omitted (`diff_skipped: content_too_large`).
-const MAX_DIFF_INPUT_BYTES: usize = 2 * 1024 * 1024;
-
-/// Build the `details` payload. Mirrors the edit tool's shape (`diff` is the
-/// display diff with line-number prefixes, `patch` is a unified patch) so hosts
-/// render write rows with the same diff card as edit rows.
-///
-/// Budgeted + cancellable: both Myers passes get [`DIFF_TIME_BUDGET`]; a
-/// budget violation becomes `diff_skipped: "timeout"`. Cancellation before or
-/// between passes propagates as `Err(Aborted)`.
-fn write_diff_details(
-    path: &str,
-    pre: &PreImage,
-    new: &str,
-    cancel: &CancellationToken,
-) -> Result<serde_json::Value, FileError> {
-    check_abort(cancel)?;
-    if let Some(reason) = &pre.read_error {
-        return Ok(serde_json::json!({ "diff_skipped": reason }));
-    }
-    let old = pre.text.as_deref().unwrap_or("");
-    if old.len().saturating_add(new.len()) > MAX_DIFF_INPUT_BYTES {
-        return Ok(serde_json::json!({ "diff_skipped": "content_too_large" }));
-    }
-    let Some(diff) = generate_diff_string_budgeted(old, new, 4, DIFF_TIME_BUDGET) else {
-        return Ok(serde_json::json!({ "diff_skipped": "timeout" }));
-    };
-    check_abort(cancel)?;
-    let Some(patch) = generate_unified_patch_budgeted(path, old, new, DIFF_TIME_BUDGET) else {
-        return Ok(serde_json::json!({ "diff_skipped": "timeout" }));
-    };
-    check_abort(cancel)?;
-    Ok(serde_json::json!({
-        "diff": diff.diff,
-        "patch": patch,
-        "first_changed_line": diff.first_changed_line,
-    }))
-}
-
 /// Check the cancel token, returning `Err(FileError::aborted())` when set.
 /// Mirrors the TS `if (signal?.aborted) throw new Error("Operation aborted")`.
 fn check_abort(cancel: &CancellationToken) -> Result<(), FileError> {
@@ -296,22 +238,4 @@ fn check_abort(cancel: &CancellationToken) -> Result<(), FileError> {
 
 fn file_err_to_agent(e: FileError) -> AgentError {
     AgentError::Tool(e.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn write_diff_details_aborts_before_compute_when_cancelled() {
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-        let pre = PreImage {
-            text: Some("old\n".to_string()),
-            read_error: None,
-        };
-        let err = write_diff_details("note.txt", &pre, "new\n", &cancel)
-            .expect_err("cancelled diff must abort");
-        assert_eq!(err.code, FileErrorCode::Aborted);
-    }
 }

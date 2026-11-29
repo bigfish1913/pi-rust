@@ -127,6 +127,33 @@ async fn applies_disjoint_edits_and_returns_diffs() {
 }
 
 #[tokio::test]
+async fn skips_preview_for_oversized_edit_without_skipping_write() {
+    let (env, ctx) = fresh_context();
+    seed(&env, "large.txt", b"old".to_vec()).await;
+    let replacement = "x".repeat(2 * 1024 * 1024 + 1);
+
+    let result = run_edit(
+        rpi_tools::create_edit_tool(&ctx),
+        serde_json::json!({
+            "path": "large.txt",
+            "edits": [{ "oldText": "old", "newText": replacement }]
+        }),
+    )
+    .await
+    .expect("the edit should succeed");
+    assert!(read_back(&env, "large.txt").await == replacement);
+    assert_eq!(
+        result.details["diff_skipped"],
+        "content_too_large",
+        "display diff and patch sizes: {:?} and {:?} bytes",
+        result.details["diff"].as_str().map(str::len),
+        result.details["patch"].as_str().map(str::len)
+    );
+    assert!(result.details.get("diff").is_none());
+    assert!(result.details.get("patch").is_none());
+}
+
+#[tokio::test]
 async fn rejects_overlapping_edits_and_leaves_file_unchanged() {
     let (env, ctx) = fresh_context();
     seed(&env, "edit.txt", b"one\ntwo\nthree\n".to_vec()).await;

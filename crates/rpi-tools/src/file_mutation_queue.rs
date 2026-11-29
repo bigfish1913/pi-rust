@@ -93,9 +93,8 @@ pub async fn get_mutation_queue_key(
 /// NOT skip the queue — `f` itself must observe the token and return
 /// `Err(FileError::aborted())`.
 ///
-/// Mirrors `withFileMutationQueue`. The `&CancellationToken` is passed to `f`
-/// so it can perform the same pre/post-execution abort checks the tools do
-/// (the write tool checks before AND after the write).
+/// The closure receives the cancellation token and holds the per-path guard
+/// until the mutation settles.
 pub async fn with_file_mutation_queue<F, R>(
     env: &dyn MutatingEnv,
     path: &str,
