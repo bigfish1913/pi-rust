@@ -104,6 +104,47 @@ async fn bounded_pipe_drain_flushes_bytes_already_read() {
     assert_eq!(stderr_callback, bounded.stderr);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_exit_drains_pipe_output_behind_a_slow_consumer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut expected = Vec::new();
+    for (name, byte) in [("first", b'a'), ("second", b'b'), ("third", b'c')] {
+        let block = vec![byte; 4096];
+        std::fs::write(tmp.path().join(name), &block).unwrap();
+        expected.extend(block);
+    }
+    let env = OsExecutionEnv::with_cwd(tmp.path().to_path_buf());
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    let exec = env.exec_streamed(
+        "cat first; sleep 0.05; cat second; sleep 0.05; cat third; printf done > shell-exited",
+        ShellExecOptions::default(),
+        sender,
+    );
+    let collect = async {
+        let exited = tmp.path().join("shell-exited");
+        while !tokio::fs::try_exists(&exited).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The second chunk is blocked on the full queue. Let the shell exit
+        // and the stdio grace elapse before letting the receiver catch up.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let mut captured = Vec::new();
+        while let Some(chunk) = receiver.recv().await {
+            captured.extend_from_slice(chunk.as_bytes());
+        }
+        captured
+    };
+    let (result, captured) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(exec, collect)
+    })
+    .await
+    .expect("the shell and consumer must both settle");
+    assert_eq!(result.unwrap(), 0);
+    assert_eq!(captured.len(), expected.len(), "shell output was lost");
+    assert_eq!(captured, expected);
+}
+
 /// `cat` with no arguments reads stdin and exits at EOF. If stdin is left as an
 /// open pipe nothing will ever close, it blocks instead.
 #[tokio::test]

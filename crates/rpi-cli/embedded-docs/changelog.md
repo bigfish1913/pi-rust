@@ -11,6 +11,29 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
+## [0.34.0](https://github.com/bigfish1913/pi-rust/compare/v0.33.0...v0.34.0) - 2026-11-29
+
+### Added
+
+- *(cli)* add package uninstall alias ([#478](https://github.com/bigfish1913/pi-rust/pull/478))
+
+### Fixed
+
+- *(tools)* preserve file write outcomes on cancellation ([#485](https://github.com/bigfish1913/pi-rust/pull/485))
+- *(tools)* supervise shell stdin writes during execution ([#482](https://github.com/bigfish1913/pi-rust/pull/482))
+- *(tools)* preserve full shell output with bounded capture ([#481](https://github.com/bigfish1913/pi-rust/pull/481))
+- *(tools)* [**breaking**] remove standalone tool APIs and clean tool schemas ([#460](https://github.com/bigfish1913/pi-rust/pull/460))
+- *(providers)* bound HTTP error bodies and classify retries by status ([#476](https://github.com/bigfish1913/pi-rust/pull/476))
+- *(cli)* report unreadable exact session matches ([#474](https://github.com/bigfish1913/pi-rust/pull/474))
+- harden saved-session selection, transcript search, and shell stdin ([#472](https://github.com/bigfish1913/pi-rust/pull/472))
+- *(harness)* retry interrupted SSE stream reads ([#462](https://github.com/bigfish1913/pi-rust/pull/462))
+- bound context compaction and reset stale usage ([#475](https://github.com/bigfish1913/pi-rust/pull/475))
+
+### Other
+
+- *(tools)* bound memory for large text reads ([#484](https://github.com/bigfish1913/pi-rust/pull/484))
+- *(providers)* decode SSE without rescanning buffered bytes ([#477](https://github.com/bigfish1913/pi-rust/pull/477))
+
 ## [0.33.0](https://github.com/bigfish1913/pi-rust/compare/v0.32.0...v0.33.0) - 2026-11-29
 
 ### Added

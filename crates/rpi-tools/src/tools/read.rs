@@ -17,7 +17,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::env::ExecutionEnv;
+use crate::env::{ExecutionEnv, FileKind};
+use crate::error::FileError;
 use crate::file_io::{
     resolve_client_path, FileIOOperation, FileIOReadRange, FileIORouter, FileIOSnapshot,
 };
@@ -25,9 +26,14 @@ use crate::image::{detect_supported_image_mime_type, encode_base64};
 use crate::path_utils::resolve_read_tool_path;
 use crate::tools::tool_context::ExecutionToolContext;
 use crate::truncate::{
-    format_size, truncate_head, TruncationOptions, TruncationResult, DEFAULT_MAX_BYTES,
-    DEFAULT_MAX_LINES,
+    format_size, truncate_head, TruncationLimit, TruncationOptions, TruncationResult,
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES,
 };
+#[path = "read_preview.rs"]
+mod preview;
+
+use preview::{read_text_preview, TextPage, READ_CHUNK_BYTES};
+
 // Input for the read tool. Mirrors TS `ReadToolInput`. `offset` is 1-indexed.
 #[derive(Debug, Clone, JsonSchema, Deserialize)]
 pub struct ReadInput {
@@ -179,118 +185,155 @@ impl AgentTool for ReadTool {
         let abs = resolve_read_tool_path(&*self.env, &input.path, Some(&signal))
             .await
             .map_err(file_err_to_agent)?;
-        let bytes = self
-            .env
-            .read_binary_file(&abs, Some(&signal))
-            .await
-            .map_err(file_err_to_agent)?;
+        let local = tokio::select! {
+            biased;
+            _ = signal.cancelled() => Err(FileError::aborted().with_path(&abs)),
+            result = read_local(&*self.env, &abs, &input, &signal) => result,
+        }
+        .map_err(file_err_to_agent)?;
+        let page = match local {
+            LocalRead::Page(page) => page,
+            LocalRead::Bytes(bytes) => {
+                if let Some(mime) = detect_supported_image_mime_type(&bytes) {
+                    return Ok(image_result(
+                        mime,
+                        &bytes,
+                        &self.options,
+                        self.image_processor.as_deref(),
+                    ));
+                }
+                eager_text_page(&bytes, &input)
+            }
+        };
+        text_result(page, &input)
+    }
+}
 
-        // Image path.
-        if let Some(mime) = detect_supported_image_mime_type(&bytes) {
-            return Ok(image_result(
-                mime,
-                &bytes,
-                &self.options,
-                self.image_processor.as_deref(),
+enum LocalRead {
+    Page(TextPage),
+    Bytes(Vec<u8>),
+}
+
+async fn read_local(
+    env: &dyn ExecutionEnv,
+    path: &str,
+    input: &ReadInput,
+    signal: &CancellationToken,
+) -> Result<LocalRead, FileError> {
+    // Probe regular files only. Preserve the backend's ordinary read path for
+    // files without a usable size, special paths, and custom file systems.
+    let large_file = env
+        .file_info(path, Some(signal))
+        .await
+        .is_ok_and(|info| info.kind == FileKind::File && info.size > READ_CHUNK_BYTES as u64);
+    if large_file {
+        if let Some(file) = env.open_read_file(path).await? {
+            let length = file
+                .native_metadata()
+                .filter(|metadata| metadata.is_file())
+                .map(|metadata| metadata.len());
+            if let Some(length) = length.filter(|length| *length > READ_CHUNK_BYTES as u64) {
+                let first = file.read_range(0, READ_CHUNK_BYTES).await?;
+                // The full image detector may need more chunks, for example
+                // to distinguish a static PNG from an animated PNG.
+                if detect_supported_image_mime_type(&first).is_some() {
+                    return file.read_all().await.map(LocalRead::Bytes);
+                }
+                let page = read_text_preview(&*file, length, first, input).await?;
+                return Ok(LocalRead::Page(page));
+            }
+        }
+    }
+    env.read_binary_file(path, Some(signal))
+        .await
+        .map(LocalRead::Bytes)
+}
+
+fn start_line(input: &ReadInput) -> usize {
+    input.offset.unwrap_or(1).saturating_sub(1) as usize
+}
+
+fn eager_text_page(bytes: &[u8], input: &ReadInput) -> TextPage {
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<_> = text.split('\n').collect();
+    let start = start_line(input);
+    let selection = lines.get(start..).unwrap_or_default();
+    let selected_lines = selection
+        .len()
+        .min(input.limit.map_or(usize::MAX, |limit| limit as usize));
+    TextPage {
+        truncation: truncate_head(
+            &selection[..selected_lines].join("\n"),
+            TruncationOptions::default(),
+        ),
+        file_lines: lines.len(),
+        selected_lines,
+        first_line_bytes: selection.first().map_or(0, |line| line.len()),
+    }
+}
+
+fn text_result(page: TextPage, input: &ReadInput) -> Result<AgentToolResult, AgentError> {
+    let TextPage {
+        truncation,
+        file_lines,
+        selected_lines,
+        first_line_bytes,
+    } = page;
+    let start = start_line(input);
+    if start >= file_lines {
+        return Err(AgentError::Tool(format!(
+            "Offset {} is beyond end of file ({file_lines} lines total)",
+            input.offset.unwrap_or(1),
+        )));
+    }
+
+    let first = start + 1;
+    let (output, details) = if truncation.first_line_exceeds_limit {
+        (
+            format!(
+                "[Line {first} is {}, exceeds {} limit. Use bash: sed -n '{first}p' {} | head -c {DEFAULT_MAX_BYTES}]",
+                format_size(first_line_bytes),
+                format_size(DEFAULT_MAX_BYTES),
+                input.path,
+            ),
+            Some(truncation),
+        )
+    } else if truncation.truncated {
+        let end = start + truncation.output_lines;
+        let next = end + 1;
+        let budget = if truncation.truncated_by == Some(TruncationLimit::Lines) {
+            String::new()
+        } else {
+            format!(" ({} limit)", format_size(DEFAULT_MAX_BYTES))
+        };
+        let mut output = truncation.content.clone();
+        output.push_str(&format!(
+            "\n\n[Showing lines {first}-{end} of {file_lines}{budget}. Use offset={next} to continue.]"
+        ));
+        (output, Some(truncation))
+    } else {
+        let mut output = truncation.content;
+        let end = start + selected_lines;
+        if input.limit.is_some() && end < file_lines {
+            let remaining = file_lines - end;
+            let next = end + 1;
+            output.push_str(&format!(
+                "\n\n[{remaining} more lines in file. Use offset={next} to continue.]"
             ));
         }
-
-        // Text path.
-        let text_content = String::from_utf8_lossy(&bytes).into_owned();
-        let all_lines: Vec<&str> = text_content.split('\n').collect();
-        // Mirror TS: `textContent.split("\n")` keeps a trailing "" when the
-        // content ends with '\n'; the line-count + slice math below uses the raw
-        // split (NOT `split_lines_for_counting`), so we keep it as-is.
-        let total_file_lines = all_lines.len();
-        let start_line = input
-            .offset
-            .map(|o| (o.saturating_sub(1)) as usize)
-            .unwrap_or(0);
-        let start_line_display = start_line + 1;
-        if start_line >= all_lines.len() {
-            return Err(AgentError::Tool(format!(
-                "Offset {} is beyond end of file ({} lines total)",
-                input.offset.unwrap_or(1),
-                all_lines.len()
-            )));
-        }
-
-        let (selected_content, user_limited_lines): (String, Option<usize>) =
-            if let Some(limit) = input.limit {
-                let end_line = std::cmp::min(start_line + limit as usize, all_lines.len());
-                (
-                    all_lines[start_line..end_line].join("\n"),
-                    Some(end_line - start_line),
-                )
-            } else {
-                (all_lines[start_line..].join("\n"), None)
-            };
-
-        let truncation = truncate_head(&selected_content, TruncationOptions::default());
-        let (output_text, details): (String, Option<TruncationResult>) = if truncation
-            .first_line_exceeds_limit
-        {
-            let first_line_size = format_size(all_lines[start_line].as_bytes().len());
-            (
-                    format!(
-                        "[Line {start_line_display} is {first_line_size}, exceeds {} limit. \
-                         Use bash: sed -n '{start_line_display}p' {} | head -c {DEFAULT_MAX_BYTES}]",
-                        format_size(DEFAULT_MAX_BYTES),
-                        input.path
-                    ),
-                    Some(truncation),
-                )
-        } else if truncation.truncated {
-            let end_line_display = start_line_display + truncation.output_lines - 1;
-            let next_offset = end_line_display + 1;
-            let mut text = truncation.content.clone();
-            match truncation.truncated_by {
-                Some(crate::truncate::TruncationLimit::Lines) => {
-                    text.push_str(&format!(
-                        "\n\n[Showing lines {start_line_display}-{end_line_display} of \
-                             {total_file_lines}. Use offset={next_offset} to continue.]"
-                    ));
-                }
-                _ => {
-                    text.push_str(&format!(
-                        "\n\n[Showing lines {start_line_display}-{end_line_display} of \
-                             {total_file_lines} ({} limit). Use offset={next_offset} to continue.]",
-                        format_size(DEFAULT_MAX_BYTES)
-                    ));
-                }
-            }
-            (text, Some(truncation))
-        } else if let Some(ull) = user_limited_lines {
-            if start_line + ull < all_lines.len() {
-                let remaining = all_lines.len() - (start_line + ull);
-                let next_offset = start_line + ull + 1;
-                (
-                        format!(
-                            "{}\n\n[{remaining} more lines in file. Use offset={next_offset} to continue.]",
-                            truncation.content
-                        ),
-                        None,
-                    )
-            } else {
-                (truncation.content, None)
-            }
-        } else {
-            (truncation.content, None)
-        };
-
-        let details_value = match details {
-            Some(t) => serde_json::to_value(ReadToolDetails {
-                truncation: Some(t),
-            })
-            .unwrap_or(serde_json::Value::Null),
-            None => serde_json::Value::Null,
-        };
-        Ok(AgentToolResult {
-            content: vec![TextContentOrImage::text(output_text)],
-            details: details_value,
-            ..Default::default()
+        (output, None)
+    };
+    let details = details.map_or(serde_json::Value::Null, |truncation| {
+        serde_json::to_value(ReadToolDetails {
+            truncation: Some(truncation),
         })
-    }
+        .unwrap_or(serde_json::Value::Null)
+    });
+    Ok(AgentToolResult {
+        content: vec![TextContentOrImage::text(output)],
+        details,
+        ..Default::default()
+    })
 }
 
 /// The backend has already applied offset. The sentinel proves only that more

@@ -102,7 +102,7 @@ async fn send_user_message_queues_while_the_lane_is_busy() {
     );
     let harness = AgentHarness::create(AgentHarnessOptions {
         model: provider.default_model().clone(),
-        models: vec![provider],
+        models: vec![provider.clone()],
         ..Default::default()
     })
     .await
@@ -114,22 +114,20 @@ async fn send_user_message_queues_while_the_lane_is_busy() {
         let lane = lane.clone();
         async move { lane.prompt_text("go", Vec::new()).await }
     });
-    // 等 run 真的被接纳，再发消息。
+    // Admission precedes the agent's initial drain of the steering queue.
+    // Wait until the provider starts so the test observes mid-stream queueing.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if harness
-                .snapshot()
-                .await
-                .map(|s| s.active.is_some())
-                .unwrap_or(false)
-            {
-                break;
-            }
+        while provider
+            .state()
+            .call_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
     })
     .await
-    .expect("the run must become active");
+    .expect("the provider must begin streaming");
 
     let value = host
         .send_user_message(json!({"text": "插队的消息", "deliverAs": "steer"}))

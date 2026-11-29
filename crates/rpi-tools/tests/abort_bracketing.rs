@@ -31,6 +31,7 @@ struct BlockingWriteEnv {
     first_parked: Arc<Notify>,
     second_started: Arc<Mutex<bool>>,
     registry: Arc<MutationQueueRegistry>,
+    cancel_after_write: bool,
 }
 
 impl BlockingWriteEnv {
@@ -41,6 +42,7 @@ impl BlockingWriteEnv {
             first_parked: Arc::new(Notify::new()),
             second_started: Arc::new(Mutex::new(false)),
             registry: Arc::new(MutationQueueRegistry::new()),
+            cancel_after_write: false,
         }
     }
 }
@@ -113,7 +115,11 @@ impl FileSystem for BlockingWriteEnv {
         } else if matches!(&content, FileContent::Text(s) if s == "second\n") {
             *self.second_started.lock().await = true;
         }
-        self.inner.write_file(path, content, cancel).await
+        self.inner.write_file(path, content, cancel).await?;
+        if self.cancel_after_write {
+            cancel.expect("tool passes a cancellation token").cancel();
+        }
+        Ok(())
     }
     async fn append_file(
         &self,
@@ -305,4 +311,51 @@ async fn queue_stays_locked_until_aborted_write_settles() {
         .await
         .expect("read");
     assert_eq!(text, "second\n");
+}
+
+#[tokio::test]
+async fn completed_mutations_remain_successful_when_preview_is_cancelled() {
+    let inner = Arc::new(InMemoryExecutionEnv::with_cwd("/tmp/work".into()));
+    let wrapper = Arc::new(BlockingWriteEnv {
+        cancel_after_write: true,
+        ..BlockingWriteEnv::new(inner.clone())
+    });
+    let ctx = ExecutionToolContext::new(wrapper.clone(), Some(wrapper));
+    let cases = [
+        (
+            rpi_tools::create_write_tool(&ctx),
+            "write.txt",
+            serde_json::json!({ "path": "write.txt", "content": "new\n" }),
+        ),
+        (
+            rpi_tools::create_edit_tool(&ctx),
+            "edit.txt",
+            serde_json::json!({
+                "path": "edit.txt",
+                "edits": [{ "oldText": "old", "newText": "new" }]
+            }),
+        ),
+    ];
+
+    let mut outcomes = Vec::new();
+    for (tool, path, params) in cases {
+        inner
+            .write_file(path, FileContent::Text("old\n".into()), None)
+            .await
+            .unwrap();
+        let signal = CancellationToken::new();
+        let result = tool
+            .execute("committed", params, signal.clone(), Arc::new(|_| ()))
+            .await;
+        assert!(signal.is_cancelled());
+        assert_eq!(inner.read_text_file(path, None).await.unwrap(), "new\n");
+        outcomes.push((path, result.map(|result| result.details)));
+    }
+    assert!(
+        outcomes.iter().all(|(_, result)| result.is_ok()),
+        "both file contents changed and the tools reported {outcomes:?}"
+    );
+    for (_, result) in outcomes {
+        assert_eq!(result.unwrap()["diff_skipped"], "cancelled");
+    }
 }

@@ -1,32 +1,19 @@
-//! Mirrors `packages/agent/src/harness/utils/shell-output.ts` — the bash tool's
-//! output-capture layer wrapping `Shell::exec`.
+//! Shared shell capture for Bash, PowerShell, and interactive commands.
 //!
-//! Combines stdout+stderr into a single rolling tail buffer (capped at
-//! `max_output_bytes = DEFAULT_MAX_BYTES * 2 = 100KB`), spills to a temp file
-//! (`bash-*.log`) once cumulative output exceeds `DEFAULT_MAX_BYTES`/`DEFAULT_MAX_LINES`,
-//! and produces a [`ShellCaptureResult`] carrying truncation metadata + the
-//! temp-file path. `on_chunk` fires per sanitized/CR-stripped chunk with a
-//! progress snapshot.
+//! Native stdout and stderr feed a bounded channel. The consumer sanitizes
+//! the combined stream and retains a rolling preview. If output exceeds
+//! either preview limit, the complete sanitized stream is written to a temp
+//! file in batches. A terminal result advertises its path after the last
+//! captured bytes have been written.
 //!
-//! `return_execution_errors: true` causes exec failures to come back as a
-//! success-result with `execution_error` populated (so the bash tool — not the
-//! env — owns error rendering via `append_status`). There is NO time-based
-//! throttle here; throttling lives in the bash tool.
-//!
-//! **v1 divergence from the TS:** the TS initializes the temp file mid-stream
-//! (inside the stdout/stderr callback) and appends subsequent chunks. Doing
-//! async file I/O from a sync `FnMut` callback is unsound in Rust, so the v1
-//! port performs the spill in a single **post-stream** pass: the entire
-//! captured tail is written to the temp file after `exec` resolves. The
-//! `full_output_path` and truncation metadata are identical; only the timing
-//! of the file write differs. Tests verify the temp file exists when output
-//! exceeds limits — they don't depend on mid-stream creation.
+//! With `return_execution_errors`, the result carries the execution error
+//! together with any captured output so the caller can render both.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tokio::sync::Mutex;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::env::{ExecutionEnv, FileContent, ShellExecOptions};
@@ -36,8 +23,9 @@ use crate::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES,
 };
 
-/// The 100KB cap on the in-memory `tail_output` rolling buffer.
-const MAX_OUTPUT_BYTES: usize = DEFAULT_MAX_BYTES * 2;
+const MAX_TAIL_BYTES: usize = DEFAULT_MAX_BYTES * 2;
+const SPILL_BATCH_BYTES: usize = 64 * 1024;
+const NATIVE_OUTPUT_QUEUE: usize = 16;
 
 /// Mirrors `ShellCaptureProgress`.
 #[derive(Clone)]
@@ -88,53 +76,61 @@ impl<'a> Default for ShellCaptureOptions<'a> {
     }
 }
 
-/// Shared capture state, mutated by the stdout/stderr closures and read by the
-/// post-stream progress computation.
 #[derive(Default)]
 struct CaptureState {
     tail_output: String,
     total_bytes: usize,
     completed_lines: usize,
-    has_open_line: bool,
     current_line_bytes: usize,
-    full_output_path: Option<PathBuf>,
-    full_output_requested: bool,
+    last_completed_line_bytes: usize,
 }
 
 impl CaptureState {
     fn ingest_chunk(&mut self, text: &str) {
-        let text_bytes = text.len();
-        self.total_bytes += text_bytes;
-        let newline_count = text.matches('\n').count();
-        self.completed_lines += newline_count;
-        let last_newline = text.rfind('\n');
-        match last_newline {
-            Some(idx) => {
-                let trailing = &text[idx + 1..];
-                self.current_line_bytes = trailing.len();
-                self.has_open_line = !trailing.is_empty();
-            }
-            None if !text.is_empty() => {
-                self.current_line_bytes += text_bytes;
-                self.has_open_line = true;
-            }
-            None => {}
+        self.total_bytes += text.len();
+        self.completed_lines += text.matches('\n').count();
+        if let Some((complete, tail)) = text.rsplit_once('\n') {
+            self.last_completed_line_bytes = complete
+                .rsplit_once('\n')
+                .map_or(self.current_line_bytes + complete.len(), |(_, line)| {
+                    line.len()
+                });
+            self.current_line_bytes = tail.len();
+        } else {
+            self.current_line_bytes += text.len();
         }
-        self.tail_output.push_str(text);
-        // Cap the in-memory tail at MAX_OUTPUT_BYTES.
-        let trimmed = trim_to_last_utf8_bytes(&self.tail_output, MAX_OUTPUT_BYTES);
-        if trimmed.len() != self.tail_output.len() {
-            self.tail_output = trimmed.to_string();
+        if text.len() >= MAX_TAIL_BYTES {
+            self.tail_output.clear();
+            self.tail_output
+                .push_str(trim_to_last_utf8_bytes(text, MAX_TAIL_BYTES));
+        } else {
+            self.tail_output.push_str(text);
+            if self.tail_output.len() > MAX_TAIL_BYTES {
+                // Drop extra history once so the next few reads can append
+                // without shifting the same tail for every new chunk.
+                let keep = trim_to_last_utf8_bytes(
+                    &self.tail_output,
+                    MAX_TAIL_BYTES - DEFAULT_MAX_BYTES / 2,
+                )
+                .len();
+                self.tail_output.drain(..self.tail_output.len() - keep);
+            }
         }
     }
 
-    fn create_progress(&self) -> ShellCaptureProgress {
-        let tail_truncation = truncate_tail(&self.tail_output, TruncationOptions::default());
-        let total_lines = self.completed_lines + if self.has_open_line { 1 } else { 0 };
-        let truncated = total_lines > DEFAULT_MAX_LINES || self.total_bytes > DEFAULT_MAX_BYTES;
+    fn total_lines(&self) -> usize {
+        self.completed_lines + usize::from(self.current_line_bytes > 0)
+    }
+
+    fn is_truncated(&self) -> bool {
+        self.total_lines() > DEFAULT_MAX_LINES || self.total_bytes > DEFAULT_MAX_BYTES
+    }
+
+    fn create_progress(&self, full_output_path: Option<PathBuf>) -> ShellCaptureProgress {
+        let tail = truncate_tail(&self.tail_output, TruncationOptions::default());
+        let truncated = self.is_truncated();
         let truncated_by = if truncated {
-            tail_truncation
-                .truncated_by
+            tail.truncated_by
                 .or(if self.total_bytes > DEFAULT_MAX_BYTES {
                     Some(TruncationLimit::Bytes)
                 } else {
@@ -146,20 +142,92 @@ impl CaptureState {
         let truncation = TruncationResult {
             truncated,
             truncated_by,
-            total_lines,
+            total_lines: self.total_lines(),
             total_bytes: self.total_bytes,
-            ..tail_truncation
-        };
-        let output = if truncated {
-            truncation.content.clone()
-        } else {
-            self.tail_output.clone()
+            ..tail
         };
         ShellCaptureProgress {
-            output,
+            output: truncation.content.clone(),
             truncation,
-            full_output_path: self.full_output_path.clone(),
-            last_line_bytes: self.current_line_bytes,
+            full_output_path,
+            last_line_bytes: if self.current_line_bytes > 0 {
+                self.current_line_bytes
+            } else {
+                self.last_completed_line_bytes
+            },
+        }
+    }
+}
+
+struct OutputSpill {
+    env: Arc<dyn ExecutionEnv>,
+    path: Option<PathBuf>,
+    pending: String,
+    failed: bool,
+}
+
+impl OutputSpill {
+    async fn record(&mut self, text: &str, truncated: bool) {
+        if self.failed {
+            return;
+        }
+        self.pending.push_str(text);
+        if truncated && (self.path.is_none() || self.pending.len() >= SPILL_BATCH_BYTES) {
+            self.flush().await;
+        }
+    }
+
+    async fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        // Flushing what has already arrived is part of settling the command.
+        // It also preserves diagnostics after the execution token is cancelled.
+        let result = async {
+            let path = match &self.path {
+                Some(path) => path,
+                None => self
+                    .path
+                    .insert(self.env.create_temp_file("bash-", ".log", None).await?),
+            };
+            self.env
+                .append_file(
+                    &path.to_string_lossy(),
+                    FileContent::Text(std::mem::take(&mut self.pending)),
+                    None,
+                )
+                .await
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!("shell full-output file unavailable: {error}");
+            self.failed = true;
+            self.pending.clear();
+            if let Some(path) = self.path.take() {
+                let _ = self
+                    .env
+                    .remove(&path.to_string_lossy(), false, true, None)
+                    .await;
+            }
+        }
+    }
+
+    async fn finish(mut self) -> Option<PathBuf> {
+        if self.path.is_some() {
+            self.flush().await;
+        }
+        self.path.take()
+    }
+}
+
+impl Drop for OutputSpill {
+    fn drop(&mut self) {
+        if let (Some(path), Ok(runtime)) = (self.path.take(), tokio::runtime::Handle::try_current())
+        {
+            let env = self.env.clone();
+            runtime.spawn(async move {
+                let _ = env.remove(&path.to_string_lossy(), false, true, None).await;
+            });
         }
     }
 }
@@ -235,189 +303,72 @@ fn skip_escape_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
-/// Mirrors `executeShellWithCapture`. Drives `env.exec` with on_stdout/on_stderr
-/// callbacks that fold into [`CaptureState`], spills to a temp file in a
-/// post-stream pass, and returns the terminal [`ShellCaptureResult`].
+/// Run the shell and consume its output while the process is running.
 pub async fn execute_shell_with_capture(
     env: &Arc<dyn ExecutionEnv>,
     command: &str,
     options: ShellCaptureOptions<'_>,
 ) -> Result<ShellCaptureResult, ExecutionError> {
-    let state = Arc::new(Mutex::new(CaptureState::default()));
-
-    // The user on_chunk callback. Both streams fire it (the TS wires both to the
-    // same onChunk); we share it via Arc<Mutex<Option<Box>>> so both closures can
-    // call it without moving the Box twice.
-    let user_cb: Arc<
-        Mutex<Option<Box<dyn FnMut(&str, &dyn Fn() -> ShellCaptureProgress) + Send>>>,
-    > = Arc::new(Mutex::new(options.on_chunk));
-
-    let state_stdout = state.clone();
-    let user_cb_stdout = user_cb.clone();
-    let on_stdout: Box<dyn FnMut(&str) + Send> = Box::new(move |chunk: &str| {
-        let text = sanitize_and_strip_cr(chunk);
-        // Snapshot the progress BEFORE ingest so on_chunk sees the pre-chunk
-        // state? The TS calls onChunk after updating, with the post-chunk
-        // progress. We match: ingest first, then snapshot.
-        let snap = {
-            let mut s = match state_stdout.try_lock() {
-                Ok(g) => g,
-                Err(_) => return, // contention — skip this chunk's callback
-            };
-            s.ingest_chunk(&text);
-            s.create_progress()
+    let (sender, mut receiver) = mpsc::channel::<String>(NATIVE_OUTPUT_QUEUE);
+    let exec = env.exec_streamed(
+        command,
+        ShellExecOptions {
+            shell: options.shell,
+            cwd: options.cwd,
+            env: options.env,
+            inherit_env: options.inherit_env,
+            timeout: options.timeout,
+            cancel: options.cancel,
+            ..Default::default()
+        },
+        sender,
+    );
+    let collect = async {
+        let mut state = CaptureState::default();
+        let mut spill = OutputSpill {
+            env: env.clone(),
+            path: None,
+            pending: String::new(),
+            failed: false,
         };
-        let mut cbg = match user_cb_stdout.try_lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        if let Some(cb) = cbg.as_mut() {
-            // The TS onChunk receives (chunk_text, getProgress). We pass the
-            // snapshot getter as a closure returning the already-captured value.
-            let snap = snap.clone();
-            let getter = move || snap.clone();
-            cb(chunk, &getter);
+        let mut on_chunk = options.on_chunk;
+        while let Some(chunk) = receiver.recv().await {
+            let text = sanitize_and_strip_cr(&chunk);
+            state.ingest_chunk(&text);
+            spill.record(&text, state.is_truncated()).await;
+            if let Some(callback) = on_chunk.as_mut() {
+                callback(&chunk, &|| state.create_progress(None));
+            }
         }
-    });
-
-    let state_stderr = state.clone();
-    let user_cb_stderr = user_cb.clone();
-    let on_stderr: Box<dyn FnMut(&str) + Send> = Box::new(move |chunk: &str| {
-        let text = sanitize_and_strip_cr(chunk);
-        let snap = {
-            let mut s = match state_stderr.try_lock() {
-                Ok(g) => g,
-                Err(_) => return,
-            };
-            s.ingest_chunk(&text);
-            s.create_progress()
-        };
-        let mut cbg = match user_cb_stderr.try_lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        if let Some(cb) = cbg.as_mut() {
-            let snap = snap.clone();
-            let getter = move || snap.clone();
-            cb(chunk, &getter);
-        }
-    });
-
-    let exec_opts = ShellExecOptions {
-        shell: options.shell.clone(),
-        cwd: options.cwd.clone(),
-        env: options.env.clone(),
-        inherit_env: options.inherit_env,
-        timeout: options.timeout,
-        cancel: options.cancel,
-        on_stdout: Some(on_stdout),
-        on_stderr: Some(on_stderr),
+        state.create_progress(spill.finish().await)
     };
 
-    let exec_result = env.exec(command, exec_opts).await;
-
-    // Post-stream safety net: if truncated and no temp file yet, init it now
-    // with the captured tail.
-    {
-        let progress = state.lock().await.create_progress();
-        if progress.truncation.truncated {
-            let s = state.lock().await;
-            if !s.full_output_requested {
-                let initial = s.tail_output.clone();
-                drop(s);
-                match init_full_output_file(env.clone(), &initial, options.cancel).await {
-                    Ok(path) => {
-                        let mut s2 = state.lock().await;
-                        s2.full_output_path = Some(path);
-                        s2.full_output_requested = true;
-                    }
-                    Err(e) => {
-                        // Spill failure is non-fatal — the capture still
-                        // returns; the truncation metadata is present, just no
-                        // fullOutputPath. Log via tracing.
-                        tracing::warn!("bash full-output temp file init failed: {e}");
-                    }
-                }
+    let (exec_result, progress) = tokio::join!(exec, collect);
+    let cancelled = options.cancel.is_some_and(CancellationToken::is_cancelled)
+        || exec_result
+            .as_ref()
+            .is_err_and(|error| error.code == ExecutionErrorCode::Aborted);
+    let (exit_code, execution_error) = match exec_result {
+        _ if cancelled => (None, None),
+        Ok(code) => (Some(code), None),
+        Err(error) if options.return_execution_errors => (None, Some(error)),
+        Err(error) => {
+            if let Some(path) = progress.full_output_path {
+                let _ = env.remove(&path.to_string_lossy(), false, true, None).await;
             }
+            return Err(error);
         }
-    }
-
-    let progress = state.lock().await.create_progress();
-    // Pull the scalar/move fields out once so we never read a partially-moved
-    // `progress` (e.g. `progress.truncation.truncated` after `truncation:` moved it).
-    let ShellCaptureProgress {
-        output,
-        truncation,
-        full_output_path,
-        last_line_bytes,
-    } = progress;
-    let truncated_flag = truncation.truncated;
-    match exec_result {
-        Ok(out) => {
-            let cancelled = options.cancel.map(|t| t.is_cancelled()).unwrap_or(false);
-            Ok(ShellCaptureResult {
-                output: output.clone(),
-                truncation: truncation.clone(),
-                full_output_path: full_output_path.clone(),
-                last_line_bytes,
-                exit_code: if cancelled { None } else { Some(out.exit_code) },
-                cancelled,
-                truncated: truncated_flag,
-                execution_error: None,
-            })
-        }
-        Err(e) => {
-            let is_aborted = e.code == ExecutionErrorCode::Aborted
-                || options.cancel.map(|t| t.is_cancelled()).unwrap_or(false);
-            if is_aborted {
-                Ok(ShellCaptureResult {
-                    output,
-                    truncation,
-                    full_output_path,
-                    last_line_bytes,
-                    exit_code: None,
-                    cancelled: true,
-                    truncated: truncated_flag,
-                    execution_error: None,
-                })
-            } else if options.return_execution_errors {
-                Ok(ShellCaptureResult {
-                    output,
-                    truncation,
-                    full_output_path,
-                    last_line_bytes,
-                    exit_code: None,
-                    cancelled: false,
-                    truncated: truncated_flag,
-                    execution_error: Some(e),
-                })
-            } else {
-                Err(e)
-            }
-        }
-    }
-}
-
-/// Create the temp file with initial content. Mirrors `ensureFullOutputFile`'s
-/// first-call path: `env.createTempFile({prefix:"bash-", suffix:".log"})` +
-/// `appendFile(path, initialContent)`.
-async fn init_full_output_file(
-    env: Arc<dyn ExecutionEnv>,
-    initial: &str,
-    cancel: Option<&CancellationToken>,
-) -> Result<PathBuf, ExecutionError> {
-    let path = env
-        .create_temp_file("bash-", ".log", cancel)
-        .await
-        .map_err(|e| ExecutionError::new(ExecutionErrorCode::Unknown, e.to_string()))?;
-    env.append_file(
-        &path.to_string_lossy(),
-        FileContent::Text(initial.to_string()),
-        cancel,
-    )
-    .await
-    .map_err(|e| ExecutionError::new(ExecutionErrorCode::Unknown, e.to_string()))?;
-    Ok(path)
+    };
+    Ok(ShellCaptureResult {
+        output: progress.output,
+        truncated: progress.truncation.truncated,
+        truncation: progress.truncation,
+        full_output_path: progress.full_output_path,
+        last_line_bytes: progress.last_line_bytes,
+        exit_code,
+        cancelled,
+        execution_error,
+    })
 }
 
 /// Re-export `format_size` for the bash tool's truncation footer messages.
@@ -469,7 +420,7 @@ mod tests {
         let mut s = CaptureState::default();
         s.ingest_chunk("line1\nline2\n");
         s.ingest_chunk("line3");
-        let p = s.create_progress();
+        let p = s.create_progress(None);
         // 3 lines total (line1, line2, line3-open).
         assert_eq!(p.truncation.total_lines, 3);
         assert!(!p.truncation.truncated);

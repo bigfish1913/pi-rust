@@ -854,6 +854,17 @@ impl FileSystem for OsExecutionEnv {
         })
     }
 
+    async fn read_text_file_bounded(
+        &self,
+        path: &str,
+        max_bytes: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Option<String>, FileError> {
+        check_cancel_file(cancel, Some(path))?;
+        let abs = self.resolve_path(path);
+        read::read_text_file_bounded(&abs, max_bytes, cancel).await
+    }
+
     async fn read_text_lines(
         &self,
         path: &str,
@@ -895,7 +906,7 @@ impl FileSystem for OsExecutionEnv {
             }
         }
         check_cancel_file(cancel, Some(&abs.to_string_lossy()))?;
-        write_cancellable(&abs, content.as_bytes(), cancel).await
+        write_cancellable(abs, content, cancel).await
     }
 
     async fn write_new_file(
@@ -1287,30 +1298,31 @@ async fn read_cancellable(
     res.map_err(|e| io_to_file_error(e, Some(&path.to_string_lossy())))
 }
 
-/// Write bytes to a file (truncate), honoring cooperative cancellation.
+/// Observe cancellation immediately before opening the destination. Once
+/// truncation can begin, wait for the write and report its actual I/O result.
 async fn write_cancellable(
-    path: &Path,
-    bytes: &[u8],
+    path: PathBuf,
+    content: FileContent,
     cancel: Option<&CancellationToken>,
 ) -> Result<(), FileError> {
-    use tokio::io::AsyncWriteExt;
-    let f = tokio::fs::File::create(path)
-        .await
-        .map_err(|e| io_to_file_error(e, Some(&path.to_string_lossy())))?;
-    let write = async {
-        let mut f = f;
-        f.write_all(bytes).await?;
-        f.flush().await?;
-        Ok::<(), std::io::Error>(())
-    };
-    let res = match cancel {
-        Some(t) => tokio::select! {
-            r = write => r,
-            _ = t.cancelled() => return Err(FileError::aborted().with_path(path.to_string_lossy())),
-        },
-        None => write.await,
-    };
-    res.map_err(|e| io_to_file_error(e, Some(&path.to_string_lossy())))
+    let task_path = path.clone();
+    let cancel = cancel.cloned();
+    tokio::task::spawn_blocking(move || {
+        let path = task_path.to_string_lossy();
+        check_cancel_file(cancel.as_ref(), Some(&path))?;
+        let write = || -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&task_path)?;
+            file.write_all(content.as_bytes())?;
+            file.flush()
+        };
+        write().map_err(|error| io_to_file_error(error, Some(&path)))
+    })
+    .await
+    .map_err(|error| {
+        FileError::new(FileErrorCode::Unknown, "file write task failed")
+            .with_path(path.to_string_lossy())
+            .with_source(Box::new(error))
+    })?
 }
 
 fn random_suffix() -> String {
@@ -1318,12 +1330,80 @@ fn random_suffix() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-#[async_trait]
-impl Shell for OsExecutionEnv {
-    async fn exec<'a>(
-        &'a self,
+async fn drain_shell_pipe(
+    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+    mut callback: Option<Box<dyn FnMut(&str) + Send + '_>>,
+    retained: &mut String,
+    streamed: Option<&tokio::sync::mpsc::Sender<String>>,
+    shell_exited: &CancellationToken,
+    cancel: Option<&CancellationToken>,
+) {
+    use tokio::io::AsyncReadExt;
+    use tokio::time::{timeout, Duration, Instant};
+
+    let Some(mut pipe) = pipe else { return };
+    let mut buffer = [0u8; 8192];
+    let mut decoder = crate::output_decode::StreamDecoder::new();
+    let mut drain_budget = Duration::from_millis(EXIT_STDIO_GRACE_MS);
+    let cancelled = async {
+        match cancel {
+            Some(token) => token.cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(cancelled);
+    loop {
+        let read = async {
+            let read = pipe.read(&mut buffer);
+            tokio::pin!(read);
+            tokio::select! {
+                biased;
+                _ = shell_exited.cancelled() => {},
+                result = &mut read => return result.unwrap_or(0),
+            }
+
+            // Apply the post-exit budget only to reading the pipe. Time spent
+            // delivering a chunk to a slow consumer must not cut off later reads.
+            if drain_budget.is_zero() {
+                return 0;
+            }
+            let started = Instant::now();
+            let result = timeout(drain_budget, &mut read).await;
+            drain_budget = drain_budget.saturating_sub(started.elapsed());
+            result.ok().and_then(Result::ok).unwrap_or(0)
+        };
+        let count = tokio::select! {
+            biased;
+            _ = &mut cancelled => 0,
+            count = read => count,
+        };
+        let chunk = if count == 0 {
+            decoder.finish()
+        } else {
+            decoder.push(&buffer[..count])
+        };
+        if !chunk.is_empty() {
+            if let Some(callback) = callback.as_mut() {
+                callback(&chunk);
+            }
+            if let Some(sender) = streamed {
+                let _ = sender.send(chunk).await;
+            } else {
+                retained.push_str(&chunk);
+            }
+        }
+        if count == 0 {
+            break;
+        }
+    }
+}
+
+impl OsExecutionEnv {
+    async fn exec_inner(
+        &self,
         command: &str,
-        options: ShellExecOptions<'a>,
+        options: ShellExecOptions<'_>,
+        streamed: Option<tokio::sync::mpsc::Sender<String>>,
     ) -> Result<ShellOutput, ExecutionError> {
         // Pre-flight abort.
         check_cancel_exec(options.cancel)?;
@@ -1347,6 +1427,19 @@ impl Shell for OsExecutionEnv {
             },
             None => self.get_shell_config().await?,
         };
+        self.exec_configured(command, options, streamed, shell_cfg, timeout, cwd)
+            .await
+    }
+
+    async fn exec_configured(
+        &self,
+        command: &str,
+        options: ShellExecOptions<'_>,
+        streamed: Option<tokio::sync::mpsc::Sender<String>>,
+        shell_cfg: ShellConfig,
+        timeout: Option<std::time::Duration>,
+        cwd: PathBuf,
+    ) -> Result<ShellOutput, ExecutionError> {
         // Verify cwd exists.
         if !cwd.exists() {
             return Err(ExecutionError::new(
@@ -1358,6 +1451,7 @@ impl Shell for OsExecutionEnv {
             ));
         }
 
+        check_cancel_exec(options.cancel)?;
         // Build the spawn.
         let mut cmd = tokio::process::Command::new(&shell_cfg.shell);
         cmd.current_dir(&cwd);
@@ -1470,179 +1564,87 @@ impl Shell for OsExecutionEnv {
                 .insert(pid);
         }
 
-        // Close the script pipe after sending the command so `bash -s` sees EOF.
-        if let Some(mut stdin) = child.stdin.take() {
-            use tokio::io::AsyncWriteExt;
-            let _ = stdin.write_all(command.as_bytes()).await;
-            let _ = stdin.flush().await;
-        }
-
-        // Collect stdout/stderr via separate read tasks, firing callbacks.
+        let stdin = child.stdin.take();
+        let stop_input = CancellationToken::new();
+        let deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
         let mut stdout_buf = String::new();
         let mut stderr_buf = String::new();
         let cancel = options.cancel;
-        let stop_readers = CancellationToken::new();
-        let mut on_stdout = options.on_stdout;
-        let mut on_stderr = options.on_stderr;
+        let shell_exited = CancellationToken::new();
+        let stdout_task = drain_shell_pipe(
+            child.stdout.take(),
+            options.on_stdout,
+            &mut stdout_buf,
+            streamed.as_ref(),
+            &shell_exited,
+            cancel,
+        );
+        let stderr_task = drain_shell_pipe(
+            child.stderr.take(),
+            options.on_stderr,
+            &mut stderr_buf,
+            streamed.as_ref(),
+            &shell_exited,
+            cancel,
+        );
 
-        let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
-
-        let stdout_task = async {
-            if let Some(s) = stdout.as_mut() {
-                let mut buf = vec![0u8; 8192];
-                let mut decoder = crate::output_decode::StreamDecoder::new();
-                use tokio::io::AsyncReadExt;
-                loop {
-                    let read_result = tokio::select! {
-                        biased;
-                        _ = stop_readers.cancelled() => break,
-                        _ = async {
-                            match cancel {
-                                Some(token) => token.cancelled().await,
-                                None => std::future::pending::<()>().await,
-                            }
-                        } => break,
-                        result = s.read(&mut buf) => result,
-                    };
-                    let n = match read_result {
-                        Ok(0) => break,
-                        Ok(n) => n,
-                        Err(_) => break,
-                    };
-                    let chunk = decoder.push(&buf[..n]);
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    if let Some(cb) = on_stdout.as_mut() {
-                        // Callback errors are swallowed (TS sets callbackError;
-                        // v1 simplifies — the callback contract is best-effort).
-                        cb(&chunk);
-                    }
-                    stdout_buf.push_str(&chunk);
-                }
-                let tail = decoder.finish();
-                if !tail.is_empty() {
-                    if let Some(cb) = on_stdout.as_mut() {
-                        cb(&tail);
-                    }
-                    stdout_buf.push_str(&tail);
-                }
-            }
-        };
-        let stderr_task = async {
-            if let Some(s) = stderr.as_mut() {
-                let mut buf = vec![0u8; 8192];
-                let mut decoder = crate::output_decode::StreamDecoder::new();
-                use tokio::io::AsyncReadExt;
-                loop {
-                    let read_result = tokio::select! {
-                        biased;
-                        _ = stop_readers.cancelled() => break,
-                        _ = async {
-                            match cancel {
-                                Some(token) => token.cancelled().await,
-                                None => std::future::pending::<()>().await,
-                            }
-                        } => break,
-                        result = s.read(&mut buf) => result,
-                    };
-                    let n = match read_result {
-                        Ok(0) => break,
-                        Ok(n) => n,
-                        Err(_) => break,
-                    };
-                    let chunk = decoder.push(&buf[..n]);
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    if let Some(cb) = on_stderr.as_mut() {
-                        cb(&chunk);
-                    }
-                    stderr_buf.push_str(&chunk);
-                }
-                let tail = decoder.finish();
-                if !tail.is_empty() {
-                    if let Some(cb) = on_stderr.as_mut() {
-                        cb(&tail);
-                    }
-                    stderr_buf.push_str(&tail);
-                }
-            }
-        };
-
-        // Wait for the child, with timeout + cancellation.
+        // Drive script input, both output pipes, and process termination
+        // together. A shell can fill an output pipe before reading more stdin.
         let mut timed_out = false;
         let exit_status = {
-            // We pin stdout/stderr take handles + the wait future, then drive
-            // them concurrently inside a single select! block. `child` is only
-            // touched again AFTER the join completes (kill + reap), so the
-            // borrow ends cleanly.
             let status_fut = async {
-                match (timeout, cancel) {
-                    (Some(to), Some(token)) => {
-                        tokio::select! {
-                            status = child.wait() => status,
-                            _ = tokio::time::sleep(to) => {
-                                timed_out = true;
-                                if let Some(pid) = child.id() {
-                                    kill_process_tree(pid).await;
-                                }
-                                child.wait().await
-                            }
-                            _ = token.cancelled() => {
-                                if let Some(pid) = child.id() {
-                                    kill_process_tree(pid).await;
-                                }
-                                child.wait().await
-                            }
-                        }
+                let expired = async {
+                    match deadline {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending::<()>().await,
                     }
-                    (Some(to), None) => match tokio::time::timeout(to, child.wait()).await {
-                        Ok(status) => status,
-                        Err(_) => {
-                            timed_out = true;
-                            if let Some(pid) = child.id() {
-                                kill_process_tree(pid).await;
-                            }
-                            child.wait().await
-                        }
-                    },
-                    (None, Some(token)) => {
-                        tokio::select! {
-                            status = child.wait() => status,
-                            _ = token.cancelled() => {
-                                if let Some(pid) = child.id() {
-                                    kill_process_tree(pid).await;
-                                }
-                                child.wait().await
-                            }
-                        }
+                };
+                let cancelled = async {
+                    match cancel {
+                        Some(token) => token.cancelled().await,
+                        None => std::future::pending::<()>().await,
                     }
-                    (None, None) => child.wait().await,
+                };
+                tokio::select! {
+                    status = child.wait() => return status,
+                    () = expired => timed_out = true,
+                    () = cancelled => {}
                 }
+                stop_input.cancel();
+                if let Some(pid) = child.id() {
+                    kill_process_tree(pid).await;
+                }
+                child.wait().await
             };
-            // Run stdio + status concurrently — but the CHILD is the driver:
-            // once it is reaped the command is over, and the call has to end even
-            // if something else still holds the stdout/stderr pipes open.
-            //
-            // This is the "`npm run` 卡住" shape. A script that starts a watcher,
-            // a dev-server or a background daemon leaves a grandchild running with
-            // the inherited pipes, so reading to EOF waits for a process the
-            // command no longer owns. No timeout rescues that: the timeout wraps
-            // `child.wait()` and the child already exited successfully.
-            //
-            // The pipes are still read while the child runs: a command that writes
-            // more than the pipe buffer (64 KiB on Linux) blocks until someone
-            // reads, so waiting for the child first would deadlock on any broad
-            // `rg` or build log.
             tokio::pin!(status_fut, stdout_task, stderr_task);
             let (mut stdout_done, mut stderr_done) = (false, false);
-            let status_res = loop {
-                tokio::select! {
-                    status = &mut status_fut => break status,
-                    () = &mut stdout_task, if !stdout_done => stdout_done = true,
-                    () = &mut stderr_task, if !stderr_done => stderr_done = true,
+            let status_res = {
+                let stdin_task = async {
+                    let Some(mut stdin) = stdin else { return };
+                    use tokio::io::AsyncWriteExt;
+
+                    // Dropping the pipe signals EOF to bash -s. A shell that
+                    // exits early can close it first and still report its own
+                    // exit status.
+                    tokio::select! {
+                        biased;
+                        () = stop_input.cancelled() => {}
+                        () = async {
+                            if stdin.write_all(command.as_bytes()).await.is_ok() {
+                                let _ = stdin.flush().await;
+                            }
+                        } => {}
+                    }
+                };
+                tokio::pin!(stdin_task);
+                let mut stdin_done = false;
+                loop {
+                    tokio::select! {
+                        status = &mut status_fut => break status,
+                        () = &mut stdin_task, if !stdin_done => stdin_done = true,
+                        () = &mut stdout_task, if !stdout_done => stdout_done = true,
+                        () = &mut stderr_task, if !stderr_done => stderr_done = true,
+                    }
                 }
             };
             // Disarm immediately after a successful wait, before any await:
@@ -1650,37 +1652,21 @@ impl Shell for OsExecutionEnv {
             if status_res.is_ok() {
                 process_guard.finish();
             }
-            // Drain what is already in the pipe — a completed write is already in
-            // the pipe buffer, so this is not a race — then stop, without waiting
-            // for an EOF that may never come. A command whose own process is gone
-            // should not be able to hold the call open.
-            let drain = async {
-                tokio::join!(
-                    async {
-                        if !stdout_done {
-                            (&mut stdout_task).await;
-                        }
-                    },
-                    async {
-                        if !stderr_done {
-                            (&mut stderr_task).await;
-                        }
-                    },
-                );
-            };
-            tokio::pin!(drain);
-            if tokio::time::timeout(
-                std::time::Duration::from_millis(EXIT_STDIO_GRACE_MS),
-                &mut drain,
-            )
-            .await
-            .is_err()
-            {
-                // Stop reads, not their futures: both decoders must finish and
-                // deliver already-read tails to callbacks and captured output.
-                stop_readers.cancel();
-                drain.await;
-            }
+            // Each reader now limits time spent on its pipe so an inherited
+            // pipe can't hold the call open. Join both readers through delivery.
+            shell_exited.cancel();
+            tokio::join!(
+                async {
+                    if !stdout_done {
+                        (&mut stdout_task).await;
+                    }
+                },
+                async {
+                    if !stderr_done {
+                        (&mut stderr_task).await;
+                    }
+                },
+            );
             status_res
         };
 
@@ -1716,6 +1702,28 @@ impl Shell for OsExecutionEnv {
             exit_code,
         })
     }
+}
+
+#[async_trait]
+impl Shell for OsExecutionEnv {
+    async fn exec<'a>(
+        &'a self,
+        command: &str,
+        options: ShellExecOptions<'a>,
+    ) -> Result<ShellOutput, ExecutionError> {
+        self.exec_inner(command, options, None).await
+    }
+
+    async fn exec_streamed<'a>(
+        &'a self,
+        command: &str,
+        options: ShellExecOptions<'a>,
+        output: tokio::sync::mpsc::Sender<String>,
+    ) -> Result<i32, ExecutionError> {
+        self.exec_inner(command, options, Some(output))
+            .await
+            .map(|result| result.exit_code)
+    }
 
     async fn cleanup(&self) {
         FileSystem::cleanup(self).await
@@ -1735,10 +1743,190 @@ impl MutatingEnv for OsExecutionEnv {
     }
 }
 
-/// Validate a timeout (seconds). Mirrors `resolveTimeoutMs` semantics.
+#[cfg(test)]
+mod stdin_transport_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn long_script(first: &str, last: &str) -> String {
+        format!(
+            "{first}\n{}{last}\n",
+            "# benign stdin pipe fixture data\n".repeat(64 * 1024)
+        )
+    }
+
+    async fn exec_stdin(
+        env: &OsExecutionEnv,
+        script: &str,
+        options: ShellExecOptions<'_>,
+    ) -> Result<ShellOutput, ExecutionError> {
+        let config = ShellConfig {
+            shell: env.get_shell_config().await?.shell,
+            args: vec!["-s".to_owned()],
+            transport: CommandTransport::Stdin,
+        };
+        let timeout = resolve_timeout(options.timeout)?;
+        env.exec_configured(script, options, None, config, timeout, env.cwd.clone())
+            .await
+    }
+
+    #[tokio::test]
+    async fn stdin_transport_drains_output_while_sending_the_script() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = OsExecutionEnv::with_cwd(temp.path().to_path_buf());
+        let script = long_script(
+            "head -c 262144 /dev/zero | tr '\\0' a; head -c 262144 /dev/zero | tr '\\0' b >&2",
+            "printf 'end of script'",
+        );
+        let output = tokio::time::timeout(
+            Duration::from_secs(4),
+            exec_stdin(
+                &env,
+                &script,
+                ShellExecOptions {
+                    timeout: Some(3.0),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .expect("shell blocked feeding stdin while its output pipes were full");
+        let output = match output {
+            Err(error) if error.code == ExecutionErrorCode::ShellUnavailable => return,
+            output => output.unwrap(),
+        };
+        assert_eq!(output.exit_code, 0);
+        assert_eq!(output.stdout.len(), 262144 + "end of script".len());
+        assert!(output.stdout.ends_with("end of script"));
+        assert_eq!(output.stderr.len(), 262144);
+        assert!(output.stderr.bytes().all(|byte| byte == b'b'));
+    }
+
+    #[tokio::test]
+    async fn stdin_transport_timeout_covers_blocked_script_upload() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = OsExecutionEnv::with_cwd(temp.path().to_path_buf());
+        let script = long_script("sleep 30", "printf 'unexpected completion'");
+        let error = tokio::time::timeout(
+            Duration::from_secs(3),
+            exec_stdin(
+                &env,
+                &script,
+                ShellExecOptions {
+                    timeout: Some(0.15),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .expect("command timeout did not start while stdin was blocked")
+        .unwrap_err();
+        if error.code == ExecutionErrorCode::ShellUnavailable {
+            return;
+        }
+        assert_eq!(error.code, ExecutionErrorCode::Timeout);
+    }
+
+    #[tokio::test]
+    async fn stdin_transport_cancellation_covers_blocked_script_upload() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = OsExecutionEnv::with_cwd(temp.path().to_path_buf());
+        let script = long_script("sleep 30", "printf 'unexpected completion'");
+        let signal = CancellationToken::new();
+        let (result, ()) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                exec_stdin(
+                    &env,
+                    &script,
+                    ShellExecOptions {
+                        cancel: Some(&signal),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                signal.cancel();
+            },
+        );
+        let error = result
+            .expect("cancellation was not observed while stdin was blocked")
+            .unwrap_err();
+        if error.code == ExecutionErrorCode::ShellUnavailable {
+            return;
+        }
+        assert_eq!(error.code, ExecutionErrorCode::Aborted);
+    }
+
+    #[tokio::test]
+    async fn stdin_transport_keeps_a_deliberate_early_exit_code() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = OsExecutionEnv::with_cwd(temp.path().to_path_buf());
+        let script = long_script(
+            "printf 'early exit'; exit 7",
+            "printf 'unexpected completion'",
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            exec_stdin(&env, &script, ShellExecOptions::default()),
+        )
+        .await
+        .expect("shell blocked after closing its stdin");
+        let output = match result {
+            Err(error) if error.code == ExecutionErrorCode::ShellUnavailable => return,
+            output => output.unwrap(),
+        };
+        assert_eq!(output.exit_code, 7);
+        assert_eq!(output.stdout, "early exit");
+    }
+}
+
 #[cfg(test)]
 mod durability_tests {
     use super::*;
+
+    #[test]
+    fn queued_overwrite_cancelled_before_open_preserves_existing_bytes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("note.txt");
+            std::fs::write(&path, b"original").unwrap();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            entered_rx.await.unwrap();
+
+            let signal = CancellationToken::new();
+            let write = write_cancellable(
+                path.clone(),
+                FileContent::Text("replacement".into()),
+                Some(&signal),
+            );
+            tokio::pin!(write);
+            let queued = futures::poll!(&mut write).is_pending();
+            signal.cancel();
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+
+            assert!(queued, "overwrite should be queued on the blocking pool");
+            let result = write.await;
+            let contents = std::fs::read(&path).unwrap();
+            assert_eq!(
+                contents, b"original",
+                "queued cancellation changed the file (write result: {result:?})"
+            );
+            assert_eq!(result.unwrap_err().code, FileErrorCode::Aborted);
+        });
+    }
 
     #[tokio::test]
     async fn os_backend_syncs_staged_file_and_publication_directory() {
@@ -1803,6 +1991,7 @@ mod durability_tests {
     }
 }
 
+/// Validate a timeout (seconds). Mirrors `resolveTimeoutMs` semantics.
 fn resolve_timeout(timeout: Option<f64>) -> Result<Option<std::time::Duration>, ExecutionError> {
     match timeout {
         None => Ok(None),

@@ -79,6 +79,47 @@ async fn overwrite_diff_reports_real_adds_and_removes() {
 }
 
 #[tokio::test]
+async fn native_preview_read_uses_a_byte_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = rpi_tools::OsExecutionEnv::with_cwd(dir.path().to_path_buf());
+    std::fs::write(dir.path().join("note.txt"), "你好").unwrap();
+    assert_eq!(
+        env.read_text_file_bounded("note.txt", 6, None)
+            .await
+            .unwrap(),
+        Some("你好".into())
+    );
+    assert_eq!(
+        env.read_text_file_bounded("note.txt", 5, None)
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn oversized_symlink_target_is_skipped_before_utf8_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target.txt");
+    let alias = dir.path().join("alias.txt");
+    let mut old = vec![b'a'; 8 * 1024 * 1024];
+    old.push(0xff);
+    std::fs::write(&target, old).unwrap();
+    std::os::unix::fs::symlink("target.txt", &alias).unwrap();
+
+    let env = Arc::new(rpi_tools::OsExecutionEnv::with_cwd(
+        dir.path().to_path_buf(),
+    ));
+    let ctx = ExecutionToolContext::new(env.clone(), Some(env));
+    let result = run_write(create_write_tool(&ctx), "alias.txt", "new").await;
+
+    assert_eq!(std::fs::read(&target).unwrap(), b"new");
+    assert!(std::fs::symlink_metadata(&alias).unwrap().is_symlink());
+    assert_eq!(result.details["diff_skipped"], json!("content_too_large"));
+}
+
+#[tokio::test]
 async fn unchanged_overwrite_has_empty_diff() {
     let (env, ctx) = fresh_context();
     let abs = env.absolute_path("same.txt", None).await.unwrap();

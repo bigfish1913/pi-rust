@@ -31,9 +31,8 @@ use crate::file_io::{
 use crate::file_mutation_queue::MutatingEnv;
 use crate::path_utils::resolve_tool_path;
 use crate::tools::edit_diff::{
-    apply_edits_to_normalized_content, detect_line_ending, generate_diff_string,
-    generate_unified_patch, normalize_to_lf, restore_line_endings, strip_bom, ApplyResult,
-    ReplaceEdit,
+    apply_edits_to_normalized_content, detect_line_ending, mutation_diff_details, normalize_to_lf,
+    restore_line_endings, strip_bom, ApplyResult, ReplaceEdit,
 };
 use crate::tools::tool_context::ExecutionToolContext;
 
@@ -209,12 +208,12 @@ impl AgentTool for EditTool {
                     let original_ending = detect_line_ending(content);
                     let normalized = normalize_to_lf(content);
                     let apply = apply_edits_to_normalized_content(&normalized, &edits, &path)?;
-                    check_abort(cancel)?;
 
                     let final_content = format!(
                         "{bom}{}",
                         restore_line_endings(&apply.new_content, original_ending)
                     );
+                    check_abort(cancel)?;
                     if let Some(client) = &client {
                         client
                             .write_text(&abs_str, final_content, cancel)
@@ -225,7 +224,6 @@ impl AgentTool for EditTool {
                             .write_file(&abs_str, FileContent::Text(final_content), Some(cancel))
                             .await?;
                     }
-                    check_abort(cancel)?;
                     Ok(apply)
                 }
                 .boxed()
@@ -234,20 +232,21 @@ impl AgentTool for EditTool {
         .await;
 
         let apply = apply_result.map_err(file_err_to_agent)?;
-        let diff = generate_diff_string(&apply.base_content, &apply.new_content, 4);
-        let patch = generate_unified_patch(&path_for_msg, &apply.base_content, &apply.new_content);
-
-        let details = serde_json::to_value(EditToolDetails {
-            diff: diff.diff,
-            patch,
-            first_changed_line: diff.first_changed_line,
-        })
-        .unwrap_or(serde_json::Value::Null);
+        let message = format!("Successfully replaced {edits_count} block(s) in {path_for_msg}.");
+        let mut details =
+            mutation_diff_details(path_for_msg, apply.base_content, apply.new_content, &signal)
+                .await;
+        if let Some(details) = details.as_object_mut() {
+            if details
+                .get("first_changed_line")
+                .is_some_and(serde_json::Value::is_null)
+            {
+                details.remove("first_changed_line");
+            }
+        }
 
         Ok(AgentToolResult {
-            content: vec![TextContentOrImage::text(format!(
-                "Successfully replaced {edits_count} block(s) in {path_for_msg}."
-            ))],
+            content: vec![TextContentOrImage::text(message)],
             details,
             ..Default::default()
         })
