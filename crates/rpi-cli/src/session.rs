@@ -24,11 +24,9 @@
 //!   `docs` lookup tool. The former rpi-only `grep`, `find`, `ls`, and
 //!   `powershell` tools remain library modules but are not registered by the
 //!   CLI.
-//! - **Session restore (`-c`/`-r`/`--session`)** is *partially* supported: a
-//!   fresh session is always created. The harness's `create` rejects sessions
-//!   that already have records unless `allow_existing_session` is enabled.
-//!   The interactive `-c`/`-r`/`--session` paths enable that mode and replay
-//!   the existing branch before appending new messages. See [`SessionSelection`].
+//! - **Session restore (`-c`/`-r`/`--session`)** opens the selected JSONL
+//!   journal. These launches enable `allow_existing_session` and replay its
+//!   active branch before appending new messages. See [`SessionSelection`].
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -288,19 +286,15 @@ fn builtin_tool_snippet(name: &str) -> Option<&'static str> {
     })
 }
 
-/// How the user asked to select a session. v1 honors `NoSession` (ephemeral
-/// `InMemorySessionStorage`), `New` (a fresh JSONL file), and — new this pass —
-/// `Latest` / `ById`, which **restore** an existing JSONL session on launch
-/// (`--continue`/`-c`, `--resume`/`-r`, `--session <id|path>`). The restored
-/// transcript renders into the TUI on startup and the run continues appending
-/// to the same file.
+/// How a launch selects its session. A restored session renders its transcript
+/// into the TUI on startup and continues appending to the selected JSONL file.
 #[derive(Debug, Clone)]
 pub enum SessionSelection {
     /// `--no-session`: ephemeral, in-memory, nothing persisted.
     Ephemeral,
     /// Fresh durable JSONL session under `--session-dir` (or the default dir).
     New { dir: PathBuf, name: Option<String> },
-    /// `-c` / `-r`: restore the most recent session in the default dir.
+    /// `-c`: restore the most recent resumable session in the configured dir.
     Latest { dir: PathBuf },
     /// `--session <id|path>`: restore a session by path or unambiguous selector.
     ById { id: String, dir: PathBuf },
