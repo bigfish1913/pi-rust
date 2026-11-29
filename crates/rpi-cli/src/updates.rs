@@ -5,6 +5,7 @@
 //! retained only as a fallback for temporary registry failures.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
@@ -37,7 +38,6 @@ const STALE_SELF_UPDATE_STATUS_TTL_MS: i64 = 60 * 60 * 1000;
 /// that path, so the file has to outlive the command that named it by long
 /// enough to actually be read; after that it is just clutter.
 const COMPLETED_SELF_UPDATE_STATUS_TTL_MS: i64 = 24 * 60 * 60 * 1000;
-static UPDATE_CACHE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static SELF_UPDATE_STATUS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,7 +239,6 @@ async fn check_startup_with_client(client: Option<reqwest::Client>) -> UpdateRep
 
 async fn refresh_update_cache(agent_dir: &Path, client: Option<reqwest::Client>) -> UpdateCache {
     let cache_path = agent_dir.join(CACHE_FILE);
-    let previous_cache = read_cache(&cache_path);
 
     // Installed Rust extensions come from `rpi install`'s registry, so this
     // path stays independent of any Pi package resource discovery.
@@ -275,45 +274,7 @@ async fn refresh_update_cache(agent_dir: &Path, client: Option<reqwest::Client>)
     };
     let (rpi_result, native_results) = tokio::join!(rpi_check, collect_bounded(native_checks));
 
-    let checked_at = now_ms();
-    let checked_successfully = !matches!(rpi_result, RegistryLookup::TransientFailure)
-        || native_results
-            .iter()
-            .any(|(_, result)| !matches!(result, RegistryLookup::TransientFailure));
-    let cached_at = previous_cache
-        .as_ref()
-        .map(rpi_cache_checked_at)
-        .unwrap_or_default();
-    let (latest, used_fallback) = lookup_with_cache_fallback(
-        rpi_result,
-        previous_cache
-            .as_ref()
-            .and_then(|cache| cache.rpi_latest.as_deref()),
-        timestamp_is_fresh(cached_at, checked_at),
-    );
-    let value_checked_at =
-        resolved_checked_at(latest.as_deref(), used_fallback, cached_at, checked_at);
-
-    let legacy_checked_at = previous_cache
-        .as_ref()
-        .map(|cache| cache.checked_at)
-        .unwrap_or_default();
-    let native_packages = results_with_individual_cache_fallback(
-        native_results,
-        previous_cache.as_ref().map(|cache| &cache.native_packages),
-        previous_cache
-            .as_ref()
-            .map(|cache| &cache.freshness.native_packages),
-        legacy_checked_at,
-        checked_at,
-    );
-
-    merge_and_write_cache(
-        &cache_path,
-        checked_successfully.then_some(checked_at),
-        (latest, value_checked_at),
-        native_packages,
-    )
+    merge_and_write_cache(&cache_path, rpi_result, native_results)
 }
 
 async fn collect_bounded<I, F, T>(checks: I) -> Vec<T>
@@ -396,27 +357,64 @@ fn results_with_individual_cache_fallback(
 
 fn merge_and_write_cache(
     path: &Path,
-    successful_check_at: Option<i64>,
-    (latest, latest_checked_at): (Option<String>, i64),
-    native_packages: RegistryCacheUpdate,
+    rpi_result: RegistryLookup,
+    native_results: Vec<(String, RegistryLookup)>,
 ) -> UpdateCache {
-    let _guard = UPDATE_CACHE_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lock = try_lock_update_cache(path);
+    // A different refresh can publish while this one is awaiting registry
+    // replies. Resolve fallback against the cache that exists at commit time.
     let mut cache = read_cache(path).unwrap_or_default();
-    // Carry forward a legacy file's newest per-source observation before
-    // replacing entries that expired or were removed.
-    cache.last_successful_check_at =
-        last_successful_update_check(&cache).max(successful_check_at.unwrap_or_default());
-    if cache.checked_at <= 0 {
-        cache.checked_at = successful_check_at.unwrap_or_default();
+    let checked_at = now_ms();
+    let checked_successfully = !matches!(rpi_result, RegistryLookup::TransientFailure)
+        || native_results
+            .iter()
+            .any(|(_, result)| !matches!(result, RegistryLookup::TransientFailure));
+    let cached_at = rpi_cache_checked_at(&cache);
+    let (latest, used_fallback) = lookup_with_cache_fallback(
+        rpi_result,
+        cache.rpi_latest.as_deref(),
+        timestamp_is_fresh(cached_at, checked_at),
+    );
+    let (native_packages, native_freshness) = results_with_individual_cache_fallback(
+        native_results,
+        Some(&cache.native_packages),
+        Some(&cache.freshness.native_packages),
+        cache.checked_at,
+        checked_at,
+    );
+    // Preserve the newest legacy observation even when an entry expires or
+    // is removed. A failed refresh does not count as a registry observation.
+    cache.last_successful_check_at = last_successful_update_check(&cache);
+    if checked_successfully {
+        cache.last_successful_check_at = cache.last_successful_check_at.max(checked_at);
+        if cache.checked_at <= 0 {
+            cache.checked_at = checked_at;
+        }
     }
+    cache.freshness.rpi =
+        resolved_checked_at(latest.as_deref(), used_fallback, cached_at, checked_at);
     cache.rpi_latest = latest;
-    cache.freshness.rpi = latest_checked_at;
-    cache.native_packages = native_packages.0;
-    cache.freshness.native_packages = native_packages.1;
-    let _ = write_cache(path, &cache);
+    cache.native_packages = native_packages;
+    cache.freshness.native_packages = native_freshness;
+    if lock.is_some() {
+        let _ = write_cache(path, &cache);
+    }
     cache
+}
+
+fn try_lock_update_cache(path: &Path) -> Option<File> {
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    // A sibling lock stays valid when atomic_write replaces the cache file.
+    // A busy cache can be read immediately and this refresh can skip writing.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))
+        .ok()?;
+    fs2::FileExt::try_lock_exclusive(&file).ok()?;
+    Some(file)
 }
 
 fn last_successful_update_check(cache: &UpdateCache) -> i64 {
@@ -1100,9 +1098,9 @@ fn clear_cached_latest_rpi() {
         return;
     };
     let path = agent_dir.join(CACHE_FILE);
-    let _guard = UPDATE_CACHE_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(_lock) = try_lock_update_cache(&path) else {
+        return;
+    };
     let Some(mut cache) = read_cache(&path) else {
         return;
     };
@@ -2839,15 +2837,64 @@ mod tests {
         super::write_cache(&path, &cached).unwrap();
         assert_eq!(super::last_successful_update_check(&cached), 3000);
 
-        let failed = super::merge_and_write_cache(&path, None, (None, 0), Default::default());
+        let failed = super::merge_and_write_cache(
+            &path,
+            super::RegistryLookup::TransientFailure,
+            vec![("demo".into(), super::RegistryLookup::TransientFailure)],
+        );
         assert_eq!(super::last_successful_update_check(&failed), 3000);
+        assert!(failed.rpi_latest.is_none());
         assert!(failed.native_packages.is_empty());
+        let before_check = super::now_ms();
         let checked =
-            super::merge_and_write_cache(&path, Some(4000), (None, 0), Default::default());
+            super::merge_and_write_cache(&path, super::RegistryLookup::Missing, Vec::new());
         assert_eq!(checked.checked_at, 1000);
-        assert_eq!(super::last_successful_update_check(&checked), 4000);
+        assert!(super::last_successful_update_check(&checked) >= before_check);
         let persisted = super::read_cache(&path).unwrap();
-        assert_eq!(super::last_successful_update_check(&persisted), 4000);
+        assert_eq!(
+            super::last_successful_update_check(&persisted),
+            super::last_successful_update_check(&checked)
+        );
+    }
+
+    #[test]
+    fn failed_refresh_uses_the_committed_cache_and_respects_concurrent_writes() {
+        let agent = real_tempdir();
+        let path = agent.path().join(super::CACHE_FILE);
+        let host_observed_at = super::now_ms() - 200;
+        let extension_observed_at = host_observed_at + 100;
+        let cached = serde_json::from_value(serde_json::json!({
+            "checkedAt": 1000,
+            "rpiLatest": "1.0.0",
+            "nativePackages": {"demo":"2.0.0"},
+            "freshness": {"rpi":host_observed_at,"nativePackages":{"demo":extension_observed_at}}
+        }))
+        .unwrap();
+        super::write_cache(&path, &cached).unwrap();
+
+        let report = super::merge_and_write_cache(
+            &path,
+            super::RegistryLookup::TransientFailure,
+            vec![("demo".into(), super::RegistryLookup::TransientFailure)],
+        );
+        assert_eq!(report.rpi_latest.as_deref(), Some("1.0.0"));
+        assert_eq!(report.native_packages["demo"], "2.0.0");
+        assert_eq!(report.freshness.rpi, host_observed_at);
+        assert_eq!(
+            report.freshness.native_packages["demo"],
+            extension_observed_at
+        );
+
+        let _writer = super::try_lock_update_cache(&path).unwrap();
+        let report = super::merge_and_write_cache(
+            &path,
+            super::RegistryLookup::Found("1.1.0".into()),
+            Vec::new(),
+        );
+        assert_eq!(report.rpi_latest.as_deref(), Some("1.1.0"));
+        let persisted = super::read_cache(&path).unwrap();
+        assert_eq!(persisted.rpi_latest.as_deref(), Some("1.0.0"));
+        assert_eq!(persisted.native_packages["demo"], "2.0.0");
     }
 
     #[tokio::test]
