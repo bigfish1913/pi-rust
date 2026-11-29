@@ -8,7 +8,7 @@ authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/rpi-tools"
-description = "Built-in agent tools (read/write/edit/bash/grep/find/ls) + ExecutionEnv, Rust port of pi harness tools"
+description = "Built-in agent tools (read/write/edit/bash/powershell) + ExecutionEnv, Rust port of pi harness tools"
 readme = "README.md"
 keywords = ["agent", "llm", "ai", "claude", "tools"]
 categories = [
@@ -50,7 +50,6 @@ unicode-normalization = "0.1"
 encoding_rs = "0.8"
 codepage = "0.1"
 regex = { workspace = true }
-globset = { workspace = true }
 # Image processing (resize, convert, EXIF). Image's default features minus
 # `avif` and `rayon`: rpi never encodes AVIF, and the AVIF encoder stack
 # (ravif -> rav1e -> aligned) needs Rust 1.85+ and stays in Cargo.lock even when

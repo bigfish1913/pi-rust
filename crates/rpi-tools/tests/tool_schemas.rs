@@ -20,13 +20,9 @@ fn has_desc(prop: &Value) -> bool {
 #[test]
 fn builtin_tool_schemas_omit_struct_descriptions() {
     let ctx = fresh_context();
-    let tools: [Arc<dyn AgentTool>; 9] = [
+    let tools: [Arc<dyn AgentTool>; 5] = [
         create_bash_tool(&ctx, None),
         create_edit_tool(&ctx),
-        create_find_tool(&ctx, None),
-        create_grep_tool(&ctx, None),
-        create_image_tool(),
-        create_ls_tool(&ctx, None),
         create_powershell_tool(&ctx),
         create_read_tool(&ctx, None),
         create_write_tool(&ctx),

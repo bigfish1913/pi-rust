@@ -21,9 +21,7 @@
 //!   built-in Anthropic/OpenAI-compatible providers and `models.json`, but
 //!   runtime catalog mutation remains outside this layer.
 //! - **Built-in tools**: `read`, `bash`, `edit`, `write`, and the read-only
-//!   `docs` lookup tool. The former rpi-only `grep`, `find`, `ls`, and
-//!   `powershell` tools remain library modules but are not registered by the
-//!   CLI.
+//!   `docs` lookup tool. Windows also registers `powershell`.
 //! - **Session restore (`-c`/`-r`/`--session`)** is *partially* supported: a
 //!   fresh session is always created. The harness's `create` rejects sessions
 //!   that already have records unless `allow_existing_session` is enabled.
@@ -279,9 +277,6 @@ fn builtin_tool_snippet(name: &str) -> Option<&'static str> {
         "edit" => "Find/replace edits to existing files",
         "write" => "Create or overwrite files",
         "docs" => "Look up rpi commands, extensions, Pi package compatibility and .rpi configuration instead of guessing",
-        "grep" => "Search file contents for a pattern",
-        "find" => "Find files by glob pattern",
-        "ls" => "List directory contents",
         "powershell" => "Execute PowerShell commands on Windows",
         _ => return None,
     })
@@ -5854,11 +5849,11 @@ mod tests {
 
     #[test]
     fn default_prompt_lists_only_the_active_tools() {
-        let tools = ["read", "grep", "find", "ls"].map(str::to_owned);
+        let tools = ["read", "docs"].map(str::to_owned);
         let p = default_system_prompt_with_tools("/tmp/proj", true, &tools);
         assert!(p.contains("- read  — Read file contents"));
-        assert!(p.contains("- grep  — Search file contents"));
-        for absent in ["- edit", "- write", "- bash", "- docs", "todo", "Windows"] {
+        assert!(p.contains("- docs  — Look up rpi commands"));
+        for absent in ["- edit", "- write", "- bash", "todo", "Windows"] {
             assert!(
                 !p.contains(absent),
                 "{absent} must not appear for a read-only run: {p}"
@@ -6029,12 +6024,10 @@ mod tests {
             .map(|tool| tool.tool.schema().name.clone())
             .collect();
 
-        // `docs` is a default capability; the legacy rpi-only lookup tools stay
-        // unregistered. Asserted by membership (not exact equality) because
-        // `powershell` is Windows-only and `settings.json#defaultTools` may
-        // narrow the set in a developer's environment.
+        // `powershell` is Windows-only, and the defaultTools setting may narrow
+        // the registered set in a developer's environment.
         assert!(names.contains(&"docs".to_string()));
-        for legacy in ["grep", "find", "ls"] {
+        for legacy in ["grep", "find", "ls", "image"] {
             assert!(
                 !names.contains(&legacy.to_string()),
                 "legacy tool {legacy} should not be registered by default"

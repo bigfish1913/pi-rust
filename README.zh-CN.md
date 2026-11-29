@@ -278,7 +278,7 @@ rpi-telemetry → rpi-ai → rpi-agent → rpi-tools → rpi-harness
 | [`rpi-ai`](https://crates.io/crates/rpi-ai) | 定义与模型提供方无关的消息、流式响应和工具 schema 类型，提供 Anthropic、OpenAI 兼容和 `faux` 提供方 |
 | [`rpi-runtime`](https://crates.io/crates/rpi-runtime) | 可嵌入的模型目录、凭据解析、模型选择和执行绑定 |
 | [`rpi-agent`](https://crates.io/crates/rpi-agent) | 智能体循环、`AgentTool` 接口、事件、钩子、队列和取消 |
-| [`rpi-tools`](https://crates.io/crates/rpi-tools) | `read`、`write`、`edit`、`bash` 等工具，以及 `grep`、`find`、`ls`、`powershell` 和 `ExecutionEnv` 接口 |
+| [`rpi-tools`](https://crates.io/crates/rpi-tools) | `read`、`write`、`edit`、`bash`、`powershell` 和 `ExecutionEnv` 接口 |
 | [`rpi-durable`](crates/rpi-durable) | 独立于后端的检查点校验和助手进度投影，工具执行与存储由调用方负责 |
 | [`rpi-harness`](https://crates.io/crates/rpi-harness) | 会话树、JSONL 持久化、上下文压缩、崩溃恢复及运行循环 |
 | [`rpi-tui`](https://crates.io/crates/rpi-tui) | 终端界面的组件、布局、编辑器和对话渲染 |

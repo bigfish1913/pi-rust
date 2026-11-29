@@ -2319,7 +2319,6 @@ dependencies = [
  "fast_image_resize",
  "fs2",
  "futures",
- "globset",
  "image",
  "jsonschema",
  "nix",
