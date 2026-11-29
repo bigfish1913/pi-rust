@@ -368,6 +368,29 @@ fn session_selectors_report_a_damaged_exact_id() {
 }
 
 #[test]
+fn session_selectors_ignore_a_damaged_backup_of_a_healthy_session() {
+    let fixture = Fixture::new();
+    let id = "audit_id";
+    let seed = fixture.start(false, &["--session-id", id]);
+    let journal = fixture.session_file();
+    drop(seed);
+
+    let other_project = fixture.root.path().join("sessions/--other-project--");
+    std::fs::create_dir(&other_project).unwrap();
+    let backup = other_project.join("notes_audit_id.jsonl");
+    std::fs::write(&backup, [0xff, b'\n']).unwrap();
+
+    for flag in ["--session", "--session-id"] {
+        let mut host = fixture.start(false, &[flag, id]);
+        let state = host.data("get_state", json!({}));
+        assert_eq!(state["sessionId"], id);
+    }
+    std::fs::remove_file(backup).unwrap();
+    assert_eq!(fixture.session_file(), journal);
+    fixture.assert_no_provider_calls();
+}
+
+#[test]
 fn native_durable_can_be_disabled_with_the_transition_flag() {
     let fixture = Fixture::new();
     let mut host = fixture.start(false, &["--no-session", "--no-tools"]);

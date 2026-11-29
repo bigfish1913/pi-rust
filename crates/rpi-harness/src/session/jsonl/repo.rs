@@ -133,6 +133,23 @@ fn session_file_name(created_at: i64, id: &str) -> String {
     format!("{safe}_{id}.jsonl")
 }
 
+fn session_file_id(name: &str) -> Option<&str> {
+    const TIMESTAMP_PATTERN: &[u8] = b"0000-00-00T00-00-00-000Z";
+    let (timestamp, id) = name.strip_suffix(".jsonl")?.split_once('_')?;
+    let standard_timestamp = timestamp.len() == TIMESTAMP_PATTERN.len()
+        && timestamp
+            .bytes()
+            .zip(TIMESTAMP_PATTERN)
+            .all(|(byte, &expected)| {
+                if expected == b'0' {
+                    byte.is_ascii_digit()
+                } else {
+                    byte == expected
+                }
+            });
+    standard_timestamp.then_some(id)
+}
+
 /// Render `ms` as an ISO-8601 UTC timestamp `YYYY-MM-DDTHH:MM:SS.mmmZ` (the TS
 /// `new Date(createdAt).toISOString()` shape). Hand-rolled to avoid a chrono/jiff
 /// dependency; the format is fully determined by the ms value.
@@ -738,13 +755,7 @@ async fn list_jsonl_session_metadata(
             match header {
                 Ok(header) => metadata.push(metadata_from_header(&header, &path, file.mtime_ms)),
                 Err(error) => {
-                    // Split after the timestamp. IDs can contain underscores.
-                    let filename_id = file
-                        .name
-                        .strip_suffix(".jsonl")
-                        .and_then(|name| name.split_once('_'))
-                        .map(|(_, id)| id);
-                    if filename_id.is_some() && filename_id == requested_id {
+                    if requested_id.is_some_and(|id| session_file_id(&file.name) == Some(id)) {
                         return Err(error);
                     }
                     tracing::debug!(%path, %error, "skipping unreadable session header");
