@@ -16,8 +16,8 @@
 //!   AssistantMessage-level retry mirroring `retryAssistantCall`'s shape
 //!   (abort-terminal, success-fast, exponential backoff, sleep honors the
 //!   cancellation token, abort-during-sleep normalized to an aborted message).
-//!   The classifier uses the HTTP status when present and falls back to a
-//!   conservative substring port of the TS table for unstructured errors.
+//!   The classifier recognizes HTTP statuses and typed SSE body read failures,
+//!   with a conservative substring port of the TS table for unstructured errors.
 //! - **Retry callbacks** (`onRetryScheduled`/`onRetryAttemptStart`/
 //!   `onRetryFinished`) are omitted in v1 (telemetry-only in TS); the harness
 //!   can add a trait-hook sink later without changing the call shape.
@@ -494,8 +494,9 @@ where
     }
 }
 
-/// Classify explicit provider HTTP statuses and use transient text heuristics
-/// for errors without a status. Quota and billing errors are terminal.
+/// Classify provider HTTP statuses and typed SSE body read failures. Use
+/// transient text heuristics for unstructured errors. Quota and billing
+/// errors are terminal.
 pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
     if message.stop_reason != StopReason::Error {
         return false;
@@ -517,18 +518,10 @@ pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
     if NON_RETRYABLE.iter().any(|p| lower.contains(p)) {
         return false;
     }
-    // Built-in providers format a known status as `http error {status}: ...`.
-    // Diagnostic text can mention transient failures independently of that status.
-    if let Some(status) = msg
-        .strip_prefix("http error ")
-        .and_then(|rest| rest.split_once(':'))
-        .and_then(|(status, _)| status.parse().ok())
+    if let Some(retryable) = rpi_ai::AiError::http_status_retryability(msg)
+        .or_else(|| rpi_ai::AiError::sse_body_retryability(msg))
     {
-        return rpi_ai::AiError::Http {
-            status: Some(status),
-            message: String::new(),
-        }
-        .is_retryable();
+        return retryable;
     }
     const RETRYABLE: &[&str] = &[
         "overloaded",
@@ -1084,6 +1077,30 @@ mod tests {
         ] {
             message.error_message = Some(text.into());
             assert_eq!(is_retryable_assistant_error(&message), retryable, "{text}");
+        }
+    }
+
+    #[test]
+    fn interrupted_sse_body_errors_are_retryable() {
+        let error = |text: &str| {
+            let mut message = AssistantMessage::empty(rpi_ai::types::Api::Faux, "p", "m", 0);
+            message.stop_reason = StopReason::Error;
+            message.error_message = Some(text.to_string());
+            message
+        };
+
+        assert!(is_retryable_assistant_error(&error(
+            "sse error: interrupted sse body: error decoding response body (caused by: error reading a body from connection; end of file before message length reached)"
+        )));
+        let non_retryable = [
+            "error decoding response body",
+            "sse error: error reading sse body: malformed framing after timeout-like text",
+            "sse error: Could not parse Anthropic SSE event content_block_delta: EOF while parsing a value; data=Unexpected EOF; raw=data: Unexpected EOF",
+            "invalid_request_error: messages: field required",
+            "sse error: interrupted sse body: quota exceeded",
+        ];
+        for text in non_retryable {
+            assert!(!is_retryable_assistant_error(&error(text)), "{text}");
         }
     }
 }

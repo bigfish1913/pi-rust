@@ -8,6 +8,11 @@
 
 use std::fmt;
 
+const HTTP_STATUS_ERROR_PREFIX: &str = "http error ";
+const SSE_ERROR_PREFIX: &str = "sse error: ";
+const SSE_BODY_INTERRUPTED: &str = "interrupted sse body: ";
+const SSE_BODY_READ_FAILED: &str = "error reading sse body: ";
+
 /// Every failure mode the `pi-ai` crate can surface.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AiError {
@@ -16,7 +21,7 @@ pub enum AiError {
         status: Option<u16>,
         message: String,
     },
-    /// SSE parse / stream-corruption failure.
+    /// SSE body read, parse, or stream-corruption failure.
     Sse { message: String },
     /// Auth failure (401/403, missing/expired key).
     Auth { message: String },
@@ -37,13 +42,13 @@ impl fmt::Display for AiError {
                 status: Some(s),
                 message,
             } => {
-                write!(f, "http error {s}: {message}")
+                write!(f, "{HTTP_STATUS_ERROR_PREFIX}{s}: {message}")
             }
             AiError::Http {
                 status: None,
                 message,
             } => write!(f, "http error: {message}"),
-            AiError::Sse { message } => write!(f, "sse error: {message}"),
+            AiError::Sse { message } => write!(f, "{SSE_ERROR_PREFIX}{message}"),
             AiError::Auth { message } => write!(f, "auth error: {message}"),
             AiError::Abort { message } => write!(f, "abort error: {message}"),
             AiError::Schema { message } => write!(f, "schema error: {message}"),
@@ -56,6 +61,43 @@ impl fmt::Display for AiError {
 impl std::error::Error for AiError {}
 
 impl AiError {
+    /// Recover retryability from an HTTP status rendered into an assistant error.
+    pub fn http_status_retryability(message: &str) -> Option<bool> {
+        let (status, _) = message
+            .strip_prefix(HTTP_STATUS_ERROR_PREFIX)?
+            .split_once(": ")?;
+        status.parse().ok().map(Self::is_retryable_http_status)
+    }
+
+    fn is_retryable_http_status(status: u16) -> bool {
+        matches!(status, 408 | 409 | 429) || status >= 500
+    }
+
+    #[cfg(feature = "providers")]
+    pub(crate) fn sse_body_read_error(detail: String, interrupted: bool) -> Self {
+        let prefix = if interrupted {
+            SSE_BODY_INTERRUPTED
+        } else {
+            SSE_BODY_READ_FAILED
+        };
+        Self::Sse {
+            message: format!("{prefix}{detail}"),
+        }
+    }
+
+    /// Recover the typed SSE body read decision after the provider has rendered
+    /// the error as an assistant message. Other errors have no such decision.
+    pub fn sse_body_retryability(message: &str) -> Option<bool> {
+        let detail = message.strip_prefix(SSE_ERROR_PREFIX)?;
+        if detail.starts_with(SSE_BODY_INTERRUPTED) {
+            Some(true)
+        } else if detail.starts_with(SSE_BODY_READ_FAILED) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     /// True if this error originated from cancellation (not a provider fault).
     pub fn is_abort(&self) -> bool {
         matches!(self, AiError::Abort { .. })
@@ -67,7 +109,7 @@ impl AiError {
         match self {
             AiError::Http {
                 status: Some(s), ..
-            } => matches!(*s, 408 | 409 | 429) || *s >= 500,
+            } => Self::is_retryable_http_status(*s),
             AiError::Http { status: None, .. } => true,
             _ => false,
         }
