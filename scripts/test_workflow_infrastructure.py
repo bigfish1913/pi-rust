@@ -204,14 +204,10 @@ class ValidationGateTests(unittest.TestCase):
         block = job(self.ci, "release-validation")
         self.assertIn("if: always()", block)
         condition = " ".join(block.split("        if: >-\n", 1)[1].split("        run: |", 1)[0].split())
-        # Only an upstream draft Release PR defers validation, matching the
-        # dependency jobs. A normal or fork PR must never get a no-op success.
-        self.assertEqual(condition, "${{ !(github.event_name == 'pull_request' && "
-                         "github.repository == 'bigfish1913/pi-rust' && "
-                         "github.event.pull_request.base.ref == 'main' && "
-                         "github.event.pull_request.head.repo.full_name == github.repository && "
-                         "startsWith(github.event.pull_request.head.ref, 'release-plz-') && "
-                         "github.event.pull_request.draft == true) }}")
+        # The aggregate must use the same exception as the validation jobs.
+        msrv = job(self.ci, "msrv")
+        expected = " ".join(msrv.split("    if: >-\n", 1)[1].split("    runs-on:", 1)[0].split())
+        self.assertEqual(condition, expected)
         code = script(self.ci, "Require every validation job to pass")
         fields = re.findall(r"\$\{\{ (needs[^}]+) \}\}", code)
         self.assertEqual(len(fields), 7)
