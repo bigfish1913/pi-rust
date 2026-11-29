@@ -87,7 +87,8 @@ async fn execution_http_request(stream: &mut tokio::net::TcpStream) -> String {
 
 #[tokio::test(flavor = "current_thread")]
 async fn actual_binary_dynamic_profile_http_close_restore_and_historical_execute_do_not_replay() {
-    use execution_wire::{AdministrativeAction as A, Command as C};
+    use execution_wire::{AdministrativeAction as A, Command as C, ErrorCode};
+    use rpi_cli::host::client::ClientError;
     let mut fixture = Fixture::new();
     let (agent, path, mut profile) = administrative_profile(&fixture);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -150,15 +151,16 @@ async fn actual_binary_dynamic_profile_http_close_restore_and_historical_execute
         assert_eq!(submitted["durable"], true);
         tokio::time::timeout(DEADLINE, async {
             loop {
-                let data = client
+                match client
                     .call(C::Receipt {
                         agent_id: reference.agent_id,
                         request_id: id,
                     })
                     .await
-                    .unwrap();
-                if data["execution"]["finished"] == true {
-                    break;
+                {
+                    Ok(data) if data["execution"]["finished"] == true => break,
+                    Ok(_) | Err(ClientError::Rejected(ErrorCode::Busy)) => {}
+                    Err(error) => panic!("receipt query failed: {error}"),
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }

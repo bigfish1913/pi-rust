@@ -530,7 +530,9 @@ fn service_error(error: super::service::ServiceError) -> Reply {
     use super::service::ServiceError;
     Reply::Error {
         code: match error {
-            ServiceError::Stopping | ServiceError::Busy => ErrorCode::Busy,
+            ServiceError::Stopping
+            | ServiceError::Busy
+            | ServiceError::Backend(BackendError::Busy) => ErrorCode::Busy,
             ServiceError::NotLoaded => ErrorCode::NotFound,
             ServiceError::Backend(BackendError::AdmissionUncertain) => {
                 ErrorCode::PersistenceUncertain
