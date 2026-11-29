@@ -13,7 +13,7 @@ Rust extensions.
 rpi package install NAME [--version VERSION | --manifest URL]
 rpi package update NAME --scope global [--version VERSION | --manifest URL]
 rpi package inspect NAME --scope global
-rpi package remove NAME --scope global
+rpi package uninstall NAME --scope global
 ```
 
 The installer resolves the release, verifies and extracts its archive, and
@@ -32,8 +32,12 @@ rpi package install NAME --path PATH --scope project|global [--version TEXT]
 rpi package update NAME --path PATH --scope project|global [--version TEXT]
 rpi package reinstall NAME --path PATH --scope project|global [--version TEXT]
 rpi package remove NAME --scope project|global
+rpi package uninstall NAME --scope project|global
 rpi package recover --scope project|global
 ```
+
+`rpi package uninstall` is an alias for `rpi package remove`. Both require an
+explicit scope and report `"operation":"remove"` in JSON v1.
 
 Use `list`, `inspect`, `install`, `update`, `reinstall`, and `remove` with
 `rpi skill` or `rpi extension` to manage snapshots of that kind.
