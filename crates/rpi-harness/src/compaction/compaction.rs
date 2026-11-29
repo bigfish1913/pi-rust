@@ -520,6 +520,9 @@ pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
     if NON_RETRYABLE.iter().any(|p| lower.contains(p)) {
         return false;
     }
+    if let Some(retryable) = rpi_ai::AiError::sse_body_retryability(msg) {
+        return retryable;
+    }
     const RETRYABLE: &[&str] = &[
         "overloaded",
         "rate limit",
@@ -1052,5 +1055,29 @@ mod tests {
             is_retryable_assistant_error(&error(timed_out)),
             "{timed_out}"
         );
+    }
+
+    #[test]
+    fn interrupted_sse_body_errors_are_retryable() {
+        let error = |text: &str| {
+            let mut message = AssistantMessage::empty(rpi_ai::types::Api::Faux, "p", "m", 0);
+            message.stop_reason = StopReason::Error;
+            message.error_message = Some(text.to_string());
+            message
+        };
+
+        assert!(is_retryable_assistant_error(&error(
+            "sse error: interrupted sse body: error decoding response body (caused by: error reading a body from connection; end of file before message length reached)"
+        )));
+        let non_retryable = [
+            "error decoding response body",
+            "sse error: error reading sse body: malformed framing after timeout-like text",
+            "sse error: Could not parse Anthropic SSE event content_block_delta: EOF while parsing a value; data=Unexpected EOF; raw=data: Unexpected EOF",
+            "invalid_request_error: messages: field required",
+            "sse error: interrupted sse body: quota exceeded",
+        ];
+        for text in non_retryable {
+            assert!(!is_retryable_assistant_error(&error(text)), "{text}");
+        }
     }
 }
