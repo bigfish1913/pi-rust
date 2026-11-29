@@ -42,9 +42,11 @@ struct Fault {
     fail_companion_sync: AtomicBool,
     fail_header: AtomicBool,
     block_companion: AtomicBool,
+    block_lease: AtomicBool,
     entered: Semaphore,
     release: Semaphore,
     creates: AtomicUsize,
+    lease_attempts: AtomicUsize,
 }
 impl Fault {
     fn new() -> Arc<Self> {
@@ -55,9 +57,11 @@ impl Fault {
             fail_companion_sync: AtomicBool::new(false),
             fail_header: AtomicBool::new(false),
             block_companion: AtomicBool::new(false),
+            block_lease: AtomicBool::new(false),
             entered: Semaphore::new(0),
             release: Semaphore::new(0),
             creates: AtomicUsize::new(0),
+            lease_attempts: AtomicUsize::new(0),
         })
     }
 }
@@ -100,6 +104,15 @@ macro_rules! delegate {
                 }
                 self.inner.sync_file_and_parent(path, cancel).await
             }
+            async fn try_acquire_writer_lease(&self, path: &str) -> Result<Option<Box<dyn WriterLease>>, FileError> {
+                self.fault.lease_attempts.fetch_add(1, Ordering::SeqCst);
+                let lease = self.inner.try_acquire_writer_lease(path).await?;
+                if path == PATH && self.fault.block_lease.swap(false, Ordering::SeqCst) {
+                    self.fault.entered.add_permits(1);
+                    self.fault.release.acquire().await.unwrap().forget();
+                }
+                Ok(lease)
+            }
             $(async fn $name(&self, $($arg: $ty),*) -> Result<$ret, FileError> { self.inner.$name($($arg),*).await })*
         }
     };
@@ -113,7 +126,6 @@ delegate! {
     write_file(path: &str, content: FileContent, cancel: Option<&CancellationToken>) -> ();
     open_append_file(path: &str) -> Option<Box<dyn rpi_tools::env::AppendFile>>;
     open_read_file(path: &str) -> Option<Arc<dyn ReadFile>>;
-    try_acquire_writer_lease(path: &str) -> Option<Box<dyn WriterLease>>;
     sync_file(path: &str, data_only: bool, cancel: Option<&CancellationToken>) -> ();
     sync_directory(path: &str, cancel: Option<&CancellationToken>) -> ();
     truncate_file(path: &str, len: u64, cancel: Option<&CancellationToken>) -> ();
@@ -126,6 +138,80 @@ delegate! {
     remove(path: &str, recursive: bool, force: bool, cancel: Option<&CancellationToken>) -> ();
     create_temp_dir(prefix: Option<&str>, cancel: Option<&CancellationToken>) -> std::path::PathBuf;
     create_temp_file(prefix: &str, suffix: &str, cancel: Option<&CancellationToken>) -> std::path::PathBuf;
+}
+
+#[tokio::test]
+async fn retiring_a_binding_during_acquisition_does_not_strand_the_writer() {
+    let root = tempfile::tempdir().unwrap();
+    let inner = os(root.path());
+    create(inner.clone(), "retirement")
+        .await
+        .unwrap()
+        .release_writer_lease();
+    let fault = Fault::new();
+    let storage = load(Arc::new(FaultFs {
+        inner: inner.clone(),
+        fault: fault.clone(),
+    }))
+    .await
+    .unwrap();
+    fault.block_lease.store(true, Ordering::SeqCst);
+    let acquiring = storage.clone();
+    let task = tokio::spawn(async move { acquiring.acquire_writer_lease().await });
+    tokio::time::timeout(DEADLINE, fault.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    storage.release_writer_lease();
+    fault.release.add_permits(1);
+    let result = tokio::time::timeout(DEADLINE, task).await.unwrap().unwrap();
+    let reopened = load(inner).await.unwrap();
+    let reopened_result = reopened.acquire_writer_lease().await;
+    assert!(
+        result.is_err() && reopened_result.is_ok(),
+        "retired acquisition returned {result:?}, reopen returned {reopened_result:?}"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_acquisitions_share_one_writer_lease() {
+    let root = tempfile::tempdir().unwrap();
+    let inner = os(root.path());
+    create(inner.clone(), "concurrent")
+        .await
+        .unwrap()
+        .release_writer_lease();
+    let fault = Fault::new();
+    let storage = load(Arc::new(FaultFs {
+        inner,
+        fault: fault.clone(),
+    }))
+    .await
+    .unwrap();
+    fault.block_lease.store(true, Ordering::SeqCst);
+    let acquiring = storage.clone();
+    let task = tokio::spawn(async move { acquiring.acquire_writer_lease().await });
+    tokio::time::timeout(DEADLINE, fault.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let second = storage.acquire_writer_lease();
+    tokio::pin!(second);
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    assert_eq!(fault.lease_attempts.load(Ordering::SeqCst), 1);
+    fault.release.add_permits(1);
+    tokio::time::timeout(DEADLINE, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(DEADLINE, second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(storage.writer_lease_held());
 }
 
 #[tokio::test]
