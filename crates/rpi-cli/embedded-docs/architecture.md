@@ -228,12 +228,17 @@ Auth: phase 1 only takes `api_key: Option<String>` per call (`SimpleStreamOption
 
 User said "保持一致" (keep consistent with the TS source) → port the provider list. Realistically tier them:
 
-- **Tier 0 (v0.1, blocks everything):** `faux` (`providers/faux.ts` — a deterministic scripted provider used by every test, no network). The whole test suite runs against faux.
+- **Tier 0 (v0.1, blocks everything):** `faux`, a deterministic scripted provider for offline runtime tests. HTTP provider integration tests use local fixture servers.
 - **Tier 1 (v0.1):** `anthropic` (`api/anthropic-messages.ts`). Primary real provider. Covers thinking, tool-use, prompt-cache `cache_control`, image input.
 - **Tier 2 (v0.2):** `openai-responses` + `openai-completions` (covers OpenAI, Azure, DeepSeek, Groq, Together, Fireworks, OpenRouter since they're all OpenAI-compatible — one adapter + `OpenAICompletionsCompat` flags).
 - **Tier 3 (later):** google, bedrock, mistral.
 
 Rust providers are each their own submodule under `crates/rpi-ai/src/providers/`. HTTP via `reqwest` (streaming SSE via `reqwest::Response::bytes_stream()`). Each provider **does not** use the official SDK — the TS source calls raw REST too (`anthropic-messages.ts` uses `@anthropic-ai/sdk` but only as an HTTP/payload helper; we go straight to reqwest to keep it dependency-light and uniform across providers).
+
+Anthropic Messages, OpenAI Completions, and OpenAI Responses share an SSE
+decoder. It advances through each received chunk in byte order, keeps an
+unfinished line across chunk boundaries, and decodes UTF-8 once that line is
+complete. A frame can be delivered as soon as its terminating empty line arrives.
 
 ## 4. Agent runtime (`pi-agent`)
 

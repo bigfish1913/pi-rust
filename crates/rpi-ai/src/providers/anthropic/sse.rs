@@ -14,7 +14,7 @@
 
 use crate::error::AiError;
 use crate::providers::anthropic::json_parse::parse_json_with_repair;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use futures::StreamExt;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -37,8 +37,8 @@ pub const ANTHROPIC_MESSAGE_EVENTS: &[&str] = &[
 pub struct ServerSentEvent {
     pub event: Option<String>,
     pub data: String,
-    /// The raw `data:` line payloads (before `\n`-join) — preserved so error
-    /// messages can mirror the TS `raw.join("\\n")` diagnostic.
+    /// The original non-empty frame lines after UTF-8 decoding and BOM removal,
+    /// including comments and unrecognized fields. Used by parse diagnostics.
     pub raw: Vec<String>,
 }
 
@@ -47,7 +47,7 @@ pub struct ServerSentEvent {
 pub struct SseDecoderState {
     started: bool,
     event: Option<String>,
-    data: Vec<String>,
+    data: Option<String>,
     raw: Vec<String>,
 }
 
@@ -75,22 +75,18 @@ impl SseDecoderState {
             return None;
         }
 
-        let (field, value) = match line.find(':') {
-            None => (line.to_string(), String::new()),
-            Some(idx) => {
-                let f = line[..idx].to_string();
-                let mut v = line[idx + 1..].to_string();
-                if let Some(stripped) = v.strip_prefix(' ') {
-                    v = stripped.to_string();
-                }
-                (f, v)
-            }
-        };
-
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
         if field == "event" {
-            self.event = Some(value);
+            self.event = Some(value.to_owned());
         } else if field == "data" {
-            self.data.push(value);
+            match &mut self.data {
+                Some(data) => {
+                    data.push('\n');
+                    data.push_str(value);
+                }
+                None => self.data = Some(value.to_owned()),
+            }
         }
 
         None
@@ -98,88 +94,18 @@ impl SseDecoderState {
 
     /// Flush the pending event, if any. Mirrors `flushSseEvent`.
     pub fn flush(&mut self) -> Option<ServerSentEvent> {
-        if self.event.is_none() && self.data.is_empty() {
+        if self.event.is_none() && self.data.is_none() {
             // Comment-only frames (for example keepalives) do not produce an
             // event, but their raw lines must not accumulate for the lifetime
             // of a long-lived stream.
             self.raw.clear();
             return None;
         }
-        let event = ServerSentEvent {
+        Some(ServerSentEvent {
             event: self.event.take(),
-            data: self.data.join("\n"),
+            data: self.data.take().unwrap_or_default(),
             raw: std::mem::take(&mut self.raw),
-        };
-        self.data.clear();
-        Some(event)
-    }
-}
-
-/// Find the next `\r` or `\n` boundary, returning the byte index (or `None` if
-/// neither is present). Mirrors `nextLineBreakIndex`.
-fn next_line_break_index(text: &str) -> Option<usize> {
-    let cr = text.find('\r');
-    let nl = text.find('\n');
-    match (cr, nl) {
-        (None, None) => None,
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (Some(a), Some(b)) => Some(a.min(b)),
-    }
-}
-
-/// Split the first complete line off `text`, consuming a trailing `\r\n` or
-/// single `\r`/`\n`. A trailing `\r` completes a line immediately; the stream
-/// suppresses a possible leading `\n` in the next HTTP chunk.
-fn consume_line(text: &str) -> Option<(&str, &str)> {
-    let idx = next_line_break_index(text)?;
-    let mut next = idx + 1;
-    if text.as_bytes().get(idx) == Some(&b'\r') && text.as_bytes().get(next) == Some(&b'\n') {
-        next += 1;
-    }
-    Some((&text[..idx], &text[next..]))
-}
-
-/// Append one HTTP body chunk to the line buffer using TextDecoder-like UTF-8
-/// handling.  A partial code point is retained for the next chunk, while an
-/// actually malformed sequence is replaced immediately so it cannot pin all
-/// following bytes in `utf8_buffer` until the response ends.
-fn append_utf8_chunk(buffer: &mut String, utf8_buffer: &mut Vec<u8>, chunk: &[u8]) {
-    utf8_buffer.extend_from_slice(chunk);
-
-    loop {
-        match std::str::from_utf8(utf8_buffer) {
-            Ok(text) => {
-                buffer.push_str(text);
-                utf8_buffer.clear();
-                break;
-            }
-            Err(error) => {
-                let valid = error.valid_up_to();
-                if valid > 0 {
-                    // `valid_up_to` always ends at a UTF-8 code-point boundary.
-                    let text = std::str::from_utf8(&utf8_buffer[..valid])
-                        .expect("valid_up_to must identify valid UTF-8");
-                    buffer.push_str(text);
-                    utf8_buffer.drain(..valid);
-                    continue;
-                }
-
-                if let Some(error_len) = error.error_len() {
-                    // Match the replacement behavior of the Web TextDecoder
-                    // used by the reference implementation.  Consume only the
-                    // malformed sequence; valid bytes after it remain usable.
-                    buffer.push('\u{FFFD}');
-                    utf8_buffer.drain(..error_len);
-                    continue;
-                }
-
-                // No error length means the suffix is an incomplete code point.
-                // Keep it until the next HTTP chunk (or the EOF lossily-flushed
-                // tail below).
-                break;
-            }
-        }
+        })
     }
 }
 
@@ -194,8 +120,8 @@ fn append_utf8_chunk(buffer: &mut String, utf8_buffer: &mut Vec<u8>, chunk: &[u8
 pub struct SseEventStream {
     bytes_stream: futures::stream::BoxStream<'static, Result<Bytes, reqwest::Error>>,
     state: SseDecoderState,
-    buffer: String,
-    utf8_buffer: Vec<u8>,
+    chunk: Bytes,
+    partial_line: Vec<u8>,
     skip_lf: bool,
     signal: CancellationToken,
     idle_timeout: Option<std::time::Duration>,
@@ -211,8 +137,8 @@ impl SseEventStream {
         Self {
             bytes_stream: response.bytes_stream().boxed(),
             state: SseDecoderState::new(),
-            buffer: String::new(),
-            utf8_buffer: Vec::new(),
+            chunk: Bytes::new(),
+            partial_line: Vec::new(),
             skip_lf: false,
             signal,
             idle_timeout: Some(crate::provider::DEFAULT_STREAM_IDLE_TIMEOUT),
@@ -273,6 +199,40 @@ impl SseEventStream {
         event.map(|event| self.record_diagnostic_event(event))
     }
 
+    fn decode_buffered_event(&mut self) -> Option<ServerSentEvent> {
+        while !self.chunk.is_empty() {
+            // CR completes a line immediately. Its optional LF may be in
+            // the next HTTP chunk or the next call to next_event.
+            if std::mem::take(&mut self.skip_lf) && self.chunk[0] == b'\n' {
+                self.chunk.advance(1);
+            }
+            let Some(end) = memchr::memchr2(b'\r', b'\n', &self.chunk) else {
+                self.partial_line.extend_from_slice(&self.chunk);
+                break;
+            };
+
+            // CR and LF are ASCII and cannot be inside a UTF-8 code point.
+            // Decode only once the whole line is available so a code point
+            // split across HTTP chunks is decoded with its continuation.
+            self.skip_lf = self.chunk[end] == b'\r';
+            let line = &self.chunk[..end];
+            let event = if self.partial_line.is_empty() {
+                self.state.decode_line(&String::from_utf8_lossy(line))
+            } else {
+                let mut line_buffer = std::mem::take(&mut self.partial_line);
+                line_buffer.extend_from_slice(line);
+                self.state
+                    .decode_line(&String::from_utf8_lossy(&line_buffer))
+            };
+            self.chunk.advance(end + 1);
+            if event.is_some() {
+                return event;
+            }
+        }
+        self.chunk = Bytes::new();
+        None
+    }
+
     /// Pull the next SSE event, or `Ok(None)` when the body is exhausted (after
     /// the trailing flush). Mirrors one iteration of `iterateSseMessages`.
     pub async fn next_event(&mut self) -> Result<Option<ServerSentEvent>, AiError> {
@@ -284,53 +244,18 @@ impl SseEventStream {
                     message: "Request was aborted".to_string(),
                 });
             }
-            // Try to flush a complete event from already-buffered lines first.
-            // Take ownership of the buffer so we can mutate `self` while
-            // dispatching on the borrowed slice (mirrors the TS string cursor).
-            let buffer = std::mem::take(&mut self.buffer);
-            let mut cursor = 0;
-            let mut produced = None;
-            while cursor < buffer.len() {
-                // A CR already terminated the previous line, even when it was
-                // the last byte received. Swallow only its optional LF partner.
-                if std::mem::take(&mut self.skip_lf) {
-                    if buffer[cursor..].starts_with('\n') {
-                        cursor += 1;
-                    }
-                }
-                let slice = &buffer[cursor..];
-                let Some((line, rest)) = consume_line(slice) else {
-                    break;
-                };
-                let consumed = slice.len() - rest.len();
-                self.skip_lf = rest.is_empty() && slice.ends_with('\r');
-                cursor += consumed;
-                if let Some(event) = self.state.decode_line(line) {
-                    produced = Some(event);
-                    break;
-                }
-            }
-            self.buffer = buffer[cursor..].to_string();
-            if let Some(event) = produced {
+            if let Some(event) = self.decode_buffered_event() {
                 return Ok(Some(self.record_diagnostic_event(event)));
             }
 
             if self.done {
-                if !self.utf8_buffer.is_empty() {
-                    self.buffer
-                        .push_str(&String::from_utf8_lossy(&self.utf8_buffer));
-                    self.utf8_buffer.clear();
-                }
                 // Tail flush: the last partial line (no terminator) then the
                 // trailing event. Mirrors the post-loop decode + final flush.
-                let mut buffer = std::mem::take(&mut self.buffer);
-                if !buffer.is_empty() {
-                    let pending = std::mem::take(&mut buffer);
-                    if let Some(event) = self.state.decode_line(&pending) {
-                        self.buffer = buffer;
+                let line = std::mem::take(&mut self.partial_line);
+                if !line.is_empty() {
+                    if let Some(event) = self.state.decode_line(&String::from_utf8_lossy(&line)) {
                         return Ok(Some(self.record_diagnostic_event(event)));
                     }
-                    self.buffer = buffer;
                 }
                 let flushed = self.state.flush();
                 return Ok(self.record_diagnostic_option(flushed));
@@ -411,7 +336,7 @@ impl SseEventStream {
                     if !chunk.is_empty() {
                         self.last_bytes_at = tokio::time::Instant::now();
                     }
-                    append_utf8_chunk(&mut self.buffer, &mut self.utf8_buffer, &chunk);
+                    self.chunk = chunk;
                 }
             }
         }
@@ -554,8 +479,8 @@ mod tests {
         let stream = SseEventStream {
             bytes_stream: chunks,
             state: SseDecoderState::new(),
-            buffer: String::new(),
-            utf8_buffer: Vec::new(),
+            chunk: Bytes::new(),
+            partial_line: Vec::new(),
             skip_lf: false,
             signal: CancellationToken::new(),
             idle_timeout: Some(std::time::Duration::from_secs(5)),
@@ -779,6 +704,26 @@ mod tests {
     }
 
     #[test]
+    fn empty_data_lines_still_define_a_frame_and_keep_their_place() {
+        let events =
+            decode_all("data\n\n: keepalive\nignored: field\ndata:\ndata: middle\ndata\n\n");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].data, "");
+        assert_eq!(events[0].raw, ["data"]);
+        assert_eq!(events[1].data, "\nmiddle\n");
+        assert_eq!(
+            events[1].raw,
+            [
+                ": keepalive",
+                "ignored: field",
+                "data:",
+                "data: middle",
+                "data"
+            ]
+        );
+    }
+
+    #[test]
     fn comment_lines_are_dropped() {
         let sse = ": keepalive\nevent: ping\ndata: {}\n\nevent: message_start\ndata: {}\n\n";
         let events = decode_all(sse);
@@ -795,58 +740,64 @@ mod tests {
         assert_eq!(events[0].data, "{\"x\":1}");
     }
 
-    #[test]
-    fn cr_and_crlf_both_complete_a_line_immediately() {
-        for text in ["data: value\r", "data: value\r\n"] {
-            let (line, rest) = consume_line(text).unwrap();
-            assert_eq!(line, "data: value");
-            assert!(rest.is_empty());
+    #[tokio::test]
+    async fn eof_flushes_an_event_with_or_without_a_last_line_ending() {
+        for ending in ["\r", "\r\n", "\n", ""] {
+            let (sender, mut stream) = idle_test_stream();
+            sender
+                .send(Bytes::from(format!(
+                    "event: message_start\rdata: {{}}{ending}"
+                )))
+                .await
+                .unwrap();
+            drop(sender);
+            let event = stream.next_event().await.unwrap().unwrap();
+            assert_eq!(event.event.as_deref(), Some("message_start"));
+            assert_eq!(event.data, "{}");
+            assert_eq!(event.raw, ["event: message_start", "data: {}"]);
+            assert!(stream.next_event().await.unwrap().is_none());
+            assert!(stream.next_event().await.unwrap().is_none());
         }
     }
 
-    #[test]
-    fn eof_consumes_a_standalone_cr_and_flushes_the_last_event() {
-        let mut state = SseDecoderState::new();
-        let mut buffer = "event: message_start\rdata: {}\r".to_string();
-        let mut events = Vec::new();
-        while let Some((line, rest)) = consume_line(&buffer) {
-            let line = line.to_string();
-            buffer = rest.to_string();
-            if let Some(event) = state.decode_line(&line) {
-                events.push(event);
+    #[tokio::test(start_paused = true)]
+    async fn utf8_split_and_malformed_sequences_preserve_later_frames() {
+        let (sender, mut stream) = idle_test_stream();
+        for chunk in [
+            &b"data: \xe4"[..],
+            &b"\xb8\xad\xff"[..],
+            &b"ok\r"[..],
+            &b"\n\r\ndata: next\n\ndata: tail\xe4"[..],
+        ] {
+            sender.send(Bytes::from_static(chunk)).await.unwrap();
+        }
+        let event = stream.next_event().await.unwrap().unwrap();
+        assert_eq!(event.data, "中�ok");
+        assert_eq!(event.raw, ["data: 中�ok"]);
+        assert_eq!(stream.next_event().await.unwrap().unwrap().data, "next");
+        drop(sender);
+        assert_eq!(stream.next_event().await.unwrap().unwrap().data, "tail�");
+        assert!(stream.next_event().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn fragmented_large_frame_is_followed_by_every_buffered_event() {
+        let (sender, mut stream) = idle_test_stream();
+        let data = "中".repeat(32 * 1024);
+        let wire = Bytes::from(format!("data: {data}\r\n\r\ndata: after\n\ndata: last\n\n"));
+        let writer = tokio::spawn(async move {
+            for offset in (0..wire.len()).step_by(4096) {
+                sender
+                    .send(wire.slice(offset..(offset + 4096).min(wire.len())))
+                    .await
+                    .unwrap();
             }
-        }
-        assert!(buffer.is_empty());
-        if let Some(event) = state.flush() {
-            events.push(event);
-        }
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event.as_deref(), Some("message_start"));
-        assert_eq!(events[0].data, "{}");
-    }
-
-    #[test]
-    fn split_utf8_code_point_is_reassembled_across_chunks() {
-        let mut buffer = String::new();
-        let mut pending = Vec::new();
-        append_utf8_chunk(&mut buffer, &mut pending, b"data: \xe4");
-        assert_eq!(buffer, "data: ");
-        assert_eq!(pending, vec![0xe4]);
-
-        append_utf8_chunk(&mut buffer, &mut pending, b"\xb8\xad\n\n");
-        assert_eq!(buffer, "data: \u{4e2d}\n\n");
-        assert!(pending.is_empty());
-    }
-
-    #[test]
-    fn malformed_utf8_does_not_block_following_sse_bytes() {
-        let mut buffer = String::new();
-        let mut pending = Vec::new();
-        append_utf8_chunk(&mut buffer, &mut pending, b"data: \xff");
-        append_utf8_chunk(&mut buffer, &mut pending, b"ok\n\n");
-
-        assert_eq!(buffer, "data: \u{fffd}ok\n\n");
-        assert!(pending.is_empty());
+        });
+        assert_eq!(stream.next_event().await.unwrap().unwrap().data, data);
+        assert_eq!(stream.next_event().await.unwrap().unwrap().data, "after");
+        assert_eq!(stream.next_event().await.unwrap().unwrap().data, "last");
+        assert!(stream.next_event().await.unwrap().is_none());
+        writer.await.unwrap();
     }
 
     #[test]
