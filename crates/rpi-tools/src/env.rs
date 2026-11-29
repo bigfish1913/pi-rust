@@ -22,8 +22,8 @@ use crate::error::{ExecutionError, FileError, FileErrorCode};
 
 /// `file` | `directory` | `symlink`. Mirrors TS `FileKind`.
 ///
-/// Backends detect via `symlink_metadata` (lstat) — symlinks are NOT followed
-/// automatically by any `FileSystem` method except `canonical_path`.
+/// File information describes the addressed entry. Native content reads and
+/// writes follow symlinks, and `canonical_path` resolves their targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
     File,
@@ -242,6 +242,23 @@ pub trait FileSystem: Send + Sync {
         path: &str,
         cancel: Option<&CancellationToken>,
     ) -> Result<String, FileError>;
+
+    /// Read complete UTF-8 text if it fits in `max_bytes`. A larger file
+    /// yields `None`. The compatibility default checks the reported size and
+    /// then the returned text. Native backends can cap the underlying read.
+    async fn read_text_file_bounded(
+        &self,
+        path: &str,
+        max_bytes: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Option<String>, FileError> {
+        check_cancel_file(cancel, Some(path))?;
+        if self.file_info(path, cancel).await?.size > max_bytes as u64 {
+            return Ok(None);
+        }
+        let text = self.read_text_file(path, cancel).await?;
+        Ok((text.len() <= max_bytes).then_some(text))
+    }
 
     /// Stream-read up to `max_lines` lines (split on `\n`; `max_lines <= 0`
     /// → empty). Mirrors TS `readTextLines{maxLines}`.

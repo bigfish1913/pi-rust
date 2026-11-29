@@ -8,23 +8,46 @@
 //! [`MutatingEnv`] accessor trait. The mutation-dependent tools (write, edit)
 //! hold `Arc<dyn MutatingEnv>`; read and bash don't need it.
 //!
-//! Cancellation while waiting preserves the queue order. A caller cancelled while waiting still acquires the lock and enters `fn`
-//! with the cancelled token. The guard stays held until `fn` settles.
+//! A caller cancelled while waiting still takes its turn with the cancelled
+//! token. The guard stays held until the operation settles.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use tokio::sync::Mutex;
+use futures::future::BoxFuture;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::env::ExecutionEnv;
 use crate::error::{FileError, FileErrorCode};
 
-/// Per-env registry of canonical-path → mutex. Stored as a field on each env
-/// impl (behind `Arc` so clones share the same map).
+/// Active path queues. Each lease represents a holder or waiter.
 #[derive(Default)]
 pub struct MutationQueueRegistry {
-    queues: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    queues: Mutex<HashMap<String, QueueEntry>>,
+}
+
+struct QueueEntry {
+    mutex: Arc<AsyncMutex<()>>,
+    users: usize,
+}
+
+struct QueueLease<'a> {
+    registry: &'a MutationQueueRegistry,
+    key: &'a str,
+    mutex: Arc<AsyncMutex<()>>,
+}
+
+impl Drop for QueueLease<'_> {
+    fn drop(&mut self) {
+        let mut queues = self.registry.entries();
+        if let Some(entry) = queues.get_mut(self.key) {
+            entry.users -= 1;
+            if entry.users == 0 {
+                queues.remove(self.key);
+            }
+        }
+    }
 }
 
 impl MutationQueueRegistry {
@@ -32,17 +55,51 @@ impl MutationQueueRegistry {
         Self::default()
     }
 
-    /// Get (or lazily create) the mutex for `key`. The key is a canonical path
-    /// string (from [`get_mutation_queue_key`]).
-    async fn mutex_for(&self, key: &str) -> Arc<Mutex<()>> {
-        let mut map = self.queues.lock().await;
-        if let Some(m) = map.get(key) {
-            m.clone()
+    fn entries(&self) -> MutexGuard<'_, HashMap<String, QueueEntry>> {
+        // This lock protects only bookkeeping and is never held across I/O.
+        self.queues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lease<'a>(&'a self, key: &'a str) -> QueueLease<'a> {
+        let mut queues = self.entries();
+        let mutex = if let Some(entry) = queues.get_mut(key) {
+            entry.users += 1;
+            entry.mutex.clone()
         } else {
-            let m = Arc::new(Mutex::new(()));
-            map.insert(key.to_string(), m.clone());
-            m
+            let mutex = Arc::new(AsyncMutex::new(()));
+            queues.insert(
+                key.to_owned(),
+                QueueEntry {
+                    mutex: mutex.clone(),
+                    users: 1,
+                },
+            );
+            mutex
+        };
+        QueueLease {
+            registry: self,
+            key,
+            mutex,
         }
+    }
+
+    pub(crate) async fn with_key<F, R>(
+        &self,
+        key: &str,
+        cancel: &CancellationToken,
+        f: F,
+    ) -> Result<R, FileError>
+    where
+        F: for<'a> FnOnce(&'a CancellationToken) -> BoxFuture<'a, Result<R, FileError>>,
+        R: Send + 'static,
+    {
+        let lease = self.lease(key);
+        // Drop the per-key guard before releasing the lease, including when
+        // the future is dropped while waiting or while running the closure.
+        let _guard = lease.mutex.lock().await;
+        f(cancel).await
     }
 }
 
@@ -51,9 +108,8 @@ impl MutationQueueRegistry {
 /// `InMemoryExecutionEnv`) implement this; the write/edit tools hold
 /// `Arc<dyn MutatingEnv>`.
 ///
-/// The `as_env` indirection avoids needing trait-upcasting (`dyn MutatingEnv`
-/// → `dyn ExecutionEnv`, unstable before Rust 1.86); our min rust-version is
-/// 1.78, so we expose the env explicitly.
+/// Implementors can expose a delegated execution environment alongside their
+/// mutation queue registry.
 pub trait MutatingEnv: Send + Sync {
     /// The underlying `ExecutionEnv` (for `FileSystem`/`Shell` calls).
     fn as_env(&self) -> &dyn ExecutionEnv;
@@ -101,13 +157,9 @@ pub async fn get_mutation_queue_key(
     Ok(abs_str.into_owned())
 }
 
-/// Serialize `fn` per canonical-path key for `env`. The closure `f` runs while
-/// holding the per-key `tokio::Mutex` guard; abort/cancel during the wait does
-/// NOT skip the queue — `f` itself must observe the token and return
-/// `Err(FileError::aborted())`.
-///
-/// The closure receives the cancellation token and holds the per-path guard
-/// until the mutation settles.
+/// Serialize mutations per canonical path. A cancelled waiter still takes
+/// its turn and passes the token to the closure, which observes cancellation
+/// at its mutation boundary.
 pub async fn with_file_mutation_queue<F, R>(
     env: &dyn MutatingEnv,
     path: &str,
@@ -115,21 +167,11 @@ pub async fn with_file_mutation_queue<F, R>(
     f: F,
 ) -> Result<R, FileError>
 where
-    F: for<'a> FnOnce(
-        &'a CancellationToken,
-    ) -> futures::future::BoxFuture<'a, Result<R, FileError>>,
+    F: for<'a> FnOnce(&'a CancellationToken) -> BoxFuture<'a, Result<R, FileError>>,
     R: Send + 'static,
 {
     let key = get_mutation_queue_key(env.as_env(), path, Some(cancel)).await?;
-    let mutex = env.mutation_registry().mutex_for(&key).await;
-    // Acquisition of the per-key lock is NOT cancelable — we always wait for
-    // our turn. `tokio::Mutex::lock` is a safe `.await` here.
-    let _guard = mutex.lock().await;
-    // Now that we hold the lock, run `f`. It may observe cancellation and
-    // return Err(Aborted); the guard drops on return, releasing the next
-    // waiter. Unwinding (if `f` panics) also drops the guard — but tool/env
-    // code must never panic (plan §5.13).
-    f(cancel).await
+    env.mutation_registry().with_key(&key, cancel, f).await
 }
 
 #[cfg(test)]
@@ -180,12 +222,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registry_creates_and_reuses_mutex() {
-        let reg = MutationQueueRegistry::new();
-        let m1 = reg.mutex_for("/a/b").await;
-        let m2 = reg.mutex_for("/a/b").await;
-        assert!(Arc::ptr_eq(&m1, &m2));
-        let m3 = reg.mutex_for("/c").await;
-        assert!(!Arc::ptr_eq(&m1, &m3));
+    async fn completed_mutations_release_queue_entries() {
+        let env = crate::InMemoryExecutionEnv::with_cwd("/".into());
+        let cancel = CancellationToken::new();
+        for index in 0..10_000 {
+            with_file_mutation_queue(&env, &format!("/note-{index}.txt"), &cancel, |_| {
+                Box::pin(async { Ok(()) })
+            })
+            .await
+            .unwrap();
+        }
+        let retained = env.mutation_registry().entries().len();
+        assert_eq!(
+            retained, 0,
+            "idle registry retained {retained} path entries"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_a_waiter_preserves_the_queue_until_the_holder_finishes() {
+        let queues = MutationQueueRegistry::new();
+        let cancel = CancellationToken::new();
+        let mut holder = Box::pin(queues.with_key("/note", &cancel, |_| {
+            Box::pin(std::future::pending::<Result<(), FileError>>())
+        }));
+        assert!(futures::poll!(&mut holder).is_pending());
+
+        let mut waiter =
+            Box::pin(queues.with_key("/note", &cancel, |_| Box::pin(async { Ok(()) })));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        assert_eq!(queues.entries()["/note"].users, 2);
+        drop(waiter);
+        assert_eq!(queues.entries()["/note"].users, 1);
+
+        let mut next = Box::pin(queues.with_key("/note", &cancel, |_| Box::pin(async { Ok(()) })));
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(holder);
+        next.await.unwrap();
+        assert!(queues.entries().is_empty());
     }
 }

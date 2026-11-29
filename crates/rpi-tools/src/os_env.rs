@@ -854,6 +854,17 @@ impl FileSystem for OsExecutionEnv {
         })
     }
 
+    async fn read_text_file_bounded(
+        &self,
+        path: &str,
+        max_bytes: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Option<String>, FileError> {
+        check_cancel_file(cancel, Some(path))?;
+        let abs = self.resolve_path(path);
+        read::read_text_file_bounded(&abs, max_bytes, cancel).await
+    }
+
     async fn read_text_lines(
         &self,
         path: &str,

@@ -119,8 +119,7 @@ impl AgentTool for WriteTool {
         let env = self.env.clone();
         let env_ref = env.clone();
         let abs_for_closure = abs_str.clone();
-        let write_content = content.clone();
-        let pre_image: Result<PreImage, FileError> = with_tool_mutation_queue(
+        let preview = with_tool_mutation_queue(
             if client_selected {
                 self.file_io.as_deref()
             } else {
@@ -129,85 +128,56 @@ impl AgentTool for WriteTool {
             &*env_ref,
             &abs_str,
             &signal,
-            move |cancel: &CancellationToken| -> BoxFuture<'_, Result<PreImage, FileError>> {
-                let abs_str = abs_for_closure;
-                let content = write_content;
+            move |cancel: &CancellationToken| -> BoxFuture<'_, Result<PreviewInput, FileError>> {
                 async move {
                     check_abort(cancel)?;
-                    // Absent file = empty pre-image (a real "create" diff).
-                    // A read that fails for any other reason is surfaced as
-                    // `diff_skipped` in details; the write itself proceeds
-                    // (the pre-image is metadata, not part of the operation).
-                    let pre = if client.is_some() {
-                        // Client-owned files: the write transport has no
-                        // read-pre-image contract yet, so report the diff as
-                        // unavailable instead of paying an extra round-trip
-                        // or fabricating one from the new content.
-                        PreImage {
-                            text: None,
-                            read_error: Some("client_backend".to_string()),
-                        }
+                    let previous = if client.is_some() {
+                        Err("client_backend")
                     } else if content.len() > MAX_DIFF_INPUT_BYTES {
-                        PreImage {
-                            text: None,
-                            read_error: Some("content_too_large".to_string()),
-                        }
+                        Err("content_too_large")
                     } else {
-                        let max_old_size = (MAX_DIFF_INPUT_BYTES - content.len()) as u64;
-                        match env.as_env().file_info(&abs_str, Some(cancel)).await {
-                            Ok(info) if info.size <= max_old_size => {
-                                match env.as_env().read_text_file(&abs_str, Some(cancel)).await {
-                                    Ok(text) => PreImage {
-                                        text: Some(text),
-                                        read_error: None,
-                                    },
-                                    Err(e) => PreImage {
-                                        text: None,
-                                        read_error: Some(e.code.as_str().to_string()),
-                                    },
-                                }
+                        let max_old_bytes = MAX_DIFF_INPUT_BYTES - content.len();
+                        match env
+                            .as_env()
+                            .read_text_file_bounded(&abs_for_closure, max_old_bytes, Some(cancel))
+                            .await
+                        {
+                            Ok(Some(text)) => Ok(text),
+                            Ok(None) => Err("content_too_large"),
+                            Err(error) if error.code == FileErrorCode::NotFound => {
+                                Ok(String::new())
                             }
-                            Ok(_) => PreImage {
-                                text: None,
-                                read_error: Some("content_too_large".to_string()),
-                            },
-                            Err(e) if e.code == FileErrorCode::NotFound => PreImage {
-                                text: None,
-                                read_error: None,
-                            },
-                            Err(e) => PreImage {
-                                text: None,
-                                read_error: Some(e.code.as_str().to_string()),
-                            },
+                            Err(error) => Err(error.code.as_str()),
                         }
                     };
+                    let preview = previous.map(|old| (old, content.clone()));
                     check_abort(cancel)?;
                     if let Some(client) = &client {
                         client
-                            .write_text(&abs_str, content, cancel)
+                            .write_text(&abs_for_closure, content, cancel)
                             .await
                             .map_err(FileError::from)?;
                     } else {
                         env.as_env()
-                            .write_file(&abs_str, FileContent::Text(content), Some(cancel))
+                            .write_file(&abs_for_closure, FileContent::Text(content), Some(cancel))
                             .await?;
                     }
-                    Ok(pre)
+                    Ok(preview)
                 }
                 .boxed()
             },
         )
         .await;
 
-        let pre = pre_image.map_err(file_err_to_agent)?;
+        let preview = preview.map_err(file_err_to_agent)?;
         let message = format!("Successfully wrote to {path_for_msg}");
         let details = if signal.is_cancelled() {
             diff_skipped("cancelled")
-        } else if let Some(reason) = pre.read_error {
-            diff_skipped(&reason)
         } else {
-            mutation_diff_details(path_for_msg, pre.text.unwrap_or_default(), content, &signal)
-                .await
+            match preview {
+                Ok((old, new)) => mutation_diff_details(path_for_msg, old, new, &signal).await,
+                Err(reason) => diff_skipped(reason),
+            }
         };
 
         Ok(AgentToolResult {
@@ -218,14 +188,8 @@ impl AgentTool for WriteTool {
     }
 }
 
-/// Pre-write snapshot used to build a real diff for the host.
-struct PreImage {
-    /// `None` = the file did not exist (a genuine create diff from "").
-    text: Option<String>,
-    /// Why the pre-image could not be read (non-NotFound). Hosts receive
-    /// `diff_skipped` instead of a fabricated diff.
-    read_error: Option<String>,
-}
+/// Old and new text for a preview, or the reason it was skipped.
+type PreviewInput = Result<(String, String), &'static str>;
 
 /// Check the cancel token, returning `Err(FileError::aborted())` when set.
 /// Mirrors the TS `if (signal?.aborted) throw new Error("Operation aborted")`.
