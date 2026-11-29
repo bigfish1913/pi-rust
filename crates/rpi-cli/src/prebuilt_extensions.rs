@@ -780,21 +780,34 @@ pub(crate) async fn probe_install(
             bytes,
         }));
     }
-    let Some(data) = registry_package(&client, CRATES_API, name).await? else {
+    probe_registry_install(&client, CRATES_API, name, version).await
+}
+
+async fn probe_registry_install(
+    client: &reqwest::Client,
+    api: &str,
+    name: &str,
+    version: Option<&semver::Version>,
+) -> Result<Option<PublishedExtension>, String> {
+    let Some(data) = registry_package(client, api, name).await? else {
         return Ok(None);
     };
     let Some(version) = available_version(&data.versions, version) else {
         return Ok(None);
     };
-    let mut package = registry_release(data, version)?;
+    // Crates.io also indexes ordinary crates. Without a supported repository
+    // there is no prebuilt release to look up for automatic installation.
+    let Ok(mut package) = registry_release(data, version) else {
+        return Ok(None);
+    };
     let previous = package.repository.clone();
     package.repository = moved_repository(&previous).into();
-    let mut response = request_manifest(&client, &package).await?;
+    let mut response = request_manifest(client, &package).await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND && package.repository != previous {
         let current = std::mem::replace(&mut package.repository, previous.clone());
-        response = request_manifest(&client, &package).await?;
+        response = request_manifest(client, &package).await?;
         if response.status() == reqwest::StatusCode::NOT_FOUND
-            && has_release_tag(&client, &package, &current).await?
+            && has_release_tag(client, &package, &current).await?
         {
             return Err(format!(
                 "rpi-extension.json is missing for {} {} in {current}",
@@ -803,7 +816,7 @@ pub(crate) async fn probe_install(
         }
     }
     if response.status() == reqwest::StatusCode::NOT_FOUND
-        && !has_release_tag(&client, &package, &previous).await?
+        && !has_release_tag(client, &package, &previous).await?
     {
         return Ok(None);
     }
@@ -3079,13 +3092,40 @@ mod tests {
             "503 Service Unavailable",
         ] {
             let (url, server) = response_with_status(status, Vec::new());
-            let result = registry_package(&client, &url, "demo").await;
+            let result = probe_registry_install(&client, &url, "demo", None).await;
             server.join().unwrap();
             if status.starts_with("404") {
                 assert!(result.unwrap().is_none());
             } else {
-                assert!(result.unwrap_err().contains(&status[..3]));
+                assert!(result.err().unwrap().contains(&status[..3]));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_install_ignores_crates_without_a_supported_release_repository() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (repository, explicit_error) in [
+            (None, "crate has no repository metadata"),
+            (
+                Some("https://gitlab.example.test/team/demo"),
+                "prebuilt repository must be an HTTPS GitHub repository",
+            ),
+        ] {
+            let metadata = serde_json::to_vec(&serde_json::json!({
+                "crate": {"id": "demo", "repository": repository},
+                "versions": [{"num": "1.0.0", "yanked": false}]
+            }))
+            .unwrap();
+            let (url, server) = one_response(metadata.clone());
+            let result = probe_registry_install(&client, &url, "demo", None).await;
+            server.join().unwrap();
+            assert!(result.unwrap().is_none(), "{repository:?}");
+
+            let (url, server) = one_response(metadata);
+            let explicit = resolve_package(&client, &url, "demo", None, None).await;
+            server.join().unwrap();
+            assert!(explicit.err().unwrap().contains(explicit_error));
         }
     }
 
