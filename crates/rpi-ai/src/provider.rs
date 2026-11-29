@@ -40,12 +40,14 @@ pub struct SimpleStreamOptions {
     /// Request timeout. Defaults to 600 seconds; `None` uses the same provider
     /// fallback and can be used by patches to clear a caller override.
     pub timeout: Option<Duration>,
-    /// Maximum silence between streamed body bytes. `None` uses the 300-second
+    /// Maximum silence between streamed or HTTP error body bytes. `None` uses the 300-second
     /// default; `Some(Duration::ZERO)` disables it. Independent of `timeout`.
     pub stream_idle_timeout: Option<Duration>,
     /// Max retry attempts on retryable errors (408/409/429/>=500). `None` = 0.
     pub max_retries: Option<u32>,
-    /// Cap on the total backoff between retries. `None` = 60s.
+    /// Cap on a server-requested retry delay. `None` uses 60 seconds when the
+    /// provider supplies server delays. Built-in HTTP retries use status
+    /// classification and exponential backoff.
     pub max_retry_delay: Option<Duration>,
     /// Extra HTTP headers to send (merged over provider defaults by
     /// case-insensitive header name).

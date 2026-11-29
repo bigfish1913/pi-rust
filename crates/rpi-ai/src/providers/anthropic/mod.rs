@@ -422,7 +422,7 @@ async fn run_anthropic_stream(
 
     let url = format!("{}/v1/messages", model.base_url.trim_end_matches('/'));
     let timeout = opts.request_timeout();
-    let signal = opts.signal.clone();
+    let idle_timeout = opts.stream_idle_timeout();
     let has_content_type = headers
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
@@ -485,48 +485,9 @@ async fn run_anthropic_stream(
         }
     };
 
-    // ---- POST with retry (retryProviderRequest) ----
-    // The TS hands the SDK `.create({...params, stream:true}, {signal, timeout,
-    // maxRetries:0}).asResponse()` to retryProviderRequest; the Rust port
-    // reproduces that as a raw `reqwest` POST that returns a `Response` on
-    // 2xx and an `AiError::Http { status }` on non-2xx (so the retry predicate
-    // can classify 408/409/429/>=500). Cancellation is honored via a `select!`
-    // around the send — the in-flight reqwest future is dropped on abort.
     let http_started = diagnostics.enabled.then(Instant::now);
     let response_result = retry_provider_request(
-        move || {
-            let request = request.clone();
-            let signal = signal.clone();
-            async move {
-                let resp = tokio::select! {
-                    r = request.send() => r?,
-                    _ = signal.cancelled() => return Err(AiError::Abort {
-                        message: "Request aborted".to_string(),
-                    }),
-                };
-                let status = resp.status();
-                if !status.is_success() {
-                    let code = status.as_u16();
-                    // Read the error body for a diagnostic message; the retry
-                    // predicate only needs the status code.
-                    let text = tokio::select! {
-                        biased;
-                        _ = signal.cancelled() => return Err(AiError::Abort {
-                            message: "Request aborted".to_string(),
-                        }),
-                        result = resp.text() => result.map_err(|error| AiError::Http {
-                            status: Some(code),
-                            message: format!("error reading HTTP error body: {error}"),
-                        })?,
-                    };
-                    return Err(AiError::Http {
-                        status: Some(code),
-                        message: text,
-                    });
-                }
-                Ok(resp)
-            }
-        },
+        || request.send(idle_timeout),
         opts.max_retries,
         opts.max_retry_delay,
         &opts.signal,
@@ -662,7 +623,7 @@ async fn run_anthropic_stream(
     // applies the model-aware `cost_fn` on the final usage before the terminal
     // event (mirrors the inline `calculateCost(model, output.usage)` calls).
     let mut sse = SseEventStream::new(response, opts.signal.clone())
-        .with_idle_timeout(opts.stream_idle_timeout())
+        .with_idle_timeout(idle_timeout)
         .with_diagnostics(diagnostics.enabled);
     let cost_model = model.cost.clone();
     let cost_fn = move |usage: &Usage| calculate_cost(&cost_model, usage);

@@ -202,6 +202,7 @@ RPI_AGENT_DIAGNOSTICS=1 RPI_FRAME_DIAGNOSTICS=1 \
 `--timeout 600` 限制整个 LLM 请求的耗时，包括流式响应。
 响应开始后，`--stream-idle-timeout 300` 单独限制响应体连续未收到数据的时间。每个非空数据块都会重置空闲计时器，包括 SSE 心跳和不完整的帧。
 流停滞会产生可重试的错误，是否重试取决于所配置的重试策略。持续接收数据的流可以运行超过空闲超时，直至达到总超时。
+对于 HTTP 错误响应，rpi 最多保留 16 KiB 的响应体用于诊断。如果错误响应体停滞，rpi 会报告原始 HTTP 状态以及在此限制内已收到的文本。
 `--stream-idle-timeout 0` 可关闭空闲计时器。也可在 `~/.rpi/agent/settings.json` 中设置 `"streamIdleTimeout": 300`（单位为秒），命令行参数优先。
 `httpIdleTimeout` 用于回收连接池内未使用的连接。
 
