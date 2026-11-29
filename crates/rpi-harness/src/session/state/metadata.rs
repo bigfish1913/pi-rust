@@ -25,6 +25,7 @@ pub(crate) struct EntryMeta {
     /// Retained compaction tails deliberately include Deferred messages.
     pub(crate) context_message_count: usize,
     pub(crate) stop_reason: Option<rpi_ai::types::StopReason>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) tool_result_context: bool,
 }
 
