@@ -1,12 +1,9 @@
-//! Encode each provider request once, including retries. Buffered reqwest JSON
-//! bodies use shared Bytes; cloning an attempt does not clone a JSON tree.
-use std::sync::Arc;
-use std::time::Instant;
+//! Prepare replayable provider requests and bound HTTP error diagnostics.
+use std::time::{Duration, Instant};
 
-#[derive(Clone)]
-pub(super) struct PreparedJsonRequest(Arc<PreparedRequest>);
+const HTTP_ERROR_BODY_LIMIT: usize = 16 * 1024;
 
-struct PreparedRequest {
+pub(super) struct PreparedJsonRequest {
     client: reqwest::Client,
     request: reqwest::Request,
 }
@@ -49,10 +46,10 @@ impl PreparedJsonRequest {
         if let (Some(diagnostics), Some(started)) = (diagnostics, build_started) {
             diagnostics.request_build_ns = PreparedJsonRequestDiagnostics::elapsed(started);
         }
-        Ok(Self(Arc::new(PreparedRequest {
+        Ok(Self {
             client,
             request: request?,
-        })))
+        })
     }
 
     pub(super) fn new_body(
@@ -66,31 +63,93 @@ impl PreparedJsonRequest {
             builder
         };
         let (client, request) = builder.body(body).build_split();
-        Ok(Self(Arc::new(PreparedRequest {
+        Ok(Self {
             client,
             request: request?,
-        })))
+        })
     }
 
     pub(super) fn body_len(&self) -> Option<usize> {
-        self.0.request.body()?.as_bytes().map(|body| body.len())
+        self.request.body()?.as_bytes().map(|body| body.len())
     }
 
-    pub(super) async fn send(&self) -> Result<reqwest::Response, crate::AiError> {
+    pub(super) async fn send(
+        &self,
+        idle_timeout: Option<Duration>,
+    ) -> Result<reqwest::Response, crate::AiError> {
         let request = self
-            .0
             .request
             .try_clone()
             .ok_or_else(|| crate::AiError::Provider {
                 code: "request_not_replayable".into(),
                 message: "encoded JSON request is not replayable".into(),
             })?;
-        self.0
+        let response = self
             .client
             .execute(request)
             .await
-            .map_err(transport_error)
+            .map_err(transport_error)?;
+        if response.status().is_success() {
+            Ok(response)
+        } else {
+            Err(read_http_error(response, idle_timeout).await)
+        }
     }
+}
+
+/// Keep the status and any diagnostic text already received even if the
+/// response body stalls, exceeds the limit, or ends with a transport error.
+async fn read_http_error(
+    mut response: reqwest::Response,
+    idle_timeout: Option<Duration>,
+) -> crate::AiError {
+    let status = Some(response.status().as_u16());
+    let mut body = Vec::new();
+    let note = loop {
+        let next_chunk = async {
+            loop {
+                match response.chunk().await {
+                    Ok(Some(chunk)) if chunk.is_empty() => continue,
+                    result => break result,
+                }
+            }
+        };
+        let result = match idle_timeout {
+            Some(duration) => match tokio::time::timeout(duration, next_chunk).await {
+                Ok(result) => result,
+                Err(_) => break Some(format!("HTTP error body idle timeout after {duration:?}")),
+            },
+            None => next_chunk.await,
+        };
+        let chunk = match result {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break None,
+            Err(error) => {
+                let error = error.without_url();
+                break Some(format!("error reading HTTP error body: {error}"));
+            }
+        };
+        let remaining = HTTP_ERROR_BODY_LIMIT - body.len();
+        if chunk.len() > remaining {
+            body.extend_from_slice(&chunk[..remaining]);
+            break Some(format!(
+                "HTTP error body truncated after {HTTP_ERROR_BODY_LIMIT} bytes"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    };
+
+    let mut message = String::from_utf8(body)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    if let Some(note) = note {
+        if !message.is_empty() {
+            message.push('\n');
+        }
+        message.push('[');
+        message.push_str(&note);
+        message.push(']');
+    }
+    crate::AiError::Http { status, message }
 }
 
 /// Keep actionable transport diagnostics without copying endpoint credentials,
@@ -132,6 +191,120 @@ fn transport_error(error: reqwest::Error) -> crate::AiError {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn http_error_fixture(
+        status: u16,
+        body: Vec<u8>,
+        missing_bytes: usize,
+        hold_open: bool,
+    ) -> (PreparedJsonRequest, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            loop {
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let headers = format!(
+                "HTTP/1.1 {status} Fixture Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len() + missing_bytes,
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            socket.write_all(&body).await.unwrap();
+            if hold_open {
+                std::future::pending::<()>().await;
+            }
+            socket.shutdown().await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = PreparedJsonRequest::new_body(
+            client
+                .get(format!("http://{address}/"))
+                .timeout(Duration::from_secs(5)),
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        (request, server)
+    }
+
+    #[tokio::test]
+    async fn http_error_body_preserves_complete_text_at_the_limit() {
+        let body = "é".repeat(HTTP_ERROR_BODY_LIMIT / 2);
+        let (request, server) = http_error_fixture(400, body.as_bytes().to_vec(), 0, false).await;
+        let error = request.send(None).await.unwrap_err();
+        server.await.unwrap();
+        assert!(!error.is_retryable());
+        assert_eq!(
+            error,
+            crate::AiError::Http {
+                status: Some(400),
+                message: body,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn http_error_body_preserves_retryable_status_and_bounds_split_utf8() {
+        let prefix = "a".repeat(HTTP_ERROR_BODY_LIMIT - 1);
+        let body = format!("{prefix}é{}", "omitted".repeat(4096));
+        let (request, server) = http_error_fixture(503, body.into_bytes(), 0, false).await;
+        let error = request.send(None).await.unwrap_err();
+        // The client may stop reading before the server finishes writing.
+        server.abort();
+        let _ = server.await;
+        assert!(error.is_retryable());
+        assert_eq!(
+            error,
+            crate::AiError::Http {
+                status: Some(503),
+                message: format!(
+                    "{prefix}�\n[HTTP error body truncated after {HTTP_ERROR_BODY_LIMIT} bytes]"
+                ),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn http_error_body_idle_timeout_keeps_received_text() {
+        let (request, server) = http_error_fixture(400, b"partial".to_vec(), 1, true).await;
+        let error = request
+            .send(Some(Duration::from_millis(200)))
+            .await
+            .unwrap_err();
+        server.abort();
+        let _ = server.await;
+        assert_eq!(
+            error,
+            crate::AiError::Http {
+                status: Some(400),
+                message: "partial\n[HTTP error body idle timeout after 200ms]".into(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_http_error_body_keeps_received_text() {
+        let (request, server) = http_error_fixture(429, b"partial".to_vec(), 1, false).await;
+        let error = request.send(None).await.unwrap_err();
+        server.await.unwrap();
+        assert!(error.is_retryable());
+        let crate::AiError::Http { status, message } = error else {
+            panic!("expected HTTP error, got {error}");
+        };
+        assert_eq!(status, Some(429));
+        assert!(
+            message.starts_with("partial\n[error reading HTTP error body: "),
+            "{message}"
+        );
+    }
 
     #[tokio::test]
     async fn connection_failure_keeps_os_cause_but_not_request_url() {
@@ -148,7 +321,7 @@ mod tests {
             &(),
         )
         .unwrap();
-        let error = request.send().await.unwrap_err();
+        let error = request.send(None).await.unwrap_err();
         assert!(error.is_retryable());
         let text = error.to_string();
         assert!(text.contains("connect=true"), "{text}");
@@ -180,7 +353,7 @@ mod tests {
             &(),
         )
         .unwrap();
-        let error = request.send().await.unwrap_err();
+        let error = request.send(None).await.unwrap_err();
         server.abort();
         let _ = server.await;
         assert!(error.is_retryable());
@@ -210,12 +383,11 @@ mod tests {
         )
         .unwrap();
         for _ in 0..8 {
-            let request = prepared.0.request.try_clone().unwrap();
+            let request = prepared.request.try_clone().unwrap();
             let bytes = request.body().unwrap().as_bytes().unwrap();
             assert_eq!(
                 bytes.as_ptr(),
                 prepared
-                    .0
                     .request
                     .body()
                     .unwrap()
@@ -259,8 +431,8 @@ mod tests {
         )
         .unwrap();
 
-        let encoded_request = &encoded.0.request;
-        let preencoded_request = &preencoded.0.request;
+        let encoded_request = &encoded.request;
+        let preencoded_request = &preencoded.request;
         assert_eq!(
             encoded_request.body().unwrap().as_bytes(),
             preencoded_request.body().unwrap().as_bytes()
@@ -270,7 +442,7 @@ mod tests {
             preencoded_request.headers().get("content-type")
         );
         assert_eq!(
-            custom.0.request.headers().get("content-type").unwrap(),
+            custom.request.headers().get("content-type").unwrap(),
             "application/x-rpi-json"
         );
     }

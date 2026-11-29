@@ -17,7 +17,6 @@ use crate::types::{
     DoneReason, ErrorReason, ImageContent, InputModality, Message, StopReason, ThinkingLevel, Tool,
     ToolCall, ToolCallType, Usage, UserContent,
 };
-use crate::AiError;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -1240,7 +1239,7 @@ async fn run_stream(
     };
     let url = responses_url(&model.base_url);
     let timeout = opts.request_timeout();
-    let signal = opts.signal.clone();
+    let idle_timeout = opts.stream_idle_timeout();
     let mut builder = http.post(&url).timeout(timeout);
     for (name, value) in headers {
         builder = builder.header(name, value);
@@ -1259,10 +1258,13 @@ async fn run_stream(
         }
     };
     drop(body);
-    let response = retry_provider_request(move || { let request=request.clone(); let signal=signal.clone(); async move {
-        let response = tokio::select! { r=request.send()=>r?, _=signal.cancelled()=>return Err(AiError::Abort{message:"Request aborted".into()})};
-        if response.status().is_success() { Ok(response) } else { let status=response.status().as_u16(); let msg=response.text().await.unwrap_or_default(); Err(AiError::Http{status:Some(status),message:msg}) }
-    }}, opts.max_retries, opts.max_retry_delay, &opts.signal).await;
+    let response = retry_provider_request(
+        || request.send(idle_timeout),
+        opts.max_retries,
+        opts.max_retry_delay,
+        &opts.signal,
+    )
+    .await;
     let response = match response {
         Ok(r) => r,
         Err(e) => {
@@ -1270,8 +1272,8 @@ async fn run_stream(
             return;
         }
     };
-    let mut events = SseEventStream::new(response, opts.signal.clone())
-        .with_idle_timeout(opts.stream_idle_timeout());
+    let mut events =
+        SseEventStream::new(response, opts.signal.clone()).with_idle_timeout(idle_timeout);
     let mut state = ResponsesStreamState::with_tools(custom_tool_properties);
     // The stream contract exposes a pending assistant message immediately after
     // the HTTP response is accepted, before the first output item arrives.
