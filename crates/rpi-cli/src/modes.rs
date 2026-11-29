@@ -705,7 +705,6 @@ where
         let ready = events_ready.clone();
         tokio::spawn(async move {
             tokio::select! {
-                biased;
                 _ = ready.cancelled() => {},
                 _ = stop.cancelled() => return,
             }
@@ -739,11 +738,14 @@ where
         let stop = pump_stop.clone();
         tokio::spawn(async move {
             tokio::select! {
+                biased;
                 _ = ready.cancelled() => {},
                 _ = stop.cancelled() => return,
             }
             let mut shown = std::collections::HashSet::new();
             loop {
+                // A stop signalled during this drain must trigger a final drain.
+                let stopping = stop.is_cancelled();
                 for notice in mailbox.take_notifications() {
                     let event = crate::remote::protocol::RemoteEvent::ExtensionUiRequest {
                         id: uuid::Uuid::new_v4().to_string(),
@@ -753,8 +755,11 @@ where
                     };
                     write_line(&out, &serde_json::to_value(event).unwrap()).await;
                 }
-                if stop.is_cancelled() {
+                if stopping {
                     break;
+                }
+                if stop.is_cancelled() {
+                    continue;
                 }
                 // This **is** the external UI in `--remote` mode, so it claims
                 // ownership: the local TUI must not also take from the queue.
@@ -5495,6 +5500,32 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(code, 0);
+    }
+
+    #[tokio::test]
+    async fn rpc_startup_notification_survives_immediate_eof() {
+        for _ in 0..32 {
+            let (harness, _) = rpc_test_harness("unused", 0.0).await;
+            let mailbox = rpi_extensions::UiDialogMailbox::new();
+            mailbox
+                .notify(serde_json::json!({"message":"queued at startup"}))
+                .unwrap();
+            let (client, output, task) = start_test_rpc(harness, mailbox);
+            drop(client);
+            let code = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(code, 0);
+            let frames = output.messages();
+            assert_eq!(frames[0]["type"], "ready");
+            let notices: Vec<_> = frames
+                .iter()
+                .filter(|frame| frame["type"] == "extension_ui_request")
+                .collect();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0]["message"], "queued at startup");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
