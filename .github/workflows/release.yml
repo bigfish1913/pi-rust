@@ -45,6 +45,10 @@ jobs:
       contents: read
       pull-requests: write
     timeout-minutes: 30
+    outputs:
+      base: ${{ steps.base.outputs.sha }}
+      head: ${{ steps.sync.outputs.head }}
+      number: ${{ steps.sync.outputs.number }}
     concurrency:
       group: release-pr-main
       cancel-in-progress: false
@@ -68,6 +72,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN }}
         run: python3 scripts/release-automation.py draft-release-prs
+      - name: Refresh main before generating the release
+        id: base
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          git switch -C main FETCH_HEAD
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Prepare versions and changelog
         id: release-pr
         uses: release-plz/action@8921286633dfa0c4020f7f30bd1c14fe19cbb10e # v0.5.142
@@ -77,30 +88,34 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN }}
       - name: Sync embedded docs and mark the Release PR ready
+        id: sync
         env:
           GH_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN }}
+          RELEASE_BASE: ${{ steps.base.outputs.sha }}
           RELEASE_PR_JSON: ${{ steps.release-pr.outputs.pr }}
           EXISTING_RELEASE_PR_JSON: ${{ steps.draft-release-pr.outputs.pr }}
         run: bash scripts/sync-release-pr.sh
-      - name: Request Auto-merge for the Release PR
-        if: github.event_name == 'schedule'
+      - name: Request normal Auto-merge when the merge App is unavailable
+        if: steps.sync.outputs.head != '' && vars.RPI_AUTOMERGE_APP_ID == '' && github.event_name == 'schedule'
         env:
           GH_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN }}
+          PR_NUMBER: ${{ steps.sync.outputs.number }}
+          EXPECTED_HEAD: ${{ steps.sync.outputs.head }}
         run: |
-          set -euo pipefail
-          prs="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main \
-            --json number,headRefName,headRepositoryOwner,isDraft \
-            --jq '[.[] | select(.headRefName | startswith("release-plz-")) | select(.headRepositoryOwner.login == "bigfish1913")]')"
-          count="$(jq 'length' <<<"$prs")"
-          if [[ "$count" == 0 ]]; then
-            echo 'No Release PR was created; release-plz found no publishable package changes.'
-            exit 0
-          fi
-          [[ "$count" == 1 ]] || { echo '::error::Multiple upstream Release PRs are open.'; exit 1; }
-          number="$(jq -r '.[0].number' <<<"$prs")"
-          is_draft="$(jq -r '.[0].isDraft' <<<"$prs")"
-          [[ "$is_draft" == false ]] || { echo '::error::Release PR is still draft.'; exit 1; }
-          gh pr merge "$number" --repo "$GITHUB_REPOSITORY" --auto --squash --delete-branch
+          gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --match-head-commit "$EXPECTED_HEAD" --auto --squash --delete-branch
+
+  merge-pr:
+    needs: prepare
+    if: needs.prepare.outputs.head != '' && vars.RPI_AUTOMERGE_APP_ID != ''
+    uses: ./.github/workflows/merge-automation-pr.yml
+    secrets:
+      RPI_AUTOMERGE_APP_PRIVATE_KEY: ${{ secrets.RPI_AUTOMERGE_APP_PRIVATE_KEY }}
+    with:
+      kind: release
+      base: ${{ needs.prepare.outputs.base }}
+      head: ${{ needs.prepare.outputs.head }}
+      number: ${{ needs.prepare.outputs.number }}
 
   publish:
     name: Publish crates and tag the tested Release PR

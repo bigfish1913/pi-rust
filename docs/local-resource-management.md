@@ -18,8 +18,10 @@ rpi package remove NAME --scope global
 
 The installer resolves the release, verifies and extracts its archive, and
 validates the packaged agent manifest before publishing it as a global snapshot.
-Published updates require an existing published installation. Use `--manifest`
-again when updating from a custom release URL.
+Published updates check for an existing published installation before contacting
+the registry. The installer rechecks ownership under the mutation lease before
+publishing the downloaded package. Use `--manifest` again when updating from a
+custom release URL.
 
 ## Commands and observations
 
@@ -52,7 +54,8 @@ a null `kind`. The other v1 `rpi resource` operations also remain available.
 Errors have `success:false` and bounded diagnostics, with parsed request context when valid.
 Limits per scope/request: 128 owned resources, 256 KiB metadata/result, 2048
 inventory entries, depth 32, 64 MiB per file and 256 MiB total observed bytes.
-Catalog shares the entry/byte budget across all owned and unmanaged observations.
+List shares the entry and byte budget across its selected resources. Inspect
+uses that budget for observations of the requested identity.
 Install is idempotent for identical source/version/inventory; changing an existing
 owned install requires update/reinstall. Removing an absent identity is a no-op;
 an unmanaged destination is never treated as a removable install.

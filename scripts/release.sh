@@ -137,6 +137,7 @@ phase_bump() {
     step perl -pi -e "s/version = \"$current\"/version = \"$release_version\"/g" Cargo.toml
   fi
   step cargo update --workspace
+  step cargo update --manifest-path scripts/fixtures/codemode-parity/Cargo.toml -p rpi-plugin-sdk
 }
 
 phase_changelog() {

@@ -52,7 +52,23 @@ async fn apply_release(operation: &str, args: &[String]) -> i32 {
     let usage = format!(
         "rpi package {operation} NAME [--version VERSION | --manifest URL] [--scope global]"
     );
-    match stage(&args, &usage).await {
+    let request = match parse_release_request(&args, &usage) {
+        Ok(request) => request,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 1;
+        }
+    };
+    if crate::args::offline_env_enabled() {
+        eprintln!("error: package download is disabled in offline mode");
+        return 1;
+    }
+    if operation == "update" {
+        if let Err(error) = crate::resource_management::preflight_published_update(request.name) {
+            return crate::resource_management::report_published_update_error(request.name, &error);
+        }
+    }
+    match stage(request).await {
         Ok(release) => crate::resource_management::publish_release(
             &[
                 operation.into(),
@@ -81,7 +97,13 @@ struct StagedRelease {
     origin: String,
 }
 
-async fn stage(args: &[&str], usage: &str) -> Result<StagedRelease, String> {
+struct ReleaseRequest<'a> {
+    name: &'a str,
+    version: Option<semver::Version>,
+    manifest: Option<&'a str>,
+}
+
+fn parse_release_request<'a>(args: &[&'a str], usage: &str) -> Result<ReleaseRequest<'a>, String> {
     let [name, options @ ..] = args else {
         return Err(usage.into());
     };
@@ -107,9 +129,19 @@ async fn stage(args: &[&str], usage: &str) -> Result<StagedRelease, String> {
             _ => return Err(usage.into()),
         }
     }
-    if crate::args::offline_env_enabled() {
-        return Err("package download is disabled in offline mode".into());
-    }
+    Ok(ReleaseRequest {
+        name,
+        version,
+        manifest,
+    })
+}
+
+async fn stage(request: ReleaseRequest<'_>) -> Result<StagedRelease, String> {
+    let ReleaseRequest {
+        name,
+        version,
+        manifest,
+    } = request;
     let client = Client::builder()
         .timeout(Duration::from_secs(45))
         .user_agent(concat!("rpi/", env!("CARGO_PKG_VERSION")))

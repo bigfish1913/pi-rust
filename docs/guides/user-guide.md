@@ -171,12 +171,15 @@ ANTHROPIC_AUTH_TOKEN=token
 --api-key <key>         本次运行覆盖凭据
 --base-url <url>        覆盖模型 endpoint
 --timeout <seconds>     LLM API 请求超时（默认 600）
+--stream-idle-timeout <seconds> 流式响应字节之间的最大等待时间（默认 300，0 禁用）
 --thinking <level>      off/minimal/low/medium/high/xhigh/max
 --print, -p             单次运行并退出
 --mode text|json|rpc    输出模式
 --continue, -c          继续最近会话
 --resume, -r            选择历史会话
---session <id|path>     指定会话
+--session <id|path>     恢复已保存的会话
+--session-id <id>       使用完整会话 ID，不存在时创建
+--fork <id|path>        从已保存的历史创建新会话
 --session-dir <dir>     指定会话目录
 --name, -n <name>       设置会话显示名称
 --tools <list>          只允许指定工具
@@ -203,6 +206,8 @@ ANTHROPIC_AUTH_TOKEN=token
 --connect <host:port>   远程客户端 TUI（零本地资源）
 --token <token>         远程认证 token（也支持环境变量 RPI_SERVER_TOKEN）
 ```
+
+按名称查找已保存的会话时，优先匹配完整会话 ID。会话 ID 前缀或文件名片段必须只匹配一场会话。若匹配到多场，请传入准确的 JSONL 文件路径。相对路径以启动目录为基准。`--session` 的文件须位于配置的会话目录下，`--fork` 也可以读取该目录之外的会话文件。
 
 子命令：
 
@@ -269,6 +274,10 @@ Windows 会暂存更新，等待当前进程退出后完成替换。
 rpi 使用全局 `settings.json` 中的 `lastRpiChangelogVersion` 记录已读版本，避免导入的
 `lastChangelogVersion` 干扰。已有配置缺少 rpi 标记时，只补充展示当前版本一次；首次安装
 直接建立基线。设置 `collapseChangelog: true` 可显示简短更新提示。
+
+### 浏览历史消息
+
+macOS 默认使用 `regular` 模式，由终端提供原生滚动。其他平台默认使用 `fullscreen` 模式。两种模式都可以用 `/history older`、`/history newer` 和 `/history latest` 翻页。全屏模式下按 `Ctrl+Shift+F` 搜索当前历史页，按 Enter 或 Shift+Enter 跳到下一条或上一条命中。
 
 ### 跳到最新消息
 

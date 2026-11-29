@@ -13,6 +13,13 @@ runs*. Tools are written against `ExecutionEnv`, so the same `read` tool works
 against the real filesystem, an in-memory fake, or a remote backend — and the
 test suite never touches your disk.
 
+## Migrating from the standalone lookup tools
+
+The Rust exports for the standalone `find`, `grep`, `ls`, and `image` tools
+have been removed. Use `read` for supported image files. For file lookup or
+listing, use the corresponding operations in your execution environment or
+register your own `AgentTool`.
+
 ## Install
 
 ```toml

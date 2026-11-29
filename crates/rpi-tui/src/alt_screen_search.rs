@@ -2,9 +2,14 @@
 //!
 //! Provides search functionality for the alternate screen TUI.
 
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::utils::visible_width;
+
+const UNSELECTED_MATCH: usize = usize::MAX;
 
 /// Search state.
 #[derive(Debug, Clone, Default)]
@@ -24,9 +29,9 @@ pub struct SearchState {
 pub struct SearchMatch {
     /// Line index.
     pub line: usize,
-    /// Start column.
+    /// Start byte offset in the line with ANSI escapes removed.
     pub column: usize,
-    /// Length of match.
+    /// Matched byte length in the line with ANSI escapes removed.
     pub length: usize,
 }
 
@@ -85,7 +90,10 @@ impl AltScreenSearch {
 
     /// Get current match index.
     pub fn get_match_index(&self) -> usize {
-        self.state.lock().map(|s| s.match_index).unwrap_or(0)
+        self.state
+            .lock()
+            .map(|s| selected_index(s.match_index))
+            .unwrap_or(0)
     }
 
     /// Get total match count.
@@ -99,7 +107,7 @@ impl AltScreenSearch {
             state.active = true;
             state.query.clear();
             state.matches.clear();
-            state.match_index = 0;
+            state.match_index = UNSELECTED_MATCH;
         }
     }
 
@@ -129,7 +137,8 @@ impl AltScreenSearch {
     pub fn set_query(&self, query: &str) {
         if let Ok(mut state) = self.state.lock() {
             state.query = query.to_string();
-            state.match_index = 0;
+            state.match_index = UNSELECTED_MATCH;
+            state.matches.clear();
         }
 
         if let Ok(cb) = self.on_search.lock() {
@@ -156,84 +165,81 @@ impl AltScreenSearch {
 
     /// Find matches in content.
     pub fn find_matches(&self, lines: &[String]) -> Vec<SearchMatch> {
+        let (query, matches) = self.scan_lines(lines.iter().map(String::as_str));
+        self.publish_matches(&query, matches.clone());
+        matches
+    }
+
+    /// Search borrowed rows and retain only one copy of the matches.
+    pub fn update_matches<'a>(&self, lines: impl IntoIterator<Item = &'a str>) {
+        let (query, matches) = self.scan_lines(lines);
+        self.publish_matches(&query, matches);
+    }
+
+    fn scan_lines<'a>(
+        &self,
+        lines: impl IntoIterator<Item = &'a str>,
+    ) -> (String, Vec<SearchMatch>) {
         let query = self.get_query();
         if query.is_empty() {
-            return Vec::new();
+            return (query, Vec::new());
         }
-
         let query_lower = query.to_lowercase();
         let mut matches = Vec::new();
-
-        for (line_idx, line) in lines.iter().enumerate() {
-            let stripped = crate::utils::strip_ansi(line);
-            let stripped_lower = stripped.to_lowercase();
-
-            let mut start = 0;
-            while let Some(pos) = stripped_lower[start..].find(&query_lower) {
-                let abs_pos = start + pos;
+        for (line_idx, line) in lines.into_iter().enumerate() {
+            let stripped = crate::ansi::strip_ansi(line);
+            for_each_match(&stripped, &query_lower, |range| {
                 matches.push(SearchMatch {
                     line: line_idx,
-                    column: abs_pos,
-                    length: query.len(),
+                    column: range.start,
+                    length: range.len(),
                 });
-                start = abs_pos + query.len();
+            });
+        }
+        (query, matches)
+    }
+
+    fn publish_matches(&self, query: &str, matches: Vec<SearchMatch>) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.query == query {
+                if state.match_index >= matches.len() {
+                    state.match_index = UNSELECTED_MATCH;
+                }
+                state.matches = matches;
             }
         }
-
-        // Update state
-        if let Ok(mut state) = self.state.lock() {
-            state.matches = matches.clone();
-        }
-
-        matches
     }
 
     /// Go to next match.
     pub fn next_match(&self) -> Option<SearchMatch> {
-        let matches = self.state.lock().ok()?.matches.clone();
-        let count = matches.len();
-        if count == 0 {
-            return None;
-        }
-
-        // Get current match first
-        let current_index = self.state.lock().ok()?.match_index;
-        let match_result = matches[current_index];
-
-        // Then move to next
-        if let Ok(mut state) = self.state.lock() {
-            state.match_index = (state.match_index + 1) % count;
-        }
-
-        if let Ok(cb) = self.on_match.lock() {
-            if let Some(callback) = cb.as_ref() {
-                callback(match_result.line, match_result.column);
-            }
-        }
-
-        Some(match_result)
+        self.move_match(false)
     }
 
     /// Go to previous match.
     pub fn previous_match(&self) -> Option<SearchMatch> {
-        let matches = self.state.lock().ok()?.matches.clone();
-        let count = matches.len();
-        if count == 0 {
-            return None;
-        }
+        self.move_match(true)
+    }
 
-        let new_index = if let Ok(mut state) = self.state.lock() {
-            state.match_index = if state.match_index == 0 {
-                count - 1
+    fn move_match(&self, backwards: bool) -> Option<SearchMatch> {
+        let match_result = {
+            let mut state = self.state.lock().ok()?;
+            let count = state.matches.len();
+            if count == 0 {
+                return None;
+            }
+            state.match_index = if backwards {
+                match state.match_index {
+                    0 | UNSELECTED_MATCH => count - 1,
+                    index => index - 1,
+                }
             } else {
-                state.match_index - 1
+                match state.match_index {
+                    UNSELECTED_MATCH => 0,
+                    index => (index + 1) % count,
+                }
             };
-            state.match_index
-        } else {
-            return None;
+            state.matches[state.match_index]
         };
-
-        let match_result = matches[new_index];
 
         if let Ok(cb) = self.on_match.lock() {
             if let Some(callback) = cb.as_ref() {
@@ -250,7 +256,10 @@ impl AltScreenSearch {
         if state.matches.is_empty() {
             return None;
         }
-        state.matches.get(state.match_index).copied()
+        state
+            .matches
+            .get(selected_index(state.match_index))
+            .copied()
     }
 
     /// Render search bar.
@@ -260,7 +269,11 @@ impl AltScreenSearch {
         let match_info = if state.matches.is_empty() {
             "No matches".to_string()
         } else {
-            format!("{}/{}", state.match_index + 1, state.matches.len())
+            format!(
+                "{}/{}",
+                selected_index(state.match_index) + 1,
+                state.matches.len()
+            )
         };
 
         let prompt = "Search: ";
@@ -269,14 +282,7 @@ impl AltScreenSearch {
 
         let available = width.saturating_sub(prompt_len + info_len);
 
-        let query_display = if state.query.len() > available {
-            format!(
-                "...{}",
-                &state.query[state.query.len().saturating_sub(available)..]
-            )
-        } else {
-            state.query.clone()
-        };
+        let query_display = query_tail(&state.query, available);
 
         // Build the search bar with styling
         format!(
@@ -292,66 +298,93 @@ impl AltScreenSearch {
             return line.to_string();
         }
 
-        let query_lower = query.to_lowercase();
-        let stripped = crate::utils::strip_ansi(line);
-        let stripped_lower = stripped.to_lowercase();
-
-        let mut result = String::new();
-        let mut last_end = 0;
-        let mut in_ansi = false;
-        let mut _ansi_start = 0;
-        let mut chars = line.char_indices().peekable();
-        let mut visible_idx = 0;
-
-        while let Some((byte_idx, c)) = chars.next() {
-            // Track ANSI sequences
-            if c == '\x1b' {
-                in_ansi = true;
-                _ansi_start = byte_idx;
-                continue;
-            }
-
-            if in_ansi {
-                if c == '\x07' || (('@'..='~').contains(&c) && c != '[') {
-                    in_ansi = false;
-                }
-                continue;
-            }
-
-            // Check for match start
-            if stripped_lower[visible_idx..].starts_with(&query_lower) {
-                // Add any text before the match
-                if byte_idx > last_end {
-                    result.push_str(&line[last_end..byte_idx]);
-                }
-
-                // Add highlighted match
-                let end_idx = byte_idx + query.len();
-                result.push_str("\x1b[43m"); // Yellow background
-                result.push_str(&line[byte_idx..end_idx.min(line.len())]);
-                result.push_str("\x1b[0m");
-
-                last_end = end_idx;
-                visible_idx += query.len();
-
-                // Skip ahead
-                for _ in 1..query.len() {
-                    if let Some((_, c)) = chars.next() {
-                        if c != '\x1b' {
-                            // Skip non-ANSI chars
-                        }
-                    }
-                }
-            } else {
-                visible_idx += c.len_utf8();
-            }
+        let stripped = crate::ansi::strip_ansi(line);
+        let mut ranges = Vec::new();
+        for_each_match(&stripped, &query.to_lowercase(), |range| ranges.push(range));
+        let mut ranges = ranges.into_iter().peekable();
+        if ranges.peek().is_none() {
+            return line.to_string();
         }
 
-        if last_end < line.len() {
-            result.push_str(&line[last_end..]);
-        }
-
+        let mut result = String::with_capacity(line.len());
+        let mut raw_end = 0;
+        let mut visible_end = 0;
+        crate::ansi::for_each_visible_char(line, |raw_start, ch| {
+            result.push_str(&line[raw_end..raw_start]);
+            if ranges.peek().is_some_and(|range| {
+                range.start == visible_end || (range.contains(&visible_end) && raw_start > raw_end)
+            }) {
+                result.push_str("\x1b[43m");
+            }
+            result.push(ch);
+            raw_end = raw_start + ch.len_utf8();
+            visible_end += ch.len_utf8();
+            if ranges.peek().is_some_and(|range| range.end == visible_end) {
+                ranges.next();
+                result.push_str("\x1b[49m");
+            }
+        });
+        result.push_str(&line[raw_end..]);
         result
+    }
+}
+
+fn selected_index(index: usize) -> usize {
+    if index == UNSELECTED_MATCH {
+        0
+    } else {
+        index
+    }
+}
+
+fn query_tail(query: &str, width: usize) -> String {
+    if UnicodeWidthStr::width(query) <= width {
+        return query.to_owned();
+    }
+    let ellipsis = &"..."[..width.min(3)];
+    let mut remaining = width - ellipsis.len();
+    let mut start = query.len();
+    for (offset, grapheme) in query.grapheme_indices(true).rev() {
+        let cells = UnicodeWidthStr::width(grapheme);
+        if cells > remaining {
+            break;
+        }
+        remaining -= cells;
+        start = offset;
+    }
+    format!("{ellipsis}{}", &query[start..])
+}
+
+fn for_each_match(text: &str, query_lower: &str, mut visit: impl FnMut(Range<usize>)) {
+    let lower = text.to_lowercase();
+    let mut matches = lower.match_indices(query_lower).peekable();
+    if text.is_ascii() {
+        for (start, hit) in matches {
+            visit(start..start + hit.len());
+        }
+        return;
+    }
+    if matches.peek().is_none() {
+        return;
+    }
+
+    // Map each lowercase character boundary back to the original line.
+    // Lowercasing İ, for example, expands it to i plus a combining mark.
+    let mut boundaries = vec![(0, 0)];
+    let mut lower_end = 0;
+    for (start, ch) in text.char_indices() {
+        lower_end += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        boundaries.push((lower_end, start + ch.len_utf8()));
+    }
+    let mut last_end = 0;
+    for (lower_start, hit) in matches {
+        let start = boundaries.partition_point(|(offset, _)| *offset <= lower_start) - 1;
+        let end = boundaries.partition_point(|(offset, _)| *offset < lower_start + hit.len());
+        let range = boundaries[start].1..boundaries[end].1;
+        if range.start >= last_end {
+            last_end = range.end;
+            visit(range);
+        }
     }
 }
 
@@ -413,5 +446,40 @@ mod tests {
         // Wraps around
         let m3 = search.next_match();
         assert_eq!(m3.unwrap().line, 0);
+        assert_eq!(search.previous_match().unwrap().line, 1);
+        assert_eq!(search.get_match_index(), 1);
+        assert_eq!(search.current_match().unwrap().line, 1);
+    }
+
+    #[test]
+    fn unicode_search_returns_original_byte_ranges_and_clears_empty_queries() {
+        let search = AltScreenSearch::new();
+        search.set_query("İ");
+        let line = "中İ İt".to_owned();
+        let matches = search.find_matches(std::slice::from_ref(&line));
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].column, "中".len());
+        assert!(matches
+            .iter()
+            .all(|hit| &line[hit.column..hit.column + hit.length] == "İ"));
+        search.set_query("T");
+        let matches = search.find_matches(std::slice::from_ref(&line));
+        assert_eq!(matches[0].column, "中İ İ".len());
+        search.backspace();
+        search.update_matches([line.as_str()]);
+        assert_eq!(search.get_match_count(), 0);
+        assert!(search.next_match().is_none());
+    }
+
+    #[test]
+    fn unicode_highlight_and_query_truncation_preserve_character_boundaries() {
+        let search = AltScreenSearch::new();
+        search.set_query("İ中");
+        let line = "aİ\x1b[31m中\x1b[39mb";
+        let highlighted = search.highlight_line(line);
+        assert_eq!(crate::ansi::strip_ansi(&highlighted), "aİ中b");
+        assert!(highlighted.contains("\x1b[43mİ"));
+        assert!(highlighted.contains("\x1b[43m中\x1b[49m"));
+        assert_eq!(query_tail("abc中👩‍💻", 5), "...👩‍💻");
     }
 }

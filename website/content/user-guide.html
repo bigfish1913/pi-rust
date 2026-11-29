@@ -177,7 +177,7 @@ rpi --connect 127.0.0.1:9899
 <code>/name</code>、<code>/reload</code> 依赖本地 harness，在远程模式下不可用。完整协议、可用命令与
 限制见 <a href="../remote/user-guide.md"><code>remote-mode.md</code></a>。</p>
 <h2 id="4">4. 内置工具</h2>
-<p>默认工具包含 Pi 的 <code>read</code>、<code>bash</code>、<code>edit</code>、<code>write</code>，以及 rpi 自带的只读 <code>docs</code> 文档查询工具。Windows 上还会默认注册 <code>powershell</code>。<code>docs</code> 可以查询使用手册、扩展开发、Agent 项目结构、Rust 调试和架构说明；<code>grep</code>、<code>find</code>、<code>ls</code> 仍保留为库实现，但不由 CLI 默认注册。</p>
+<p>默认工具包含 Pi 的 <code>read</code>、<code>bash</code>、<code>edit</code>、<code>write</code>，以及 rpi 自带的只读 <code>docs</code> 文档查询工具。Windows 上还会默认注册 <code>powershell</code>。<code>docs</code> 可以查询使用手册、扩展开发、Agent 项目结构、Rust 调试和架构说明。</p>
 <p>可以通过 <code>.rpi/settings.json</code> 的 <code>defaultTools</code> 字段（或简写 <code>default_tools</code>）在未指定
 <code>--tools</code> 时限定启动工具集：</p>
 <pre><code class="language-json">{

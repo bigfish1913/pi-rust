@@ -262,6 +262,58 @@ async fn legacy_resource_v1_and_scoped_commands_share_the_same_snapshots() {
 }
 
 #[tokio::test]
+async fn published_update_refuses_missing_and_local_packages_before_downloading() {
+    let cli = Cli::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let manifest = format!("http://{}/release.json", listener.local_addr().unwrap());
+    let update = [
+        "package",
+        "update",
+        "demo",
+        "--scope",
+        "global",
+        "--manifest",
+        &manifest,
+    ];
+    let output = tokio::select! {
+        output = cli.run(&update) => output,
+        _ = listener.accept() => panic!("missing package contacted the registry"),
+    };
+    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(body["operation"], "update");
+    assert_eq!(body["scope"], "global");
+    assert_eq!(body["kind"], "package");
+    assert_eq!(body["name"], "demo");
+    assert_eq!(body["success"], false);
+    assert_eq!(
+        body["error"],
+        "resource is not owned/installed; use install"
+    );
+    assert!(!cli.root.join("agent").exists());
+
+    let source = cli.root.join("source");
+    cli.ok(&[
+        "package",
+        "install",
+        "demo",
+        "--scope",
+        "global",
+        "--path",
+        source.to_str().unwrap(),
+    ])
+    .await;
+    let output = tokio::select! {
+        output = cli.run(&update) => output,
+        _ = listener.accept() => panic!("local package contacted the registry"),
+    };
+    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(body["success"], false);
+    assert!(body["error"].as_str().unwrap().contains("local path"));
+}
+
+#[tokio::test]
 async fn published_package_install_update_and_remove_use_the_same_registry() {
     use sha2::{Digest, Sha256};
     use std::io::Cursor;

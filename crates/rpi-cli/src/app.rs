@@ -958,9 +958,9 @@ async fn resolve_resume(parsed: &mut Args, cwd: &Path) -> Option<i32> {
 
     let session_dir = crate::session::configured_session_dir(parsed, cwd);
     match crate::resume_picker::select_in_dir(cwd, &session_dir).await {
-        Ok(Some(id)) => {
+        Ok(Some(path)) => {
             parsed.resume = false;
-            parsed.session = Some(id);
+            parsed.session = Some(path);
             parsed.session_dir = Some(session_dir);
             None
         }

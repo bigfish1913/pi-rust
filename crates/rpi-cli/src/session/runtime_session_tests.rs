@@ -1,5 +1,139 @@
 use super::*;
 
+fn write_selector_fixture(path: &Path, id: &str, cwd: &str) {
+    use rpi_harness::session::jsonl::{codec::encode_header, JsonlV4Header};
+
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let header = JsonlV4Header::new(id.into(), 1, cwd.into(), None, None, None);
+    std::fs::write(path, encode_header(&header)).unwrap();
+}
+
+#[tokio::test]
+async fn saved_session_selectors_prefer_exact_matches_and_report_ambiguity() {
+    let temporary = tempfile::tempdir().unwrap();
+    let cwd = temporary.path().to_string_lossy();
+    let root = temporary.path().join("directory-only");
+    let old = root.join("first/work-prefix-one.jsonl");
+    let new = root.join("second/work-prefix-one-extra.jsonl");
+    write_selector_fixture(&old, "prefix-one", &cwd);
+    write_selector_fixture(&new, "prefix-one-extra", &cwd);
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+        .unwrap();
+    let listed = list_session_metadata_in_dir(&cwd, &root).await.unwrap();
+    assert_eq!(listed[0].id, "prefix-one-extra");
+
+    for selector in ["prefix-one", "work-prefix-one.jsonl", "work-prefix-one"] {
+        let restored = find_session_metadata(selector, &cwd, &root)
+            .await
+            .unwrap()
+            .unwrap();
+        let fork = resolve_fork_source(selector, &cwd, &root).await.unwrap();
+        assert_eq!(restored.id, "prefix-one");
+        assert_eq!(fork.path, restored.path);
+    }
+    let unique_fragment = find_session_metadata("one-ex", &cwd, &root)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unique_fragment.id, "prefix-one-extra");
+    let restore_error = find_session_metadata("prefix-", &cwd, &root)
+        .await
+        .unwrap_err();
+    let fork_error = resolve_fork_source("prefix-", &cwd, &root)
+        .await
+        .unwrap_err();
+    assert!(restore_error
+        .to_string()
+        .contains("multiple saved sessions"));
+    assert_eq!(restore_error.to_string(), fork_error.to_string());
+    for selector in ["directory-only", "absent.jsonl", ""] {
+        assert!(find_session_metadata(selector, &cwd, &root)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    write_selector_fixture(&root.join("second/duplicate.jsonl"), "prefix-one", &cwd);
+    for selection in [
+        SessionSelection::ById {
+            id: "prefix-one".into(),
+            dir: root.clone(),
+        },
+        SessionSelection::ByExactId {
+            id: "prefix-one".into(),
+            dir: root.clone(),
+        },
+    ] {
+        let error = resolve_restore_target(&selection, &cwd).await.unwrap_err();
+        assert!(error.to_string().contains("multiple saved sessions"));
+    }
+    let old_file = std::fs::canonicalize(&old).unwrap();
+    let selected = find_session_metadata(&old.to_string_lossy(), &cwd, &root)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(Path::new(&selected.path), old_file);
+}
+
+#[tokio::test]
+async fn saved_session_paths_name_only_the_target_and_skip_unrelated_bad_headers() {
+    let temporary = tempfile::tempdir().unwrap();
+    let cwd = temporary.path().to_string_lossy();
+    let root = temporary.path().join("sessions");
+    let target = root.join("project/selected.jsonl");
+    let other = temporary.path().join("outside.jsonl");
+    write_selector_fixture(&target, "selected", &cwd);
+    write_selector_fixture(&other, "outside", &cwd);
+    write_selector_fixture(&root.join("legacy.jsonl"), "legacy", &cwd);
+    let corrupt = root.join("project/corrupt.jsonl");
+    std::fs::write(&corrupt, b"\xff\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("missing-directory"), root.join("dangling")).unwrap();
+
+    for selector in [
+        target.to_string_lossy().into_owned(),
+        "sessions/project/selected.jsonl".into(),
+        "selected".into(),
+    ] {
+        let chosen = find_session_metadata(&selector, &cwd, &root)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(chosen.id, "selected");
+    }
+    for selector in [
+        "sessions/project/missing-selected.jsonl",
+        "sessions/project/corrupt.jsonl",
+        "./outside.jsonl",
+    ] {
+        assert!(find_session_metadata(selector, &cwd, &root)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    assert!(
+        resolve_fork_source("sessions/project/missing-selected.jsonl", &cwd, &root)
+            .await
+            .is_err()
+    );
+    let legacy = find_session_metadata("sessions/legacy.jsonl", &cwd, &root)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy.id, "legacy");
+    let external = resolve_fork_source("./outside.jsonl", &cwd, &root)
+        .await
+        .unwrap();
+    assert_eq!(
+        Path::new(&external.path),
+        std::fs::canonicalize(other).unwrap()
+    );
+}
+
 struct RestoreConfig(Option<std::ffi::OsString>);
 
 impl Drop for RestoreConfig {
@@ -240,6 +374,7 @@ async fn fork_entry_cuts_the_new_branch_at_the_selected_message() {
         None,
         Some(&first),
         Some(rpi_harness::session::types::ForkPosition::At),
+        None,
     )
     .await
     .unwrap();
@@ -296,6 +431,7 @@ async fn fork_entry_before_excludes_the_selected_message() {
             None,
             Some(&second),
             position,
+            None,
         )
         .await
         .unwrap();
@@ -346,6 +482,7 @@ async fn fork_entry_rejects_an_unknown_entry_id() {
             None,
             Some(unknown),
             None,
+            None,
         )
         .await
         {
@@ -379,9 +516,10 @@ async fn fork_takes_a_session_file_outside_the_session_directory() {
     )
     .unwrap();
     let root = temporary.path().join("sessions");
-    let forked = fork_session_at_launch(&copy.to_string_lossy(), &root, &cwd, None, None, None)
-        .await
-        .unwrap_or_else(|error| panic!("fork from a file path failed: {error}"));
+    let forked =
+        fork_session_at_launch(&copy.to_string_lossy(), &root, &cwd, None, None, None, None)
+            .await
+            .unwrap_or_else(|error| panic!("fork from a file path failed: {error}"));
     let forked_meta = forked.get_metadata().await.unwrap();
     assert_ne!(forked_meta.id, parent_id);
     assert_eq!(forked.get_name().await.unwrap().as_deref(), Some("parent"));
@@ -415,14 +553,18 @@ async fn launch_fork_cuts_at_or_before_a_historical_message() {
     for (position, leaf) in [("at", &entries[1]), ("before", &entries[0])] {
         let args = launch(&entries[1], position);
         let selection = select_session_in_dir(&args, root.clone());
-        let forked = build_session(&selection, &cwd, None, None).await.unwrap();
+        let forked = build_session(&selection, &cwd, None, None, None)
+            .await
+            .unwrap();
         assert_eq!(forked.get_leaf_id().await.unwrap().as_ref(), Some(leaf));
         assert!(forked.get_entry(&entries[2]).await.unwrap().is_none());
     }
     for entry in ["missing", &custom] {
         let args = launch(entry, "at");
         let selection = select_session_in_dir(&args, root.clone());
-        assert!(build_session(&selection, &cwd, None, None).await.is_err());
+        assert!(build_session(&selection, &cwd, None, None, None)
+            .await
+            .is_err());
     }
     assert_eq!(list_session_files_sync(&root).len(), 3);
     assert_eq!(std::fs::read(path).unwrap(), original);

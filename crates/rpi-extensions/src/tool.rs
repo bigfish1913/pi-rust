@@ -460,6 +460,7 @@ struct AgentToolCallContext {
 struct ToolCallContextState {
     cwd: Option<String>,
     session_id: Option<String>,
+    project_resources_allowed: Option<bool>,
 }
 
 impl Default for ToolCallContext {
@@ -479,6 +480,7 @@ impl ToolCallContext {
             binding: ToolCallContextBinding::Late(Arc::new(RwLock::new(ToolCallContextState {
                 cwd: (!cwd.is_empty()).then_some(cwd),
                 session_id: None,
+                project_resources_allowed: None,
             }))),
         }
     }
@@ -507,6 +509,16 @@ impl ToolCallContext {
         if let ToolCallContextBinding::Late(inner) = &self.binding {
             if let Ok(mut state) = inner.write() {
                 state.session_id = Some(session_id.into());
+            }
+        }
+    }
+
+    /// Publish the CLI's effective project resource decision to registered tools.
+    /// A frozen Agent has no implicit project resource grant.
+    pub fn set_project_resources_allowed(&self, allowed: bool) {
+        if let ToolCallContextBinding::Late(inner) = &self.binding {
+            if let Ok(mut state) = inner.write() {
+                state.project_resources_allowed = Some(allowed);
             }
         }
     }
@@ -559,6 +571,9 @@ impl ToolCallContext {
         let mut object = serde_json::Map::new();
         if let Some(cwd) = &state.cwd {
             object.insert("cwd".to_string(), Value::String(cwd.clone()));
+        }
+        if let Some(allowed) = state.project_resources_allowed {
+            object.insert("projectResourcesAllowed".into(), Value::Bool(allowed));
         }
         if let Some(session_id) = &state.session_id {
             object.insert("sessionId".to_string(), Value::String(session_id.clone()));

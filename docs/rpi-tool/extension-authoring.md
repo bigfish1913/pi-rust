@@ -411,7 +411,8 @@ let rc = rpi_plugin_sdk::register_command_completions(api, "office", office_args
 ```json
 { "action": "add", "text": "…",
   "__rpi": { "cwd": "D:\\Projects\\pi-rust",
-             "sessionId": "01adb026-7230-708b-855b-91eab6b056b8" } }
+             "sessionId": "01adb026-7230-708b-855b-91eab6b056b8",
+             "projectResourcesAllowed": true } }
 ```
 
 - **模型看不到、也写不了。** 注入发生在模型参数解析之后、`execute` 之前，不
@@ -419,6 +420,8 @@ let rc = rpi_plugin_sdk::register_command_completions(api, "office", office_args
   名键，宿主的值覆盖它。
 - **旧CLI的字段可能缺失。** 拿不到工作目录时没有 `cwd`；ephemeral 会话以及
   早于该注入的旧宿主没有 `sessionId`；整个键也可能不存在。
+- CLI 用 `projectResourcesAllowed` 表示当前 `cwd` 是否允许加载项目资源。字段为
+  `false` 或缺失时，宿主没有给出这项授权。
 - **显式多Agent绑定区分“无Session”和“未知”。** 宿主侧
   `ToolCallContext::for_agent(cwd, agent_id, session_id)` 冻结
   `{"cwd":"/workspace","agentId":"agent-id","sessionId":null}`（或真实Session ID）。
@@ -433,6 +436,23 @@ let rc = rpi_plugin_sdk::register_command_completions(api, "office", office_args
 `.rpi/todos/<sessionId>.json`）。旧CLI未知身份可明确说明后退回项目级；显式
 `agentId` + `sessionId:null` 则应使用逐Agent的非Session状态或拒绝需要Session的操作，
 不得把不同Agent合到同一个伪Session/环境Session，也不要因此创建transcript。
+
+### 模型上下文中的临时工具结果
+
+成功的工具结果可在 `details["rpi.providerContext"]` 放入下列指令之一。适合会重复
+查询的大型临时数据，例如工具目录。为 `group` 使用扩展自己的命名空间。
+
+```json
+{"action":"retain","group":"example.catalog","target":"database","items":["lookup"],"additionalTurns":0}
+{"action":"forget","group":"example.catalog","target":"database","item":"lookup"}
+```
+
+- `retain` 让紧接工具结果的第一次模型请求看到完整内容，直到有匹配的 `forget`
+  或超过保留轮次。`additionalTurns` 最多按 20 计算。错误、取消和待定助手消息不计入。
+- `forget` 只影响同组且之前保留的结果。`target` 和 `item` 可分别省略；省略时
+  对该维度不作筛选。任一保留条目匹配时，整个结果的模型正文过期。
+- 过期结果在发给模型时保留原工具调用对应关系，并用短提示替换正文。完整结果仍在
+  会话历史里，`retain` 正文不会进入压缩摘要。错误结果不应用这些指令。
 
 ## 5. 事件处理器、资源发现与 Provider
 

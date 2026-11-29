@@ -128,7 +128,7 @@ rpi --connect 127.0.0.1:9899
 </code></pre>
 <p>The server prints a token at startup and enables token authentication by default. The remote client is a display and input client: it does not load local providers, tools, sessions, or extensions. Session files and execution remain on the server. Remote mode supports runtime operations such as <code>/state</code>, <code>/model</code>, <code>/thinking</code>, <code>/tools</code>, and <code>/abort</code>; operations that require local harness state are intentionally limited. See <code>docs/remote/user-guide.md</code> for the protocol and constraints.</p>
 <h2 id="4-built-in-tools-and-safety-boundaries">4. Built-in tools and safety boundaries</h2>
-<p>The default tool set contains Pi-compatible <code>read</code>, <code>bash</code>, <code>edit</code>, and <code>write</code>, plus rpi's read-only <code>docs</code> lookup tool. Windows also registers <code>powershell</code> by default. The library includes <code>grep</code>, <code>find</code>, and <code>ls</code> implementations, but the CLI does not register them by default.</p>
+<p>The default tool set contains Pi-compatible <code>read</code>, <code>bash</code>, <code>edit</code>, and <code>write</code>, plus rpi's read-only <code>docs</code> lookup tool. Windows also registers <code>powershell</code> by default.</p>
 <p>Restrict the default tool set in <code>.rpi/settings.json</code>:</p>
 <pre><code class="language-json">{
   &quot;defaultTools&quot;: [&quot;read&quot;, &quot;bash&quot;, &quot;edit&quot;, &quot;write&quot;, &quot;docs&quot;]

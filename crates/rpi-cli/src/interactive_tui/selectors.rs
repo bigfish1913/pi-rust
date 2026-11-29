@@ -492,7 +492,7 @@ fn session_selector_items(
             description = format!("{project} · {description}");
         }
         items.push(
-            SelectItem::new(&stem, &label)
+            SelectItem::new(&entry.path.to_string_lossy(), &label)
                 .with_description(&description)
                 .with_search_text(&format!("{label} {short_id} {stem}")),
         );

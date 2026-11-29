@@ -1068,7 +1068,7 @@ fn add_user_message_renders_a_visible_user_bubble() {
     // failure here would make every prompt vanish from the transcript.
     let chat = Arc::new(Container::new());
     add_user_message(&chat, "hello from the user");
-    let rendered = crate::interactive_tui::collect_transcript_lines(&chat);
+    let rendered = chat.render(80);
     let plain = strip_ansi(&rendered.join("\n"));
     assert!(
         plain.contains("hello from the user"),

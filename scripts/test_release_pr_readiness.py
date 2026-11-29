@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -22,8 +23,9 @@ CONDITION = " ".join("""${{ !(github.event_name == 'pull_request' &&
     github.repository == 'bigfish1913/pi-rust' &&
     github.event.pull_request.base.ref == 'main' &&
     github.event.pull_request.head.repo.full_name == github.repository &&
-    startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
-    github.event.pull_request.draft == true) }}""".split())
+    ((startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
+    (github.event.pull_request.draft == true || vars.RPI_AUTOMERGE_APP_ID != '')) ||
+    (github.event.pull_request.head.ref == 'automation/readme-images' && vars.RPI_AUTOMERGE_APP_ID != ''))) }}""".split())
 
 
 class ReadinessWorkflowTests(unittest.TestCase):
@@ -39,7 +41,7 @@ class ReadinessWorkflowTests(unittest.TestCase):
         config = (ROOT / "release-plz.toml").read_text(encoding="utf-8")
         self.assertIn("pr_draft = true", config)
 
-    def test_only_upstream_release_drafts_defer_all_validation_jobs(self):
+    def test_only_upstream_automation_prs_defer_validation(self):
         for job in ("msrv", "windows-installer", "check", "test", "windows-plugin-lifecycle"):
             with self.subTest(job=job):
                 block = re.search(rf"^  {job}:\n(.*?)(?=^  [\w-]+:|\Z)", self.ci, re.M | re.S)[1]
@@ -53,7 +55,7 @@ class ReadinessWorkflowTests(unittest.TestCase):
                   "github.event.pull_request.base.ref": "main",
                   "github.event.pull_request.head.repo.full_name": automation.REPOSITORY,
                   "github.event.pull_request.head.ref": "release-plz-123",
-                  "github.event.pull_request.draft": True}
+                  "github.event.pull_request.draft": True, "vars.RPI_AUTOMERGE_APP_ID": ""}
         scenarios = [({}, False), ({"github.event.pull_request.draft": False}, True),
                      ({"github.event.pull_request.head.ref": "feature"}, True),
                      ({"github.event.pull_request.head.repo.full_name": "fork/pi-rust"}, True),
@@ -62,19 +64,28 @@ class ReadinessWorkflowTests(unittest.TestCase):
                      ({"github.repository": "fork/pi-rust"}, True),
                      ({"github.event_name": "push"}, True),
                      ({"github.event_name": "workflow_dispatch"}, True)]
+        scenarios += [({"github.event.pull_request.draft": False, "vars.RPI_AUTOMERGE_APP_ID": "123"}, False),
+                      ({"github.event.pull_request.head.ref": "automation/readme-images"}, True),
+                      ({"github.event.pull_request.head.ref": "automation/readme-images",
+                        "vars.RPI_AUTOMERGE_APP_ID": "123"}, False),
+                      ({"github.event.pull_request.head.ref": "feature",
+                        "vars.RPI_AUTOMERGE_APP_ID": "123"}, True),
+                      ({"github.event.pull_request.head.repo.full_name": "fork/pi-rust",
+                        "vars.RPI_AUTOMERGE_APP_ID": "123"}, True),
+                      ({"github.event_name": "push", "vars.RPI_AUTOMERGE_APP_ID": "123"}, True)]
         for overrides, expected in scenarios:
             with self.subTest(overrides=overrides):
                 context = values | overrides
                 expression = CONDITION.removeprefix("${{ ").removesuffix(" }}")
-                expression = re.sub(r"github\.[\w.]+", lambda m: repr(context[m[0]]), expression)
-                expression = expression.replace("&&", " and ").replace("!(", "not (")
+                expression = re.sub(r"(?:github|vars)\.[\w.]+", lambda m: repr(context[m[0]]), expression)
+                expression = expression.replace("&&", " and ").replace("||", " or ").replace("!(", "not (")
                 expression = expression.replace("== true", "== True")
                 self.assertEqual(eval(expression, {"__builtins__": {},
                                                   "startsWith": lambda s, p: s.startswith(p)}), expected)
 
     def test_skipped_drafts_cannot_satisfy_required_check_names(self):
         predicate = CONDITION.removeprefix("${{ !(").removesuffix(") }}")
-        suffix = "${{ " + predicate + " && ' (preparing release)' || '' }}"
+        suffix = "${{ " + predicate + " && ' (automation PR)' || '' }}"
         for job, required_name in (("check", "Cargo check (${{ matrix.os }})"), ("test", "Cargo test")):
             with self.subTest(job=job):
                 block = re.search(rf"^  {job}:\n(.*?)(?=^  [\w-]+:|\Z)", self.ci, re.M | re.S)[1]
@@ -91,7 +102,11 @@ class ReadinessWorkflowTests(unittest.TestCase):
         self.assertIn("EXISTING_RELEASE_PR_JSON: ${{ steps.draft-release-pr.outputs.pr }}", self.release)
         self.assertIn("github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch'", self.ci)
         self.assertNotIn("auto_merge:", self.release)
-        self.assertIn("if: github.event_name == 'schedule'", self.release)
+        self.assertIn("vars.RPI_AUTOMERGE_APP_ID == '' && github.event_name == 'schedule'", self.release)
+        self.assertIn("uses: ./.github/workflows/merge-automation-pr.yml", self.release)
+        self.assertIn("RPI_AUTOMERGE_APP_PRIVATE_KEY: ${{ secrets.RPI_AUTOMERGE_APP_PRIVATE_KEY }}", self.release)
+        release_job = self.ci.split("\n  release:\n", 1)[1].split("\n  preview-version:", 1)[0]
+        self.assertIn("secrets: inherit", release_job)
         self.assertIn("--auto --squash --delete-branch", self.release)
         self.assertIn("name: Release PR validation", self.ci)
         self.assertIn("needs: [msrv, check, test, resources, platform-startup, windows-installer, extension-compatibility]", self.ci)
@@ -99,6 +114,16 @@ class ReadinessWorkflowTests(unittest.TestCase):
         # Do not weaken the actual consistency check or workspace tests.
         self.assertIn("git diff --exit-code -- crates/rpi-cli/embedded-docs", self.ci)
         self.assertIn("run: cargo test --workspace --locked", self.ci)
+
+    def test_parity_fixture_lock_matches_the_workspace_sdk(self):
+        with (ROOT / "Cargo.toml").open("rb") as file:
+            version = tomllib.load(file)["workspace"]["package"]["version"]
+        with (ROOT / "scripts/fixtures/codemode-parity/Cargo.lock").open("rb") as file:
+            local_sdk_versions = [
+                package["version"] for package in tomllib.load(file)["package"]
+                if package["name"] == "rpi-plugin-sdk" and "source" not in package
+            ]
+        self.assertEqual(local_sdk_versions, [version])
 
 
 class DraftReleasePrTests(unittest.TestCase):
@@ -215,6 +240,12 @@ class SyncReleasePrTests(unittest.TestCase):
                 branch = "release-plz-new" if number == 456 else "release-plz-old"
                 self.assertIn(f"git fetch origin {branch}", log)
                 self.assertIn(f"gh pr ready {number}", log)
+                fixture = "scripts/fixtures/codemode-parity/"
+                update = f"cargo update --manifest-path {fixture}Cargo.toml -p rpi-plugin-sdk"
+                staged = next(line for line in log.splitlines() if line.startswith("git add "))
+                self.assertIn(f"{fixture}Cargo.lock", staged)
+                self.assertLess(log.index(update), log.index("validate"))
+                self.assertLess(log.index("git rev-parse FETCH_HEAD"), log.index("git switch"))
                 self.assertLess(log.index("sync docs"), log.index("validate"))
                 self.assertLess(log.index("validate"), log.index("git commit"))
                 self.assertLess(log.index("git push"), log.index("gh pr ready"))

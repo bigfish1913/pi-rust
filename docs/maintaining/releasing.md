@@ -10,23 +10,20 @@ and root changelog, synchronizes the embedded documentation, validates the core
 crates, and marks the PR ready. The shared workspace version and `rpi` version
 group keep the core crates together; examples are excluded.
 
-The automation requests GitHub Auto-merge **only for this upstream
-`release-plz-*` Release PR**. It never enables or requests Auto-merge for ordinary
-feature, fix, dependency, or fork PRs. `main` remains protected by its Ruleset;
-the Release PR is merged only after the required validation checks pass. No
-publishable package changes means no Release PR, tag, or release.
+The dedicated merge GitHub App squash-merges only the prepared same-repository
+`release-plz-*` PR and `automation/readme-images` PR targeting `main`. The merge
+job checks the PR identity and prepared head SHA, verifies the actual changes,
+and checks that the base is still current. The Release PR check covers versions,
+the workspace lock entries, changelog and bundled documentation. If `main`
+advances during preparation, the next scheduled run (or a new dispatch) rebuilds
+the PR from the latest `main`.
 
-Only same-repository `release-plz-*` draft PRs targeting `main` defer CI until
-preparation is complete; ordinary PRs (including drafts and fork PRs) still run
-all checks. Before updating an existing Release PR, automation returns it to
-draft so intermediate version/changelog commits are not checked prematurely.
-After documentation synchronization and validation succeed, marking the PR ready
-triggers full CI on its final head, even when a retry produces no new commit.
-Skipped draft jobs use distinct names, so they cannot satisfy the required
-`Cargo check` / `Cargo test` checks while the ready-event run is being scheduled.
-A failed preparation leaves the PR in draft; fix the failure and rerun preparation
-rather than marking an incomplete Release PR ready manually. The embedded-docs
-consistency check and publishing authorization remain unchanged.
+When `RPI_AUTOMERGE_APP_ID` is set, only these two upstream PR branches defer
+full PR CI. Ordinary and fork PRs run the four required checks under the `main`
+Ruleset. A merge by the App triggers normal push CI on `main`, and the release
+still depends on that run passing. Without the App, scheduled Release PRs and
+image PRs request ordinary GitHub Auto-merge. Draft Release PRs defer full CI
+until preparation finishes in either mode.
 
 Automatic releases use the version proposed by release-plz without pinning a
 minor series or rewriting it to a patch release. Versions such as `0.9.0` and
@@ -36,9 +33,10 @@ retry. API compatibility findings remain visible in the Release PR.
 
 An ordinary merge runs CI and the next daily run prepares a Release PR. To
 prepare one immediately instead, use **Actions → CI → Run workflow**, select
-`main`, and leave `prepare_release` enabled. The manual dispatch does not request
-Auto-merge. After the automatically merged Release PR reaches `main` and its
-main-branch CI passes:
+`main`, and leave `prepare_release` enabled. With the App configured, manual
+dispatch uses the same validated merge path. With the App disabled, the resulting
+PR requires a maintainer merge. After the Release PR reaches `main` and its CI
+passes:
 
 1. The existing release helper publishes the core crates in dependency order.
 2. Automation creates `vX.Y.Z` at the tested main commit. Existing tags are never
@@ -99,8 +97,6 @@ Use a maintainer or dedicated bot **classic PAT with `public_repo`**, with acces
 to these public repositories:
 
 - `bigfish1913/pi-rust`: create/update Release PRs and the restricted README image PR.
-  The token owner must be an explicit `main` ruleset bypass actor because the README
-  workflow administrator-merges that README-only PR without waiting for CI.
 - `bigfish1913/homebrew-tap` and `bigfish1913/scoop-bucket`: update channel files.
 - The token owner's fork of `microsoft/winget-pkgs`: create/sync the fork, push
   manifest branches, and submit upstream PRs. The upstream repository belongs to
@@ -115,22 +111,40 @@ the crates publishing step. The automation token is only supplied to the steps
 that prepare PRs (including the README image refresh), request Auto-merge for the
 Release PR, or write channels.
 
-Repository Settings must have **Allow auto-merge** enabled. The `main` Ruleset
-continues to protect the branch and must require the `Release PR validation`
-check, which aggregates the complete Release PR CI. Auto-merge is requested only
-when the PR head is an upstream `release-plz-*` branch; ordinary and fork PRs
-remain manual.
+Keep **Allow auto-merge** enabled for the fallback path. To enable the validated
+merge path:
+
+1. Create a private GitHub App with repository **Contents** and **Pull requests**
+   read/write permissions, disable webhooks, and install it only on `pi-rust`.
+2. Restrict the Actions environment `automation-merge` to the branch `main`,
+   with no tag deployment policy. Store the App private key as the environment
+   secret `RPI_AUTOMERGE_APP_PRIVATE_KEY`.
+3. Add that App as a **For pull requests only** bypass actor in the existing
+   `main` required CI checks Ruleset. Keep the current required checks and strict
+   up-to-date policy.
+4. Set the repository Actions variable `RPI_AUTOMERGE_APP_ID` to the App ID last.
+   Deleting the variable restores the ordinary CI and merge path.
+
+The App uses an installation token scoped to this repository. The protected
+merge job loads the prepared PR as Git objects and reads its files without
+checking out or executing the PR's contents. Keep the App key in the restricted
+environment and the existing release PAT out of the bypass list.
 
 The binaries workflow is called directly after tag creation: a tag created with
 the built-in `GITHUB_TOKEN` does not start another push-triggered workflow.
 
 ### Workflow reliability and required checks
 
-The required `Release PR validation` check aggregates every validation dependency
-for ordinary PRs as well as ready Release PRs. A resource, platform or extension
-compatibility failure must fail that check; it is not an advisory result. Only
-upstream draft Release PRs defer validation while being prepared, and their
-separate Cargo check/test names cannot satisfy the normal branch requirements.
+The required `Release PR validation` check aggregates the repository validation
+jobs for ordinary PRs and for ready Release PRs on the standard GitHub merge path.
+A resource, platform or extension compatibility failure fails the aggregate check.
+Draft Release PRs defer those jobs during preparation. With the merge App enabled,
+the upstream release and README image PRs use scoped validation. The skipped
+automation jobs have separate check names.
+
+The native ABI parity fixture has its own `Cargo.lock`. Release preparation updates
+its local `rpi-plugin-sdk` entry to the workspace version. The protected release merger
+checks that version and verifies that the fixture's other resolved dependencies stay fixed.
 
 Linux x86_64 release and startup-smoke runners use `ubuntu-24.04`, keeping the
 release glibc baseline explicit. The historical resource benchmark also uses
@@ -149,12 +163,9 @@ recovery checks out an old tag that cannot contain a newly added helper script.
 
 A hosted runner can also be cancelled before it executes its first step, especially while a macOS runner is being allocated. The required `Release PR validation` check continues to reject `cancelled` validation jobs; it never treats infrastructure cancellation as a passing test. The separate `CI transient recovery` workflow watches only trusted upstream `main` CI runs from `schedule`, `push`, or explicit dispatch. If the first attempt has no failed validation family and has at least one cancelled validation job, it requests one complete rerun of the same CI run. It reruns the whole run rather than only failed jobs because the release job was skipped behind the failed aggregate. The second attempt is not automatically retried, preventing loops; maintainers must inspect and rerun a repeated runner outage manually. The recovery workflow checks job conclusions through the GitHub API and never checks out or executes the failed run source, so it cannot turn an untrusted PR into a privileged release action.
 
-The daily README image refresh updates `automation/readme-images` and creates or
-reuses a restricted upstream PR. The workflow verifies that the branch is rebuilt
-from `main` and that changes are limited to `README.md` and `README.zh-CN.md`, then
-administrator-merges that exact PR with squash without waiting for normal CI.
-Ordinary and fork PRs remain subject to normal review and required checks.
-Missing token or API/push/merge failure fails visibly.
+The daily README image refresh updates `automation/readme-images` and reuses
+its upstream PR. Before merging, the App verifies that the English and Chinese
+READMEs use the same image cache date and that the PR changes only that date.
 
 ### Recovery and release records
 

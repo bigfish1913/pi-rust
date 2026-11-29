@@ -600,7 +600,8 @@ Unsupported。本轮额外三轮每轮 **223 Host + 28 binary passed, 0 ignored*
 `submit { agent_id, request_id, prompt }`，公布 `receipts`/`submit`。submit 回复
 `wait_admitted` 的收据：同 request ID 重试返回同一收据且不重复执行；执行在回复后继续，
 因此回执不是运行结果。未知 request `found=false`，未加载 Agent `NotFound`，同步不确定
-`PersistenceUncertain`。查询返回已存在 receipt 前也会重证严格同步，但不追加 transcript、
+`PersistenceUncertain`。Agent 正在检查或恢复上一轮历史时，receipt 查询会返回可重试的
+`Busy`。查询返回已存在 receipt 前也会重证严格同步，但不追加 transcript、
 不启动/重放执行；同步失败时不把 entry 可见性当作持久证明。重复 submit 经相同的 native
 严格同步检查，即使原 run 仍活跃也不跳过。独立完整意图 create/restore/close/stable-input cancel
 及独立Stop已开放，legacy ticket Cancel/裸Stop占位仍关闭。连接整体期限覆盖

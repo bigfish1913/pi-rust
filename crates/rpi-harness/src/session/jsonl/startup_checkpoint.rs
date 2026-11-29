@@ -7,7 +7,7 @@ use std::{io, sync::Arc};
 pub(in crate::session::jsonl) const TEMP_SUFFIX: &str = ".startup-checkpoint.tmp";
 
 // Bump when replay/reducer semantics or the image representation changes.
-const MAGIC: [u8; 8] = *b"RPISTRT1";
+const MAGIC: [u8; 8] = *b"RPISTRT2";
 const BOUNDARY_LEN: usize = 56;
 const HEADER_LEN: usize = BOUNDARY_LEN + 32;
 // Runtime records can retain substantial tool arguments and deferred writes.

@@ -22,11 +22,9 @@
 //!   runtime catalog mutation remains outside this layer.
 //! - **Built-in tools**: `read`, `bash`, `edit`, `write`, and the read-only
 //!   `docs` lookup tool. Windows also registers `powershell`.
-//! - **Session restore (`-c`/`-r`/`--session`)** is *partially* supported: a
-//!   fresh session is always created. The harness's `create` rejects sessions
-//!   that already have records unless `allow_existing_session` is enabled.
-//!   The interactive `-c`/`-r`/`--session` paths enable that mode and replay
-//!   the existing branch before appending new messages. See [`SessionSelection`].
+//! - **Session restore (`-c`/`-r`/`--session`)** opens the selected JSONL
+//!   journal. These launches enable `allow_existing_session` and replay its
+//!   active branch before appending new messages. See [`SessionSelection`].
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -36,6 +34,7 @@ use std::sync::{Arc, Mutex};
 use rpi_ai::Provider;
 use rpi_harness::agent_harness::AgentHarness;
 use rpi_harness::context_files::{format_project_context, load_project_context_files};
+use rpi_harness::session::jsonl::{JsonlSessionMetadata, PreparedJsonlRestore};
 use rpi_harness::session::memory::{InMemorySessionStorage, SystemClock};
 use rpi_harness::session::session::DefaultIdGenerator;
 use rpi_harness::session::types::{ForkOptions, SessionMetadata};
@@ -282,22 +281,17 @@ fn builtin_tool_snippet(name: &str) -> Option<&'static str> {
     })
 }
 
-/// How the user asked to select a session. v1 honors `NoSession` (ephemeral
-/// `InMemorySessionStorage`), `New` (a fresh JSONL file), and — new this pass —
-/// `Latest` / `ById`, which **restore** an existing JSONL session on launch
-/// (`--continue`/`-c`, `--resume`/`-r`, `--session <id|path>`). The restored
-/// transcript renders into the TUI on startup and the run continues appending
-/// to the same file.
+/// How a launch selects its session. A restored session renders its transcript
+/// into the TUI on startup and continues appending to the selected JSONL file.
 #[derive(Debug, Clone)]
 pub enum SessionSelection {
     /// `--no-session`: ephemeral, in-memory, nothing persisted.
     Ephemeral,
     /// Fresh durable JSONL session under `--session-dir` (or the default dir).
     New { dir: PathBuf, name: Option<String> },
-    /// `-c` / `-r`: restore the most recent session in the default dir.
+    /// `-c`: restore the most recent resumable session in the configured dir.
     Latest { dir: PathBuf },
-    /// `--session <id|path>`: restore the session whose id matches, or whose
-    /// file name contains the id.
+    /// `--session <id|path>`: restore a session by path or unambiguous selector.
     ById { id: String, dir: PathBuf },
     /// `--session-id <id>`: use the EXACT session id, creating it if missing.
     ByExactId { id: String, dir: PathBuf },
@@ -430,7 +424,8 @@ pub struct PreparedExtensions {
     ext_status_mailbox: rpi_extensions::ExtensionStatusMailbox,
     editor_text_mailbox: rpi_extensions::EditorTextMailbox,
     action_bridge: Arc<rpi_extensions::ActionBridge>,
-    prepared_restore: Option<rpi_harness::session::jsonl::PreparedJsonlRestore>,
+    resolved_session: Option<JsonlSessionMetadata>,
+    prepared_restore: Option<PreparedJsonlRestore>,
 }
 
 /// Validate native durable resource ownership BEFORE loading any executable code.
@@ -454,13 +449,11 @@ pub(crate) fn preflight_extension_startup(
     Ok(())
 }
 
-type PreparedExtensionStartup = (
-    Option<crate::resource_selection::ResolvedSelection>,
-    (
-        SessionSelection,
-        Option<rpi_harness::session::jsonl::PreparedJsonlRestore>,
-    ),
-);
+struct SessionPreflight {
+    selection: SessionSelection,
+    resolved_session: Option<JsonlSessionMetadata>,
+    prepared_restore: Option<PreparedJsonlRestore>,
+}
 
 // A previous frontend can finish writing between replay and acquisition.
 // Retry only a stale replay, before registering any extensions, and keep the
@@ -509,14 +502,20 @@ fn preflight_extension_startup_with_restore(
     trusted: bool,
     prepare_restore: bool,
     restored: Option<&RestoredSessionCwd>,
-) -> Result<PreparedExtensionStartup, BuildError> {
+) -> Result<
+    (
+        Option<crate::resource_selection::ResolvedSelection>,
+        SessionPreflight,
+    ),
+    BuildError,
+> {
     let resource_selection_load = StartupSpan::start(Phase::ResourceSelectionLoad);
     let mut resources =
         crate::resource_selection::ResolvedSelection::load_for(home, args, cwd, trusted)
             .map_err(BuildError::HarnessCreate)?;
     let selection = select_session_for(home, args, cwd);
     resource_selection_load.finish();
-    let pinned = std::thread::scope(|scope| {
+    let (resolved_session, prepared_restore) = std::thread::scope(|scope| {
         scope
             .spawn(|| {
                 tokio::runtime::Builder::new_current_thread()
@@ -541,20 +540,17 @@ fn preflight_extension_startup_with_restore(
                         } else {
                             match &selection {
                                 SessionSelection::Fork { source, dir, .. } => {
-                                    match session_metadata_at(Path::new(source)) {
-                                        Some(meta) => Some(meta),
-                                        None => find_session_metadata(source, &cwd_str, dir).await?,
-                                    }
+                                    Some(resolve_fork_source(source, &cwd_str, dir).await?)
                                 }
                                 _ => resolve_restore_target(&selection, &cwd_str).await?,
                             }
                         };
                         restore_target.finish();
-                        let Some(meta) = target else {
+                        let Some(mut meta) = target else {
                             if resources.as_ref().is_some_and(|r| r.transition.is_some()) {
                                 return Err(BuildError::SessionOpen("resource transition requires an existing native session".into()));
                             }
-                            return Ok((selection.clone(), None));
+                            return Ok((None, None));
                         };
                         if resources.as_ref().is_some_and(|r| r.transition.is_some()) && matches!(selection, SessionSelection::Fork { .. }) {
                             return Err(BuildError::SessionOpen("resource transition cannot fork".into()));
@@ -571,6 +567,12 @@ fn preflight_extension_startup_with_restore(
                         });
                         let transition = resources.as_ref().is_some_and(|r| r.transition.is_some());
                         let fork = matches!(selection, SessionSelection::Fork { .. });
+                        if transition || fork {
+                            meta.path = std::fs::canonicalize(&meta.path)
+                                .map_err(|error| BuildError::SessionOpen(format!("resolve {}: {error}", meta.path)))?
+                                .to_string_lossy()
+                                .into_owned();
+                        }
                         let validate = |values: &rpi_harness::session::SessionValues| {
                             let binding_validate = StartupSpan::start(Phase::BindingValidate);
                             let result = crate::resource_selection::validate_session_binding(
@@ -599,28 +601,20 @@ fn preflight_extension_startup_with_restore(
                             validate(&facts.values).map_err(BuildError::SessionOpen)?;
                             None
                         };
-                        Ok((
-                            match selection {
-                                SessionSelection::Fork {
-                                    entry_id,
-                                    position,
-                                    ..
-                                } => SessionSelection::Fork {
-                                    source: meta.path,
-                                    dir,
-                                    entry_id: entry_id.clone(),
-                                    position,
-                                },
-                                _ => SessionSelection::ByExactId { id: meta.id, dir },
-                            },
-                            prepared,
-                        ))
+                        Ok((Some(meta), prepared))
                     })
             })
             .join()
             .map_err(|_| BuildError::SessionOpen("resource preflight reader panicked".into()))?
     })?;
-    Ok((resources, pinned))
+    Ok((
+        resources,
+        SessionPreflight {
+            selection,
+            resolved_session,
+            prepared_restore,
+        },
+    ))
 }
 
 pub fn prepare_extensions(
@@ -673,8 +667,14 @@ fn prepare_extensions_inner(
     let resource_leases = crate::resource_management::host_leases_for(home, cwd)
         .map_err(BuildError::HarnessCreate)?;
     let preflight_prepare = StartupSpan::start(Phase::PreflightPrepare);
-    let (resource_selection, (session_selection, prepared_restore)) =
-        preflight_extension_startup_with_restore(home, args, cwd, project_trusted, true, restored)?;
+    let (
+        resource_selection,
+        SessionPreflight {
+            selection: session_selection,
+            resolved_session,
+            prepared_restore,
+        },
+    ) = preflight_extension_startup_with_restore(home, args, cwd, project_trusted, true, restored)?;
     preflight_prepare.finish();
     // Transition hosts own the writer before any DLL registration. The strict
     // loader cannot repair history/progress or migrate metadata on rejection.
@@ -686,14 +686,11 @@ fn prepare_extensions_inner(
             scope.spawn(|| {
             tokio::runtime::Builder::new_current_thread().enable_all().build()
                 .map_err(|e| BuildError::SessionOpen(e.to_string()))?.block_on(async {
-                    let meta = match restored {
-                        Some(restored) => restored.metadata_for_restore()?,
-                        None => resolve_restore_target(&session_selection, &cwd.to_string_lossy()).await?
-                            .ok_or_else(|| BuildError::SessionOpen("transition session disappeared".into()))?,
-                    };
-                    let path = std::fs::canonicalize(&meta.path).map_err(|e| BuildError::SessionOpen(e.to_string()))?;
+                    let meta = resolved_session.as_ref().ok_or_else(|| {
+                        BuildError::SessionOpen("transition session disappeared".into())
+                    })?;
                     let storage = rpi_harness::session::jsonl::JsonlSessionStorage::load_for_resource_transition(
-                        Arc::new(OsExecutionEnv::with_cwd(cwd.to_path_buf())), &path.to_string_lossy(),
+                        Arc::new(OsExecutionEnv::with_cwd(cwd.to_path_buf())), &meta.path,
                         Arc::new(SystemClock), Arc::new(DefaultIdGenerator::new()),
                     ).await.map_err(|e| BuildError::SessionOpen(e.to_string()))?;
                     if let Some(restored) = restored {
@@ -716,6 +713,7 @@ fn prepare_extensions_inner(
     };
     let cwd_str = cwd.to_string_lossy().to_string();
     let tool_context = rpi_extensions::ToolCallContext::new(cwd_str.clone());
+    tool_context.set_project_resources_allowed(project_trusted);
     if !project_trusted && args.verbose {
         eprintln!(
             "warning: current-project settings, resources, and discovered extensions are explicitly disabled (use --approve or /trust yes to re-enable)"
@@ -861,6 +859,7 @@ fn prepare_extensions_inner(
         editor_text_mailbox,
         action_bridge,
         extension_session,
+        resolved_session,
         prepared_restore,
     })
 }
@@ -1004,6 +1003,7 @@ pub async fn build_prepared(
         editor_text_mailbox,
         action_bridge,
         extension_session,
+        resolved_session,
         prepared_restore,
     } = prepared;
     let shared_host = host_plugin_images.is_some();
@@ -1062,6 +1062,7 @@ pub async fn build_prepared(
                 &selection,
                 &cwd_str,
                 resource_selection.as_ref(),
+                resolved_session.as_ref(),
                 prepared_restore,
             )
             .await?
@@ -1604,6 +1605,7 @@ pub async fn build_prepared(
         None => AgentHarness::create(options).await,
     }
     .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
+    harness.set_compaction_model_overrides(saved_settings.compaction_model_overrides());
     harness_create.finish();
 
     if args.native_durable {
@@ -1676,22 +1678,18 @@ pub async fn build_prepared(
             // Re-read persisted facts at commit, not merely the startup mirror.
             // The canonical OS writer claim acquired before registration is
             // retained by the host for the entire session lifetime.
-            let meta = resolve_restore_target(&selection, &cwd_str)
-                .await?
-                .ok_or_else(|| {
-                    BuildError::SessionOpen("transition session disappeared before commit".into())
-                })?;
+            let meta = resolved_session.as_ref().ok_or_else(|| {
+                BuildError::SessionOpen("transition session disappeared before commit".into())
+            })?;
             if !harness.session().storage().writer_lease_held() {
                 return Err(BuildError::SessionOpen(
                     "resource transition lost storage-level writer ownership".into(),
                 ));
             }
-            let path = std::fs::canonicalize(&meta.path)
-                .map_err(|e| BuildError::SessionOpen(e.to_string()))?;
             let facts =
                 rpi_harness::session::jsonl::JsonlSessionStorage::read_resource_transition_facts(
                     Arc::new(OsExecutionEnv::with_cwd(cwd.to_path_buf())),
-                    &path.to_string_lossy(),
+                    &meta.path,
                     Arc::new(SystemClock),
                     Arc::new(DefaultIdGenerator::new()),
                 )
@@ -2369,6 +2367,9 @@ where
     }
     let cwd_str = ctx.cwd.to_string_lossy().to_string();
     let project_trusted = resolve_project_trust_for(&ctx.home, &effective_args, &ctx.cwd);
+    if !project_trusted {
+        ctx.tool_context.set_project_resources_allowed(false);
+    }
     let prepared =
         match prepare_reload_inputs_for(&ctx.home, &effective_args, &ctx.cwd, project_trusted) {
             Ok(prepared) => prepared,
@@ -2872,6 +2873,8 @@ where
         let _ = harness.lane("main").set_model(resolved.model.clone()).await;
     }
 
+    ctx.tool_context
+        .set_project_resources_allowed(project_trusted);
     let _ = harness.set_tools(tools, Some(active)).await;
 
     let summary = format!(
@@ -3097,7 +3100,9 @@ pub enum BuildError {
     SessionDir(String),
     #[error("Could not open the saved session: {0}")]
     SessionOpen(String),
-    #[error("No session found for {requested} in {dir}. Start a fresh session instead (drop --continue/--resume/--session).")]
+    #[error(
+        "No session found for {requested} in {dir}. Check the selector or start a fresh session."
+    )]
     SessionNotFound { requested: String, dir: String },
     #[error("Could not build the harness: {0}")]
     HarnessCreate(String),
@@ -3539,7 +3544,8 @@ async fn build_session(
     selection: &SessionSelection,
     cwd: &str,
     selected: Option<&crate::resource_selection::ResolvedSelection>,
-    prepared_restore: Option<rpi_harness::session::jsonl::PreparedJsonlRestore>,
+    resolved_session: Option<&JsonlSessionMetadata>,
+    prepared_restore: Option<PreparedJsonlRestore>,
 ) -> Result<Session, BuildError> {
     match selection {
         SessionSelection::Ephemeral => Ok(ephemeral_session()),
@@ -3564,7 +3570,16 @@ async fn build_session(
             entry_id,
             position,
         } => {
-            fork_session_at_launch(source, dir, cwd, selected, entry_id.as_deref(), *position).await
+            fork_session_at_launch(
+                source,
+                dir,
+                cwd,
+                selected,
+                entry_id.as_deref(),
+                *position,
+                resolved_session,
+            )
+            .await
         }
     }
 }
@@ -3577,7 +3592,7 @@ async fn build_session(
 async fn restore_session(
     selection: &SessionSelection,
     cwd: &str,
-    prepared_restore: Option<rpi_harness::session::jsonl::PreparedJsonlRestore>,
+    prepared_restore: Option<PreparedJsonlRestore>,
 ) -> Result<Session, BuildError> {
     if let Some(prepared) = prepared_restore {
         // Preflight verified the selected file and reserved its writer. Commit
@@ -3595,9 +3610,6 @@ async fn restore_session(
         progress_upgrade.finish();
         return Ok(Session::new(Arc::new(storage), None));
     }
-    // `resolve_restore_target` is newest-first; `Latest` takes the head, `ById`
-    // matches the id exactly or by file-name containment (so `--session 01a02…`
-    // or a partial id works, mirroring the TS id/path matching).
     let Some(meta) = resolve_restore_target(selection, cwd).await? else {
         return match selection {
             // Exact id match only (pi `--session-id`): a missing session is
@@ -3640,10 +3652,8 @@ fn selection_dir(selection: &SessionSelection) -> PathBuf {
 
 /// Resolve the metadata a restore selection names, without opening the file.
 ///
-/// Shared by the startup build ([`restore_session`]) and the cwd peek
-/// ([`peek_restored_session_cwd`]) so the two can never disagree about which
-/// session a launch restores. Pure listing + matching: no session lock is
-/// claimed and nothing is created.
+/// Used by [`peek_restored_session_cwd`] and [`restore_session`]. No session
+/// lock is claimed and nothing is created.
 async fn resolve_restore_target(
     selection: &SessionSelection,
     cwd: &str,
@@ -3656,7 +3666,7 @@ async fn resolve_restore_target(
         SessionSelection::ById { id, dir } => find_session_metadata(id, cwd, dir).await,
         SessionSelection::ByExactId { id, dir } => {
             let metas = list_session_metadata_in_dir(cwd, dir).await?;
-            Ok(metas.into_iter().find(|m| m.id == *id))
+            unique_session_match(metas.iter().filter(|meta| meta.id == *id), id)
         }
         SessionSelection::Fork { .. }
         | SessionSelection::New { .. }
@@ -3664,24 +3674,109 @@ async fn resolve_restore_target(
     }
 }
 
-/// The metadata of the session whose id matches exactly or by file-name
-/// containment (so `--session 01a02…` / a partial id / a full file name all
-/// work), or `None` when nothing matches.
+/// Resolve a path in the configured session directory or a saved-session selector.
 async fn find_session_metadata(
-    id: &str,
+    selector: &str,
     cwd: &str,
     dir: &Path,
-) -> Result<Option<rpi_harness::session::jsonl::JsonlSessionMetadata>, BuildError> {
+) -> Result<Option<JsonlSessionMetadata>, BuildError> {
+    if is_session_path(selector) {
+        let path = Path::new(cwd).join(selector);
+        let root = std::fs::canonicalize(Path::new(cwd).join(dir)).ok();
+        let is_under_root = root.is_some_and(|root| {
+            // Normal sessions live one project directory down. The TUI All
+            // picker also lists older files stored directly in the root.
+            path.ancestors()
+                .skip(1)
+                .take(2)
+                .any(|ancestor| std::fs::canonicalize(ancestor).is_ok_and(|parent| parent == root))
+        });
+        return Ok(path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| {
+                if is_under_root && name.ends_with(".jsonl") && !name.ends_with(".progress.jsonl") {
+                    session_metadata_at(&path)
+                } else {
+                    None
+                }
+            }));
+    }
+    if selector.is_empty() {
+        return Ok(None);
+    }
     let metas = list_session_metadata_in_dir(cwd, dir).await?;
-    Ok(metas
-        .iter()
-        .find(|m| m.id == id || m.path == id)
-        .cloned()
-        .or_else(|| {
-            metas
-                .into_iter()
-                .find(|m| m.path.contains(id) || id.contains(&m.id))
-        }))
+    if let Some(exact_id) =
+        unique_session_match(metas.iter().filter(|m| m.id == selector), selector)?
+    {
+        return Ok(Some(exact_id));
+    }
+
+    let exact_name = unique_session_match(
+        metas.iter().filter(|m| {
+            let path = Path::new(&m.path);
+            path.file_name().and_then(|name| name.to_str()) == Some(selector)
+                || path.file_stem().and_then(|stem| stem.to_str()) == Some(selector)
+        }),
+        selector,
+    )?;
+    if exact_name.is_some() || selector.ends_with(".jsonl") {
+        return Ok(exact_name);
+    }
+
+    unique_session_match(
+        metas.iter().filter(|m| {
+            m.id.starts_with(selector)
+                || Path::new(&m.path)
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(selector))
+        }),
+        selector,
+    )
+}
+
+fn is_session_path(selector: &str) -> bool {
+    selector.contains(std::path::is_separator)
+        || matches!(
+            Path::new(selector).components().next(),
+            Some(
+                std::path::Component::Prefix(_)
+                    | std::path::Component::CurDir
+                    | std::path::Component::ParentDir
+            )
+        )
+}
+
+fn unique_session_match<'a>(
+    mut matches: impl Iterator<Item = &'a JsonlSessionMetadata>,
+    selector: &str,
+) -> Result<Option<JsonlSessionMetadata>, BuildError> {
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(BuildError::SessionOpen(format!(
+            "multiple saved sessions match {selector:?}. Use an exact session file path."
+        )));
+    }
+    Ok(first.cloned())
+}
+
+async fn resolve_fork_source(
+    source: &str,
+    cwd: &str,
+    dir: &Path,
+) -> Result<JsonlSessionMetadata, BuildError> {
+    // A fork can read an explicit session file outside the saved-session root.
+    let file = session_metadata_at(&Path::new(cwd).join(source));
+    let matched = if file.is_some() || is_session_path(source) {
+        file
+    } else {
+        find_session_metadata(source, cwd, dir).await?
+    };
+    matched.ok_or_else(|| BuildError::SessionNotFound {
+        requested: format!("--fork {source}"),
+        dir: dir.display().to_string(),
+    })
 }
 
 /// What a launch that would restore a session says about the working directory.
@@ -3760,6 +3855,7 @@ async fn fork_session_at_launch(
     selected: Option<&crate::resource_selection::ResolvedSelection>,
     entry_id: Option<&str>,
     position: Option<rpi_harness::session::types::ForkPosition>,
+    resolved_session: Option<&JsonlSessionMetadata>,
 ) -> Result<Session, BuildError> {
     use rpi_harness::session::jsonl::{
         JsonlSessionCreateOptions, JsonlSessionRepo, JsonlSessionRepoOptions,
@@ -3767,7 +3863,10 @@ async fn fork_session_at_launch(
     use rpi_harness::session::types::SessionStorage;
     use rpi_tools::FileSystem;
 
-    let dir = dir.to_path_buf();
+    let source_meta = match resolved_session {
+        Some(meta) => meta.clone(),
+        None => resolve_fork_source(source, cwd, dir).await?,
+    };
     std::fs::create_dir_all(&dir)
         .map_err(|e| BuildError::SessionDir(format!("{}: {e}", dir.display())))?;
     let env = Arc::new(OsExecutionEnv::with_cwd(PathBuf::from(cwd)));
@@ -3778,25 +3877,6 @@ async fn fork_session_at_launch(
         clock: Arc::new(SystemClock),
         ids: Arc::new(DefaultIdGenerator::new()),
     });
-    // A session file given by path forks from wherever it lives (pi parity:
-    // `pi --fork <file>` takes any session file); an id or a name fragment is
-    // looked up in the session directory.
-    let source_meta = match session_metadata_at(Path::new(source)) {
-        Some(meta) => meta,
-        None => {
-            let metas = repo
-                .list_typed(&rpi_harness::session::jsonl::JsonlSessionListOptions::default())
-                .await
-                .map_err(|e| BuildError::SessionDir(format!("list sessions: {e}")))?;
-            metas
-                .into_iter()
-                .find(|m| m.id == *source || m.path.contains(source) || source.contains(&m.id))
-                .ok_or_else(|| BuildError::SessionNotFound {
-                    requested: format!("--fork {source}"),
-                    dir: dir.display().to_string(),
-                })?
-        }
-    };
     let fork_storage = repo
         .fork_typed_with_value_initializer(
             &source_meta,
@@ -3824,25 +3904,25 @@ async fn fork_session_at_launch(
 
 /// The metadata of the JSONL session file at `path`, or `None` when `path` is
 /// not a readable session file.
-fn session_metadata_at(path: &Path) -> Option<rpi_harness::session::jsonl::JsonlSessionMetadata> {
+pub(crate) fn session_metadata_at(path: &Path) -> Option<JsonlSessionMetadata> {
     use rpi_harness::session::jsonl::codec::{metadata_from_header, parse_header};
     use std::io::BufRead;
 
-    let file = std::fs::File::open(path).ok()?;
-    let modified_at = file
-        .metadata()
-        .ok()?
+    let path = std::fs::canonicalize(path).ok()?;
+    let metadata = std::fs::metadata(&path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let modified_at = metadata
         .modified()
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_millis() as i64;
+        .map_or(0, |duration| duration.as_millis() as i64);
     let mut first_line = String::new();
-    std::io::BufReader::new(file)
+    std::io::BufReader::new(std::fs::File::open(&path).ok()?)
         .read_line(&mut first_line)
         .ok()?;
     let header = parse_header(first_line.trim_end()).ok()?;
-    let path = std::fs::canonicalize(path).ok()?;
     Some(metadata_from_header(
         &header,
         &path.to_string_lossy(),
@@ -3857,6 +3937,15 @@ pub enum OpenError {
     NotFound { requested: String },
     /// The match existed but could not be opened/parsed.
     Other(String),
+}
+
+impl From<BuildError> for OpenError {
+    fn from(error: BuildError) -> Self {
+        match error {
+            BuildError::SessionOpen(reason) => Self::Other(reason),
+            other => Self::Other(other.to_string()),
+        }
+    }
 }
 
 impl std::fmt::Display for OpenError {
@@ -4155,7 +4244,7 @@ pub fn format_session_bytes(bytes: u64) -> String {
 /// The first 8 characters of a session id, enough to disambiguate two rows that
 /// share a timestamp without shouting the whole UUID.
 pub fn short_session_id(id: &str) -> &str {
-    &id[..id.len().min(8)]
+    id.char_indices().nth(8).map_or(id, |(end, _)| &id[..end])
 }
 
 /// One listed session file. `project` is the cwd-encoded directory name when
@@ -4289,9 +4378,7 @@ fn first_resumable_session(
         .or_else(|| metas.first())
 }
 
-/// Open a session whose id matches exactly or by file-name containment
-/// (so `--session 01a02…` / a partial id / a full file name all work). The
-/// TUI `/session` hot-switch calls this with the selector's item value.
+/// Open a saved session using the same selector as `--session`.
 pub async fn open_session_by_id(id: &str, cwd: &str) -> Result<Session, OpenError> {
     let dir = default_session_dir(Path::new(cwd));
     open_session_by_id_in_dir(id, cwd, &dir)
@@ -4306,21 +4393,13 @@ pub(crate) async fn open_session_by_id_in_dir(
 ) -> Result<RestoredSession, OpenError> {
     let meta = find_session_metadata(id, cwd, dir)
         .await
-        .map_err(|e| OpenError::Other(e.to_string()))?;
+        .map_err(OpenError::from)?;
     let Some(meta) = meta else {
         return Err(OpenError::NotFound {
             requested: format!("session {id}"),
         });
     };
-    open_session(&meta, cwd, dir).await.map_err(|e| {
-        OpenError::Other(match e {
-            // `open_session` renders as "Could not open the saved session:
-            // <reason>" via `BuildError`. Carry the bare reason so it is not
-            // prefixed twice (once here, once by the CLI/TUI).
-            BuildError::SessionOpen(reason) => reason,
-            other => other.to_string(),
-        })
-    })
+    open_session(&meta, cwd, dir).await.map_err(OpenError::from)
 }
 
 pub(crate) fn apply_process_proxy(proxy: Option<&str>) {
@@ -7399,12 +7478,18 @@ mod tests {
         let newer = newer.canonicalize().unwrap();
         let home = crate::config::AgentHome::from_option(Some(tmp.path().join("agent"))).unwrap();
         let cwd = first_project.to_string_lossy();
-        let by_id = find_session_metadata(&peeked.id, &cwd, &sessions)
+        let duplicate = find_session_metadata(&peeked.id, &cwd, &sessions)
             .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(Path::new(&by_id.path).canonicalize().unwrap(), newer);
-        let (_, (selection, prepared)) = preflight_extension_startup_with_restore(
+            .unwrap_err();
+        assert!(duplicate.to_string().contains("multiple saved sessions"));
+        let (
+            _,
+            SessionPreflight {
+                selection,
+                prepared_restore: prepared,
+                ..
+            },
+        ) = preflight_extension_startup_with_restore(
             &home,
             &args,
             &first_project,
@@ -7421,7 +7506,14 @@ mod tests {
         assert_eq!(reopened.storage().metadata().id, peeked.id);
         drop(reopened);
 
-        let (_, (selection, prepared)) = preflight_extension_startup_with_restore(
+        let (
+            _,
+            SessionPreflight {
+                selection,
+                prepared_restore: prepared,
+                ..
+            },
+        ) = preflight_extension_startup_with_restore(
             &home,
             &args,
             &first_project,
