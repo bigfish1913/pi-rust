@@ -109,10 +109,9 @@ agent work happens on the server. See
 
 ## Default tools
 
-The CLI loads the Pi-compatible `read`, `write`, `edit` and `bash` tools.
-Additional implementations (`grep`, `find`, `ls`, `docs`, `powershell`) remain
-available in the [`rpi-tools`](https://crates.io/crates/rpi-tools) library and
-through the `default_tools` setting.
+The CLI loads the Pi-compatible `read`, `write`, `edit` and `bash` tools,
+plus the read-only `docs` lookup tool. On Windows it also registers `powershell`.
+The `defaultTools` setting can narrow this set.
 
 ## Library usage
 

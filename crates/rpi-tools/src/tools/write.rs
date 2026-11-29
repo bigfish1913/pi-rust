@@ -32,7 +32,7 @@ use crate::tools::edit_diff::{
 };
 use crate::tools::tool_context::ExecutionToolContext;
 
-/// Input for the write tool. Mirrors TS `WriteToolInput`.
+// Input for the write tool. Mirrors TS `WriteToolInput`.
 #[derive(Debug, Clone, JsonSchema, Deserialize)]
 pub struct WriteInput {
     /// Path to the file to write (relative or absolute).
