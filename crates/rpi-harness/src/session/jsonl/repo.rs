@@ -53,7 +53,7 @@ use rpi_tools::env::{FileKind, FileSystem};
 
 use crate::error::{SessionError, SessionResult};
 use crate::session::jsonl::codec::{metadata_from_header, parse_header};
-use crate::session::jsonl::errors::file_result;
+use crate::session::jsonl::errors::{file_result, invalid_file};
 use crate::session::jsonl::storage::JsonlSessionStorage;
 use crate::session::jsonl::types::{
     JsonlSessionCreateOptions, JsonlSessionListOptions, JsonlSessionMetadata,
@@ -131,6 +131,23 @@ fn session_file_name(created_at: i64, id: &str) -> String {
     let iso = iso_timestamp_from_ms(created_at);
     let safe = iso.replace([':', '.'], "-");
     format!("{safe}_{id}.jsonl")
+}
+
+fn session_file_id(name: &str) -> Option<&str> {
+    const TIMESTAMP_PATTERN: &[u8] = b"0000-00-00T00-00-00-000Z";
+    let (timestamp, id) = name.strip_suffix(".jsonl")?.split_once('_')?;
+    let standard_timestamp = timestamp.len() == TIMESTAMP_PATTERN.len()
+        && timestamp
+            .bytes()
+            .zip(TIMESTAMP_PATTERN)
+            .all(|(byte, &expected)| {
+                if expected == b'0' {
+                    byte.is_ascii_digit()
+                } else {
+                    byte == expected
+                }
+            });
+    standard_timestamp.then_some(id)
 }
 
 /// Render `ms` as an ISO-8601 UTC timestamp `YYYY-MM-DDTHH:MM:SS.mmmZ` (the TS
@@ -261,7 +278,17 @@ impl JsonlSessionRepo {
         &self,
         options: &JsonlSessionListOptions,
     ) -> SessionResult<Vec<JsonlSessionMetadata>> {
-        list_jsonl_session_metadata(self, options).await
+        list_jsonl_session_metadata(self, options, None).await
+    }
+
+    /// List session metadata for ID resolution, reporting unreadable headers
+    /// when the journal filename names the requested ID.
+    pub async fn list_typed_for_id(
+        &self,
+        options: &JsonlSessionListOptions,
+        id: &str,
+    ) -> SessionResult<Vec<JsonlSessionMetadata>> {
+        list_jsonl_session_metadata(self, options, Some(id)).await
     }
 
     /// Open a session by its rich JSONL metadata. Mirrors TS
@@ -690,6 +717,7 @@ async fn jsonl_session_directories(
 async fn list_jsonl_session_metadata(
     repo: &JsonlSessionRepo,
     query: &JsonlSessionListOptions,
+    requested_id: Option<&str>,
 ) -> SessionResult<Vec<JsonlSessionMetadata>> {
     let fs = &repo.fs;
     let mut metadata: Vec<JsonlSessionMetadata> = Vec::new();
@@ -713,22 +741,26 @@ async fn list_jsonl_session_metadata(
                 && !entry.name.ends_with(".progress.jsonl")
         }) {
             let path = file.path.to_string_lossy();
-            let lines = match fs.read_text_lines(&path, Some(1), None).await {
-                Ok(lines) => lines,
+            let header = match fs.read_text_lines(&path, Some(1), None).await {
+                Ok(lines) => match lines.first() {
+                    Some(line) => {
+                        parse_header(line).map_err(|error| invalid_file(&path, 1, &error))
+                    }
+                    None => Err(invalid_file(&path, 1, &"is missing a header")),
+                },
                 Err(error) => {
-                    tracing::debug!(%path, %error, "skipping unreadable session header");
-                    continue;
+                    file_result(Err(error), &format!("Failed to read session header {path}"))
                 }
             };
-            let first_line = match lines.first() {
-                Some(line) => line,
-                None => continue,
-            };
-            let header = match parse_header(first_line) {
-                Ok(h) => h,
-                Err(_) => continue,
-            };
-            metadata.push(metadata_from_header(&header, &path, file.mtime_ms));
+            match header {
+                Ok(header) => metadata.push(metadata_from_header(&header, &path, file.mtime_ms)),
+                Err(error) => {
+                    if requested_id.is_some_and(|id| session_file_id(&file.name) == Some(id)) {
+                        return Err(error);
+                    }
+                    tracing::debug!(%path, %error, "skipping unreadable session header");
+                }
+            }
         }
     }
     // Newest-first by modified_at (TS `right.modifiedAt - left.modifiedAt`).
