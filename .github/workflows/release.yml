@@ -109,6 +109,8 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.head != '' && vars.RPI_AUTOMERGE_APP_ID != ''
     uses: ./.github/workflows/merge-automation-pr.yml
+    secrets:
+      RPI_AUTOMERGE_APP_PRIVATE_KEY: ${{ secrets.RPI_AUTOMERGE_APP_PRIVATE_KEY }}
     with:
       kind: release
       base: ${{ needs.prepare.outputs.base }}
