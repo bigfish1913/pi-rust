@@ -65,27 +65,43 @@ pub trait MutatingEnv: Send + Sync {
     fn mutation_registry(&self) -> &MutationQueueRegistry;
 }
 
-/// Compute the canonical-path queue key for `path`. Mirrors
-/// `getMutationQueueKey`:
-/// 1. `absolutePath(path)` → propagate err.
-/// 2. `canonicalPath(absolute)`:
-///    - `Ok` → return canonical string.
-///    - `Err` with `not_found` or `not_supported` → fall back to absolute string.
-///    - other err → propagate.
+/// Compute the canonical-path queue key. A missing destination inherits the
+/// canonical path of its nearest resolvable ancestor, so a create and a later
+/// overwrite use the same queue even through a directory alias. Backends
+/// without canonical paths fall back to their absolute paths.
 pub async fn get_mutation_queue_key(
     env: &dyn ExecutionEnv,
     path: &str,
     cancel: Option<&CancellationToken>,
 ) -> Result<String, FileError> {
     let absolute = env.absolute_path(path, cancel).await?;
-    let abs_str = absolute.to_string_lossy().into_owned();
+    let abs_str = absolute.to_string_lossy();
     match env.canonical_path(&abs_str, cancel).await {
-        Ok(canonical) => Ok(canonical.to_string_lossy().into_owned()),
-        Err(e) if e.code == FileErrorCode::NotFound || e.code == FileErrorCode::NotSupported => {
-            Ok(abs_str)
-        }
-        Err(e) => Err(e),
+        Ok(canonical) => return Ok(canonical.to_string_lossy().into_owned()),
+        Err(e) if e.code == FileErrorCode::NotSupported => return Ok(abs_str.into_owned()),
+        Err(e) if e.code == FileErrorCode::NotFound => {}
+        Err(e) => return Err(e),
     }
+
+    for ancestor in absolute.ancestors().skip(1) {
+        match env
+            .canonical_path(&ancestor.to_string_lossy(), cancel)
+            .await
+        {
+            Ok(canonical) => {
+                if let Ok(suffix) = absolute.strip_prefix(ancestor) {
+                    return Ok(canonical.join(suffix).to_string_lossy().into_owned());
+                }
+                break;
+            }
+            Err(e) if e.code == FileErrorCode::NotFound => continue,
+            Err(e) if e.code == FileErrorCode::Aborted => return Err(e),
+            // Preserve the absolute fallback when an ancestor cannot be
+            // resolved. The mutation will report any actual filesystem error.
+            Err(_) => break,
+        }
+    }
+    Ok(abs_str.into_owned())
 }
 
 /// Serialize `fn` per canonical-path key for `env`. The closure `f` runs while
@@ -122,6 +138,49 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_destination_shares_queue_through_directory_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, temp.path().join("alias")).unwrap();
+        let env = crate::OsExecutionEnv::with_cwd(temp.path().to_path_buf());
+
+        let alias_key = get_mutation_queue_key(&env, "alias/sub/new.txt", None)
+            .await
+            .unwrap();
+        let real_key = get_mutation_queue_key(&env, "real/sub/new.txt", None)
+            .await
+            .unwrap();
+
+        std::fs::create_dir(real.join("sub")).unwrap();
+        std::fs::write(real.join("sub/new.txt"), "written").unwrap();
+        let existing_key = get_mutation_queue_key(&env, "alias/sub/new.txt", None)
+            .await
+            .unwrap();
+
+        assert_eq!(alias_key, real_key);
+        assert_eq!(alias_key, existing_key);
+    }
+
+    #[tokio::test]
+    async fn missing_destination_keeps_queue_key_when_created() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = crate::OsExecutionEnv::with_cwd(temp.path().to_path_buf());
+        let before = get_mutation_queue_key(&env, "sub/new.txt", None)
+            .await
+            .unwrap();
+
+        std::fs::create_dir(temp.path().join("sub")).unwrap();
+        std::fs::write(temp.path().join("sub/new.txt"), "written").unwrap();
+        let after = get_mutation_queue_key(&env, "sub/new.txt", None)
+            .await
+            .unwrap();
+
+        assert_eq!(before, after);
+    }
 
     #[tokio::test]
     async fn registry_creates_and_reuses_mutex() {

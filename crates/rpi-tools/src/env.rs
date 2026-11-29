@@ -425,8 +425,8 @@ pub trait FileSystem: Send + Sync {
     }
 
     /// Follows symlinks (`canonicalize`). Mirrors TS `canonicalPath`. Backends
-    /// may return `not_found` or `not_supported` for missing/unsupported paths;
-    /// callers (mutation queue) fall back to absolute path on those codes.
+    /// may return `not_found` for a missing path or `not_supported` if they
+    /// cannot resolve canonical paths.
     async fn canonical_path(
         &self,
         path: &str,
