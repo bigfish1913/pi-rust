@@ -135,11 +135,16 @@ the built-in `GITHUB_TOKEN` does not start another push-triggered workflow.
 
 ### Workflow reliability and required checks
 
-The required `Release PR validation` check aggregates every validation dependency
-for ordinary PRs as well as ready Release PRs. A resource, platform or extension
-compatibility failure must fail that check; it is not an advisory result. Only
-upstream draft Release PRs defer validation while being prepared, and their
-separate Cargo check/test names cannot satisfy the normal branch requirements.
+The required `Release PR validation` check aggregates the repository validation
+jobs for ordinary PRs and for ready Release PRs on the standard GitHub merge path.
+A resource, platform or extension compatibility failure fails the aggregate check.
+Draft Release PRs defer those jobs during preparation. With the merge App enabled,
+the upstream release and README image PRs use scoped validation. The skipped
+automation jobs have separate check names.
+
+The native ABI parity fixture has its own `Cargo.lock`. Release preparation updates
+its local `rpi-plugin-sdk` entry to the workspace version. The protected release merger
+checks that version and verifies that the fixture's other resolved dependencies stay fixed.
 
 Linux x86_64 release and startup-smoke runners use `ubuntu-24.04`, keeping the
 release glibc baseline explicit. The historical resource benchmark also uses
