@@ -1323,25 +1323,47 @@ async fn drain_shell_pipe(
     mut callback: Option<Box<dyn FnMut(&str) + Send + '_>>,
     retained: &mut String,
     streamed: Option<&tokio::sync::mpsc::Sender<String>>,
-    stop_readers: &CancellationToken,
+    shell_exited: &CancellationToken,
     cancel: Option<&CancellationToken>,
 ) {
     use tokio::io::AsyncReadExt;
+    use tokio::time::{timeout, Duration, Instant};
 
     let Some(mut pipe) = pipe else { return };
     let mut buffer = [0u8; 8192];
     let mut decoder = crate::output_decode::StreamDecoder::new();
+    let mut drain_budget = Duration::from_millis(EXIT_STDIO_GRACE_MS);
+    let cancelled = async {
+        match cancel {
+            Some(token) => token.cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(cancelled);
     loop {
+        let read = async {
+            let read = pipe.read(&mut buffer);
+            tokio::pin!(read);
+            tokio::select! {
+                biased;
+                _ = shell_exited.cancelled() => {},
+                result = &mut read => return result.unwrap_or(0),
+            }
+
+            // Apply the post-exit budget only to reading the pipe. Time spent
+            // delivering a chunk to a slow consumer must not cut off later reads.
+            if drain_budget.is_zero() {
+                return 0;
+            }
+            let started = Instant::now();
+            let result = timeout(drain_budget, &mut read).await;
+            drain_budget = drain_budget.saturating_sub(started.elapsed());
+            result.ok().and_then(Result::ok).unwrap_or(0)
+        };
         let count = tokio::select! {
             biased;
-            _ = stop_readers.cancelled() => 0,
-            _ = async {
-                match cancel {
-                    Some(token) => token.cancelled().await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => 0,
-            result = pipe.read(&mut buffer) => result.unwrap_or(0),
+            _ = &mut cancelled => 0,
+            count = read => count,
         };
         let chunk = if count == 0 {
             decoder.finish()
@@ -1526,13 +1548,13 @@ impl OsExecutionEnv {
         let mut stdout_buf = String::new();
         let mut stderr_buf = String::new();
         let cancel = options.cancel;
-        let stop_readers = CancellationToken::new();
+        let shell_exited = CancellationToken::new();
         let stdout_task = drain_shell_pipe(
             child.stdout.take(),
             options.on_stdout,
             &mut stdout_buf,
             streamed.as_ref(),
-            &stop_readers,
+            &shell_exited,
             cancel,
         );
         let stderr_task = drain_shell_pipe(
@@ -1540,7 +1562,7 @@ impl OsExecutionEnv {
             options.on_stderr,
             &mut stderr_buf,
             streamed.as_ref(),
-            &stop_readers,
+            &shell_exited,
             cancel,
         );
 
@@ -1623,37 +1645,21 @@ impl OsExecutionEnv {
             if status_res.is_ok() {
                 process_guard.finish();
             }
-            // Drain what is already in the pipe — a completed write is already in
-            // the pipe buffer, so this is not a race — then stop, without waiting
-            // for an EOF that may never come. A command whose own process is gone
-            // should not be able to hold the call open.
-            let drain = async {
-                tokio::join!(
-                    async {
-                        if !stdout_done {
-                            (&mut stdout_task).await;
-                        }
-                    },
-                    async {
-                        if !stderr_done {
-                            (&mut stderr_task).await;
-                        }
-                    },
-                );
-            };
-            tokio::pin!(drain);
-            if tokio::time::timeout(
-                std::time::Duration::from_millis(EXIT_STDIO_GRACE_MS),
-                &mut drain,
-            )
-            .await
-            .is_err()
-            {
-                // Stop reads, not their futures: both decoders must finish and
-                // deliver already-read tails to callbacks and captured output.
-                stop_readers.cancel();
-                drain.await;
-            }
+            // Each reader now limits time spent on its pipe so an inherited
+            // pipe can't hold the call open. Join both readers through delivery.
+            shell_exited.cancel();
+            tokio::join!(
+                async {
+                    if !stdout_done {
+                        (&mut stdout_task).await;
+                    }
+                },
+                async {
+                    if !stderr_done {
+                        (&mut stderr_task).await;
+                    }
+                },
+            );
             status_res
         };
 
