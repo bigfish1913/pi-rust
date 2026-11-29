@@ -977,7 +977,7 @@ pub fn print_help() {
                                 (see `rpi auth --help`)
   events path|tail               Inspect the extension event journal (needs
                                 RPI_EVENT_LOG=1; see `rpi events --help`)
-  install <crate>                Install a prebuilt Rust extension (--build for source)
+  install <name>                 Install a published Agent package or Rust extension
                                 (see `rpi install --help`)
   uninstall <crate>              Remove an installed Rust cdylib extension
   extension update [name]        Update project and global installed Rust extensions

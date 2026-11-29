@@ -16,6 +16,13 @@ rpi package inspect NAME --scope global
 rpi package uninstall NAME --scope global
 ```
 
+`rpi install NAME` also accepts published Agent packages and Rust extensions.
+It checks the release manifests before downloading an archive. If both kinds have
+matching releases, use `rpi install NAME --kind package` or
+`rpi install NAME --kind extension`. If a lookup fails, the command reports the
+failed source. `rpi install NAME --manifest URL` selects a published Agent package
+from the supplied manifest.
+
 The installer resolves the release, verifies and extracts its archive, and
 validates the packaged agent manifest before publishing it as a global snapshot.
 Published updates check for an existing published installation before contacting

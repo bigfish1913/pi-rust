@@ -184,6 +184,13 @@ impl Drop for NativePackageMutationLock {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallKind {
+    Auto,
+    Extension,
+    Package,
+}
+
 #[derive(Debug, Clone)]
 struct InstallOptions {
     package: String,
@@ -193,11 +200,13 @@ struct InstallOptions {
     force: bool,
     build: bool,
     repository: Option<String>,
-    cdn_base: Option<reqwest::Url>,
+    cdn: Option<String>,
+    manifest: Option<String>,
+    kind: InstallKind,
 }
 
-/// Default to the versioned prebuilt distribution protocol. Cargo builds are
-/// explicit (--build or --path) and run off the async worker.
+/// Resolve published items before installing. Cargo builds are explicit and
+/// run off the async worker.
 pub async fn run_async(args: &[String]) -> i32 {
     if args.len() == 1 && matches!(args[0].as_str(), "--help" | "-h") {
         print_help();
@@ -211,10 +220,6 @@ pub async fn run_async(args: &[String]) -> i32 {
             return 2;
         }
     };
-    if let Err(error) = installed_native_packages_strict() {
-        eprintln!("error: cannot safely install while native package metadata is invalid: {error}");
-        return 1;
-    }
     if options.build || options.path.is_some() {
         let args = args.to_vec();
         return match tokio::task::spawn_blocking(move || run(&args)).await {
@@ -225,24 +230,95 @@ pub async fn run_async(args: &[String]) -> i32 {
             }
         };
     }
+    if options.kind == InstallKind::Package {
+        let mut args = vec![options.package];
+        if let Some(version) = options.version {
+            args.extend(["--version".into(), version]);
+        }
+        if let Some(manifest) = options.manifest {
+            args.extend(["--manifest".into(), manifest]);
+        }
+        return crate::agent_package::install(&args).await;
+    }
     if crate::args::offline_env_enabled() {
-        eprintln!("error: prebuilt installation requires network access; use --build for an explicit Cargo build");
+        eprintln!("error: published installations require network access; use --build for an explicit Cargo build");
         return 1;
     }
-    match crate::prebuilt_extensions::install(
-        &options.package,
-        options.version.as_deref(),
-        options.repository.as_deref(),
-        options.force,
-        options.cdn_base.as_ref(),
-    )
-    .await
-    {
-        Ok(()) => 0,
+    let result = if options.kind == InstallKind::Auto {
+        install_detected(&options).await
+    } else {
+        install_extension(&options, None).await
+    };
+    match result {
+        Ok(code) => code,
         Err(error) => {
             eprintln!("error: {error}");
             1
         }
+    }
+}
+
+async fn install_extension(
+    options: &InstallOptions,
+    published: Option<crate::prebuilt_extensions::PublishedExtension>,
+) -> Result<i32, String> {
+    let cdn = crate::cdn::resolve_base(options.cdn.as_deref())?;
+    match published {
+        Some(release) => {
+            crate::prebuilt_extensions::install_published(&options.package, release, cdn.as_ref())
+                .await?
+        }
+        None => {
+            crate::prebuilt_extensions::install(
+                &options.package,
+                options.version.as_deref(),
+                options.repository.as_deref(),
+                options.force,
+                cdn.as_ref(),
+            )
+            .await?
+        }
+    }
+    Ok(0)
+}
+
+async fn install_detected(options: &InstallOptions) -> Result<i32, String> {
+    let name = &options.package;
+    let version = options.version.as_deref();
+    let exact = version
+        .map(semver::Version::parse)
+        .transpose()
+        .map_err(|_| "--version requires an exact semantic version")?;
+    let (extension, package) = tokio::join!(
+        crate::prebuilt_extensions::probe_install(name, exact.as_ref()),
+        crate::agent_package::probe_install(name, exact.as_ref()),
+    );
+    match detect_kind(name, extension, package)? {
+        Detected::Extension(release) => install_extension(options, Some(release)).await,
+        Detected::Package(release) => Ok(crate::agent_package::install_published(release).await),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Detected<E, P> {
+    Extension(E),
+    Package(P),
+}
+
+fn detect_kind<E, P>(
+    name: &str,
+    extension: Result<Option<E>, String>,
+    package: Result<Option<P>, String>,
+) -> Result<Detected<E, P>, String> {
+    let choose = "specify --kind extension or --kind package";
+    match (extension, package) {
+        (Ok(Some(extension)), Ok(None)) => Ok(Detected::Extension(extension)),
+        (Ok(None), Ok(Some(package))) => Ok(Detected::Package(package)),
+        (Ok(Some(_)), Ok(Some(_))) => Err(format!("`{name}` matches both a Rust extension and an Agent package; {choose}")),
+        (Ok(None), Ok(None)) => Err(format!("no matching Rust extension or Agent package release found for `{name}`")),
+        (Err(extension), Err(package)) => Err(format!("could not identify `{name}`: extension lookup failed: {extension}; Agent package lookup failed: {package}; {choose}")),
+        (Err(error), _) => Err(format!("could not identify `{name}`: extension lookup failed: {error}; {choose}")),
+        (_, Err(error)) => Err(format!("could not identify `{name}`: Agent package lookup failed: {error}; {choose}")),
     }
 }
 
@@ -1708,6 +1784,8 @@ fn parse_args(args: &[String]) -> Result<InstallOptions, String> {
     let mut build = false;
     let mut repository = None;
     let mut cdn = None;
+    let mut manifest = None;
+    let mut kind = InstallKind::Auto;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1716,6 +1794,23 @@ fn parse_args(args: &[String]) -> Result<InstallOptions, String> {
             "--locked" => locked = true,
             "--force" | "-f" => force = true,
             "--build" => build = true,
+            "--kind" => {
+                i += 1;
+                if kind != InstallKind::Auto {
+                    return Err("--kind may only be supplied once".into());
+                }
+                kind = match value(args, i, "--kind")?.as_str() {
+                    "extension" => InstallKind::Extension,
+                    "package" => InstallKind::Package,
+                    _ => return Err("--kind requires extension or package".into()),
+                };
+            }
+            "--manifest" => {
+                i += 1;
+                if manifest.replace(value(args, i, "--manifest")?).is_some() {
+                    return Err("--manifest may only be supplied once".into());
+                }
+            }
             "--github" => {
                 i += 1;
                 repository = Some(value(args, i, "--github")?);
@@ -1737,7 +1832,7 @@ fn parse_args(args: &[String]) -> Result<InstallOptions, String> {
             }
             value => {
                 if package.replace(value.to_string()).is_some() {
-                    return Err("install accepts exactly one crate name".to_string());
+                    return Err("install accepts exactly one name".to_string());
                 }
             }
         }
@@ -1752,23 +1847,34 @@ fn parse_args(args: &[String]) -> Result<InstallOptions, String> {
     if locked && !build && path.is_none() {
         return Err("--locked requires --build or --path".into());
     }
+    let extension_options =
+        build || path.is_some() || repository.is_some() || cdn.is_some() || force;
+    if (kind == InstallKind::Package || manifest.is_some()) && extension_options {
+        return Err("Agent package installation cannot use Rust extension options".into());
+    }
+    if kind == InstallKind::Extension && manifest.is_some() {
+        return Err("--manifest requires an Agent package".into());
+    }
+    if manifest.is_some() && version.is_some() {
+        return Err("--manifest and --version cannot be used together".into());
+    }
+    if extension_options {
+        kind = InstallKind::Extension;
+    } else if manifest.is_some() {
+        kind = InstallKind::Package;
+    }
     let package = match package {
         Some(package) => package,
         None => {
             let path = path
                 .as_deref()
-                .ok_or_else(|| "missing crate name (or use --path <directory>)".to_string())?;
+                .ok_or_else(|| "missing name (or use --path <directory>)".to_string())?;
             package_name_from_manifest(path)?
         }
     };
     if !valid_package_name(&package) {
         return Err(format!("invalid Cargo package name `{package}`"));
     }
-    let cdn_base = if build || path.is_some() {
-        None
-    } else {
-        crate::cdn::resolve_base(cdn.as_deref())?
-    };
     Ok(InstallOptions {
         package,
         version,
@@ -1777,7 +1883,9 @@ fn parse_args(args: &[String]) -> Result<InstallOptions, String> {
         force,
         build,
         repository,
-        cdn_base,
+        cdn,
+        manifest,
+        kind,
     })
 }
 
@@ -1844,7 +1952,7 @@ fn help_requested() -> &'static str {
 }
 
 pub fn print_help() {
-    println!("Usage: rpi install [<crate>] [options]\n\nInstall or upgrade a prebuilt Rust extension using the versioned rpi-extension.json protocol.\nRepository and latest stable version are resolved from crates.io metadata, and a repository move is followed for version discovery while previously published releases stay installable.\nNewer versions upgrade automatically; an already installed version is skipped.\n\nOptions:\n  --version <version>  Install an exact package version\n  --github <owner/repo> Use this GitHub repository; default version comes from package-specific tags\n  --cdn <URL>           Download release archives from this HTTPS CDN; manifests remain on GitHub\n  --build              Explicitly compile the extension with Cargo\n  --path <directory>   Build a local extension crate; crate name may be omitted\n  --locked             Require Cargo.lock to remain unchanged (with --build/--path)\n  --force, -f          Reinstall the same version or allow a downgrade/replacement\n  --help, -h           Show this help\n\nExamples:\n  rpi install rpi-todo\n  rpi install rpi-todo --version 0.2.0\n  rpi install my-extension --github owner/repo --version 1.2.3\n  rpi install rpi-todo --build\n  rpi install --path . --force\n\nA missing or incompatible prebuilt release is an error; Cargo compilation requires --build.");
+    println!("Usage: rpi install [<name>] [options]\n\nInstall a published Agent package or Rust extension globally. A name is checked against both publication sources unless the kind is explicit.\nExtensions can also be upgraded through this command. Agent package upgrades use `rpi package update`.\n\nOptions:\n  --kind <kind>        Install an extension or package without looking up the other kind\n  --version <version>  Install an exact release version\n  --manifest <URL>     Install an Agent package from a release manifest\n\nRust extension options (select the extension installer):\n  --github <owner/repo> Use this GitHub repository; default version comes from package-specific tags\n  --cdn <URL>           Download release archives from this HTTPS CDN; manifests remain on GitHub\n  --build              Explicitly compile the extension with Cargo\n  --path <directory>   Build a local extension crate; crate name may be omitted\n  --locked             Require Cargo.lock to remain unchanged (with --build/--path)\n  --force, -f          Reinstall the same version or allow a downgrade/replacement\n  --help, -h           Show this help\n\nExamples:\n  rpi install rpi-todo\n  rpi install rpi-todo --version 0.2.0\n  rpi install my-agent --kind package\n  rpi install my-extension --github owner/repo --version 1.2.3\n  rpi install rpi-todo --build\n  rpi install --path . --force\n\nA missing or incompatible prebuilt release is an error; Cargo compilation requires --build.");
 }
 
 fn print_uninstall_help() {
@@ -2365,6 +2473,72 @@ mod tests {
                 None => std::env::remove_var(crate::config::CONFIG_DIR_ENV),
             }
         }
+    }
+
+    #[test]
+    fn install_kind_is_auto_unless_an_option_selects_an_installer() {
+        for (flags, kind) in [
+            (&["demo"][..], InstallKind::Auto),
+            (&["demo", "--version", "1.0.0"], InstallKind::Auto),
+            (&["demo", "--kind", "extension"], InstallKind::Extension),
+            (&["demo", "--kind", "package"], InstallKind::Package),
+            (&["demo", "--github", "owner/repo"], InstallKind::Extension),
+            (&["demo", "--build"], InstallKind::Extension),
+            (&["demo", "--path", "../demo"], InstallKind::Extension),
+            (&["demo", "--force"], InstallKind::Extension),
+            (
+                &["demo", "--manifest", "https://example.test/release.json"],
+                InstallKind::Package,
+            ),
+        ] {
+            assert_eq!(parse_args(&args(flags)).unwrap().kind, kind, "{flags:?}");
+        }
+        for flags in [
+            &["demo", "--kind", "package", "--build"][..],
+            &["demo", "--kind", "package", "--force"],
+            &[
+                "demo",
+                "--kind",
+                "extension",
+                "--manifest",
+                "https://example.test/release.json",
+            ],
+            &["demo", "--kind", "extension", "--kind", "package"],
+        ] {
+            assert!(parse_args(&args(flags)).is_err(), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn auto_install_requires_one_match_and_one_confirmed_absence() {
+        assert_eq!(
+            detect_kind("demo", Ok(Some(1)), Ok(None::<i32>)),
+            Ok(Detected::Extension(1))
+        );
+        assert_eq!(
+            detect_kind("demo", Ok(None::<i32>), Ok(Some(2))),
+            Ok(Detected::Package(2))
+        );
+        assert!(detect_kind("demo", Ok(Some(1)), Ok(Some(2)))
+            .unwrap_err()
+            .contains("matches both"));
+        assert!(detect_kind("demo", Ok(None::<i32>), Ok(None::<i32>))
+            .unwrap_err()
+            .contains("no matching"));
+        assert!(detect_kind(
+            "demo",
+            Ok(Some(1)),
+            Err::<Option<i32>, _>("429 Too Many Requests".into())
+        )
+        .unwrap_err()
+        .contains("Agent package lookup failed: 429"));
+        assert!(detect_kind(
+            "demo",
+            Err::<Option<i32>, _>("invalid rpi-extension.json".into()),
+            Ok(Some(2))
+        )
+        .unwrap_err()
+        .contains("extension lookup failed: invalid rpi-extension.json"));
     }
 
     #[test]
