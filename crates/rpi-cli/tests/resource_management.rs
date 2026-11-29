@@ -314,7 +314,7 @@ async fn published_update_refuses_missing_and_local_packages_before_downloading(
 }
 
 #[tokio::test]
-async fn published_package_install_update_and_remove_use_the_same_registry() {
+async fn published_package_install_update_and_uninstall_use_the_same_registry() {
     use sha2::{Digest, Sha256};
     use std::io::Cursor;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -385,12 +385,32 @@ async fn published_package_install_update_and_remove_use_the_same_registry() {
     let inspect: Value = serde_json::from_slice(&inspect.stdout).unwrap();
     assert_eq!(inspect["data"]["resources"][0]["version"], "1.1.0");
     assert_eq!(inspect["data"]["resources"][0]["source"], update_url);
-    cli.ok(&["package", "remove", "demo", "--scope", "global"])
+
+    cli.install_package().await;
+    let project_before = cli.protected_bytes();
+    let missing_scope = cli.run(&["package", "uninstall", "demo"]).await;
+    assert!(!missing_scope.status.success());
+    let body: Value = serde_json::from_slice(&missing_scope.stdout).unwrap();
+    assert_eq!(body["error"], "explicit --scope project|global is required");
+    assert!(cli.root.join("agent/packages/demo").is_dir());
+    cli.assert_protected(&project_before);
+
+    let removed = cli
+        .ok(&["package", "uninstall", "demo", "--scope", "global"])
         .await;
+    let removed: Value = serde_json::from_slice(&removed.stdout).unwrap();
+    assert_eq!(removed["operation"], "remove");
+    assert_eq!(removed["data"]["outcome"], "removed");
     assert!(!cli.root.join("agent/packages/demo").exists());
+    cli.assert_protected(&project_before);
+
     let list = cli.ok(&["package", "list", "--scope", "global"]).await;
     let list: Value = serde_json::from_slice(&list.stdout).unwrap();
     assert_eq!(list["data"]["resources"], json!([]));
+
+    cli.ok(&["package", "remove", "demo", "--scope", "project"])
+        .await;
+    assert!(!cli.native().join("packages/demo").exists());
 }
 
 #[tokio::test]
