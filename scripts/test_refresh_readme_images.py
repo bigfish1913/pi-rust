@@ -359,12 +359,17 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertIn("EXPECTED_HEAD: ${{ steps.prepare.outputs.head }}", text)
         self.assertIn('gh pr merge "$number"', text)
         self.assertIn('--match-head-commit "$EXPECTED_HEAD"', text)
-        self.assertIn("--admin", text)
-        self.assertIn("--squash", text)
-        self.assertIn("--delete-branch", text)
-        self.assertIn("without waiting for CI", text)
+        self.assertIn("--auto --squash --delete-branch", text)
         self.assertIn("automation/readme-images", text)
-        self.assertNotIn("--auto", text)
+        self.assertIn("uses: ./.github/workflows/merge-automation-pr.yml", text)
+        self.assertIn("RPI_AUTOMERGE_APP_PRIVATE_KEY: ${{ secrets.RPI_AUTOMERGE_APP_PRIVATE_KEY }}", text)
+        self.assertIn("head: ${{ needs.refresh.outputs.head }}", text)
+        self.assertNotIn("--admin", text)
+        merge = workflow.with_name("merge-automation-pr.yml").read_text(encoding="utf-8")
+        self.assertIn("RPI_AUTOMERGE_APP_PRIVATE_KEY:\n        required: true", merge)
+        self.assertIn("environment: automation-merge", merge)
+        self.assertIn("secrets.RPI_AUTOMERGE_APP_PRIVATE_KEY", merge)
+        self.assertNotIn("RELEASE_AUTOMATION_TOKEN", merge)
 
 
 if __name__ == "__main__":

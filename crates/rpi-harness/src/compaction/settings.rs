@@ -8,7 +8,7 @@
 //! re-exports the struct for a stable `rpi_harness::compaction::settings` path.
 
 // Re-export so `super::mod` can surface them as `compaction::CompactionSettings`.
-pub use crate::types::{CompactionSettings, DEFAULT_COMPACTION_SETTINGS};
+pub use crate::types::{CompactionModelOverride, CompactionSettings, DEFAULT_COMPACTION_SETTINGS};
 
 /// Return whether context usage exceeds the configured compaction threshold.
 /// Mirrors TS `shouldCompact(contextTokens, contextWindow, settings)`:

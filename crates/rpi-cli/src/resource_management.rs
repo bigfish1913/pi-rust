@@ -1204,6 +1204,31 @@ fn explicit_source(path: &Path) -> Result<PathBuf> {
     }
     fs::canonicalize(normalized).map_err(err)
 }
+pub(crate) fn preflight_published_update(name: &str) -> Result<()> {
+    let cwd = std::env::current_dir().map_err(err)?;
+    let root = Scope::Global.root(&crate::config::AgentHome::process(), &cwd)?;
+    let (_lease, _) = observation_lease(&root)?;
+    ensure_complete(&root)?;
+    let inventory = receipts(&root)?;
+    let previous = inventory
+        .resources
+        .iter()
+        .find(|receipt| receipt.kind == Kind::Package && receipt.name.eq_ignore_ascii_case(name));
+    require_published_release(previous, name)?;
+    Ok(())
+}
+
+fn require_published_release<'a>(previous: Option<&'a Receipt>, name: &str) -> Result<&'a Receipt> {
+    let receipt = previous.ok_or("resource is not owned/installed; use install")?;
+    if receipt.name != name {
+        return Err("identity case collision".into());
+    }
+    if receipt.release.is_none() {
+        return Err("package was installed from a local path; use rpi package update NAME --scope global --path PATH".into());
+    }
+    Ok(receipt)
+}
+
 fn mutate(root: &Path, o: &Options, release: Option<&str>) -> Result<Value> {
     let _lease = mutation_lease(root)?;
     let mut r = receipts(root)?;
@@ -1268,13 +1293,10 @@ fn mutate(root: &Path, o: &Options, release: Option<&str>) -> Result<Value> {
     if matches!(o.op.as_str(), "update" | "reinstall") && previous.is_none() {
         return Err("resource is not owned/installed; use install".into());
     }
-    let same_release_version = if let Some(old) = previous
-        .as_ref()
-        .filter(|_| kind == Kind::Package && o.op == "update" && release.is_some())
-    {
-        if old.release.is_none() {
-            return Err("package was installed from a local path; use rpi package update NAME --scope global --path PATH".into());
-        }
+    let same_release_version = if kind == Kind::Package && o.op == "update" && release.is_some() {
+        // The preflight releases its observation lease before network I/O.
+        // Revalidate against the current receipt under the mutation lease.
+        let old = require_published_release(previous.as_ref(), name)?;
         let installed = old
             .version
             .as_deref()
@@ -1619,16 +1641,28 @@ fn run_with_release(kind: Option<Kind>, args: &[String], release: Option<&str>) 
             println!("{}", String::from_utf8_lossy(&bytes));
             0
         }
-        Err(e) => {
-            let bounded = e.chars().take(2048).collect::<String>();
-            let context = parse(kind, args).ok();
-            println!(
-                "{}",
-                json!({"version":1,"success":false,"operation":context.as_ref().map(|o|&o.op),"scope":context.as_ref().and_then(|o|o.scope),"kind":context.as_ref().and_then(|o|o.kind),"name":context.as_ref().and_then(|o|o.name.as_ref()),"error":bounded})
-            );
-            1
-        }
+        Err(error) => report_failure(parse(kind, args).ok().as_ref(), &error),
     }
+}
+
+pub(crate) fn report_published_update_error(name: &str, error: &str) -> i32 {
+    let context = Options {
+        op: "update".into(),
+        kind: Some(Kind::Package),
+        scope: Some(Scope::Global),
+        name: Some(name.into()),
+        ..Default::default()
+    };
+    report_failure(Some(&context), error)
+}
+
+fn report_failure(context: Option<&Options>, error: &str) -> i32 {
+    let bounded = error.chars().take(2048).collect::<String>();
+    println!(
+        "{}",
+        json!({"version":1,"success":false,"operation":context.map(|o|&o.op),"scope":context.and_then(|o|o.scope),"kind":context.and_then(|o|o.kind),"name":context.and_then(|o|o.name.as_ref()),"error":bounded})
+    );
+    1
 }
 
 #[cfg(test)]

@@ -51,6 +51,7 @@ use rpi_ai::types::{
 };
 use rpi_ai::{Model, Provider as AiProvider};
 
+use crate::compaction::tokens::estimate_default_context_tokens;
 use crate::compaction::{
     compact, estimate_context_tokens, prepare_compaction, should_compact, CompactionLlmOptions,
 };
@@ -59,7 +60,7 @@ use crate::events::{HarnessEvent, HarnessEventBus, RunEndEvent, RunEndOutcome, R
 use crate::messages::{
     convert_to_llm as harness_convert_to_llm,
     convert_to_llm_incremental as harness_convert_to_llm_incremental,
-    create_compaction_summary_message,
+    create_context_compaction_summary,
 };
 use crate::prompt_templates::format_prompt_template_invocation;
 use crate::result::{HarnessError, HarnessResult, OperationKind};
@@ -80,9 +81,9 @@ use crate::session::types::{
 use crate::skills::{format_skill_command, format_skill_invocation, parse_skill_command};
 use crate::system_prompt::compose_system_prompt;
 use crate::types::{
-    AgentHarnessOptions, AgentHarnessResources, AgentHarnessStreamOptions, CompactionSettings,
-    DrivingMode, HarnessTool, HarnessToolExecution, MessageDelivery, PromptTemplate, RetryPolicy,
-    SendMessageOptions, Skill,
+    AgentHarnessOptions, AgentHarnessResources, AgentHarnessStreamOptions, CompactionModelOverride,
+    CompactionSettings, DrivingMode, HarnessTool, HarnessToolExecution, MessageDelivery,
+    PromptTemplate, RetryPolicy, SendMessageOptions, Skill,
 };
 use crate::watcher::{watch_listener, HarnessWatcher};
 
@@ -784,6 +785,7 @@ struct HarnessInner {
     stream_options: AgentHarnessStreamOptions,
     retry: RetryPolicy,
     compaction: CompactionSettings,
+    compaction_model_overrides: BTreeMap<String, CompactionModelOverride>,
     /// v1 leaves the harness in `Automatic` driving mode; the field is kept so
     /// the contract mirrors TS `AgentHarnessOptions.drive`.
     #[allow(dead_code)]
@@ -817,6 +819,21 @@ struct HarnessInner {
     next_run_queue: SharedMessageQueue,
     /// Fast path only; durable context enqueue records remain authoritative.
     pending_context_lanes: std::collections::HashSet<String>,
+}
+
+impl HarnessInner {
+    /// Resolve effective compaction settings for `self.model` by applying any
+    /// exact `"provider/modelId"` override onto `self.compaction`.
+    fn effective_compaction_settings(&self) -> CompactionSettings {
+        if self.compaction_model_overrides.is_empty() {
+            return self.compaction;
+        }
+        let key = format!("{}/{}", self.model.provider, self.model.id);
+        match self.compaction_model_overrides.get(&key) {
+            Some(override_) => self.compaction.with_override(override_),
+            None => self.compaction,
+        }
+    }
 }
 
 // ===========================================================================
@@ -1243,6 +1260,7 @@ impl AgentHarness {
             stream_options: options.stream_options,
             retry: options.retry,
             compaction: options.compaction,
+            compaction_model_overrides: BTreeMap::new(),
             driving: options.drive,
             tool_execution: options.tool_execution,
             system_prompt: options.system_prompt,
@@ -1502,10 +1520,25 @@ impl AgentHarness {
         }
     }
 
-    /// The compaction budget in force, so a client can show how close the
-    /// context is to the threshold without duplicating the defaults.
+    /// The compaction budget in force for the currently active model, so a
+    /// client can show how close the context is to the threshold without
+    /// duplicating the defaults or per-model overrides.
     pub fn compaction_settings(&self) -> crate::types::CompactionSettings {
-        self.inner.lock().unwrap().compaction.clone()
+        self.inner.lock().unwrap().effective_compaction_settings()
+    }
+
+    /// Configure per-model compaction overrides, keyed by exact
+    /// `"provider/modelId"` strings.
+    ///
+    /// The effective settings returned by [`Self::compaction_settings`] and
+    /// used during compaction are resolved against the currently active model,
+    /// so calling [`AgentLane::set_model`] automatically picks up the new
+    /// model's override (or falls back to the base [`CompactionSettings`]).
+    pub fn set_compaction_model_overrides(
+        &self,
+        overrides: BTreeMap<String, CompactionModelOverride>,
+    ) {
+        self.inner.lock().unwrap().compaction_model_overrides = overrides;
     }
 
     /// The run recovery repaired and that is waiting to be continued, if any.
@@ -4199,9 +4232,11 @@ impl AgentHarness {
         }
     }
 
-    /// Load this lane's branch path, oldest-first. Returns an empty vec when
-    /// the lane is empty (no leaf).
-    async fn branch_path_oldest_first(&self) -> HarnessResult<Vec<Entry>> {
+    /// Load this lane's branch path, oldest-first, including the stop entry.
+    async fn branch_path_oldest_first(
+        &self,
+        stop_at_type: Option<&'static str>,
+    ) -> HarnessResult<Vec<Entry>> {
         let diagnostics =
             std::env::var_os("RPI_AGENT_DIAGNOSTICS").is_some_and(|value| value != "0");
         let started = diagnostics.then(std::time::Instant::now);
@@ -4214,13 +4249,21 @@ impl AgentHarness {
         let Some(leaf_id) = leaf else {
             return Ok(Vec::new());
         };
+        // Walk from the leaf for a bound on the older end of the path, then
+        // reverse the result into conversation order.
+        let bounded = stop_at_type.is_some();
         let query = EntryQuery {
             exclude_tool_program_bodies: true,
-            order: Some(EntryOrder::OldestFirst),
+            order: Some(if bounded {
+                EntryOrder::NewestFirst
+            } else {
+                EntryOrder::OldestFirst
+            }),
             ..Default::default()
         };
         let bounds = BranchBounds {
             start: Some(leaf_id),
+            stop_at_type,
             ..Default::default()
         };
         let result = self
@@ -4228,6 +4271,12 @@ impl AgentHarness {
             .view(&self.lane)
             .find_entries_on_branch(&query, &bounds)
             .await
+            .map(|mut entries| {
+                if bounded {
+                    entries.reverse();
+                }
+                entries
+            })
             .map_err(session_to_harness_err);
         if let Some(started) = started {
             eprintln!(
@@ -4284,7 +4333,7 @@ impl AgentHarness {
             resources: inner.resources.clone(),
             stream_options: inner.stream_options.clone(),
             retry: inner.retry.clone(),
-            compaction: inner.compaction,
+            compaction: inner.effective_compaction_settings(),
             tool_execution: inner.tool_execution,
             driving: inner.driving,
             models: inner.models.clone(),
@@ -5030,6 +5079,12 @@ impl AgentHarness {
 
         let snap = self.snapshot_config()?;
         let build_opts = Self::build_opts(&snap.entry_projectors, &snap.entry_transforms);
+        let estimate_usage =
+            if build_opts.entry_transforms.is_empty() && build_opts.entry_projectors.is_empty() {
+                estimate_default_context_tokens
+            } else {
+                estimate_context_tokens
+            };
         if snap.models.is_empty() {
             let mut outcome = HarnessRunOutcome::Failed {
                 leaf_id: String::new(),
@@ -5055,10 +5110,10 @@ impl AgentHarness {
             {
                 self.branch_context_default().await?
             } else {
-                let path = self.branch_path_oldest_first().await?;
+                let path = self.branch_path_oldest_first(None).await?;
                 build_session_context(&path, &build_opts)
             };
-            let ctx_tokens = estimate_context_tokens(&ctx.messages).tokens;
+            let ctx_tokens = estimate_usage(&ctx.messages).tokens;
             let window = snap.model.context_window as i64;
             if !should_compact(ctx_tokens, window, &snap.compaction) {
                 if build_opts.entry_transforms.is_empty() && build_opts.entry_projectors.is_empty()
@@ -5066,11 +5121,11 @@ impl AgentHarness {
                     prebuilt_context = Some(ctx);
                 }
             } else {
-                // Only materialize the full entry path when the cheap context
-                // check says compaction may actually be necessary. Run admission
+                // Only load entries through the last compaction when the cheap
+                // context check says a new summary may be necessary. Run admission
                 // precedes prompt persistence; recheck this later boundary too.
                 self.validate_native_durable_current().await?;
-                let path = self.branch_path_oldest_first().await?;
+                let path = self.branch_path_oldest_first(Some("compaction")).await?;
                 let mut compaction_applied = false;
                 if let Ok(Some(prep)) = prepare_compaction(&path, snap.compaction) {
                     let compaction_provider = Self::resolve_provider(&snap.models, &snap.model)
@@ -5147,7 +5202,7 @@ impl AgentHarness {
         } else if build_opts.entry_transforms.is_empty() && build_opts.entry_projectors.is_empty() {
             self.branch_context_default().await?
         } else {
-            let path = self.branch_path_oldest_first().await?;
+            let path = self.branch_path_oldest_first(None).await?;
             build_session_context_owned(path, &build_opts)
         };
         let system_prompt = Self::compose_prompt(
@@ -5332,6 +5387,10 @@ impl AgentHarness {
                 if enabled && model.context_window > 0 && provider.is_some() {
                     let cut_for_hook = Arc::clone(&post_compaction_cut);
                     Some(Arc::new(move |ctx: ShouldStopAfterTurnContext<'_>| -> BoxFuture<'static, Option<rpi_agent::AgentLoopTurnUpdate>> {
+                        let tokens = estimate_usage(&ctx.context.messages).tokens;
+                        if !should_compact(tokens, model.context_window as i64, &settings) {
+                            return Box::pin(async { None });
+                        }
                         let harness = harness.clone();
                         let model = model.clone();
                         let provider = provider.clone().expect("checked above");
@@ -5343,10 +5402,6 @@ impl AgentHarness {
                         let context = ctx.context.clone();
                         let new_messages_len = ctx.new_messages.len();
                         Box::pin(async move {
-                            let tokens = estimate_context_tokens(&context.messages).tokens;
-                            if !should_compact(tokens, model.context_window as i64, &settings) {
-                                return None;
-                            }
                             if let Err(error) = harness.validate_native_durable_current().await {
                                 // None alone means "no compaction" to the loop.
                                 // Use its existing fail-closed boundary so this
@@ -5367,7 +5422,7 @@ impl AgentHarness {
                             if harness.persist_compaction_entry(&compaction_run_id, &result, CompactionReason::Threshold).await.is_err() { return None; }
                             cut.store(new_messages_len, Ordering::Release);
                             let mut messages = Vec::with_capacity(result.retained_tail.len() + 1);
-                            messages.push(create_compaction_summary_message(&result.summary, result.tokens_before, 0));
+                            messages.push(create_context_compaction_summary(&result.summary, result.tokens_before, 0, result.retained_tail.len()));
                             messages.extend(result.retained_tail);
                             Some(rpi_agent::AgentLoopTurnUpdate { context: Some(AgentContext { system_prompt: context.system_prompt.clone(), messages, tools: context.tools.clone() }), model: None, thinking_level: None })
                         })
@@ -5640,7 +5695,7 @@ impl AgentHarness {
             {
                 self.branch_context_default().await?.messages
             } else {
-                let path = self.branch_path_oldest_first().await?;
+                let path = self.branch_path_oldest_first(None).await?;
                 build_session_context_owned(path, &build_opts).messages
             };
         };
@@ -5832,7 +5887,7 @@ impl AgentHarness {
             .await?;
 
         let snap = self.snapshot_config()?;
-        let path = self.branch_path_oldest_first().await?;
+        let path = self.branch_path_oldest_first(Some("compaction")).await?;
 
         let outcome = if path.is_empty() {
             CompactionOutcome::Declined {
@@ -8668,5 +8723,103 @@ mod recorded_recovery_tests {
         .await
         .is_err());
         assert_eq!(executions.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn compaction_branch_load_is_inclusive_and_chronological() {
+        let harness = AgentHarness::create(AgentHarnessOptions::default())
+            .await
+            .unwrap();
+        let session = harness.session();
+        session
+            .append_message(UserMessage::new("already summarized", 1).into())
+            .await
+            .unwrap();
+        let previous = session
+            .append_entry(
+                ProvisionedEntry {
+                    id: "previous-compaction".into(),
+                    kind: ProvisionedKind::Compaction {
+                        summary: "summary".into(),
+                        retained_tail: Vec::new(),
+                        tokens_before: 100,
+                        details: None,
+                        usage: None,
+                    },
+                },
+                "main",
+            )
+            .await
+            .unwrap();
+        let first = session
+            .append_message(UserMessage::new("first", 2).into())
+            .await
+            .unwrap();
+        let second = session
+            .append_message(UserMessage::new("second", 3).into())
+            .await
+            .unwrap();
+        let path = harness
+            .branch_path_oldest_first(Some("compaction"))
+            .await
+            .unwrap();
+        let ids: Vec<_> = path.iter().map(Entry::id).collect();
+        assert_eq!(ids, [previous.id(), first.as_str(), second.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn compaction_model_overrides_apply_per_model_and_on_switch() {
+        let model = |p, id| Model::new(id, id, rpi_ai::Api::Faux, p, "");
+        let cfg = |r, k| CompactionSettings {
+            enabled: true,
+            reserve_tokens: r,
+            keep_recent_tokens: k,
+        };
+        let ov = |r, k| CompactionModelOverride {
+            reserve_tokens: r,
+            keep_recent_tokens: k,
+        };
+        let base = cfg(16_384, 20_000);
+
+        let harness = AgentHarness::create(AgentHarnessOptions {
+            model: model("acme", "small"),
+            compaction: base,
+            ..Default::default()
+        })
+        .await
+        .expect("harness created");
+
+        assert_eq!(harness.compaction_settings(), base);
+        harness.set_compaction_model_overrides(BTreeMap::from([
+            ("acme/large".into(), ov(Some(40_000), Some(60_000))),
+            ("acme/partial".into(), ov(Some(8_000), None)),
+            ("acme/tiny".into(), ov(Some(1), Some(0))),
+        ]));
+        assert_eq!(harness.compaction_settings(), base);
+
+        harness.set_model(model("acme", "large")).await.unwrap();
+        assert_eq!(harness.compaction_settings(), cfg(40_000, 60_000));
+        assert_eq!(
+            harness.snapshot_config().unwrap().compaction,
+            cfg(40_000, 60_000)
+        );
+
+        harness.set_model(model("acme", "partial")).await.unwrap();
+        assert_eq!(harness.compaction_settings(), cfg(8_000, 20_000));
+
+        harness.set_model(model("acme", "tiny")).await.unwrap();
+        assert_eq!(harness.compaction_settings(), cfg(base.reserve_tokens, 0));
+
+        // Same modelId under a different provider must not match "acme/large".
+        harness.set_model(model("other", "large")).await.unwrap();
+        assert_eq!(harness.compaction_settings(), base);
+
+        harness.set_model(model("acme", "small")).await.unwrap();
+        assert_eq!(harness.compaction_settings(), base);
     }
 }

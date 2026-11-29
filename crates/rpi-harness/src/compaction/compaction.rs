@@ -604,7 +604,16 @@ fn turn_prefix_max_tokens(reserve_tokens: i64, model_max_tokens: u64) -> u64 {
 /// Build the per-call `SimpleStreamOptions` from the LLM options + a resolved
 /// `max_tokens`. Sets `api_key`/`signal`/`max_tokens`/`reasoning` (reasoning
 /// only when the model reasons AND a non-`Off` level is set — mirrors TS).
-fn build_summary_options(opts: &CompactionLlmOptions, max_tokens: u64) -> SimpleStreamOptions {
+fn build_summary_options(
+    opts: &CompactionLlmOptions,
+    max_tokens: u64,
+) -> Result<SimpleStreamOptions, CompactionError> {
+    if max_tokens == 0 {
+        return Err(CompactionError::summarization_failed(format!(
+            "Compaction reserveTokens must be at least {}",
+            crate::types::CompactionModelOverride::MIN_RESERVE_TOKENS
+        )));
+    }
     let mut o = opts
         .stream_options
         .merge_into(SimpleStreamOptions::default());
@@ -618,7 +627,7 @@ fn build_summary_options(opts: &CompactionLlmOptions, max_tokens: u64) -> Simple
             }
         }
     }
-    o
+    Ok(o)
 }
 
 /// `generateSummaryWithUsage`. Builds the conversation+prompt user message,
@@ -659,7 +668,7 @@ pub async fn generate_summary_with_usage(
         messages: summarization_messages,
         tools: Vec::new(),
     };
-    let options = build_summary_options(opts, max_tokens);
+    let options = build_summary_options(opts, max_tokens)?;
 
     let response = complete_simple_with_retries(
         opts.provider.clone(),
@@ -686,7 +695,12 @@ pub async fn generate_summary_with_usage(
     }
 
     let text = Content::text_only(&response.content, "\n");
-    Ok((text, response.usage.clone()))
+    if text.trim().is_empty() {
+        return Err(CompactionError::summarization_failed(
+            "Summarization returned an empty summary",
+        ));
+    }
+    Ok((text, response.usage))
 }
 
 /// `generateTurnPrefixSummary`. Same shape as the history summary but with the
@@ -714,7 +728,7 @@ pub async fn generate_turn_prefix_summary(
         messages: summarization_messages,
         tools: Vec::new(),
     };
-    let options = build_summary_options(opts, max_tokens);
+    let options = build_summary_options(opts, max_tokens)?;
 
     let response = complete_simple_with_retries(
         opts.provider.clone(),
@@ -741,7 +755,12 @@ pub async fn generate_turn_prefix_summary(
     }
 
     let text = Content::text_only(&response.content, "\n");
-    Ok((text, response.usage.clone()))
+    if text.trim().is_empty() {
+        return Err(CompactionError::summarization_failed(
+            "Turn prefix summarization returned an empty summary",
+        ));
+    }
+    Ok((text, response.usage))
 }
 
 // ---------------------------------------------------------------------------
@@ -834,10 +853,34 @@ mod tests {
                 ..Default::default()
             },
         };
-        let options = build_summary_options(&opts, 42);
+        let options = build_summary_options(&opts, 42).unwrap();
         assert_eq!(options.request_timeout(), Duration::from_secs(30));
         assert_eq!(options.stream_idle_timeout(), None);
         assert_eq!(options.max_tokens, Some(42));
+    }
+
+    #[tokio::test]
+    async fn empty_turn_prefix_summary_fails() {
+        use rpi_ai::providers::faux::{FauxProvider, FauxScript};
+
+        let provider = FauxProvider::new(FauxScript::new().with_text(" \n"));
+        let opts = CompactionLlmOptions {
+            model: provider.default_model().clone(),
+            provider,
+            api_key: None,
+            signal: CancellationToken::new(),
+            thinking_level: None,
+            retry: None,
+            custom_instructions: None,
+            stream_options: Default::default(),
+        };
+        let error = generate_turn_prefix_summary(&[], 512, &opts)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.message,
+            "Turn prefix summarization returned an empty summary"
+        );
     }
 
     fn user_msg(text: &str, seq: u64) -> Entry {

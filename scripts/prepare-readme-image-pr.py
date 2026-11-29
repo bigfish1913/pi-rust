@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Publish the refreshed README to a stable branch and an automation PR.
 
-The workflow that invokes this script immediately administrator-merges the
-restricted README image PR without waiting for normal CI. GH_TOKEN must be
-RELEASE_AUTOMATION_TOKEN, not GITHUB_TOKEN (whose PR events cannot trigger CI).
+The caller verifies the exact cache-date changes before using the merge App.
+RELEASE_AUTOMATION_TOKEN prepares the branch and allows ordinary CI to start
+when the merge App is unavailable.
 """
 
 import json
@@ -89,8 +89,7 @@ def prepare(root=ROOT):
         gh("create", "--base", "main", "--head", BRANCH,
            "--title", "docs: refresh WeChat group image cache key",
            "--body", "Automated daily README image cache-key refresh.\n\n"
-           "The trusted README automation workflow verifies this README-only "
-           "branch and merges it without waiting for normal CI.")
+           "The README automation workflow verifies and merges this cache-date update.")
         print("Created the README image refresh PR.")
     return head
 

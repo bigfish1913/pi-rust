@@ -11,9 +11,12 @@
 use std::collections::BTreeSet;
 
 use rpi_agent::message::AgentMessage;
-use rpi_ai::types::{AssistantMessage, Content, Message, Usage};
+use rpi_ai::types::{AssistantMessage, Content, Message};
 
-use crate::messages::{bash_execution_data, branch_summary_data, compaction_summary_data};
+use crate::messages::{
+    bash_execution_data, branch_summary_data, compaction_summary_data,
+    retained_compaction_tail_count,
+};
 use crate::session::types::Entry;
 
 // ---------------------------------------------------------------------------
@@ -184,6 +187,9 @@ pub fn serialize_conversation(messages: &[Message]) -> String {
                 }
             }
             Message::ToolResult(t) => {
+                if rpi_agent::is_transient_tool_result(t) {
+                    continue;
+                }
                 let content = Content::text_only(&t.content, "");
                 if !content.is_empty() {
                     parts.push(format!(
@@ -291,25 +297,7 @@ fn div_ceil(a: i64, b: i64) -> i64 {
     (a + b - 1) / b
 }
 
-/// Return the last valid assistant usage (stop_reason not aborted/error,
-/// `context_tokens > 0`) along with its index, or `None`. Mirrors
-/// `getLastAssistantUsageInfo`.
-fn last_assistant_usage_info(messages: &[AgentMessage]) -> Option<(Usage, usize)> {
-    for (i, msg) in messages.iter().enumerate().rev() {
-        if let AgentMessage::Assistant(a) = msg {
-            if a.stop_reason != rpi_ai::types::StopReason::Aborted
-                && a.stop_reason != rpi_ai::types::StopReason::Error
-                && a.usage.context_tokens() > 0
-            {
-                return Some((a.usage.clone(), i));
-            }
-        }
-    }
-    None
-}
-
-/// Estimated context-token usage for a message list. Mirrors
-/// `estimateContextTokens` + `ContextUsageEstimate`.
+/// Estimated context-token usage for a message list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContextUsageEstimate {
     pub tokens: i64,
@@ -318,34 +306,125 @@ pub struct ContextUsageEstimate {
     pub last_usage_index: Option<usize>,
 }
 
-pub fn estimate_context_tokens(messages: &[AgentMessage]) -> ContextUsageEstimate {
-    match last_assistant_usage_info(messages) {
-        None => {
-            let mut estimated = 0i64;
-            for m in messages {
-                estimated += estimate_tokens(m);
+use rpi_agent::{ToolResultContextRetention, EXPIRED_TOOL_RESULT_TEXT};
+
+/// Computes usage in reverse order. The measured anchor covers its own output
+/// and the input projected *before* that response. Keep the provider's actual
+/// usage and estimate only the change since it, including expired bodies.
+#[derive(Default)]
+pub(crate) struct ContextUsageScan {
+    estimate: ContextUsageEstimate,
+    current: ToolResultContextRetention,
+    measured: Option<ToolResultContextRetention>,
+    expired_delta: i64,
+}
+
+impl ContextUsageScan {
+    pub(crate) fn observe(
+        &mut self,
+        index: usize,
+        message: &AgentMessage,
+        allow_usage_anchor: bool,
+    ) {
+        let measured = self.measured.is_some();
+        let mut tokens = None;
+        match message {
+            AgentMessage::Assistant(assistant) => {
+                let reason = &assistant.stop_reason;
+                self.current.observe_assistant(reason);
+                if let Some(previous) = &mut self.measured {
+                    previous.observe_assistant(reason);
+                } else if allow_usage_anchor
+                    && !matches!(
+                        reason,
+                        rpi_ai::types::StopReason::Aborted | rpi_ai::types::StopReason::Error
+                    )
+                    && assistant.usage.context_tokens() > 0
+                {
+                    self.estimate.last_usage_index = Some(index);
+                    self.estimate.usage_tokens = assistant.usage.context_tokens();
+                    self.measured = Some(ToolResultContextRetention::default());
+                    return;
+                }
             }
-            ContextUsageEstimate {
-                tokens: estimated,
-                usage_tokens: 0,
-                trailing_tokens: estimated,
-                last_usage_index: None,
+            AgentMessage::ToolResult(result) => {
+                let expired = self.current.observe_result(result);
+                let placeholder = div_ceil(EXPIRED_TOOL_RESULT_TEXT.len() as i64, 4);
+                if let Some(previous) = &mut self.measured {
+                    if !previous.observe_result(result) && expired {
+                        self.expired_delta += placeholder - estimate_tokens(message);
+                    }
+                } else if expired {
+                    tokens = Some(placeholder);
+                }
             }
+            _ => {}
         }
-        Some((usage, index)) => {
-            let usage_tokens = usage.context_tokens();
-            let mut trailing_tokens = 0i64;
-            for m in messages.iter().skip(index + 1) {
-                trailing_tokens += estimate_tokens(m);
-            }
-            ContextUsageEstimate {
-                tokens: usage_tokens + trailing_tokens,
-                usage_tokens,
-                trailing_tokens,
-                last_usage_index: Some(index),
-            }
+        if !measured {
+            self.estimate.trailing_tokens += tokens.unwrap_or_else(|| estimate_tokens(message));
         }
     }
+
+    pub(crate) fn advance_older_turns(&mut self, turns: u8) {
+        self.current.advance_turns(turns);
+        if let Some(previous) = &mut self.measured {
+            previous.advance_turns(turns);
+        }
+    }
+
+    pub(crate) fn older_results_already_expired(&self) -> bool {
+        self.measured
+            .as_ref()
+            .is_some_and(ToolResultContextRetention::older_results_expired)
+    }
+
+    pub(crate) fn finish(mut self) -> ContextUsageEstimate {
+        self.estimate.tokens = self
+            .estimate
+            .usage_tokens
+            .saturating_add(self.expired_delta)
+            .max(0)
+            .saturating_add(self.estimate.trailing_tokens);
+        self.estimate
+    }
+}
+
+pub fn estimate_context_tokens(messages: &[AgentMessage]) -> ContextUsageEstimate {
+    // The context builder starts at the latest compaction; caller entry
+    // transforms can prepend items to that projection. The first projected
+    // summary still identifies the current retained tail.
+    let usage_start = messages
+        .iter()
+        .enumerate()
+        .find_map(|(index, message)| {
+            retained_compaction_tail_count(message)
+                .map(|tail_count| (index + 1).saturating_add(tail_count))
+        })
+        .unwrap_or(0);
+    estimate_context_tokens_from(messages, usage_start)
+}
+
+/// Fast path for the default context projection, whose summary is first.
+pub(crate) fn estimate_default_context_tokens(messages: &[AgentMessage]) -> ContextUsageEstimate {
+    let usage_start = messages
+        .first()
+        .and_then(retained_compaction_tail_count)
+        .map_or(0, |count| count.saturating_add(1));
+    estimate_context_tokens_from(messages, usage_start)
+}
+
+fn estimate_context_tokens_from(
+    messages: &[AgentMessage],
+    usage_start: usize,
+) -> ContextUsageEstimate {
+    let mut scan = ContextUsageScan::default();
+    for (index, message) in messages.iter().enumerate().rev() {
+        scan.observe(index, message, index >= usage_start);
+        if scan.older_results_already_expired() {
+            break;
+        }
+    }
+    scan.finish()
 }
 
 // ---------------------------------------------------------------------------
@@ -374,7 +453,7 @@ pub fn build_session_context(path_entries: &[Entry]) -> SessionContext {
 mod tests {
     use super::*;
     use rpi_agent::message::AgentMessage;
-    use rpi_ai::types::{UserContent, UserMessage};
+    use rpi_ai::types::{Usage, UserContent, UserMessage};
 
     fn user(text: &str) -> AgentMessage {
         AgentMessage::User(UserMessage::new(UserContent::Text(text.into()), 1))
@@ -439,6 +518,103 @@ mod tests {
         ))];
         let s = serialize_conversation(&msgs);
         assert_eq!(s, "[User]: hello");
+    }
+
+    fn retained_result(text: &str, additional_turns: u8) -> AgentMessage {
+        AgentMessage::ToolResult(Box::new(rpi_ai::types::ToolResultMessage {
+            role: rpi_ai::types::ToolResultRole,
+            tool_call_id: "catalog-call".into(),
+            tool_name: "catalog".into(),
+            content: vec![Content::text(text)],
+            details: Some(serde_json::json!({"rpi.providerContext": {
+                "action": "retain", "group": "catalog", "target": "fixture",
+                "items": ["schema"], "additionalTurns": additional_turns
+            }})),
+            usage: None,
+            added_tool_names: Vec::new(),
+            is_error: false,
+            timestamp: 0,
+        }))
+    }
+
+    fn assistant_usage(input: i64) -> AgentMessage {
+        let mut assistant =
+            AssistantMessage::empty(rpi_ai::types::Api::Faux, "fixture", "fixture", 0);
+        assistant.stop_reason = rpi_ai::types::StopReason::Stop;
+        assistant.usage.input = input;
+        AgentMessage::Assistant(Box::new(assistant))
+    }
+
+    #[test]
+    fn compaction_estimates_the_tail_until_a_new_assistant_measures_the_context() {
+        let summary = crate::messages::create_context_compaction_summary("summary", 20_100, 1, 2);
+        let mut messages = vec![
+            summary,
+            user("retained"),
+            assistant_usage(20_100),
+            user("next"),
+        ];
+        let estimate = estimate_default_context_tokens(&messages);
+        assert_eq!(estimate.tokens, 5);
+        assert_eq!(estimate.usage_tokens, 0);
+        assert_eq!(estimate.last_usage_index, None);
+
+        // Entry transforms can prepend context before the summary.
+        messages.insert(0, user("note"));
+        assert_eq!(estimate_context_tokens(&messages).tokens, 6);
+        messages.push(assistant_usage(120));
+        messages.push(user("tail"));
+        let measured = estimate_context_tokens(&messages);
+        assert_eq!(measured.tokens, 121);
+        assert_eq!(measured.last_usage_index, Some(5));
+    }
+
+    #[test]
+    fn expired_tool_result_stops_counting_toward_automatic_compaction() {
+        let body = "x".repeat(80_000);
+        let messages = [retained_result(&body, 0), assistant_usage(20_100)];
+        let estimate = estimate_context_tokens(&messages);
+        assert_eq!(estimate.usage_tokens, 20_100);
+        assert_eq!(estimate.tokens, 108, "{estimate:?}");
+        assert!(!crate::compaction::should_compact(
+            estimate.tokens,
+            8_192,
+            &crate::types::CompactionSettings {
+                enabled: true,
+                reserve_tokens: 1_024,
+                keep_recent_tokens: 0,
+            },
+        ));
+    }
+
+    #[test]
+    fn already_expired_result_does_not_reduce_newer_provider_usage_again() {
+        let body = "x".repeat(80_000);
+        let messages = [
+            retained_result(&body, 0),
+            assistant_usage(20_100),
+            assistant_usage(120),
+        ];
+        let estimate = estimate_context_tokens(&messages);
+        assert_eq!(estimate.tokens, 120);
+        assert_eq!(estimate.usage_tokens, 120);
+        assert_eq!(estimate.last_usage_index, Some(2));
+    }
+
+    #[test]
+    fn forget_after_measured_usage_expires_only_matching_older_content() {
+        let body = "x".repeat(80_000);
+        let mut forget = retained_result("forget", 0);
+        if let AgentMessage::ToolResult(result) = &mut forget {
+            result.details = Some(serde_json::json!({"rpi.providerContext": {
+                "action": "forget", "group": "catalog", "target": "fixture", "item": "schema"
+            }}));
+        }
+        let messages = [retained_result(&body, 20), assistant_usage(20_100), forget];
+        let estimate = estimate_context_tokens(&messages);
+        assert_eq!(estimate.tokens, 110);
+        assert_eq!(estimate.trailing_tokens, 2);
+        assert_eq!(estimate_context_tokens(&messages[..2]).tokens, 20_100);
     }
 
     #[test]

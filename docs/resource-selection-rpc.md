@@ -160,7 +160,15 @@ empty exact selection or `--no-extensions`; starting a host therefore requires
 writable native roots. It does not repair or rewrite a rejected session. See the
 [management contract](local-resource-management.md) for exclusion and recovery.
 
-Ready includes the normal native RPC capabilities and:
+In the native stdio RPC, discover `stop_run` through the ready frame's
+`supportedCommands`. It fences pending admission and requests cancellation of
+the current operation while preserving queued steering and follow-up messages.
+The command acknowledges the stop request. To know when an accepted operation
+has settled, match the `agent_settled` frame to the operation's request ID. An idle
+`stop_run` is harmless. Use `abort` when the client needs to reclaim queued
+messages, for example to restore them to its editor.
+
+Ready also includes:
 
 ```json
 {

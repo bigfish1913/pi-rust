@@ -25,6 +25,8 @@ pub(crate) struct EntryMeta {
     /// Retained compaction tails deliberately include Deferred messages.
     pub(crate) context_message_count: usize,
     pub(crate) stop_reason: Option<rpi_ai::types::StopReason>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) tool_result_context: bool,
 }
 
 impl EntryMeta {
@@ -55,6 +57,13 @@ impl EntryMeta {
                 _ => 0,
             },
             stop_reason: None,
+            tool_result_context: match entry {
+                Entry::Message(message) => has_tool_result_context(&message.message),
+                Entry::Compaction(compaction) => {
+                    compaction.retained_tail.iter().any(has_tool_result_context)
+                }
+                _ => false,
+            },
         };
         match entry {
             Entry::Message(message) => match &message.message {
@@ -138,6 +147,10 @@ impl EntryMeta {
                     Some(AgentMessageRole::User | AgentMessageRole::Assistant)
                 ))
     }
+}
+
+fn has_tool_result_context(message: &AgentMessage) -> bool {
+    matches!(message, AgentMessage::ToolResult(result) if rpi_agent::has_tool_result_context_directive(result))
 }
 
 mod checkpoint_role {

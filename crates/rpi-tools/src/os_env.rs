@@ -1405,7 +1405,6 @@ impl Shell for OsExecutionEnv {
         }
         // stdio.
         cmd.kill_on_drop(true);
-        cmd.stdin(std::process::Stdio::piped());
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
         #[cfg(unix)]
@@ -1419,11 +1418,18 @@ impl Shell for OsExecutionEnv {
             cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
         }
 
-        // Args: stdin transport → `bash -s` (no command argv); argv → append.
-        let transport = shell_cfg.transport;
         cmd.args(&shell_cfg.args);
-        if matches!(transport, CommandTransport::Argv) {
-            cmd.arg(command);
+        match shell_cfg.transport {
+            CommandTransport::Argv => {
+                // Commands given as arguments have no input. Provide EOF from
+                // spawn, even while another thread is launching a process.
+                cmd.stdin(std::process::Stdio::null());
+                cmd.arg(command);
+            }
+            CommandTransport::Stdin => {
+                // Legacy WSL bash reads the script from stdin via `bash -s`.
+                cmd.stdin(std::process::Stdio::piped());
+            }
         }
 
         let mut child = match cmd.spawn() {
@@ -1464,21 +1470,12 @@ impl Shell for OsExecutionEnv {
                 .insert(pid);
         }
 
-        // Stdin transport: write command then close. Closing happens on BOTH
-        // transports, and deliberately: anything that prompts (`npx` asking to
-        // install, `npm init`, a `read` in a script) must see EOF and fail fast,
-        // not block on a pipe that nothing will ever write to or close. tokio's
-        // `Child::wait` also drops stdin as a deadlock guard, but relying on that
-        // would make the guarantee a side effect of an implementation detail.
-        let mut stdin = child.stdin.take();
-        if matches!(transport, CommandTransport::Stdin) {
-            if let Some(stdin) = stdin.as_mut() {
-                use tokio::io::AsyncWriteExt;
-                let _ = stdin.write_all(command.as_bytes()).await;
-                let _ = stdin.flush().await;
-            }
+        // Close the script pipe after sending the command so `bash -s` sees EOF.
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(command.as_bytes()).await;
+            let _ = stdin.flush().await;
         }
-        drop(stdin);
 
         // Collect stdout/stderr via separate read tasks, firing callbacks.
         let mut stdout_buf = String::new();

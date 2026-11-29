@@ -10,8 +10,12 @@ number=$(jq -r '.number // empty' <<<"$release_pr")
 [[ -n "$branch" && -n "$number" ]] || exit 0
 [[ "$branch" == release-plz-* ]] || { echo 'unexpected release branch' >&2; exit 1; }
 git fetch origin "$branch"
-git switch --detach FETCH_HEAD
+prepared=$(git rev-parse FETCH_HEAD)
+python3 -B scripts/merge-automation-pr.py release-scope "$prepared"
+git switch --detach "$prepared"
 cargo update --workspace
+parity_manifest=scripts/fixtures/codemode-parity/Cargo.toml
+cargo update --manifest-path "$parity_manifest" -p rpi-plugin-sdk
 release_readmes=(README.md docs/rpi-tool/README.md)
 # An existing release branch may predate the Chinese README.
 if [[ -f README.zh-CN.md ]]; then
@@ -34,7 +38,8 @@ rustc --edition=2021 release-helper.rs -o .git/rpi-release-helper
 .git/rpi-release-helper validate "$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['workspace']['package']['version'])")" --allow-dirty
 git config user.name 'github-actions[bot]'
 git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-git add Cargo.toml Cargo.lock CHANGELOG.md "${release_readmes[@]}" crates/rpi-cli/embedded-docs
+git add Cargo.toml Cargo.lock CHANGELOG.md "${parity_manifest%Cargo.toml}Cargo.lock" \
+  "${release_readmes[@]}" crates/rpi-cli/embedded-docs
 if ! git diff --cached --quiet; then
   git commit -m 'chore(release): sync bundled release documentation'
   gh auth setup-git
@@ -43,4 +48,7 @@ fi
 is_draft=$(gh pr view "$number" --json isDraft --jq .isDraft)
 if [[ "$is_draft" == true ]]; then
   gh pr ready "$number"
+fi
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  printf 'head=%s\nnumber=%s\n' "$(git rev-parse HEAD)" "$number" >> "$GITHUB_OUTPUT"
 fi

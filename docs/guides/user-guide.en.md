@@ -128,12 +128,15 @@ Frequently used global options:
 --api-key <key>         per-run credential override
 --base-url <url>        endpoint override
 --timeout <seconds>     LLM request timeout, default 600
+--stream-idle-timeout <seconds> maximum silence between streamed response bytes, default 300, 0 disables it
 --thinking <level>      off/minimal/low/medium/high/xhigh/max
 --print, -p             run once and exit
 --mode text|json|rpc    output mode
 --continue, -c         continue the most recent session
 --resume, -r           choose a saved session
---session <id|path>    select a session
+--session <id|path>    resume a saved session
+--session-id <id>      use an exact session ID, creating it if missing
+--fork <id|path>       start a new session from saved history
 --session-dir <dir>    session directory
 --tools <list>         allow only these tools
 --exclude-tools <list> disable selected tools
@@ -151,6 +154,8 @@ Frequently used global options:
 --connect <host:port>  connect a remote TUI client
 ```
 
+When looking up a saved session by name, an exact session ID takes precedence over file name matches. An ID prefix or file name fragment must identify a single session. If several sessions match, pass the exact JSONL file path. An explicit path is resolved relative to the launch directory. For `--session`, the file must be under the configured session directory. `--fork` also accepts a session file outside that directory.
+
 Subcommands include:
 
 ```text
@@ -167,6 +172,10 @@ rpi package link|list|unlink
 ```
 
 The startup `Context` summary lists the effective `SYSTEM.md`, `APPEND_SYSTEM.md`, `AGENTS.md`, and `CLAUDE.md` resources. `/context` opens a temporary panel with the full resource list: type to filter, use ↑/↓ to browse, and press Esc or Enter to close. Closing only dismisses the panel; it does not clear chat history, model context, or loaded files. Use `/usage` for token and cost statistics. `/reload` refreshes the startup summary and the next `/context` panel. `/changelog` displays the release notes embedded in the current binary; `/changelog all` displays the complete history.
+
+### Transcript navigation
+
+On macOS the TUI defaults to `regular`, which uses terminal scrollback. Other platforms default to `fullscreen`, which uses the alternate screen. In either mode, use `/history older`, `/history newer`, and `/history latest` to change pages. In fullscreen, `Ctrl+Shift+F` searches the current transcript page. Press Enter or Shift+Enter to jump to the next or previous match.
 
 ### Skill commands
 

@@ -1,0 +1,65 @@
+name: Merge automation PR
+
+on:
+  workflow_call:
+    secrets:
+      RPI_AUTOMERGE_APP_PRIVATE_KEY:
+        required: true
+    inputs:
+      kind:
+        required: true
+        type: string
+      base:
+        required: true
+        type: string
+      head:
+        required: true
+        type: string
+      number:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  merge:
+    if: >-
+      github.repository == 'bigfish1913/pi-rust' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      vars.RPI_AUTOMERGE_APP_ID != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: automation-merge
+    concurrency:
+      group: automation-merge-main
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Create a repository-scoped merge token
+        id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.RPI_AUTOMERGE_APP_ID }}
+          private-key: ${{ secrets.RPI_AUTOMERGE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Validate and merge the prepared PR
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR_KIND: ${{ inputs.kind }}
+          EXPECTED_HEAD: ${{ inputs.head }}
+          PR_NUMBER: ${{ inputs.number }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -n "$PR_NUMBER" ]]; then args+=(--number "$PR_NUMBER"); fi
+          python -B scripts/merge-automation-pr.py "$PR_KIND" "$EXPECTED_HEAD" "${args[@]}"

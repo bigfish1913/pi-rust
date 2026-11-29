@@ -11,6 +11,27 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
+## [0.33.0](https://github.com/bigfish1913/pi-rust/compare/v0.32.0...v0.33.0) - 2026-11-29
+
+### Added
+
+- *(harness)* apply compaction.modelOverrides per model ([#464](https://github.com/bigfish1913/pi-rust/pull/464))
+- *(agent)* expire transient tool results from provider context ([#467](https://github.com/bigfish1913/pi-rust/pull/467))
+
+### Fixed
+
+- account for expired tool results in compaction budgets ([#470](https://github.com/bigfish1913/pi-rust/pull/470))
+- preflight package updates and bound history selection ([#469](https://github.com/bigfish1913/pi-rust/pull/469))
+- isolate resource queries and stabilize update and session state ([#468](https://github.com/bigfish1913/pi-rust/pull/468))
+- fit Host terminal history in one response ([#458](https://github.com/bigfish1913/pi-rust/pull/458))
+- drain Host RPC replies and speed up session reads ([#457](https://github.com/bigfish1913/pi-rust/pull/457))
+- *(rpc)* preserve queued messages when stopping a run ([#421](https://github.com/bigfish1913/pi-rust/pull/421))
+- validate package instructions and index session queries ([#455](https://github.com/bigfish1913/pi-rust/pull/455))
+
+### Other
+
+- *(cli)* unify package management commands ([#456](https://github.com/bigfish1913/pi-rust/pull/456))
+
 ## [0.32.0](https://github.com/bigfish1913/pi-rust/compare/v0.31.0...v0.32.0) - 2026-11-28
 
 ### Added

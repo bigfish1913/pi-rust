@@ -929,10 +929,11 @@ pub fn print_help() {
   --mini                         Use an in-memory session and disable native durable execution
   --continue, -c                 Continue the most recent session
   --resume, -r                   Browse and select a session to resume
-  --session <id|path>            Use a specific session (partial UUID or file)
+  --session <id|path>            Resume by session file path under --session-dir
+                                 or by an unambiguous ID prefix or file name fragment
   --session-id <id>              Use the exact session id, creating it if missing
   --fork <id|path>               Fork a session into a new one and start in the fork
-                                 (partial UUID, file name fragment, or file path)
+                                 (unambiguous ID prefix, file name fragment, or any session file path)
   --fork-entry <entryId>         With --fork: cut the new branch at this message
                                  entry. The entry id must match exactly
   --fork-position <at|before>    With --fork-entry: keep the selected message in the

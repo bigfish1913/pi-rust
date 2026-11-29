@@ -27,6 +27,7 @@ pub mod stream_fn;
 pub mod tool_execution_scope;
 pub mod tool_program;
 pub mod tool_program_observation;
+mod tool_result_context;
 pub mod types;
 
 pub use abort::AbortHandle;
@@ -47,6 +48,10 @@ pub use hooks::{
 pub use message::{AgentMessage, AgentMessageRole, CustomMessage};
 pub use queue::PendingMessageQueue;
 pub use stream_fn::{async_stream_fn, stream_fn, AsyncStreamFn, StreamFn, StreamSource};
+pub use tool_result_context::{
+    has_tool_result_context_directive, is_transient_tool_result, ToolResultContextRetention,
+    EXPIRED_TOOL_RESULT_TEXT,
+};
 pub use types::{
     AfterToolCallContext, AfterToolCallResult, AgentContext, AgentLoopTurnUpdate, AgentState,
     AgentToolResult, BeforeToolCallContext, BeforeToolCallResult, QueueMode,

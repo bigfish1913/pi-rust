@@ -195,6 +195,37 @@ async fn prepare_compaction_noop_on_empty_and_on_last_compaction() {
     );
 }
 
+#[test]
+fn latest_compaction_boundary_preserves_the_preparation() {
+    let archived = user_msg("summarized already", 1, None);
+    let Entry::Message(retained) = assistant_msg("old retained answer", 2, Some(archived.id()))
+    else {
+        unreachable!("fixture should be a message");
+    };
+    let previous = Entry::Compaction(rpi_harness::session::types::CompactionEntry {
+        base: base_of("compaction", "c1", 3, Some(archived.id())),
+        summary: "Existing summary".to_owned(),
+        retained_tail: vec![retained.message],
+        tokens_before: 20_100,
+        details: Some(serde_json::json!({"readFiles":["source.rs"],"modifiedFiles":["other.rs"]})),
+        usage: None,
+    });
+    let path = [archived, previous, user_msg("new request", 4, Some("c1"))];
+    let full = prepare_compaction(&path, DEFAULT_COMPACTION_SETTINGS)
+        .unwrap()
+        .unwrap();
+    let bounded = prepare_compaction(&path[1..], DEFAULT_COMPACTION_SETTINGS)
+        .unwrap()
+        .unwrap();
+    assert_eq!(bounded, full);
+    assert_eq!(
+        bounded.previous_summary.as_deref(),
+        Some("Existing summary")
+    );
+    assert!(bounded.file_ops.read.contains("source.rs"));
+    assert!(bounded.file_ops.edited.contains("other.rs"));
+}
+
 fn base_of(entry_type: &str, id: &str, seq: u64, parent: Option<&str>) -> EntryBase {
     EntryBase {
         entry_type: entry_type.to_string(),

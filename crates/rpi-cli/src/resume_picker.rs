@@ -11,11 +11,16 @@ use rpi_tui::{
     TuiAltScreen, TUI,
 };
 
-/// Select a project session before the main harness is built.
+/// Select a project session and return its ID before the main harness is built.
 ///
 /// Returns `Ok(None)` when the user cancels with Esc or Ctrl+C.
 pub async fn select(cwd: &Path) -> Result<Option<String>, String> {
-    select_in_dir(cwd, &crate::session::default_session_dir(cwd)).await
+    let Some(path) = select_in_dir(cwd, &crate::session::default_session_dir(cwd)).await? else {
+        return Ok(None);
+    };
+    crate::session::session_metadata_at(Path::new(&path))
+        .map(|metadata| Some(metadata.id))
+        .ok_or_else(|| format!("could not read selected session {path}"))
 }
 
 pub(crate) async fn select_in_dir(cwd: &Path, dir: &Path) -> Result<Option<String>, String> {
@@ -257,7 +262,7 @@ async fn build_items(
             description = format!("{} · {}", short_project_name(&meta.cwd), description);
         }
         items.push(
-            SelectItem::new(&meta.id, &label)
+            SelectItem::new(&meta.path, &label)
                 .with_description(&description)
                 .with_search_text(&format!("{label} {short_id} {file_name}")),
         );
@@ -334,7 +339,13 @@ mod tests {
             crate::session::SessionScope::All
         );
         let selected = list.get_selected_item().expect("All must have a row");
-        assert_eq!(selected.value, foreign_id);
+        assert!(Path::new(&selected.value).is_absolute());
+        assert_eq!(
+            crate::session::session_metadata_at(Path::new(&selected.value))
+                .unwrap()
+                .id,
+            foreign_id
+        );
         assert!(
             selected
                 .description
@@ -344,7 +355,10 @@ mod tests {
             "All rows must carry their project tag: {selected:?}"
         );
         let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(state.handle_event(enter).await.unwrap(), Some(foreign_id));
+        assert_eq!(
+            state.handle_event(enter).await.unwrap(),
+            Some(selected.value)
+        );
     }
 
     #[test]
@@ -388,5 +402,6 @@ mod tests {
             "01a0d919"
         );
         assert_eq!(short_session_id("abc"), "abc");
+        assert_eq!(short_session_id("abcdefg中xyz"), "abcdefg中");
     }
 }
