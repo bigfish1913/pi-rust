@@ -770,9 +770,10 @@ impl AgentTool for PluginToolAdapter {
             .runtime_handle
             .and_then(crate::ActionBridge::resolve_handle)
             .map(|bridge| {
-                bridge.for_invocation(
+                bridge.for_tool_invocation(
                     rpi_agent::tool_execution_scope::is_child_execution(),
                     invocation_signal,
+                    Some(tool_call_id.to_owned()),
                 )
             });
 

@@ -103,6 +103,7 @@ async fn a_narrowed_child_cannot_reenter_the_root_host_through_an_alias_tool() {
                 "timeoutSeconds": 300,
                 "tools": ["research_alias"],
             }),
+            None,
         )
         .await
         .unwrap();

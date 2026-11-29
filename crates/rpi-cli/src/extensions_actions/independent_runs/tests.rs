@@ -14,6 +14,7 @@ impl IndependentRuns {
             parent,
             owner,
             &json!({"op":"start","input":input,"maxTurns":8,"timeoutSeconds":300}),
+            None,
         )
         .await
     }
@@ -48,6 +49,12 @@ fn job(owner: u64) -> Arc<Job> {
         cancel: CancellationToken::new(),
         invocation_signal: None,
         state: Mutex::new(State::default()),
+        observation: Arc::new(ObservedChild::new(
+            "child".into(),
+            "parent".into(),
+            None,
+            "fixture",
+        )),
     })
 }
 fn delta(text: String) -> AgentEvent {
@@ -460,7 +467,7 @@ async fn independent_run_uses_the_input_and_generic_handle() {
         json!({"input":"x".repeat(24_001),"maxTurns":1,"timeoutSeconds":10}),
         json!({"input":INPUT,"maxTurns":1,"timeoutSeconds":10,"tools":["not_registered"]}),
     ] {
-        assert!(manager.start_run(&parent, 7, &invalid).await.is_err());
+        assert!(manager.start_run(&parent, 7, &invalid, None).await.is_err());
     }
     assert!(manager.roster().is_empty());
     let started = manager
@@ -470,6 +477,7 @@ async fn independent_run_uses_the_input_and_generic_handle() {
             &json!({
                 "input":INPUT,"maxTurns":1,"timeoutSeconds":10,"tools":[]
             }),
+            None,
         )
         .await
         .unwrap();
@@ -532,6 +540,7 @@ async fn independent_run_with_zero_max_turns_completes_35_turns() {
                 "timeoutSeconds": 10,
                 "tools": ["read"],
             }),
+            None,
         )
         .await
         .unwrap();
