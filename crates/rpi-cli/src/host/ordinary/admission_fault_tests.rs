@@ -9,6 +9,7 @@ struct SyncFault {
     block_once: AtomicBool,
     entered: Semaphore,
     release: Semaphore,
+    blocked_sync_completed: Semaphore,
     calls: AtomicUsize,
 }
 impl SyncFault {
@@ -18,6 +19,7 @@ impl SyncFault {
             block_once: AtomicBool::new(false),
             entered: Semaphore::new(0),
             release: Semaphore::new(0),
+            blocked_sync_completed: Semaphore::new(0),
             calls: AtomicUsize::new(0),
         })
     }
@@ -34,7 +36,8 @@ macro_rules! delegate {
             async fn cleanup(&self) { self.inner.cleanup().await; }
             async fn sync_file_and_parent(&self, path: &str, cancel: Option<&CancellationToken>) -> Result<(), FileError> {
                 self.fault.calls.fetch_add(1, Ordering::SeqCst);
-                if self.fault.block_once.swap(false, Ordering::SeqCst) {
+                let blocked = self.fault.block_once.swap(false, Ordering::SeqCst);
+                if blocked {
                     self.fault.entered.add_permits(1);
                     self.fault.release.acquire().await.unwrap().forget();
                 }
@@ -42,7 +45,11 @@ macro_rules! delegate {
                     self.inner.sync_file(path, false, cancel).await?;
                     return Err(FileError::new(FileErrorCode::Unknown, "injected private sync failure"));
                 }
-                self.inner.sync_file_and_parent(path, cancel).await
+                self.inner.sync_file_and_parent(path, cancel).await?;
+                if blocked {
+                    self.fault.blocked_sync_completed.add_permits(1);
+                }
+                Ok(())
             }
             $(async fn $name(&self, $($arg: $ty),*) -> Result<$ret, FileError> {
                 self.inner.$name($($arg),*).await
@@ -390,7 +397,7 @@ async fn cancelled_receipt_wait_retains_the_barrier_without_executing_input() {
         protocol::{Command, RequestId},
     };
     let (fixture, mut daemon, connection) =
-        daemon_fixture_with_timeout(Duration::from_millis(100)).await;
+        daemon_fixture_with_timeout(Duration::from_secs(1)).await;
     let provider = FauxProvider::new(FauxScript::new().with_text("must-not-run"));
     let record = fixture.record("sync-query-cancel", &provider, false).await;
     let fault = SyncFault::new(true);
@@ -438,6 +445,9 @@ async fn cancelled_receipt_wait_retains_the_barrier_without_executing_input() {
     let mut ipc = HostClient::connect(connection).await.unwrap();
     assert_eq!(ipc.call(Command::Status {}).await.unwrap()["owners"], 1);
     fault.release.add_permits(1);
+    // The synchronization entered by the cancelled request must complete.
+    // Wait for it before starting a second request with its own deadline.
+    permits(&fault.blocked_sync_completed, 1).await;
     let observed = ipc.call(query).await.unwrap();
     assert_eq!(observed["found"], true);
     assert_eq!(observed["execution"]["state"], "admitted");
