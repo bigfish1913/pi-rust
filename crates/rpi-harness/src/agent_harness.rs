@@ -80,9 +80,9 @@ use crate::session::types::{
 use crate::skills::{format_skill_command, format_skill_invocation, parse_skill_command};
 use crate::system_prompt::compose_system_prompt;
 use crate::types::{
-    AgentHarnessOptions, AgentHarnessResources, AgentHarnessStreamOptions, CompactionSettings,
-    DrivingMode, HarnessTool, HarnessToolExecution, MessageDelivery, PromptTemplate, RetryPolicy,
-    SendMessageOptions, Skill,
+    AgentHarnessOptions, AgentHarnessResources, AgentHarnessStreamOptions, CompactionModelOverride,
+    CompactionSettings, DrivingMode, HarnessTool, HarnessToolExecution, MessageDelivery,
+    PromptTemplate, RetryPolicy, SendMessageOptions, Skill,
 };
 use crate::watcher::{watch_listener, HarnessWatcher};
 
@@ -784,6 +784,7 @@ struct HarnessInner {
     stream_options: AgentHarnessStreamOptions,
     retry: RetryPolicy,
     compaction: CompactionSettings,
+    compaction_model_overrides: BTreeMap<String, CompactionModelOverride>,
     /// v1 leaves the harness in `Automatic` driving mode; the field is kept so
     /// the contract mirrors TS `AgentHarnessOptions.drive`.
     #[allow(dead_code)]
@@ -817,6 +818,21 @@ struct HarnessInner {
     next_run_queue: SharedMessageQueue,
     /// Fast path only; durable context enqueue records remain authoritative.
     pending_context_lanes: std::collections::HashSet<String>,
+}
+
+impl HarnessInner {
+    /// Resolve effective compaction settings for `self.model` by applying any
+    /// exact `"provider/modelId"` override onto `self.compaction`.
+    fn effective_compaction_settings(&self) -> CompactionSettings {
+        if self.compaction_model_overrides.is_empty() {
+            return self.compaction;
+        }
+        let key = format!("{}/{}", self.model.provider, self.model.id);
+        match self.compaction_model_overrides.get(&key) {
+            Some(override_) => self.compaction.with_override(override_),
+            None => self.compaction,
+        }
+    }
 }
 
 // ===========================================================================
@@ -1243,6 +1259,7 @@ impl AgentHarness {
             stream_options: options.stream_options,
             retry: options.retry,
             compaction: options.compaction,
+            compaction_model_overrides: BTreeMap::new(),
             driving: options.drive,
             tool_execution: options.tool_execution,
             system_prompt: options.system_prompt,
@@ -1502,10 +1519,25 @@ impl AgentHarness {
         }
     }
 
-    /// The compaction budget in force, so a client can show how close the
-    /// context is to the threshold without duplicating the defaults.
+    /// The compaction budget in force for the currently active model, so a
+    /// client can show how close the context is to the threshold without
+    /// duplicating the defaults or per-model overrides.
     pub fn compaction_settings(&self) -> crate::types::CompactionSettings {
-        self.inner.lock().unwrap().compaction.clone()
+        self.inner.lock().unwrap().effective_compaction_settings()
+    }
+
+    /// Configure per-model compaction overrides, keyed by exact
+    /// `"provider/modelId"` strings.
+    ///
+    /// The effective settings returned by [`Self::compaction_settings`] and
+    /// used during compaction are resolved against the currently active model,
+    /// so calling [`AgentLane::set_model`] automatically picks up the new
+    /// model's override (or falls back to the base [`CompactionSettings`]).
+    pub fn set_compaction_model_overrides(
+        &self,
+        overrides: BTreeMap<String, CompactionModelOverride>,
+    ) {
+        self.inner.lock().unwrap().compaction_model_overrides = overrides;
     }
 
     /// The run recovery repaired and that is waiting to be continued, if any.
@@ -4284,7 +4316,7 @@ impl AgentHarness {
             resources: inner.resources.clone(),
             stream_options: inner.stream_options.clone(),
             retry: inner.retry.clone(),
-            compaction: inner.compaction,
+            compaction: inner.effective_compaction_settings(),
             tool_execution: inner.tool_execution,
             driving: inner.driving,
             models: inner.models.clone(),
@@ -8668,5 +8700,61 @@ mod recorded_recovery_tests {
         .await
         .is_err());
         assert_eq!(executions.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod compaction_model_overrides_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn compaction_model_overrides_apply_per_model_and_on_switch() {
+        let model = |p, id| Model::new(id, id, rpi_ai::Api::Faux, p, "");
+        let cfg = |r, k| CompactionSettings {
+            enabled: true,
+            reserve_tokens: r,
+            keep_recent_tokens: k,
+        };
+        let ov = |r, k| CompactionModelOverride {
+            reserve_tokens: r,
+            keep_recent_tokens: k,
+        };
+        let base = cfg(16_384, 20_000);
+
+        let harness = AgentHarness::create(AgentHarnessOptions {
+            model: model("acme", "small"),
+            compaction: base,
+            ..Default::default()
+        })
+        .await
+        .expect("harness created");
+
+        assert_eq!(harness.compaction_settings(), base);
+        harness.set_compaction_model_overrides(BTreeMap::from([
+            ("acme/large".into(), ov(Some(40_000), Some(60_000))),
+            ("acme/partial".into(), ov(Some(8_000), None)),
+            ("acme/tiny".into(), ov(Some(1), Some(0))),
+        ]));
+        assert_eq!(harness.compaction_settings(), base);
+
+        harness.set_model(model("acme", "large")).await.unwrap();
+        assert_eq!(harness.compaction_settings(), cfg(40_000, 60_000));
+        assert_eq!(
+            harness.snapshot_config().unwrap().compaction,
+            cfg(40_000, 60_000)
+        );
+
+        harness.set_model(model("acme", "partial")).await.unwrap();
+        assert_eq!(harness.compaction_settings(), cfg(8_000, 20_000));
+
+        harness.set_model(model("acme", "tiny")).await.unwrap();
+        assert_eq!(harness.compaction_settings(), cfg(base.reserve_tokens, 0));
+
+        // Same modelId under a different provider must not match "acme/large".
+        harness.set_model(model("other", "large")).await.unwrap();
+        assert_eq!(harness.compaction_settings(), base);
+
+        harness.set_model(model("acme", "small")).await.unwrap();
+        assert_eq!(harness.compaction_settings(), base);
     }
 }
