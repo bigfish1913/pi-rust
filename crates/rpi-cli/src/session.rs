@@ -3665,7 +3665,8 @@ async fn resolve_restore_target(
         }
         SessionSelection::ById { id, dir } => find_session_metadata(id, cwd, dir).await,
         SessionSelection::ByExactId { id, dir } => {
-            let metas = list_session_metadata_in_dir(cwd, dir).await?;
+            let metas =
+                list_session_metadata_with_id_check(cwd, dir, SessionScope::All, Some(id)).await?;
             unique_session_match(metas.iter().filter(|meta| meta.id == *id), id)
         }
         SessionSelection::Fork { .. }
@@ -3705,7 +3706,8 @@ async fn find_session_metadata(
     if selector.is_empty() {
         return Ok(None);
     }
-    let metas = list_session_metadata_in_dir(cwd, dir).await?;
+    let metas =
+        list_session_metadata_with_id_check(cwd, dir, SessionScope::All, Some(selector)).await?;
     if let Some(exact_id) =
         unique_session_match(metas.iter().filter(|m| m.id == selector), selector)?
     {
@@ -4015,6 +4017,15 @@ pub(crate) async fn list_session_metadata_in_scope_in_dir(
     cwd: &str,
     dir: &Path,
     scope: SessionScope,
+) -> Result<Vec<JsonlSessionMetadata>, BuildError> {
+    list_session_metadata_with_id_check(cwd, dir, scope, None).await
+}
+
+async fn list_session_metadata_with_id_check(
+    cwd: &str,
+    dir: &Path,
+    scope: SessionScope,
+    requested_id: Option<&str>,
 ) -> Result<Vec<rpi_harness::session::jsonl::JsonlSessionMetadata>, BuildError> {
     use rpi_harness::session::jsonl::{
         JsonlSessionListOptions, JsonlSessionRepo, JsonlSessionRepoOptions,
@@ -4036,10 +4047,11 @@ pub(crate) async fn list_session_metadata_in_scope_in_dir(
         },
     };
     let metadata_lookup = StartupSpan::start(Phase::MetadataLookup);
-    let result = repo
-        .list_typed(&options)
-        .await
-        .map_err(|e| BuildError::SessionDir(format!("list sessions: {e}")));
+    let result = match requested_id {
+        Some(id) => repo.list_typed_for_id(&options, id).await,
+        None => repo.list_typed(&options).await,
+    }
+    .map_err(|e| BuildError::SessionDir(format!("list sessions: {e}")));
     if result.is_ok() {
         metadata_lookup.finish();
     }

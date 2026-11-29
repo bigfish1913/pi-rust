@@ -376,9 +376,24 @@ impl SseEventStream {
                             message: "Request was aborted".to_string(),
                         });
                     }
+                    use std::io::{Error, ErrorKind};
+
+                    let mut interrupted = e.is_timeout();
                     let mut source = String::new();
                     let mut current: &(dyn std::error::Error + 'static) = &e;
                     while let Some(next) = current.source() {
+                        // Hyper uses the same wrapper for an interrupted body
+                        // and for invalid framing. Inspect their I/O causes.
+                        interrupted |= next.downcast_ref::<Error>().is_some_and(|cause| {
+                            matches!(
+                                cause.kind(),
+                                ErrorKind::ConnectionAborted
+                                    | ErrorKind::ConnectionReset
+                                    | ErrorKind::BrokenPipe
+                                    | ErrorKind::UnexpectedEof
+                                    | ErrorKind::TimedOut
+                            )
+                        });
                         if !source.is_empty() {
                             source.push_str("; ");
                         }
@@ -390,9 +405,7 @@ impl SseEventStream {
                     } else {
                         format!("{} (caused by: {source})", e)
                     };
-                    return Err(AiError::Sse {
-                        message: format!("error reading sse body: {detail}"),
-                    });
+                    return Err(AiError::sse_body_read_error(detail, interrupted));
                 }
                 Some(Ok(chunk)) => {
                     if !chunk.is_empty() {
@@ -996,6 +1009,7 @@ mod tests {
             "{message}"
         );
         assert!(message.to_lowercase().contains("timed out"), "{message}");
+        assert_eq!(AiError::sse_body_retryability(&message), Some(true));
         server.abort();
     }
 }
