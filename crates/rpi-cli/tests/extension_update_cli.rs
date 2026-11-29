@@ -175,7 +175,7 @@ async fn corrupt_registries_fail_identically_and_help_still_works() {
 #[tokio::test]
 async fn unsupported_extension_commands_are_usage_errors_not_model_prompts() {
     let cli = Cli::new();
-    for subcommand in ["unknown", "link", "list", "unlink", "install"] {
+    for subcommand in ["unknown", "link", "unlink", "recover"] {
         let result = cli.run(&["extension", subcommand]).await;
         assert_eq!(result.0, 2, "{result:?}");
         assert!(result
