@@ -400,6 +400,10 @@ pub struct StableToolSchema {
 /// tells the plugin whether this call originated in an independent run. Older
 /// hosts may omit it.
 ///
+/// The CLI sets `projectResourcesAllowed` to its effective project resource
+/// decision. Hosts that omit this field have supplied no implicit project
+/// resource grant. The value applies to the injected workspace `cwd`.
+///
 /// **Consequence for plugin parameter types:** a plugin must tolerate unknown
 /// top-level keys in its arguments. Reading them out of a `serde_json::Value`
 /// does that naturally; a `#[serde(deny_unknown_fields)]` parameter struct

@@ -631,6 +631,7 @@ struct ProviderMessageCache {
     initialized: bool,
     source_len: usize,
     messages: Vec<Message>,
+    has_result_directives: bool,
 }
 
 impl ProviderMessageCache {
@@ -639,6 +640,7 @@ impl ProviderMessageCache {
             initialized: false,
             source_len: 0,
             messages: Vec::new(),
+            has_result_directives: false,
         }
     }
 
@@ -646,6 +648,7 @@ impl ProviderMessageCache {
         self.initialized = false;
         self.source_len = 0;
         self.messages.clear();
+        self.has_result_directives = false;
     }
 
     fn take_messages(
@@ -667,7 +670,11 @@ impl ProviderMessageCache {
             return None;
         }
         let suffix = &context.messages[self.source_len..];
-        self.messages.extend(convert(suffix));
+        let converted = convert(suffix);
+        self.has_result_directives |= converted
+            .iter()
+            .any(crate::tool_result_context::has_directive);
+        self.messages.extend(converted);
         self.source_len = context.messages.len();
         Some(std::mem::take(&mut self.messages))
     }
@@ -720,6 +727,9 @@ async fn stream_assistant_response(
         }
         let convert_started = diagnostics.enabled.then(Instant::now);
         let converted = (config.convert_to_llm)(messages).await;
+        provider_cache.has_result_directives = converted
+            .iter()
+            .any(crate::tool_result_context::has_directive);
         if let Some(started) = convert_started {
             diagnostics.convert_ns = AssistantRequestDiagnostics::elapsed_ns(started);
         }
@@ -752,8 +762,14 @@ async fn stream_assistant_response(
 
     let opts = config.to_stream_options(resolved_api_key);
     let stream_open_started = diagnostics.enabled.then(Instant::now);
+    let projection = provider_cache
+        .has_result_directives
+        .then(|| crate::tool_result_context::Projection::apply(&mut llm_context.messages));
     let mut response = stream_fn.open(&config.model, &llm_context, &opts).await;
     if cache_enabled {
+        if let Some(projection) = projection {
+            projection.restore(&mut llm_context.messages);
+        }
         provider_cache.source_len = context.messages.len();
         provider_cache.restore_messages(std::mem::take(&mut llm_context.messages));
     }
