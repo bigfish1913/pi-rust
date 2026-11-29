@@ -468,7 +468,7 @@ impl ScrollView {
     /// a kitty escape lives on the image's first row, which the visible slice
     /// no longer contains, so the placement has to be re-anchored to the first
     /// visible row and cropped to the rows that are still on screen.
-    pub(crate) fn rendered_document(&self) -> Option<Arc<RenderedDocument>> {
+    pub fn rendered_document(&self) -> Option<Arc<RenderedDocument>> {
         self.render_cache
             .lock()
             .ok()

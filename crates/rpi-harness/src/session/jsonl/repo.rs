@@ -694,24 +694,32 @@ async fn list_jsonl_session_metadata(
     let fs = &repo.fs;
     let mut metadata: Vec<JsonlSessionMetadata> = Vec::new();
     for directory in jsonl_session_directories(repo, query.cwd.as_deref()).await? {
-        let entries = file_result(
-            fs.list_dir(&directory, None).await,
-            &format!("Failed to list sessions directory {directory}"),
-        )?;
-        let files: Vec<_> = entries
-            .iter()
-            .filter(|entry| {
-                entry.kind != FileKind::Directory
-                    && entry.name.ends_with(".jsonl")
-                    && !entry.name.ends_with(".progress.jsonl")
-            })
-            .collect();
-        for file in files {
-            let lines = file_result(
-                fs.read_text_lines(&file.path.to_string_lossy(), Some(1), None)
-                    .await,
-                &format!("Failed to read session header {}", file.path.display()),
-            )?;
+        let entries = match fs.list_dir(&directory, None).await {
+            Ok(entries) => entries,
+            Err(error) if query.cwd.is_none() => {
+                tracing::debug!(%directory, %error, "skipping unreadable session directory");
+                continue;
+            }
+            Err(error) => {
+                return file_result(
+                    Err(error),
+                    &format!("Failed to list sessions directory {directory}"),
+                );
+            }
+        };
+        for file in entries.iter().filter(|entry| {
+            entry.kind != FileKind::Directory
+                && entry.name.ends_with(".jsonl")
+                && !entry.name.ends_with(".progress.jsonl")
+        }) {
+            let path = file.path.to_string_lossy();
+            let lines = match fs.read_text_lines(&path, Some(1), None).await {
+                Ok(lines) => lines,
+                Err(error) => {
+                    tracing::debug!(%path, %error, "skipping unreadable session header");
+                    continue;
+                }
+            };
             let first_line = match lines.first() {
                 Some(line) => line,
                 None => continue,
@@ -720,11 +728,7 @@ async fn list_jsonl_session_metadata(
                 Ok(h) => h,
                 Err(_) => continue,
             };
-            metadata.push(metadata_from_header(
-                &header,
-                &file.path.to_string_lossy(),
-                file.mtime_ms,
-            ));
+            metadata.push(metadata_from_header(&header, &path, file.mtime_ms));
         }
     }
     // Newest-first by modified_at (TS `right.modifiedAt - left.modifiedAt`).
