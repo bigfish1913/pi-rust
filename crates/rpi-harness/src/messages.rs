@@ -170,17 +170,50 @@ pub fn create_compaction_summary_message(
     tokens_before: i64,
     timestamp: i64,
 ) -> AgentMessage {
-    let data = serde_json::to_value(CompactionSummaryData {
+    compaction_summary_message(summary, tokens_before, timestamp, None)
+}
+
+/// A summary projected into model context marks the retained messages whose
+/// assistant usage predates this compaction.
+pub(crate) fn create_context_compaction_summary(
+    summary: impl Into<String>,
+    tokens_before: i64,
+    timestamp: i64,
+    retained_tail_count: usize,
+) -> AgentMessage {
+    compaction_summary_message(summary, tokens_before, timestamp, Some(retained_tail_count))
+}
+
+fn compaction_summary_message(
+    summary: impl Into<String>,
+    tokens_before: i64,
+    timestamp: i64,
+    retained_tail_count: Option<usize>,
+) -> AgentMessage {
+    let mut data = serde_json::to_value(CompactionSummaryData {
         summary: summary.into(),
         tokens_before,
     })
     .expect("CompactionSummaryData serializes");
+    if let Some(count) = retained_tail_count {
+        data["retainedTailCount"] = serde_json::Value::from(count);
+    }
     AgentMessage::Custom(CustomMessage {
         role: COMPACTION_SUMMARY_ROLE.into(),
         content: Vec::new(),
         data,
         timestamp,
     })
+}
+
+pub(crate) fn retained_compaction_tail_count(message: &AgentMessage) -> Option<usize> {
+    let AgentMessage::Custom(message) = message else {
+        return None;
+    };
+    if message.role != COMPACTION_SUMMARY_ROLE {
+        return None;
+    }
+    usize::try_from(message.data.get("retainedTailCount")?.as_u64()?).ok()
 }
 
 /// `createCustomMessage(customType, content, display, details, timestamp)`.

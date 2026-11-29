@@ -13,7 +13,10 @@ use std::collections::BTreeSet;
 use rpi_agent::message::AgentMessage;
 use rpi_ai::types::{AssistantMessage, Content, Message};
 
-use crate::messages::{bash_execution_data, branch_summary_data, compaction_summary_data};
+use crate::messages::{
+    bash_execution_data, branch_summary_data, compaction_summary_data,
+    retained_compaction_tail_count,
+};
 use crate::session::types::Entry;
 
 // ---------------------------------------------------------------------------
@@ -317,7 +320,12 @@ pub(crate) struct ContextUsageScan {
 }
 
 impl ContextUsageScan {
-    pub(crate) fn observe(&mut self, index: usize, message: &AgentMessage) {
+    pub(crate) fn observe(
+        &mut self,
+        index: usize,
+        message: &AgentMessage,
+        allow_usage_anchor: bool,
+    ) {
         let measured = self.measured.is_some();
         let mut tokens = None;
         match message {
@@ -326,10 +334,12 @@ impl ContextUsageScan {
                 self.current.observe_assistant(reason);
                 if let Some(previous) = &mut self.measured {
                     previous.observe_assistant(reason);
-                } else if !matches!(
-                    reason,
-                    rpi_ai::types::StopReason::Aborted | rpi_ai::types::StopReason::Error
-                ) && assistant.usage.context_tokens() > 0
+                } else if allow_usage_anchor
+                    && !matches!(
+                        reason,
+                        rpi_ai::types::StopReason::Aborted | rpi_ai::types::StopReason::Error
+                    )
+                    && assistant.usage.context_tokens() > 0
                 {
                     self.estimate.last_usage_index = Some(index);
                     self.estimate.usage_tokens = assistant.usage.context_tokens();
@@ -380,9 +390,36 @@ impl ContextUsageScan {
 }
 
 pub fn estimate_context_tokens(messages: &[AgentMessage]) -> ContextUsageEstimate {
+    // The context builder starts at the latest compaction; caller entry
+    // transforms can prepend items to that projection. The first projected
+    // summary still identifies the current retained tail.
+    let usage_start = messages
+        .iter()
+        .enumerate()
+        .find_map(|(index, message)| {
+            retained_compaction_tail_count(message)
+                .map(|tail_count| (index + 1).saturating_add(tail_count))
+        })
+        .unwrap_or(0);
+    estimate_context_tokens_from(messages, usage_start)
+}
+
+/// Fast path for the default context projection, whose summary is first.
+pub(crate) fn estimate_default_context_tokens(messages: &[AgentMessage]) -> ContextUsageEstimate {
+    let usage_start = messages
+        .first()
+        .and_then(retained_compaction_tail_count)
+        .map_or(0, |count| count.saturating_add(1));
+    estimate_context_tokens_from(messages, usage_start)
+}
+
+fn estimate_context_tokens_from(
+    messages: &[AgentMessage],
+    usage_start: usize,
+) -> ContextUsageEstimate {
     let mut scan = ContextUsageScan::default();
     for (index, message) in messages.iter().enumerate().rev() {
-        scan.observe(index, message);
+        scan.observe(index, message, index >= usage_start);
         if scan.older_results_already_expired() {
             break;
         }
@@ -506,6 +543,30 @@ mod tests {
         assistant.stop_reason = rpi_ai::types::StopReason::Stop;
         assistant.usage.input = input;
         AgentMessage::Assistant(Box::new(assistant))
+    }
+
+    #[test]
+    fn compaction_estimates_the_tail_until_a_new_assistant_measures_the_context() {
+        let summary = crate::messages::create_context_compaction_summary("summary", 20_100, 1, 2);
+        let mut messages = vec![
+            summary,
+            user("retained"),
+            assistant_usage(20_100),
+            user("next"),
+        ];
+        let estimate = estimate_default_context_tokens(&messages);
+        assert_eq!(estimate.tokens, 5);
+        assert_eq!(estimate.usage_tokens, 0);
+        assert_eq!(estimate.last_usage_index, None);
+
+        // Entry transforms can prepend context before the summary.
+        messages.insert(0, user("note"));
+        assert_eq!(estimate_context_tokens(&messages).tokens, 6);
+        messages.push(assistant_usage(120));
+        messages.push(user("tail"));
+        let measured = estimate_context_tokens(&messages);
+        assert_eq!(measured.tokens, 121);
+        assert_eq!(measured.last_usage_index, Some(5));
     }
 
     #[test]

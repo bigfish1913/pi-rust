@@ -202,7 +202,7 @@ impl AgentHarness {
             let _gate = self.message_writes.lock().await;
             let snap = self.snapshot_config()?;
             let scope = self.child_scope.lock().unwrap().child_token();
-            let path = self.branch_path_oldest_first().await?;
+            let path = self.branch_path_oldest_first(None).await?;
             let context = build_session_context(
                 &path,
                 &Self::build_opts(&snap.entry_projectors, &snap.entry_transforms),
