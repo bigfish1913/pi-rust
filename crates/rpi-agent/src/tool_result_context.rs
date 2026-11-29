@@ -5,10 +5,10 @@
 
 use rpi_ai::types::{Content, Message, StopReason, ToolResultMessage};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const DIRECTIVE: &str = "rpi.providerContext";
-const EXPIRED: &str = "[Tool result content expired.]";
+pub const EXPIRED_TOOL_RESULT_TEXT: &str = "[Tool result content expired.]";
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
@@ -45,54 +45,118 @@ pub fn is_transient_tool_result(result: &ToolResultMessage) -> bool {
         .is_some_and(|value| matches!(Directive::deserialize(value), Ok(Directive::Retain { .. })))
 }
 
+/// Whether a successful result carries a provider-context directive candidate.
+pub fn has_tool_result_context_directive(result: &ToolResultMessage) -> bool {
+    directive(result).is_some()
+}
+
+#[derive(Default)]
+struct ForgottenItems {
+    all: bool,
+    items: HashSet<String>,
+}
+
+impl ForgottenItems {
+    fn insert(&mut self, item: Option<&str>) {
+        if let Some(item) = item {
+            self.items.insert(item.into());
+        } else {
+            self.all = true;
+        }
+    }
+
+    fn matches(&self, items: &[&str]) -> bool {
+        self.all || items.iter().any(|item| self.items.contains(*item))
+    }
+}
+
+#[derive(Default)]
+struct ForgottenGroup {
+    all_targets: ForgottenItems,
+    targets: HashMap<String, ForgottenItems>,
+}
+
+/// Shared reverse walk for a single provider input boundary. Visit assistant
+/// messages and tool results from newest to oldest.
+#[derive(Default)]
+pub struct ToolResultContextRetention {
+    turns: u8,
+    forgotten: HashMap<String, ForgottenGroup>,
+}
+
+impl ToolResultContextRetention {
+    pub const MAX_ADDITIONAL_TURNS: u8 = 20;
+
+    pub fn counts_as_turn(reason: &StopReason) -> bool {
+        !matches!(
+            reason,
+            StopReason::Aborted | StopReason::Error | StopReason::Pending
+        )
+    }
+
+    pub fn observe_assistant(&mut self, reason: &StopReason) {
+        self.advance_turns(u8::from(Self::counts_as_turn(reason)));
+    }
+
+    pub fn advance_turns(&mut self, turns: u8) {
+        self.turns = self.turns.saturating_add(turns);
+    }
+
+    pub fn older_results_expired(&self) -> bool {
+        self.turns > Self::MAX_ADDITIONAL_TURNS
+    }
+
+    /// Record a forget directive and report whether this result's body has expired.
+    pub fn observe_result(&mut self, result: &ToolResultMessage) -> bool {
+        let Some(value) = directive(result) else {
+            return false;
+        };
+        match Directive::deserialize(value) {
+            Ok(Directive::Forget {
+                group,
+                target,
+                item,
+            }) => {
+                let group = self.forgotten.entry(group.into()).or_default();
+                if let Some(target) = target {
+                    group.targets.entry(target.into()).or_default().insert(item);
+                } else {
+                    group.all_targets.insert(item);
+                }
+                false
+            }
+            Ok(Directive::Retain {
+                group,
+                target,
+                items,
+                additional_turns,
+            }) => {
+                self.turns > additional_turns.min(Self::MAX_ADDITIONAL_TURNS)
+                    || self.forgotten.get(group).is_some_and(|forgotten| {
+                        forgotten.all_targets.matches(&items)
+                            || forgotten
+                                .targets
+                                .get(target)
+                                .is_some_and(|target| target.matches(&items))
+                    })
+            }
+            Err(_) => false,
+        }
+    }
+}
+
 pub(crate) struct Projection(Vec<(usize, Vec<Content>, Option<serde_json::Value>)>);
 
 impl Projection {
     pub(crate) fn apply(messages: &mut [Message]) -> Self {
-        let mut turns = 0u8;
-        let mut forget = HashSet::new();
+        let mut retention = ToolResultContextRetention::default();
         let mut expire = Vec::new();
         for (index, message) in messages.iter().enumerate().rev() {
             match message {
-                Message::Assistant(message)
-                    if !matches!(
-                        message.stop_reason,
-                        StopReason::Aborted | StopReason::Error | StopReason::Pending
-                    ) =>
-                {
-                    turns = turns.saturating_add(1);
-                }
+                Message::Assistant(message) => retention.observe_assistant(&message.stop_reason),
                 Message::ToolResult(result) => {
-                    let Some(value) = directive(result) else {
-                        continue;
-                    };
-                    let Ok(directive) = Directive::deserialize(value) else {
-                        continue;
-                    };
-                    match directive {
-                        Directive::Forget {
-                            group,
-                            target,
-                            item,
-                        } => {
-                            forget.insert((group, target, item));
-                        }
-                        Directive::Retain {
-                            group,
-                            target,
-                            items,
-                            additional_turns,
-                        } => {
-                            let forgotten = [Some(target), None].iter().any(|target| {
-                                forget.contains(&(group, *target, None))
-                                    || items
-                                        .iter()
-                                        .any(|item| forget.contains(&(group, *target, Some(*item))))
-                            });
-                            if turns > additional_turns.min(20) || forgotten {
-                                expire.push(index);
-                            }
-                        }
+                    if retention.observe_result(result) {
+                        expire.push(index);
                     }
                 }
                 _ => {}
@@ -103,7 +167,7 @@ impl Projection {
             let Message::ToolResult(result) = &mut messages[index] else {
                 unreachable!("projection only selects tool results");
             };
-            let replacement = vec![Content::text(EXPIRED)];
+            let replacement = vec![Content::text(EXPIRED_TOOL_RESULT_TEXT)];
             original.push((
                 index,
                 std::mem::replace(&mut result.content, replacement),
@@ -176,7 +240,7 @@ mod tests {
 
         let subsequent = &mut [result, completed()];
         let projection = Projection::apply(subsequent);
-        assert_eq!(content(&subsequent[0]), EXPIRED);
+        assert_eq!(content(&subsequent[0]), EXPIRED_TOOL_RESULT_TEXT);
         let Message::ToolResult(expired) = &subsequent[0] else {
             unreachable!()
         };
@@ -204,7 +268,7 @@ mod tests {
             tool("new", retained("db")),
         ];
         Projection::apply(messages);
-        assert_eq!(content(&messages[0]), EXPIRED);
+        assert_eq!(content(&messages[0]), EXPIRED_TOOL_RESULT_TEXT);
         assert_eq!(content(&messages[1]), "other");
         assert_eq!(content(&messages[3]), "forget");
         assert_eq!(content(&messages[4]), "new");

@@ -48,7 +48,10 @@ pub use hooks::{
 pub use message::{AgentMessage, AgentMessageRole, CustomMessage};
 pub use queue::PendingMessageQueue;
 pub use stream_fn::{async_stream_fn, stream_fn, AsyncStreamFn, StreamFn, StreamSource};
-pub use tool_result_context::is_transient_tool_result;
+pub use tool_result_context::{
+    has_tool_result_context_directive, is_transient_tool_result, ToolResultContextRetention,
+    EXPIRED_TOOL_RESULT_TEXT,
+};
 pub use types::{
     AfterToolCallContext, AfterToolCallResult, AgentContext, AgentLoopTurnUpdate, AgentState,
     AgentToolResult, BeforeToolCallContext, BeforeToolCallResult, QueueMode,

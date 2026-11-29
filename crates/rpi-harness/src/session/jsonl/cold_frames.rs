@@ -738,10 +738,16 @@ impl ResidentState {
     /// can contribute; an ordinary assistant usage lets us skip earlier bodies.
     pub fn context_usage_plan(&self, lane: &str) -> SessionResult<ContextUsagePlan> {
         let leaf = self.reducer.require_lane(lane)?;
-        let (indices, message_offset) = self.reducer.context_usage_indices(leaf.as_deref())?;
+        let selection = self.reducer.context_usage_selection(leaf.as_deref())?;
         Ok(ContextUsagePlan {
-            selected: self.refs(indices),
-            message_offset,
+            selected: self.refs(selection.indices),
+            message_offset: selection.message_offset,
+            message_count: selection.message_count,
+            earlier_directives: selection
+                .earlier_directives
+                .into_iter()
+                .map(|(turns, index)| (turns, self.reducer.payload(index).unwrap().clone()))
+                .collect(),
         })
     }
 
@@ -1054,53 +1060,73 @@ async fn read_entries(selected: Vec<JsonlPayload>) -> SessionResult<Vec<Entry>> 
 pub(super) struct ContextUsagePlan {
     selected: Vec<JsonlPayload>,
     message_offset: usize,
+    message_count: usize,
+    earlier_directives: Vec<(u8, JsonlPayload)>,
 }
+
+async fn read_context_usage_batch(
+    selected: &mut std::iter::Peekable<impl Iterator<Item = JsonlPayload>>,
+) -> SessionResult<Option<Vec<Entry>>> {
+    let Some(first) = selected.next() else {
+        return Ok(None);
+    };
+    // Resident entries and oversized cold rows are always handled alone.
+    let mut bytes = match &first {
+        JsonlPayload::Cold { source, .. } => Some(source.length),
+        JsonlPayload::Resident(_) => None,
+    };
+    let mut batch = vec![first];
+    while batch.len() < 16 {
+        let (Some(total), Some(JsonlPayload::Cold { source, .. })) = (bytes, selected.peek())
+        else {
+            break;
+        };
+        if total > 256 * 1024 || source.length > 256 * 1024 - total {
+            break;
+        }
+        bytes = Some(total + source.length);
+        batch.push(selected.next().unwrap());
+    }
+    read_entries(batch).await.map(Some)
+}
+
+fn project_for_context_usage(entry: Entry) -> Vec<rpi_agent::AgentMessage> {
+    crate::session::context::build_session_context_owned(vec![entry], &Default::default()).messages
+}
+
 impl ContextUsagePlan {
     pub async fn read(self) -> SessionResult<crate::compaction::ContextUsageEstimate> {
-        use crate::compaction::{estimate_context_tokens, ContextUsageEstimate};
-        let mut estimate = ContextUsageEstimate::default();
-        let mut offset = self.message_offset;
-        let mut selected = self.selected.into_iter().peekable();
-        while let Some(first) = selected.next() {
-            // Resident entries and oversized cold rows are always handled alone.
-            let mut bytes = match &first {
-                JsonlPayload::Cold { source, .. } => Some(source.length),
-                JsonlPayload::Resident(_) => None,
-            };
-            let mut batch = vec![first];
-            while batch.len() < 16 {
-                let (Some(total), Some(JsonlPayload::Cold { source, .. })) =
-                    (bytes, selected.peek())
-                else {
-                    break;
-                };
-                if total > 256 * 1024 || source.length > 256 * 1024 - total {
-                    break;
+        use crate::compaction::tokens::ContextUsageScan;
+        let mut scan = ContextUsageScan::default();
+        let mut offset = self.message_count;
+        let mut selected = self.selected.into_iter().rev().peekable();
+        while let Some(entries) = read_context_usage_batch(&mut selected).await? {
+            for entry in entries {
+                let messages = project_for_context_usage(entry);
+                offset = offset.checked_sub(messages.len()).ok_or_else(|| {
+                    SessionError::storage("context usage projection changed after selection")
+                })?;
+                for (index, message) in messages.iter().enumerate().rev() {
+                    scan.observe(offset + index, message);
                 }
-                bytes = Some(total + source.length);
-                batch.push(selected.next().unwrap());
-            }
-            for entry in read_entries(batch).await? {
-                let messages = crate::session::context::build_session_context_owned(
-                    vec![entry],
-                    &Default::default(),
-                )
-                .messages;
-                let group = estimate_context_tokens(&messages);
-                if let Some(index) = group.last_usage_index {
-                    estimate = ContextUsageEstimate {
-                        last_usage_index: Some(offset + index),
-                        ..group
-                    };
-                } else {
-                    estimate.trailing_tokens += group.trailing_tokens;
-                    estimate.tokens = estimate.usage_tokens + estimate.trailing_tokens;
-                }
-                offset += messages.len();
-                // The row and projected message bodies are dropped each iteration.
             }
         }
-        Ok(estimate)
+        if offset != self.message_offset {
+            return Err(SessionError::storage(
+                "context usage projection changed after selection",
+            ));
+        }
+        for (turns, earlier) in self.earlier_directives {
+            scan.advance_older_turns(turns);
+            for message in project_for_context_usage(earlier.read().await?)
+                .iter()
+                .rev()
+            {
+                // The latest measured anchor was in the selected suffix.
+                scan.observe(0, message);
+            }
+        }
+        Ok(scan.finish())
     }
 }
 

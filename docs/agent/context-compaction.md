@@ -50,6 +50,10 @@ CLI 从 `settings.json` 读取 `compaction`。可以用 `modelOverrides` 为特�
 
 [估算器](../../crates/rpi-harness/src/compaction/tokens.rs) 优先采用最近有效 assistant 的 `usage.context_tokens()`，再加其后消息的估算量。忽略 aborted/error 响应；没有有效 usage 时估算全部消息。文本使用 UTF-8 长度除以 4 向上取整，图片采用固定预算，均非精确 tokenizer 计数。
 
+压缩阈值估算与模型请求使用同一套[工具结果过期规则](../extensions/authoring.md#模型上下文中的临时工具结果)。
+如果一段正文在上次测量的请求中仍有效、在下一次请求中已过期，估算会减去其近似用量并计入过期提示。
+已在上次请求中过期的正文只扣除一次。会话历史仍保存完整结果，选取近期保留记录时使用历史条目预算。
+
 [切分器](../../crates/rpi-harness/src/compaction/cut_point.rs) 从后向前累计消息 token，并选择合法的保留起点。`toolResult` 不能成为起点，以保留对应的 assistant 工具调用。预算是近似保留目标，不是严格上限。
 
 若起点落在一轮对话中间，会分为较早完整历史、本轮前缀、保留后缀。空路径或最后一个 entry 已是压缩 entry 时，准备阶段返回无操作。

@@ -186,10 +186,8 @@ fn branch_query_ancestry_survives_checkpoint_and_startup_restore() {
             (vec![1], 3, true)
         );
         assert!(index.transcript_indices(Some("a"), &query).is_err());
-        assert_eq!(
-            index.context_usage_indices(Some("custom")).unwrap(),
-            (vec![0, 1, 2], 0)
-        );
+        let usage = index.context_usage_selection(Some("custom")).unwrap();
+        assert_eq!((usage.indices, usage.message_offset), (vec![0, 1, 2], 0));
     }
 }
 

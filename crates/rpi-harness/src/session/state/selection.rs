@@ -1,6 +1,16 @@
 //! Shared branch walks and query candidate selection. No payload is inspected.
 use super::*;
 use crate::session::types::TranscriptPageQuery;
+use rpi_agent::ToolResultContextRetention;
+
+pub(crate) struct ContextUsageSelection {
+    pub indices: Vec<usize>,
+    pub message_offset: usize,
+    pub message_count: usize,
+    /// Newest first. Each pair carries the intervening assistant count and a
+    /// directive-bearing entry before the latest measured usage.
+    pub earlier_directives: Vec<(u8, usize)>,
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct QueryAncestry {
@@ -9,6 +19,7 @@ pub(super) struct QueryAncestry {
     context: Option<usize>,
     // Length of the default context projection since the latest compaction.
     context_count: usize,
+    tool_result_context: bool,
 }
 
 impl QueryAncestry {
@@ -27,7 +38,9 @@ impl QueryAncestry {
             ancestry.context = Some(index);
             if meta.kind == "compaction" {
                 ancestry.context_count = 0;
+                ancestry.tool_result_context = false;
             }
+            ancestry.tool_result_context |= meta.tool_result_context;
             ancestry.context_count = ancestry
                 .context_count
                 .saturating_add(meta.context_message_count);
@@ -101,29 +114,66 @@ impl<P: Clone> IndexedState<P> {
         Ok((rows, ancestry.transcript_count, next.is_some()))
     }
 
-    pub(crate) fn context_usage_indices(
+    pub(crate) fn context_usage_selection(
         &self,
         leaf: Option<&str>,
-    ) -> SessionResult<(Vec<usize>, usize)> {
-        let mut next = self.ancestry_at(leaf)?.context;
-        let mut rows = Vec::new();
-        let mut offset = 0;
+    ) -> SessionResult<ContextUsageSelection> {
+        let ancestry = self.ancestry_at(leaf)?;
+        let mut next = ancestry.context;
+        let mut indices = Vec::new();
+        let mut message_offset = 0;
+        let mut earlier_directives = Vec::new();
         while let Some(index) = next {
             let entry = &self.metadata[index];
-            rows.push(index);
+            indices.push(index);
             if entry.kind == "compaction" {
                 break;
             }
             let parent = self.parent_ancestry(index);
             if entry.is_context_usage_anchor() {
-                offset = parent.context_count;
+                message_offset = parent.context_count;
+                earlier_directives = self.earlier_context_directives(parent);
                 break;
             }
             next = parent.context;
         }
-        rows.reverse();
-        Ok((rows, offset))
+        indices.reverse();
+        Ok(ContextUsageSelection {
+            indices,
+            message_offset,
+            message_count: ancestry.context_count,
+            earlier_directives,
+        })
     }
+
+    fn earlier_context_directives(&self, mut ancestry: QueryAncestry) -> Vec<(u8, usize)> {
+        let mut selected = Vec::new();
+        let mut total_turns = 0;
+        let mut skipped_turns = 0;
+        while let Some(index) = ancestry.context.filter(|_| ancestry.tool_result_context) {
+            let entry = &self.metadata[index];
+            if entry.tool_result_context {
+                selected.push((std::mem::take(&mut skipped_turns), index));
+            }
+            if entry.kind == "compaction" {
+                break;
+            }
+            if entry
+                .stop_reason
+                .as_ref()
+                .is_some_and(ToolResultContextRetention::counts_as_turn)
+            {
+                total_turns += 1;
+                if total_turns > ToolResultContextRetention::MAX_ADDITIONAL_TURNS {
+                    break;
+                }
+                skipped_turns += 1;
+            }
+            ancestry = self.parent_ancestry(index);
+        }
+        selected
+    }
+
     pub(crate) fn metadata(&self) -> &[EntryMeta] {
         &self.metadata
     }
