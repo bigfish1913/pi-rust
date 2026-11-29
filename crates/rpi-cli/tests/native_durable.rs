@@ -322,6 +322,52 @@ fn has_name(data: &Value, field: &str, name: &str) -> bool {
 }
 
 #[test]
+fn session_selectors_report_a_damaged_exact_id() {
+    let fixture = Fixture::new();
+    let id = "audit_id";
+    let prefix_match = "audit_id-extra";
+    let seed = fixture.start(false, &["--session-id", prefix_match]);
+    let journal = fixture.session_file();
+    drop(seed);
+
+    let other_project = fixture.root.path().join("sessions/--other-project--");
+    std::fs::create_dir(&other_project).unwrap();
+    std::fs::write(
+        other_project.join("2020-01-01T00-00-00-000Z_other_audit_id.jsonl"),
+        [0xff, b'\n'],
+    )
+    .unwrap();
+    let mut host = fixture.start(false, &["--session", id]);
+    assert_eq!(host.data("get_state", json!({}))["sessionId"], prefix_match);
+    drop(host);
+
+    let damaged_name = "2020-01-01T00-00-01-000Z_audit_id.jsonl";
+    let damaged = other_project.join(damaged_name);
+    let invalid_headers: &[&[u8]] = &[&[0xff, b'\n'], b"{\n", b""];
+    for &header in invalid_headers {
+        std::fs::write(&damaged, header).unwrap();
+        for flag in ["--session", "--session-id"] {
+            let output = fixture
+                .command(false, &["--no-extensions", flag, id])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{flag} accepted {header:?}");
+            assert!(stderr.contains(damaged_name), "{flag}: {stderr}");
+        }
+        assert_eq!(std::fs::read(&damaged).unwrap(), header);
+        assert!(!std::fs::read_dir(journal.parent().unwrap())
+            .unwrap()
+            .any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with("_audit_id.jsonl")));
+    }
+    fixture.assert_no_provider_calls();
+}
+
+#[test]
 fn native_durable_can_be_disabled_with_the_transition_flag() {
     let fixture = Fixture::new();
     let mut host = fixture.start(false, &["--no-session", "--no-tools"]);

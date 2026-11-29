@@ -53,7 +53,7 @@ use rpi_tools::env::{FileKind, FileSystem};
 
 use crate::error::{SessionError, SessionResult};
 use crate::session::jsonl::codec::{metadata_from_header, parse_header};
-use crate::session::jsonl::errors::file_result;
+use crate::session::jsonl::errors::{file_result, invalid_file};
 use crate::session::jsonl::storage::JsonlSessionStorage;
 use crate::session::jsonl::types::{
     JsonlSessionCreateOptions, JsonlSessionListOptions, JsonlSessionMetadata,
@@ -261,7 +261,17 @@ impl JsonlSessionRepo {
         &self,
         options: &JsonlSessionListOptions,
     ) -> SessionResult<Vec<JsonlSessionMetadata>> {
-        list_jsonl_session_metadata(self, options).await
+        list_jsonl_session_metadata(self, options, None).await
+    }
+
+    /// List session metadata for ID resolution, reporting unreadable headers
+    /// when the journal filename names the requested ID.
+    pub async fn list_typed_for_id(
+        &self,
+        options: &JsonlSessionListOptions,
+        id: &str,
+    ) -> SessionResult<Vec<JsonlSessionMetadata>> {
+        list_jsonl_session_metadata(self, options, Some(id)).await
     }
 
     /// Open a session by its rich JSONL metadata. Mirrors TS
@@ -690,6 +700,7 @@ async fn jsonl_session_directories(
 async fn list_jsonl_session_metadata(
     repo: &JsonlSessionRepo,
     query: &JsonlSessionListOptions,
+    requested_id: Option<&str>,
 ) -> SessionResult<Vec<JsonlSessionMetadata>> {
     let fs = &repo.fs;
     let mut metadata: Vec<JsonlSessionMetadata> = Vec::new();
@@ -713,22 +724,32 @@ async fn list_jsonl_session_metadata(
                 && !entry.name.ends_with(".progress.jsonl")
         }) {
             let path = file.path.to_string_lossy();
-            let lines = match fs.read_text_lines(&path, Some(1), None).await {
-                Ok(lines) => lines,
+            let header = match fs.read_text_lines(&path, Some(1), None).await {
+                Ok(lines) => match lines.first() {
+                    Some(line) => {
+                        parse_header(line).map_err(|error| invalid_file(&path, 1, &error))
+                    }
+                    None => Err(invalid_file(&path, 1, &"is missing a header")),
+                },
                 Err(error) => {
-                    tracing::debug!(%path, %error, "skipping unreadable session header");
-                    continue;
+                    file_result(Err(error), &format!("Failed to read session header {path}"))
                 }
             };
-            let first_line = match lines.first() {
-                Some(line) => line,
-                None => continue,
-            };
-            let header = match parse_header(first_line) {
-                Ok(h) => h,
-                Err(_) => continue,
-            };
-            metadata.push(metadata_from_header(&header, &path, file.mtime_ms));
+            match header {
+                Ok(header) => metadata.push(metadata_from_header(&header, &path, file.mtime_ms)),
+                Err(error) => {
+                    // Split after the timestamp. IDs can contain underscores.
+                    let filename_id = file
+                        .name
+                        .strip_suffix(".jsonl")
+                        .and_then(|name| name.split_once('_'))
+                        .map(|(_, id)| id);
+                    if filename_id.is_some() && filename_id == requested_id {
+                        return Err(error);
+                    }
+                    tracing::debug!(%path, %error, "skipping unreadable session header");
+                }
+            }
         }
     }
     // Newest-first by modified_at (TS `right.modifiedAt - left.modifiedAt`).
