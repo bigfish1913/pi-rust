@@ -520,6 +520,9 @@ pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
     if NON_RETRYABLE.iter().any(|p| lower.contains(p)) {
         return false;
     }
+    if let Some(retryable) = rpi_ai::AiError::sse_body_retryability(msg) {
+        return retryable;
+    }
     const RETRYABLE: &[&str] = &[
         "overloaded",
         "rate limit",
@@ -555,9 +558,6 @@ pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
         "ended without",
         "stream ended before message_stop",
         "stream ended before a terminal response event",
-        "error reading sse body",
-        "error reading a body from connection",
-        "unexpected eof",
         "http2 request did not get a response",
         "retry delay",
         "you can retry your request",
@@ -1023,21 +1023,15 @@ mod tests {
             message
         };
 
-        let retryable = [
-            "sse error: error reading sse body: stream closed",
-            "error reading a body from connection: connection reset by peer",
-            "TLS stream closed: Unexpected EOF",
-            "sse error: error reading sse body: error decoding response body (caused by: error reading a body from connection: unexpected EOF)",
-        ];
-        for text in retryable {
-            assert!(is_retryable_assistant_error(&error(text)), "{text}");
-        }
-
+        assert!(is_retryable_assistant_error(&error(
+            "sse error: interrupted sse body: error decoding response body (caused by: error reading a body from connection; end of file before message length reached)"
+        )));
         let non_retryable = [
             "error decoding response body",
-            "sse error: Could not parse Anthropic SSE event content_block_delta: EOF while parsing a value; data={\"type\":; raw=data: {\"type\":",
+            "sse error: error reading sse body: malformed framing after timeout-like text",
+            "sse error: Could not parse Anthropic SSE event content_block_delta: EOF while parsing a value; data=Unexpected EOF; raw=data: Unexpected EOF",
             "invalid_request_error: messages: field required",
-            "quota exceeded: error reading sse body",
+            "sse error: interrupted sse body: quota exceeded",
         ];
         for text in non_retryable {
             assert!(!is_retryable_assistant_error(&error(text)), "{text}");
