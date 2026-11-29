@@ -184,6 +184,9 @@ pub fn serialize_conversation(messages: &[Message]) -> String {
                 }
             }
             Message::ToolResult(t) => {
+                if rpi_agent::is_transient_tool_result(t) {
+                    continue;
+                }
                 let content = Content::text_only(&t.content, "");
                 if !content.is_empty() {
                     parts.push(format!(
