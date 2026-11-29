@@ -7,6 +7,20 @@ use crate::host::{
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const DEADLINE: Duration = Duration::from_secs(5);
+
+#[test]
+fn admission_during_native_recovery_is_reported_as_busy() {
+    use crate::host::{ordinary::admission_error, service::ServiceError};
+    use rpi_harness::durable::DurableError;
+
+    let error = admission_error(DurableError::Recovering);
+    assert!(matches!(
+        service_error(ServiceError::Backend(error)),
+        Reply::Error {
+            code: ErrorCode::Busy
+        }
+    ));
+}
 struct Fixture {
     _root: tempfile::TempDir,
     config: ControlConfig,
