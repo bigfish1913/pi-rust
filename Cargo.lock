@@ -2322,6 +2322,7 @@ dependencies = [
  "futures",
  "image",
  "jsonschema",
+ "memchr",
  "nix",
  "regex",
  "rpi-agent",

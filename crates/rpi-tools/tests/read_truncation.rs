@@ -195,6 +195,108 @@ async fn read_rejects_offset_beyond_end() {
 }
 
 #[tokio::test]
+async fn native_large_text_preview_matches_eager_ranges_and_metadata() {
+    let (memory, memory_ctx) = fresh_context();
+    let dir = tempfile::tempdir().unwrap();
+    let native_ctx = ExecutionToolContext::new(
+        Arc::new(rpi_tools::OsExecutionEnv::with_cwd(
+            dir.path().to_path_buf(),
+        )),
+        None,
+    );
+    let eager = rpi_tools::create_read_tool(&memory_ctx, None);
+    let native = rpi_tools::create_read_tool(&native_ctx, None);
+
+    let mut split_utf8 = vec![b'a'; 64 * 1024 - 1];
+    split_utf8.extend_from_slice("\u{feff}猫\r\n".as_bytes());
+    split_utf8.extend_from_slice(b"second\xff\r\n\nlast\n");
+    let cases = [
+        (
+            "many.txt",
+            "猫é\r\n\n".repeat(19000).into_bytes(),
+            vec![
+                serde_json::json!({}),
+                serde_json::json!({"offset": 10000, "limit": 2}),
+                serde_json::json!({"offset": 38000, "limit": 2}),
+                serde_json::json!({"offset": 38001}),
+                serde_json::json!({"offset": 38002}),
+                serde_json::json!({"offset": 0, "limit": 0}),
+            ],
+        ),
+        (
+            "split.txt",
+            split_utf8,
+            vec![
+                serde_json::json!({}),
+                serde_json::json!({"offset": 2}),
+                serde_json::json!({"offset": 2, "limit": 2}),
+            ],
+        ),
+        (
+            "exact.txt",
+            format!(
+                "{}\n{}",
+                "x".repeat(rpi_tools::DEFAULT_MAX_BYTES),
+                "next\n".repeat(4096)
+            )
+            .into_bytes(),
+            vec![serde_json::json!({}), serde_json::json!({"limit": 1})],
+        ),
+        (
+            "invalid-tail.txt",
+            {
+                let mut bytes = b"earlier\n".repeat(10000);
+                bytes.extend_from_slice(b"\xfftail\xe4");
+                bytes
+            },
+            vec![serde_json::json!({"offset": 10001})],
+        ),
+    ];
+    for (path, bytes, ranges) in cases {
+        std::fs::write(dir.path().join(path), &bytes).unwrap();
+        seed(&memory, path, bytes).await;
+        for mut params in ranges {
+            params["path"] = path.into();
+            let expected = run_read(eager.clone(), params.clone()).await;
+            let actual = run_read(native.clone(), params.clone()).await;
+            match (expected, actual) {
+                (Ok(expected), Ok(actual)) => {
+                    assert_eq!(text_output(&actual), text_output(&expected), "{params}");
+                    assert_eq!(actual.details, expected.details, "{params}");
+                }
+                (Err(AgentError::Tool(expected)), Err(AgentError::Tool(actual))) => {
+                    assert_eq!(actual, expected, "{params}");
+                }
+                (expected, actual) => {
+                    panic!("different result variants for {params}: {expected:?} {actual:?}")
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_large_image_is_read_in_full_after_signature_detection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bytes = vec![0xff, 0xd8, 0xff, 0xe0];
+    bytes.resize(80 * 1024, 0);
+    std::fs::write(dir.path().join("attachment"), &bytes).unwrap();
+    let ctx = ExecutionToolContext::new(
+        Arc::new(rpi_tools::OsExecutionEnv::with_cwd(
+            dir.path().to_path_buf(),
+        )),
+        None,
+    );
+    let tool = rpi_tools::create_read_tool(&ctx, None);
+    let result = run_read(tool, serde_json::json!({"path": "attachment"}))
+        .await
+        .unwrap();
+    let expected = rpi_tools::encode_base64(&bytes);
+    assert!(matches!(&result.content[1],
+        rpi_agent::types::TextContentOrImage::Image(image) if &*image.data == expected));
+}
+
+#[tokio::test]
 async fn read_detects_supported_image_by_content() {
     use rpi_tools::encode_base64;
     let (env, ctx) = fresh_context();
