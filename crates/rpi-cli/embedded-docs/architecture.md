@@ -235,6 +235,11 @@ User said "保持一致" (keep consistent with the TS source) → port the provi
 
 Rust providers are each their own submodule under `crates/rpi-ai/src/providers/`. HTTP via `reqwest` (streaming SSE via `reqwest::Response::bytes_stream()`). Each provider **does not** use the official SDK — the TS source calls raw REST too (`anthropic-messages.ts` uses `@anthropic-ai/sdk` but only as an HTTP/payload helper; we go straight to reqwest to keep it dependency-light and uniform across providers).
 
+Anthropic Messages, OpenAI Completions, and OpenAI Responses share an SSE
+decoder. It advances through each received chunk in byte order, keeps an
+unfinished line across chunk boundaries, and decodes UTF-8 once that line is
+complete. A frame can be delivered as soon as its terminating empty line arrives.
+
 ## 4. Agent runtime (`pi-agent`)
 
 Mirrors `packages/agent/src/agent.ts` + `agent-loop.ts` + `types.ts`.
