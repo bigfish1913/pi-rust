@@ -1891,6 +1891,22 @@ pub(crate) async fn interactive_tui_with_terminal(
             if state_tick.drain_editor_text() {
                 tui_tick.request_render(false);
             }
+            let notifications = side_context.ui_dialog.take_notifications();
+            if !notifications.is_empty() {
+                for notification in notifications {
+                    let text = crate::remote::session::notification_text(
+                        &notification.message,
+                        notification.notify_type,
+                    );
+                    if notification.notify_type == Some(rpi_extensions::UiNotificationLevel::Error)
+                    {
+                        add_error_message(&state_tick.notice_container(), &text);
+                    } else {
+                        add_note_message(&state_tick.notice_container(), &text);
+                    }
+                }
+                tui_tick.request_render(false);
+            }
             // Tell extensions the draft changed (voice barge-in). Runs after the
             // drain so an injected transcription also counts as a change.
             state_tick.sync_editor_change();
@@ -3967,19 +3983,15 @@ pub(crate) async fn interactive_tui_with_terminal(
                     // error without an extra stderr pointer.
                     add_error_message(&state.notice_container(), &outcome.summary);
                 } else if outcome.had_warnings {
-                    // Reload succeeded but produced soft diagnostics (skill
-                    // shadowing, name validation, …). The details are printed
-                    // to stderr; keep this as an informational note so a
-                    // successful reload isn't shown as a red ✗ error.
                     add_note_message(
                         &state.notice_container(),
-                        &format!(
-                            "{} (with warnings — see stderr for details).",
-                            outcome.summary
-                        ),
+                        &format!("{} (with warnings)", outcome.summary),
                     );
                 } else {
                     add_note_message(&state.notice_container(), &outcome.summary);
+                }
+                for detail in outcome.details {
+                    add_note_message(&state.notice_container(), &detail);
                 }
                 tui.request_render(false);
             }

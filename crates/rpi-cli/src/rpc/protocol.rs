@@ -285,6 +285,7 @@ impl<'de> serde::Deserialize<'de> for PromptPayload {
 }
 
 pub const SUPPORTED_EVENTS: &[&str] = &[
+    "extension_ui_request",
     "session_entry_committed",
     "external_tool_request",
     "external_tool_request_closed",

@@ -39,6 +39,17 @@ pub enum RemoteEvent {
         #[serde(rename = "requestId")]
         request_id: String,
     },
+    ExtensionUiRequest {
+        id: String,
+        method: String,
+        message: String,
+        #[serde(
+            rename = "notifyType",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        notify_type: Option<rpi_extensions::UiNotificationLevel>,
+    },
     AgentStart,
     AgentEnd {
         #[serde(rename = "messageCount")]
@@ -134,6 +145,7 @@ impl RemoteEvent {
         match self {
             RemoteEvent::UiDialogRequest { .. } => "ui_dialog_request",
             RemoteEvent::UiDialogClosed { .. } => "ui_dialog_closed",
+            RemoteEvent::ExtensionUiRequest { .. } => "extension_ui_request",
             RemoteEvent::AgentStart => "agent_start",
             RemoteEvent::AgentEnd { .. } => "agent_end",
             RemoteEvent::RetryScheduled { .. } => "retry_scheduled",
@@ -521,6 +533,18 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn notify_wire_matches_pi_with_an_optional_level() {
+        for wire in [
+            serde_json::json!({"type":"extension_ui_request","id":"n1","method":"notify","message":"ready"}),
+            serde_json::json!({"type":"extension_ui_request","id":"n2","method":"notify","message":"failed","notifyType":"error"}),
+        ] {
+            let event: RemoteEvent = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(event.type_tag(), "extension_ui_request");
+            assert_eq!(serde_json::to_value(event).unwrap(), wire);
+        }
     }
 
     #[test]

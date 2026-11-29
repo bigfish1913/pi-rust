@@ -1316,6 +1316,10 @@ pub enum RuntimeActionId {
     /// Poll, cancel and dispose take `runId`. The caller must dispose finished
     /// runs. Tool selection can only narrow the parent's active tools.
     IndependentRun = 33,
+    /// Publish a one-way UI notification with `message` and optional
+    /// `notifyType` (`info`, `warning`, or `error`). The action acknowledges
+    /// queueing without waiting for the user's response.
+    UiNotify = 34,
 }
 
 /// Error returned when a plugin passes a numeric runtime-action id that this
@@ -1369,6 +1373,7 @@ impl TryFrom<u32> for RuntimeActionId {
             31 => Ok(Self::ReloadModels),
             32 => Ok(Self::GetEditorText),
             33 => Ok(Self::IndependentRun),
+            34 => Ok(Self::UiNotify),
             other => Err(UnknownRuntimeActionId(other)),
         }
     }
@@ -1415,6 +1420,7 @@ impl RuntimeActionId {
         Self::ReloadModels,
         Self::GetEditorText,
         Self::IndependentRun,
+        Self::UiNotify,
     ];
 
     /// The highest defined action id.
@@ -2828,6 +2834,7 @@ mod tests {
             RuntimeActionId::ReloadModels,
             RuntimeActionId::GetEditorText,
             RuntimeActionId::IndependentRun,
+            RuntimeActionId::UiNotify,
         ];
 
         // Stable wire ids must not depend on which proposal was merged first.
@@ -2855,7 +2862,8 @@ mod tests {
         assert!(RuntimeActionId::ALL.contains(&RuntimeActionId::ReloadModels));
         assert!(RuntimeActionId::ALL.contains(&RuntimeActionId::GetEditorText));
         assert_eq!(u32::from(RuntimeActionId::IndependentRun), 33);
-        assert_eq!(RuntimeActionId::MAX, 33);
+        assert_eq!(u32::from(RuntimeActionId::UiNotify), 34);
+        assert_eq!(RuntimeActionId::MAX, 34);
         // One past the highest defined id is rejected (nothing is silently
         // accepted), and so is the u32 ceiling.
         let one_past_last = RuntimeActionId::MAX + 1;
