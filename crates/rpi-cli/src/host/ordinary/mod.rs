@@ -348,7 +348,7 @@ pub(super) fn admission_error(error: rpi_harness::durable::DurableError) -> Back
     use rpi_harness::durable::DurableError as Native;
     match error {
         Native::Closed => BackendError::Closed,
-        Native::Recovering => BackendError::Faulted,
+        Native::Recovering => BackendError::Busy,
         Native::LimitExceeded => BackendError::InputTooLarge,
         Native::InvalidRequest(_) => BackendError::Admission("invalid admission request"),
         Native::Conflict => BackendError::Admission("request identity conflicts with the journal"),

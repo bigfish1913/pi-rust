@@ -26,6 +26,49 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
 }
 
 #[test]
+fn inspect_spends_inventory_budget_only_on_matching_resources() {
+    let (_dir, root, source) = fixture();
+    mutate(
+        &root,
+        &options("install", Kind::Skill, "demo", Some(source)),
+        None,
+    )
+    .unwrap();
+    put(root.join("packages/legacy/SKILL.md"), b"legacy package");
+    for index in 0..=MAX_FILES {
+        put(root.join(format!("skills/unrelated-{index}")), b"unrelated");
+    }
+
+    let skill = catalog(&root, &options("inspect", Kind::Skill, "demo", None)).unwrap();
+    assert_eq!(skill["resources"].as_array().unwrap().len(), 1);
+    assert!(skill["resources"][0]["observed"].is_object());
+    assert_eq!(skill["resources"][0]["ownership"], "resource");
+    let package = catalog(&root, &options("inspect", Kind::Package, "legacy", None)).unwrap();
+    assert_eq!(package["resources"].as_array().unwrap().len(), 1);
+    assert!(package["resources"][0]["observed"].is_object());
+
+    let list = Options {
+        op: "list".into(),
+        scope: Some(Scope::Project),
+        ..Default::default()
+    };
+    assert_eq!(
+        catalog(&root, &list).unwrap_err(),
+        "catalog exceeds entry limit"
+    );
+    put(root.join("native-packages.json"), b"{invalid json");
+    assert!(catalog(&root, &options("inspect", Kind::Skill, "demo", None)).is_ok());
+    assert!(catalog(&root, &options("inspect", Kind::Package, "legacy", None)).is_ok());
+    let scoped_list = Options {
+        kind: Some(Kind::Package),
+        ..list
+    };
+    let scoped = catalog(&root, &scoped_list).unwrap();
+    assert_eq!(scoped["resources"].as_array().unwrap().len(), 1);
+    assert_eq!(scoped["resources"][0]["name"], "legacy");
+}
+
+#[test]
 fn published_package_update_requires_an_owned_release_and_a_newer_version() {
     let (_dir, root, source) = fixture();
     let mut install = options("install", Kind::Package, "demo", Some(source.clone()));
@@ -351,7 +394,6 @@ fn bounded_input_depth_width_receipts_and_next_state_do_not_publish_invalid_inst
     assert!(!root.join("skills/overflow").exists());
     let args = [
         "install",
-        "skill",
         "v",
         "--scope",
         "project",
@@ -360,7 +402,7 @@ fn bounded_input_depth_width_receipts_and_next_state_do_not_publish_invalid_inst
         "--version",
         "",
     ];
-    assert!(parse(&args.map(str::to_owned)).is_err());
+    assert!(parse(Some(Kind::Skill), &args.map(str::to_owned)).is_err());
     let mut deep = source.clone();
     for _ in 0..34 {
         deep.push("d");
