@@ -1318,12 +1318,80 @@ fn random_suffix() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-#[async_trait]
-impl Shell for OsExecutionEnv {
-    async fn exec<'a>(
-        &'a self,
+async fn drain_shell_pipe(
+    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+    mut callback: Option<Box<dyn FnMut(&str) + Send + '_>>,
+    retained: &mut String,
+    streamed: Option<&tokio::sync::mpsc::Sender<String>>,
+    shell_exited: &CancellationToken,
+    cancel: Option<&CancellationToken>,
+) {
+    use tokio::io::AsyncReadExt;
+    use tokio::time::{timeout, Duration, Instant};
+
+    let Some(mut pipe) = pipe else { return };
+    let mut buffer = [0u8; 8192];
+    let mut decoder = crate::output_decode::StreamDecoder::new();
+    let mut drain_budget = Duration::from_millis(EXIT_STDIO_GRACE_MS);
+    let cancelled = async {
+        match cancel {
+            Some(token) => token.cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(cancelled);
+    loop {
+        let read = async {
+            let read = pipe.read(&mut buffer);
+            tokio::pin!(read);
+            tokio::select! {
+                biased;
+                _ = shell_exited.cancelled() => {},
+                result = &mut read => return result.unwrap_or(0),
+            }
+
+            // Apply the post-exit budget only to reading the pipe. Time spent
+            // delivering a chunk to a slow consumer must not cut off later reads.
+            if drain_budget.is_zero() {
+                return 0;
+            }
+            let started = Instant::now();
+            let result = timeout(drain_budget, &mut read).await;
+            drain_budget = drain_budget.saturating_sub(started.elapsed());
+            result.ok().and_then(Result::ok).unwrap_or(0)
+        };
+        let count = tokio::select! {
+            biased;
+            _ = &mut cancelled => 0,
+            count = read => count,
+        };
+        let chunk = if count == 0 {
+            decoder.finish()
+        } else {
+            decoder.push(&buffer[..count])
+        };
+        if !chunk.is_empty() {
+            if let Some(callback) = callback.as_mut() {
+                callback(&chunk);
+            }
+            if let Some(sender) = streamed {
+                let _ = sender.send(chunk).await;
+            } else {
+                retained.push_str(&chunk);
+            }
+        }
+        if count == 0 {
+            break;
+        }
+    }
+}
+
+impl OsExecutionEnv {
+    async fn exec_inner(
+        &self,
         command: &str,
-        options: ShellExecOptions<'a>,
+        options: ShellExecOptions<'_>,
+        streamed: Option<tokio::sync::mpsc::Sender<String>>,
     ) -> Result<ShellOutput, ExecutionError> {
         // Pre-flight abort.
         check_cancel_exec(options.cancel)?;
@@ -1477,99 +1545,26 @@ impl Shell for OsExecutionEnv {
             let _ = stdin.flush().await;
         }
 
-        // Collect stdout/stderr via separate read tasks, firing callbacks.
         let mut stdout_buf = String::new();
         let mut stderr_buf = String::new();
         let cancel = options.cancel;
-        let stop_readers = CancellationToken::new();
-        let mut on_stdout = options.on_stdout;
-        let mut on_stderr = options.on_stderr;
-
-        let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
-
-        let stdout_task = async {
-            if let Some(s) = stdout.as_mut() {
-                let mut buf = vec![0u8; 8192];
-                let mut decoder = crate::output_decode::StreamDecoder::new();
-                use tokio::io::AsyncReadExt;
-                loop {
-                    let read_result = tokio::select! {
-                        biased;
-                        _ = stop_readers.cancelled() => break,
-                        _ = async {
-                            match cancel {
-                                Some(token) => token.cancelled().await,
-                                None => std::future::pending::<()>().await,
-                            }
-                        } => break,
-                        result = s.read(&mut buf) => result,
-                    };
-                    let n = match read_result {
-                        Ok(0) => break,
-                        Ok(n) => n,
-                        Err(_) => break,
-                    };
-                    let chunk = decoder.push(&buf[..n]);
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    if let Some(cb) = on_stdout.as_mut() {
-                        // Callback errors are swallowed (TS sets callbackError;
-                        // v1 simplifies — the callback contract is best-effort).
-                        cb(&chunk);
-                    }
-                    stdout_buf.push_str(&chunk);
-                }
-                let tail = decoder.finish();
-                if !tail.is_empty() {
-                    if let Some(cb) = on_stdout.as_mut() {
-                        cb(&tail);
-                    }
-                    stdout_buf.push_str(&tail);
-                }
-            }
-        };
-        let stderr_task = async {
-            if let Some(s) = stderr.as_mut() {
-                let mut buf = vec![0u8; 8192];
-                let mut decoder = crate::output_decode::StreamDecoder::new();
-                use tokio::io::AsyncReadExt;
-                loop {
-                    let read_result = tokio::select! {
-                        biased;
-                        _ = stop_readers.cancelled() => break,
-                        _ = async {
-                            match cancel {
-                                Some(token) => token.cancelled().await,
-                                None => std::future::pending::<()>().await,
-                            }
-                        } => break,
-                        result = s.read(&mut buf) => result,
-                    };
-                    let n = match read_result {
-                        Ok(0) => break,
-                        Ok(n) => n,
-                        Err(_) => break,
-                    };
-                    let chunk = decoder.push(&buf[..n]);
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    if let Some(cb) = on_stderr.as_mut() {
-                        cb(&chunk);
-                    }
-                    stderr_buf.push_str(&chunk);
-                }
-                let tail = decoder.finish();
-                if !tail.is_empty() {
-                    if let Some(cb) = on_stderr.as_mut() {
-                        cb(&tail);
-                    }
-                    stderr_buf.push_str(&tail);
-                }
-            }
-        };
+        let shell_exited = CancellationToken::new();
+        let stdout_task = drain_shell_pipe(
+            child.stdout.take(),
+            options.on_stdout,
+            &mut stdout_buf,
+            streamed.as_ref(),
+            &shell_exited,
+            cancel,
+        );
+        let stderr_task = drain_shell_pipe(
+            child.stderr.take(),
+            options.on_stderr,
+            &mut stderr_buf,
+            streamed.as_ref(),
+            &shell_exited,
+            cancel,
+        );
 
         // Wait for the child, with timeout + cancellation.
         let mut timed_out = false;
@@ -1650,37 +1645,21 @@ impl Shell for OsExecutionEnv {
             if status_res.is_ok() {
                 process_guard.finish();
             }
-            // Drain what is already in the pipe — a completed write is already in
-            // the pipe buffer, so this is not a race — then stop, without waiting
-            // for an EOF that may never come. A command whose own process is gone
-            // should not be able to hold the call open.
-            let drain = async {
-                tokio::join!(
-                    async {
-                        if !stdout_done {
-                            (&mut stdout_task).await;
-                        }
-                    },
-                    async {
-                        if !stderr_done {
-                            (&mut stderr_task).await;
-                        }
-                    },
-                );
-            };
-            tokio::pin!(drain);
-            if tokio::time::timeout(
-                std::time::Duration::from_millis(EXIT_STDIO_GRACE_MS),
-                &mut drain,
-            )
-            .await
-            .is_err()
-            {
-                // Stop reads, not their futures: both decoders must finish and
-                // deliver already-read tails to callbacks and captured output.
-                stop_readers.cancel();
-                drain.await;
-            }
+            // Each reader now limits time spent on its pipe so an inherited
+            // pipe can't hold the call open. Join both readers through delivery.
+            shell_exited.cancel();
+            tokio::join!(
+                async {
+                    if !stdout_done {
+                        (&mut stdout_task).await;
+                    }
+                },
+                async {
+                    if !stderr_done {
+                        (&mut stderr_task).await;
+                    }
+                },
+            );
             status_res
         };
 
@@ -1715,6 +1694,28 @@ impl Shell for OsExecutionEnv {
             stderr: stderr_buf,
             exit_code,
         })
+    }
+}
+
+#[async_trait]
+impl Shell for OsExecutionEnv {
+    async fn exec<'a>(
+        &'a self,
+        command: &str,
+        options: ShellExecOptions<'a>,
+    ) -> Result<ShellOutput, ExecutionError> {
+        self.exec_inner(command, options, None).await
+    }
+
+    async fn exec_streamed<'a>(
+        &'a self,
+        command: &str,
+        options: ShellExecOptions<'a>,
+        output: tokio::sync::mpsc::Sender<String>,
+    ) -> Result<i32, ExecutionError> {
+        self.exec_inner(command, options, Some(output))
+            .await
+            .map(|result| result.exit_code)
     }
 
     async fn cleanup(&self) {

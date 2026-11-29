@@ -64,9 +64,13 @@ pub struct TruncationResult {
 }
 
 impl TruncationResult {
-    fn not_truncated(content: String, max_lines: usize, max_bytes: usize) -> Self {
+    fn not_truncated(
+        content: String,
+        total_lines: usize,
+        max_lines: usize,
+        max_bytes: usize,
+    ) -> Self {
         let total_bytes = content.len();
-        let total_lines = split_lines_for_counting(&content).len();
         Self {
             output_bytes: total_bytes,
             output_lines: total_lines,
@@ -120,7 +124,12 @@ pub fn truncate_head(content: &str, options: TruncationOptions) -> TruncationRes
     let total_lines = lines.len();
 
     if total_lines <= max_lines && total_bytes <= max_bytes {
-        return TruncationResult::not_truncated(content.to_string(), max_lines, max_bytes);
+        return TruncationResult::not_truncated(
+            content.to_string(),
+            total_lines,
+            max_lines,
+            max_bytes,
+        );
     }
 
     // First-line check: a single oversized first line yields empty output.
@@ -182,101 +191,61 @@ pub fn truncate_head(content: &str, options: TruncationOptions) -> TruncationRes
     }
 }
 
-/// Keep the LAST N lines/bytes. May return ONE partial first line (the beginning
-/// of the last input line) only when that single line alone exceeds `max_bytes`.
-/// Mirrors `truncateTail`.
+/// Keep the last complete lines fitting both limits. If the final line alone
+/// exceeds the byte limit, keep its UTF-8-aligned suffix.
 pub fn truncate_tail(content: &str, options: TruncationOptions) -> TruncationResult {
     let (max_lines, max_bytes) = options.resolve();
     let total_bytes = content.len();
-    let lines = split_lines_for_counting(content);
-    let total_lines = lines.len();
-
+    let total_lines = content.matches('\n').count()
+        + usize::from(!content.is_empty() && !content.ends_with('\n'));
     if total_lines <= max_lines && total_bytes <= max_bytes {
-        return TruncationResult::not_truncated(content.to_string(), max_lines, max_bytes);
+        return TruncationResult::not_truncated(
+            content.to_string(),
+            total_lines,
+            max_lines,
+            max_bytes,
+        );
     }
 
-    let mut output_lines_arr: Vec<&str> = Vec::new();
-    let mut output_bytes_count = 0usize;
-    let mut truncated_by: Option<TruncationLimit> = None;
+    // A terminal newline counts toward total_bytes, but the truncated preview
+    // joins the selected lines with separators and has no extra terminator.
+    let lines = content.strip_suffix('\n').unwrap_or(content);
+    let mut output_lines = 0;
+    let mut output_bytes = 0;
     let mut last_line_partial = false;
-
-    let mut i = lines.len() as isize - 1;
-    while i >= 0 && output_lines_arr.len() < max_lines {
-        let idx = i as usize;
-        // +1 byte for the '\n' separator BEFORE this line when it's not the
-        // first element added (i.e., when there's already a line after it).
-        let line_bytes = lines[idx].len() + if output_lines_arr.is_empty() { 0 } else { 1 };
-        if output_bytes_count + line_bytes > max_bytes {
-            truncated_by = Some(TruncationLimit::Bytes);
-            if output_lines_arr.is_empty() {
-                // Edge case: the final line alone exceeds max_bytes → take a
-                // partial end of it (char-boundary-snapped).
-                let partial = trim_to_last_utf8_bytes(lines[idx], max_bytes);
-                output_lines_arr.insert(0, partial);
-                output_bytes_count = partial.len();
+    for line in lines.rsplit('\n').take(max_lines.min(total_lines)) {
+        let line_bytes = line.len() + usize::from(output_lines != 0);
+        if output_bytes + line_bytes > max_bytes {
+            if output_lines == 0 {
+                output_bytes = trim_to_last_utf8_bytes(line, max_bytes).len();
+                output_lines = 1;
                 last_line_partial = true;
             }
             break;
         }
-        output_lines_arr.insert(0, lines[idx]);
-        output_bytes_count += line_bytes;
-        i -= 1;
+        output_bytes += line_bytes;
+        output_lines += 1;
     }
 
-    if output_lines_arr.len() >= max_lines && output_bytes_count <= max_bytes {
-        truncated_by = Some(TruncationLimit::Lines);
-    }
-
-    let output_content: String = output_lines_arr
-        .iter()
-        .map(|s| s.to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
-    // Special-case: when we took a partial slice, `output_lines_arr` holds an
-    // owned `&str` borrowed from a temporary. Rebuild from the partial anyway.
-    let output_content = if last_line_partial {
-        // `output_lines_arr` was inserted with a slice from a local we no longer
-        // own — recompute directly from the captured partial above by re-slicing.
-        // Simpler: re-derive from the last line.
-        let last = lines.last().copied().unwrap_or("");
-        let partial = trim_to_last_utf8_bytes(last, max_bytes);
-        partial.to_string()
+    let truncated_by = if total_lines > max_lines && output_lines == max_lines && !last_line_partial
+    {
+        TruncationLimit::Lines
     } else {
-        output_content
+        TruncationLimit::Bytes
     };
-    let final_output_bytes = output_content.len();
-    let output_lines_len = if last_line_partial {
-        1
-    } else {
-        // recount from the collected slice count before the type lie above
-        // (we can't read output_lines_arr after the temp is gone)
-        count_tail_output_lines(content, max_lines, max_bytes)
-    };
-
     TruncationResult {
-        content: output_content,
+        content: lines[lines.len() - output_bytes..].to_owned(),
         truncated: true,
-        truncated_by,
+        truncated_by: Some(truncated_by),
         total_lines,
         total_bytes,
-        output_lines: output_lines_len,
-        output_bytes: final_output_bytes,
+        output_lines,
+        output_bytes,
         last_line_partial,
         first_line_exceeds_limit: false,
         max_lines,
         max_bytes,
     }
-}
-
-/// Count how many trailing lines `truncate_tail` would emit (non-partial path).
-fn count_tail_output_lines(content: &str, max_lines: usize, _max_bytes: usize) -> usize {
-    // Best-effort recount — only used for the `output_lines` field. The TS
-    // recounts from `outputLinesArr.length`, which we approximate by re-walking
-    // the (byte-binding-free) line accumulation up to max_lines. This field is
-    // purely informational; the byte-binding case is rare and the partial-path
-    // overrides it to 1 above.
-    let lines = split_lines_for_counting(content);
-    std::cmp::min(lines.len(), max_lines)
 }
 
 /// Keep the trailing ≤`max_bytes` bytes, snapped to a char boundary. Mirrors the
@@ -418,6 +387,37 @@ mod tests {
         assert!(r.truncated);
         assert!(r.last_line_partial);
         assert!(r.content.len() <= DEFAULT_MAX_BYTES);
+    }
+
+    #[test]
+    fn truncate_tail_keeps_exact_byte_limited_lines_and_blank_separators() {
+        let result = truncate_tail(
+            "discard me\n\n猫\n",
+            TruncationOptions {
+                max_lines: Some(10),
+                max_bytes: Some(4),
+            },
+        );
+        assert_eq!(result.truncated_by, Some(TruncationLimit::Bytes));
+        assert_eq!(result.total_lines, 3);
+        assert_eq!(result.output_lines, 2);
+        assert_eq!(result.output_bytes, 4);
+        assert_eq!(result.content, "\n猫");
+    }
+
+    #[test]
+    fn truncate_tail_marks_a_partial_unicode_line_as_byte_limited() {
+        let result = truncate_tail(
+            "first\n猫é\n",
+            TruncationOptions {
+                max_lines: Some(1),
+                max_bytes: Some(3),
+            },
+        );
+        assert_eq!(result.truncated_by, Some(TruncationLimit::Bytes));
+        assert!(result.last_line_partial);
+        assert_eq!(result.output_lines, 1);
+        assert_eq!(result.content, "é");
     }
 
     #[test]

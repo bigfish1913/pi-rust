@@ -212,6 +212,7 @@ impl AgentTool for BashTool {
         // dirty + schedules a flush) and the post-capture final flush.
         let throttle = Arc::new(Mutex::new(ThrottleState {
             dirty: false,
+            flush_scheduled: false,
             last_flush: Instant::now(),
             latest_output: String::new(),
             latest_truncation: None,
@@ -222,44 +223,39 @@ impl AgentTool for BashTool {
         let on_update_for_cb = on_update.clone();
         let on_chunk: Box<dyn FnMut(&str, &dyn Fn() -> ShellCaptureProgress) + Send> = Box::new(
             move |_chunk, get_progress: &dyn Fn() -> ShellCaptureProgress| {
-                let progress = get_progress();
-                // Snapshot the fields we need from the progress before touching
-                // the async mutex — the on_chunk callback runs on whatever thread
-                // the env's stdout/stderr callback is invoked from, which may be
-                // a runtime worker. Use try_lock so we never block (and never
-                // panic on a held lock); a missed flush is fine — the final
-                // post-capture flush always emits the terminal state.
-                let new_output = progress.output.clone();
-                let new_truncation = if progress.truncation.truncated {
-                    Some(progress.truncation.clone())
-                } else {
-                    None
-                };
-                let new_full_path = progress
-                    .full_output_path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned());
+                // Timer callbacks can hold the mutex. The terminal update
+                // always carries the final capture if this snapshot is skipped.
                 let mut st = match throttle_for_cb.try_lock() {
                     Ok(g) => g,
-                    Err(_) => return, // busy — skip this update; final flush covers it
+                    Err(_) => return,
                 };
-                st.latest_output = new_output;
-                st.latest_truncation = new_truncation;
-                st.latest_full_path = new_full_path;
+                let progress = get_progress();
+                st.latest_output = progress.output;
+                st.latest_truncation = progress.truncation.truncated.then_some(progress.truncation);
+                st.latest_full_path = progress
+                    .full_output_path
+                    .map(|path| path.to_string_lossy().into_owned());
                 st.dirty = true;
                 let elapsed = st.last_flush.elapsed();
                 let throttle_duration = Duration::from_millis(BASH_UPDATE_THROTTLE_MS);
                 if elapsed >= throttle_duration {
                     flush_now(&mut st, &on_update_for_cb);
-                } else {
-                    // Schedule a delayed flush (mirrors TS setTimeout)
-                    let remaining = throttle_duration - elapsed;
+                } else if !st.flush_scheduled {
+                    st.flush_scheduled = true;
+                    let mut remaining = throttle_duration - elapsed;
                     let throttle_clone = throttle_for_cb.clone();
                     let on_update_clone = on_update_for_cb.clone();
                     tokio::spawn(async move {
-                        tokio::time::sleep(remaining).await;
-                        let mut st = throttle_clone.lock().await;
-                        flush_now(&mut st, &on_update_clone);
+                        loop {
+                            tokio::time::sleep(remaining).await;
+                            let mut st = throttle_clone.lock().await;
+                            remaining = throttle_duration.saturating_sub(st.last_flush.elapsed());
+                            if !st.dirty || remaining.is_zero() {
+                                st.flush_scheduled = false;
+                                flush_now(&mut st, &on_update_clone);
+                                break;
+                            }
+                        }
                     });
                 }
             },
@@ -384,6 +380,7 @@ impl AgentTool for BashTool {
 /// Throttle state, shared between the on_chunk callback and the final flush.
 struct ThrottleState {
     dirty: bool,
+    flush_scheduled: bool,
     last_flush: Instant,
     latest_output: String,
     latest_truncation: Option<TruncationResult>,
@@ -445,28 +442,29 @@ fn build_bash_output(capture: &ShellCaptureResult) -> (String, BashToolDetails) 
             .full_output_path
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned());
+        let full_output = path_str.as_deref().map_or_else(
+            || "Full output unavailable".to_owned(),
+            |path| format!("Full output: {path}"),
+        );
         if t.last_line_partial {
             let last_line_size = format_size(capture.last_line_bytes);
             output_text.push_str(&format!(
-                "\n\n[Showing last {} of line {end_line} (line is {last_line_size}). Full output: {}]",
+                "\n\n[Showing last {} of line {end_line} (line is {last_line_size}). {full_output}]",
                 format_size(t.output_bytes),
-                path_str.as_deref().unwrap_or("?")
             ));
         } else if matches!(
             t.truncated_by,
             Some(crate::truncate::TruncationLimit::Lines)
         ) {
             output_text.push_str(&format!(
-                "\n\n[Showing lines {start_line}-{end_line} of {}. Full output: {}]",
+                "\n\n[Showing lines {start_line}-{end_line} of {}. {full_output}]",
                 t.total_lines,
-                path_str.as_deref().unwrap_or("?")
             ));
         } else {
             output_text.push_str(&format!(
-                "\n\n[Showing lines {start_line}-{end_line} of {} ({} limit). Full output: {}]",
+                "\n\n[Showing lines {start_line}-{end_line} of {} ({} limit). {full_output}]",
                 t.total_lines,
                 format_size(DEFAULT_MAX_BYTES),
-                path_str.as_deref().unwrap_or("?")
             ));
         }
         BashToolDetails {

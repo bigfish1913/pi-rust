@@ -1,6 +1,6 @@
 //! Mirrors `packages/agent/test/harness/tools.test.ts` "coalesces updates and
 //! persists truncated full output" — the bash tool must emit at most one
-//! `on_update` per ~100ms throttle window when the command streams many chunks.
+//! `on_update` per two-second throttle window when the command streams many chunks.
 //!
 //! We drive a custom env whose `exec` fires `on_stdout` many times in rapid
 //! succession (one `on_update` would be expected per chunk without throttling).
@@ -14,8 +14,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use rpi_tools::{
-    ExecutionEnv, ExecutionToolContext, FileContent, FileError, FileInfo, FileSystem,
-    InMemoryExecutionEnv, MutatingEnv, MutationQueueRegistry, Shell, ShellExecOptions, ShellOutput,
+    ExecutionEnv, ExecutionToolContext, FileContent, FileError, FileErrorCode, FileInfo,
+    FileSystem, InMemoryExecutionEnv, MutatingEnv, MutationQueueRegistry, Shell, ShellExecOptions,
+    ShellOutput,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -24,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 struct StreamingEnv {
     inner: Arc<InMemoryExecutionEnv>,
     registry: Arc<MutationQueueRegistry>,
+    fail_append: bool,
 }
 
 impl StreamingEnv {
@@ -31,6 +33,7 @@ impl StreamingEnv {
         Self {
             inner,
             registry: Arc::new(MutationQueueRegistry::new()),
+            fail_append: false,
         }
     }
 }
@@ -99,6 +102,12 @@ impl FileSystem for StreamingEnv {
         c: FileContent,
         c2: Option<&CancellationToken>,
     ) -> Result<(), FileError> {
+        if self.fail_append {
+            return Err(FileError::new(
+                FileErrorCode::PermissionDenied,
+                "fixture write failure",
+            ));
+        }
         self.inner.append_file(p, c, c2).await
     }
     async fn rename_file(
@@ -232,9 +241,42 @@ async fn coalesces_updates_within_throttle_window() {
         .expect("ok");
 
     let n = count.load(Ordering::SeqCst);
-    // 500 raw chunks + 1 initial empty + 1 final flush. With a 100ms throttle
+    // 500 raw chunks + 1 initial empty + 1 final flush. With the two-second throttle
     // the whole stream (synchronous, sub-ms) collapses to very few flushes.
     // The TS test asserts updates.length < 25; we match that bound.
     assert!(n < 25, "throttle should coalesce, got {n} updates");
     assert!(n >= 1, "at least the initial empty update should fire");
+}
+
+#[tokio::test]
+async fn spill_failure_preserves_the_preview_without_advertising_a_log() {
+    use rpi_agent::types::TextContentOrImage;
+    use rpi_tools::{ShellScript, DEFAULT_MAX_BYTES};
+
+    let inner = Arc::new(InMemoryExecutionEnv::with_cwd("/tmp/work".into()));
+    inner
+        .register_shell(
+            "large",
+            ShellScript::success("a".repeat(DEFAULT_MAX_BYTES + 10)),
+        )
+        .await;
+    let mut env = StreamingEnv::new(inner);
+    env.fail_append = true;
+    let ctx = ExecutionToolContext::new(Arc::new(env), None);
+    let result = rpi_tools::create_bash_tool(&ctx, None)
+        .execute(
+            "bash-spill-failure",
+            serde_json::json!({"command": "large"}),
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect("a file write failure does not fail the command");
+    assert_eq!(
+        result.details["truncation"]["output_bytes"],
+        DEFAULT_MAX_BYTES
+    );
+    assert!(result.details.get("full_output_path").is_none());
+    assert!(matches!(&result.content[0], TextContentOrImage::Text(text)
+        if text.text.ends_with("Full output unavailable]")));
 }
