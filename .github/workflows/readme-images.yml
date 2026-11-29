@@ -11,6 +11,7 @@ on:
       - README.zh-CN.md
       - scripts/refresh-readme-images.py
       - scripts/prepare-readme-image-pr.py
+      - scripts/merge-automation-pr.py
       - scripts/test_refresh_readme_images.py
       - .github/workflows/readme-images.yml
 
@@ -33,6 +34,9 @@ jobs:
 
   refresh:
     needs: test
+    outputs:
+      base: ${{ steps.base.outputs.sha }}
+      head: ${{ steps.prepare.outputs.head }}
     if: >-
       github.repository == 'bigfish1913/pi-rust' &&
       github.ref == 'refs/heads/main' &&
@@ -59,6 +63,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Record the base commit
+        id: base
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Refresh the WeChat image date
         run: python -B scripts/refresh-readme-images.py
       # A PAT/App token, not GITHUB_TOKEN, lets the PR trigger normal required CI.
@@ -67,25 +74,25 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN }}
         run: python -B scripts/prepare-readme-image-pr.py
-      # This is deliberately restricted to the exact upstream automation PR. It
-      # bypasses normal required checks because the script has already verified
-      # that changes are limited to the root READMEs and that the branch is rebuilt
-      # from main. The automation token must be an explicit ruleset bypass actor.
-      - name: Merge the WeChat image PR without waiting for CI
-        if: steps.prepare.outputs.head != ''
+      - name: Request normal Auto-merge when the merge App is unavailable
+        if: steps.prepare.outputs.head != '' && vars.RPI_AUTOMERGE_APP_ID == ''
         env:
           GH_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN }}
           EXPECTED_HEAD: ${{ steps.prepare.outputs.head }}
         run: |
           set -euo pipefail
-          prs="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main \
-            --head automation/readme-images \
-            --json number,headRepositoryOwner,isCrossRepository,isDraft \
-            --jq '[.[] | select(.isCrossRepository == false) | select(.headRepositoryOwner.login == "bigfish1913")]')"
-          count="$(jq 'length' <<<"$prs")"
-          [[ "$count" == 1 ]] || { echo '::error::Expected exactly one upstream README image PR.'; exit 1; }
-          number="$(jq -r '.[0].number' <<<"$prs")"
-          is_draft="$(jq -r '.[0].isDraft' <<<"$prs")"
-          [[ "$is_draft" == false ]] || { echo '::error::README image PR must not be a draft.'; exit 1; }
+          number="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main \
+            --head automation/readme-images --json number,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository == false)][0].number // empty')"
+          test -n "$number"
           gh pr merge "$number" --repo "$GITHUB_REPOSITORY" \
-            --match-head-commit "$EXPECTED_HEAD" --admin --squash --delete-branch
+            --match-head-commit "$EXPECTED_HEAD" --auto --squash --delete-branch
+
+  merge:
+    needs: refresh
+    if: needs.refresh.outputs.head != '' && vars.RPI_AUTOMERGE_APP_ID != ''
+    uses: ./.github/workflows/merge-automation-pr.yml
+    with:
+      kind: images
+      base: ${{ needs.refresh.outputs.base }}
+      head: ${{ needs.refresh.outputs.head }}

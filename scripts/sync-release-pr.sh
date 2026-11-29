@@ -10,7 +10,9 @@ number=$(jq -r '.number // empty' <<<"$release_pr")
 [[ -n "$branch" && -n "$number" ]] || exit 0
 [[ "$branch" == release-plz-* ]] || { echo 'unexpected release branch' >&2; exit 1; }
 git fetch origin "$branch"
-git switch --detach FETCH_HEAD
+prepared=$(git rev-parse FETCH_HEAD)
+python3 -B scripts/merge-automation-pr.py release-scope "$prepared"
+git switch --detach "$prepared"
 cargo update --workspace
 release_readmes=(README.md docs/rpi-tool/README.md)
 # An existing release branch may predate the Chinese README.
@@ -43,4 +45,7 @@ fi
 is_draft=$(gh pr view "$number" --json isDraft --jq .isDraft)
 if [[ "$is_draft" == true ]]; then
   gh pr ready "$number"
+fi
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  printf 'head=%s\nnumber=%s\n' "$(git rev-parse HEAD)" "$number" >> "$GITHUB_OUTPUT"
 fi

@@ -26,8 +26,8 @@ permissions:
   contents: read
 
 jobs:
-  # Only upstream Release PR drafts defer validation until docs are synchronized.
-  # Drafts cannot merge; ready_for_review reruns every check on the final head.
+  # Draft Release PRs defer CI until prepared. The dedicated merge App validates
+  # the two upstream automation branches when enabled. Every main push runs CI.
   msrv:
     name: Rust 1.88 (${{ matrix.os }})
     if: >-
@@ -35,8 +35,9 @@ jobs:
       github.repository == 'bigfish1913/pi-rust' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
-      github.event.pull_request.draft == true) }}
+      ((startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
+      (github.event.pull_request.draft == true || vars.RPI_AUTOMERGE_APP_ID != '')) ||
+      (github.event.pull_request.head.ref == 'automation/readme-images' && vars.RPI_AUTOMERGE_APP_ID != ''))) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -70,8 +71,9 @@ jobs:
       github.repository == 'bigfish1913/pi-rust' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
-      github.event.pull_request.draft == true) }}
+      ((startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
+      (github.event.pull_request.draft == true || vars.RPI_AUTOMERGE_APP_ID != '')) ||
+      (github.event.pull_request.head.ref == 'automation/readme-images' && vars.RPI_AUTOMERGE_APP_ID != ''))) }}
     runs-on: windows-latest
     timeout-minutes: 5
     strategy:
@@ -93,21 +95,23 @@ jobs:
         run: ./scripts/tests/install.Tests.ps1
 
   check:
-    # Skipped draft runs must not satisfy the normal required check contexts.
+    # Deferred automation runs use separate names from required checks.
     name: >-
       Cargo check (${{ matrix.os }})${{ github.event_name == 'pull_request' &&
       github.repository == 'bigfish1913/pi-rust' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
-      github.event.pull_request.draft == true && ' (preparing release)' || '' }}
+      ((startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
+      (github.event.pull_request.draft == true || vars.RPI_AUTOMERGE_APP_ID != '')) ||
+      (github.event.pull_request.head.ref == 'automation/readme-images' && vars.RPI_AUTOMERGE_APP_ID != '')) && ' (automation PR)' || '' }}
     if: >-
       ${{ !(github.event_name == 'pull_request' &&
       github.repository == 'bigfish1913/pi-rust' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
-      github.event.pull_request.draft == true) }}
+      ((startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
+      (github.event.pull_request.draft == true || vars.RPI_AUTOMERGE_APP_ID != '')) ||
+      (github.event.pull_request.head.ref == 'automation/readme-images' && vars.RPI_AUTOMERGE_APP_ID != ''))) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -138,15 +142,17 @@ jobs:
       github.repository == 'bigfish1913/pi-rust' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
-      github.event.pull_request.draft == true && ' (preparing release)' || '' }}
+      ((startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
+      (github.event.pull_request.draft == true || vars.RPI_AUTOMERGE_APP_ID != '')) ||
+      (github.event.pull_request.head.ref == 'automation/readme-images' && vars.RPI_AUTOMERGE_APP_ID != '')) && ' (automation PR)' || '' }}
     if: >-
       ${{ !(github.event_name == 'pull_request' &&
       github.repository == 'bigfish1913/pi-rust' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
-      github.event.pull_request.draft == true) }}
+      ((startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
+      (github.event.pull_request.draft == true || vars.RPI_AUTOMERGE_APP_ID != '')) ||
+      (github.event.pull_request.head.ref == 'automation/readme-images' && vars.RPI_AUTOMERGE_APP_ID != ''))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -236,6 +242,7 @@ jobs:
         run: |
           python3 scripts/test_release_automation.py
           python3 scripts/test_release_pr_readiness.py
+          python3 -B scripts/test_merge_automation_pr.py
           python3 scripts/test_release_channels.py
           python3 -B scripts/test_channel_drift.py
           python3 -B scripts/test_workflow_infrastructure.py
@@ -257,8 +264,9 @@ jobs:
       github.repository == 'bigfish1913/pi-rust' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
-      github.event.pull_request.draft == true) }}
+      ((startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
+      (github.event.pull_request.draft == true || vars.RPI_AUTOMERGE_APP_ID != '')) ||
+      (github.event.pull_request.head.ref == 'automation/readme-images' && vars.RPI_AUTOMERGE_APP_ID != ''))) }}
     runs-on: windows-latest
     timeout-minutes: 20
     env:
@@ -279,8 +287,9 @@ jobs:
       github.repository == 'bigfish1913/pi-rust' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
-      github.event.pull_request.draft == true) }}
+      ((startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
+      (github.event.pull_request.draft == true || vars.RPI_AUTOMERGE_APP_ID != '')) ||
+      (github.event.pull_request.head.ref == 'automation/readme-images' && vars.RPI_AUTOMERGE_APP_ID != ''))) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -375,8 +384,9 @@ jobs:
       github.repository == 'bigfish1913/pi-rust' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
-      github.event.pull_request.draft == true) }}
+      ((startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
+      (github.event.pull_request.draft == true || vars.RPI_AUTOMERGE_APP_ID != '')) ||
+      (github.event.pull_request.head.ref == 'automation/readme-images' && vars.RPI_AUTOMERGE_APP_ID != ''))) }}
     # A historical latency budget requires a stable OS baseline. Keep latest
     # coverage in the check/test jobs, not in this performance comparison.
     runs-on: ubuntu-24.04
@@ -534,8 +544,9 @@ jobs:
       github.repository == 'bigfish1913/pi-rust' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
-      github.event.pull_request.draft == true) }}
+      ((startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
+      (github.event.pull_request.draft == true || vars.RPI_AUTOMERGE_APP_ID != '')) ||
+      (github.event.pull_request.head.ref == 'automation/readme-images' && vars.RPI_AUTOMERGE_APP_ID != ''))) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -775,8 +786,9 @@ jobs:
           github.repository == 'bigfish1913/pi-rust' &&
           github.event.pull_request.base.ref == 'main' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
-          startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
-          github.event.pull_request.draft == true) }}
+          ((startsWith(github.event.pull_request.head.ref, 'release-plz-') &&
+          (github.event.pull_request.draft == true || vars.RPI_AUTOMERGE_APP_ID != '')) ||
+          (github.event.pull_request.head.ref == 'automation/readme-images' && vars.RPI_AUTOMERGE_APP_ID != ''))) }}
         run: |
           set -euo pipefail
           test "${{ needs.msrv.result }}" = success
@@ -797,7 +809,7 @@ jobs:
       id-token: write
     uses: ./.github/workflows/release.yml
     with:
-      # Daily runs prepare a Release PR and request Auto-merge for it; ordinary PRs remain manual.
+      # Only a schedule or an explicit prepare dispatch creates a Release PR.
       prepare: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.prepare_release == true) }}
     secrets: inherit
 
