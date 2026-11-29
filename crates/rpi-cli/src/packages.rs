@@ -71,9 +71,10 @@ pub async fn run(args: &[String]) -> i32 {
         Some("update") if !args[1..].iter().any(|arg| arg == "--path") => {
             crate::agent_package::update(&args[1..]).await
         }
-        Some("list" | "inspect" | "install" | "update" | "reinstall" | "remove" | "recover") => {
-            resource_management::run(Kind::Package, args)
-        }
+        Some(
+            "list" | "inspect" | "install" | "update" | "reinstall" | "remove" | "uninstall"
+            | "recover",
+        ) => resource_management::run(Kind::Package, args),
         Some("unlink") => unlink(&args[1..]),
         Some(other) => {
             eprintln!("error: unknown package command `{other}`");
