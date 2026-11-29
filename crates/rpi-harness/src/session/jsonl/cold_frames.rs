@@ -1102,12 +1102,13 @@ impl ContextUsagePlan {
         let mut selected = self.selected.into_iter().rev().peekable();
         while let Some(entries) = read_context_usage_batch(&mut selected).await? {
             for entry in entries {
+                let allow_usage_anchor = !matches!(entry, Entry::Compaction(_));
                 let messages = project_for_context_usage(entry);
                 offset = offset.checked_sub(messages.len()).ok_or_else(|| {
                     SessionError::storage("context usage projection changed after selection")
                 })?;
                 for (index, message) in messages.iter().enumerate().rev() {
-                    scan.observe(offset + index, message);
+                    scan.observe(offset + index, message, allow_usage_anchor);
                 }
             }
         }
@@ -1123,7 +1124,7 @@ impl ContextUsagePlan {
                 .rev()
             {
                 // The latest measured anchor was in the selected suffix.
-                scan.observe(0, message);
+                scan.observe(0, message, false);
             }
         }
         Ok(scan.finish())

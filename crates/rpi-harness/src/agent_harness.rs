@@ -51,6 +51,7 @@ use rpi_ai::types::{
 };
 use rpi_ai::{Model, Provider as AiProvider};
 
+use crate::compaction::tokens::estimate_default_context_tokens;
 use crate::compaction::{
     compact, estimate_context_tokens, prepare_compaction, should_compact, CompactionLlmOptions,
 };
@@ -59,7 +60,7 @@ use crate::events::{HarnessEvent, HarnessEventBus, RunEndEvent, RunEndOutcome, R
 use crate::messages::{
     convert_to_llm as harness_convert_to_llm,
     convert_to_llm_incremental as harness_convert_to_llm_incremental,
-    create_compaction_summary_message,
+    create_context_compaction_summary,
 };
 use crate::prompt_templates::format_prompt_template_invocation;
 use crate::result::{HarnessError, HarnessResult, OperationKind};
@@ -4231,9 +4232,11 @@ impl AgentHarness {
         }
     }
 
-    /// Load this lane's branch path, oldest-first. Returns an empty vec when
-    /// the lane is empty (no leaf).
-    async fn branch_path_oldest_first(&self) -> HarnessResult<Vec<Entry>> {
+    /// Load this lane's branch path, oldest-first, including the stop entry.
+    async fn branch_path_oldest_first(
+        &self,
+        stop_at_type: Option<&'static str>,
+    ) -> HarnessResult<Vec<Entry>> {
         let diagnostics =
             std::env::var_os("RPI_AGENT_DIAGNOSTICS").is_some_and(|value| value != "0");
         let started = diagnostics.then(std::time::Instant::now);
@@ -4246,13 +4249,21 @@ impl AgentHarness {
         let Some(leaf_id) = leaf else {
             return Ok(Vec::new());
         };
+        // Walk from the leaf for a bound on the older end of the path, then
+        // reverse the result into conversation order.
+        let bounded = stop_at_type.is_some();
         let query = EntryQuery {
             exclude_tool_program_bodies: true,
-            order: Some(EntryOrder::OldestFirst),
+            order: Some(if bounded {
+                EntryOrder::NewestFirst
+            } else {
+                EntryOrder::OldestFirst
+            }),
             ..Default::default()
         };
         let bounds = BranchBounds {
             start: Some(leaf_id),
+            stop_at_type,
             ..Default::default()
         };
         let result = self
@@ -4260,6 +4271,12 @@ impl AgentHarness {
             .view(&self.lane)
             .find_entries_on_branch(&query, &bounds)
             .await
+            .map(|mut entries| {
+                if bounded {
+                    entries.reverse();
+                }
+                entries
+            })
             .map_err(session_to_harness_err);
         if let Some(started) = started {
             eprintln!(
@@ -5062,6 +5079,12 @@ impl AgentHarness {
 
         let snap = self.snapshot_config()?;
         let build_opts = Self::build_opts(&snap.entry_projectors, &snap.entry_transforms);
+        let estimate_usage =
+            if build_opts.entry_transforms.is_empty() && build_opts.entry_projectors.is_empty() {
+                estimate_default_context_tokens
+            } else {
+                estimate_context_tokens
+            };
         if snap.models.is_empty() {
             let mut outcome = HarnessRunOutcome::Failed {
                 leaf_id: String::new(),
@@ -5087,10 +5110,10 @@ impl AgentHarness {
             {
                 self.branch_context_default().await?
             } else {
-                let path = self.branch_path_oldest_first().await?;
+                let path = self.branch_path_oldest_first(None).await?;
                 build_session_context(&path, &build_opts)
             };
-            let ctx_tokens = estimate_context_tokens(&ctx.messages).tokens;
+            let ctx_tokens = estimate_usage(&ctx.messages).tokens;
             let window = snap.model.context_window as i64;
             if !should_compact(ctx_tokens, window, &snap.compaction) {
                 if build_opts.entry_transforms.is_empty() && build_opts.entry_projectors.is_empty()
@@ -5098,11 +5121,11 @@ impl AgentHarness {
                     prebuilt_context = Some(ctx);
                 }
             } else {
-                // Only materialize the full entry path when the cheap context
-                // check says compaction may actually be necessary. Run admission
+                // Only load entries through the last compaction when the cheap
+                // context check says a new summary may be necessary. Run admission
                 // precedes prompt persistence; recheck this later boundary too.
                 self.validate_native_durable_current().await?;
-                let path = self.branch_path_oldest_first().await?;
+                let path = self.branch_path_oldest_first(Some("compaction")).await?;
                 let mut compaction_applied = false;
                 if let Ok(Some(prep)) = prepare_compaction(&path, snap.compaction) {
                     let compaction_provider = Self::resolve_provider(&snap.models, &snap.model)
@@ -5179,7 +5202,7 @@ impl AgentHarness {
         } else if build_opts.entry_transforms.is_empty() && build_opts.entry_projectors.is_empty() {
             self.branch_context_default().await?
         } else {
-            let path = self.branch_path_oldest_first().await?;
+            let path = self.branch_path_oldest_first(None).await?;
             build_session_context_owned(path, &build_opts)
         };
         let system_prompt = Self::compose_prompt(
@@ -5364,6 +5387,10 @@ impl AgentHarness {
                 if enabled && model.context_window > 0 && provider.is_some() {
                     let cut_for_hook = Arc::clone(&post_compaction_cut);
                     Some(Arc::new(move |ctx: ShouldStopAfterTurnContext<'_>| -> BoxFuture<'static, Option<rpi_agent::AgentLoopTurnUpdate>> {
+                        let tokens = estimate_usage(&ctx.context.messages).tokens;
+                        if !should_compact(tokens, model.context_window as i64, &settings) {
+                            return Box::pin(async { None });
+                        }
                         let harness = harness.clone();
                         let model = model.clone();
                         let provider = provider.clone().expect("checked above");
@@ -5375,10 +5402,6 @@ impl AgentHarness {
                         let context = ctx.context.clone();
                         let new_messages_len = ctx.new_messages.len();
                         Box::pin(async move {
-                            let tokens = estimate_context_tokens(&context.messages).tokens;
-                            if !should_compact(tokens, model.context_window as i64, &settings) {
-                                return None;
-                            }
                             if let Err(error) = harness.validate_native_durable_current().await {
                                 // None alone means "no compaction" to the loop.
                                 // Use its existing fail-closed boundary so this
@@ -5399,7 +5422,7 @@ impl AgentHarness {
                             if harness.persist_compaction_entry(&compaction_run_id, &result, CompactionReason::Threshold).await.is_err() { return None; }
                             cut.store(new_messages_len, Ordering::Release);
                             let mut messages = Vec::with_capacity(result.retained_tail.len() + 1);
-                            messages.push(create_compaction_summary_message(&result.summary, result.tokens_before, 0));
+                            messages.push(create_context_compaction_summary(&result.summary, result.tokens_before, 0, result.retained_tail.len()));
                             messages.extend(result.retained_tail);
                             Some(rpi_agent::AgentLoopTurnUpdate { context: Some(AgentContext { system_prompt: context.system_prompt.clone(), messages, tools: context.tools.clone() }), model: None, thinking_level: None })
                         })
@@ -5672,7 +5695,7 @@ impl AgentHarness {
             {
                 self.branch_context_default().await?.messages
             } else {
-                let path = self.branch_path_oldest_first().await?;
+                let path = self.branch_path_oldest_first(None).await?;
                 build_session_context_owned(path, &build_opts).messages
             };
         };
@@ -5864,7 +5887,7 @@ impl AgentHarness {
             .await?;
 
         let snap = self.snapshot_config()?;
-        let path = self.branch_path_oldest_first().await?;
+        let path = self.branch_path_oldest_first(Some("compaction")).await?;
 
         let outcome = if path.is_empty() {
             CompactionOutcome::Declined {
@@ -8704,8 +8727,50 @@ mod recorded_recovery_tests {
 }
 
 #[cfg(test)]
-mod compaction_model_overrides_tests {
+mod compaction_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn compaction_branch_load_is_inclusive_and_chronological() {
+        let harness = AgentHarness::create(AgentHarnessOptions::default())
+            .await
+            .unwrap();
+        let session = harness.session();
+        session
+            .append_message(UserMessage::new("already summarized", 1).into())
+            .await
+            .unwrap();
+        let previous = session
+            .append_entry(
+                ProvisionedEntry {
+                    id: "previous-compaction".into(),
+                    kind: ProvisionedKind::Compaction {
+                        summary: "summary".into(),
+                        retained_tail: Vec::new(),
+                        tokens_before: 100,
+                        details: None,
+                        usage: None,
+                    },
+                },
+                "main",
+            )
+            .await
+            .unwrap();
+        let first = session
+            .append_message(UserMessage::new("first", 2).into())
+            .await
+            .unwrap();
+        let second = session
+            .append_message(UserMessage::new("second", 3).into())
+            .await
+            .unwrap();
+        let path = harness
+            .branch_path_oldest_first(Some("compaction"))
+            .await
+            .unwrap();
+        let ids: Vec<_> = path.iter().map(Entry::id).collect();
+        assert_eq!(ids, [previous.id(), first.as_str(), second.as_str()]);
+    }
 
     #[tokio::test]
     async fn compaction_model_overrides_apply_per_model_and_on_switch() {
