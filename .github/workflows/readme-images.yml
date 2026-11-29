@@ -92,6 +92,8 @@ jobs:
     needs: refresh
     if: needs.refresh.outputs.head != '' && vars.RPI_AUTOMERGE_APP_ID != ''
     uses: ./.github/workflows/merge-automation-pr.yml
+    secrets:
+      RPI_AUTOMERGE_APP_PRIVATE_KEY: ${{ secrets.RPI_AUTOMERGE_APP_PRIVATE_KEY }}
     with:
       kind: images
       base: ${{ needs.refresh.outputs.base }}
