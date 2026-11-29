@@ -7,7 +7,7 @@ use std::time::Duration;
 use futures::FutureExt;
 use rpi_agent::{AgentEmitter, AgentEvent};
 use rpi_ai::types::AssistantMessageEvent;
-use rpi_harness::agent_harness::{AgentHarness, ChildHarness};
+use rpi_harness::agent_harness::{AgentHarness, ChildHarness, HarnessRunOutcome};
 use rpi_harness::session::memory::{InMemorySessionStorage, SystemClock};
 use rpi_harness::session::session::DefaultIdGenerator;
 use rpi_harness::session::types::SessionMetadata;
@@ -113,7 +113,9 @@ impl Job {
         transitioned
     }
 
-    fn complete(&self, mut outcome: Value, turns: u32) {
+    fn complete(&self, outcome: HarnessRunOutcome, turns: u32) {
+        let completed = matches!(&outcome, HarnessRunOutcome::Completed { .. });
+        let mut outcome = crate::extensions_actions::run_outcome_json(outcome);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.is_finished() {
             return;
@@ -131,7 +133,7 @@ impl Job {
         }
         state.mark_finished();
         self.observation
-            .finished(state.error.is_some(), state.turns);
+            .finished(!completed || state.error.is_some(), state.turns);
     }
 
     fn observe(&self, event: AgentEvent) {
@@ -595,10 +597,7 @@ async fn run_child(
     };
     if let Some(result) = result {
         match result {
-            Ok(result) => job.complete(
-                crate::extensions_actions::run_outcome_json(result.outcome),
-                turns,
-            ),
+            Ok(result) => job.complete(result.outcome, turns),
             Err(error) => {
                 job.fail(format!("child run failed: {error}"));
             }
