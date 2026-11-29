@@ -234,6 +234,9 @@ bytes after the response starts. Every non-empty chunk resets the idle timer,
 including SSE keepalives and partial frames. A stalled stream produces a
 retryable error; the configured retry policy controls whether it is retried.
 Healthy streams may run longer than the idle timeout, up to the total deadline.
+For HTTP error responses, rpi keeps up to 16 KiB of the body for diagnostics.
+If the error body stalls, rpi reports the original status and any text received
+within that limit.
 Use `--stream-idle-timeout 0` to disable the idle timer. You can also set
 `"streamIdleTimeout": 300` (seconds) in `~/.rpi/agent/settings.json`; the CLI flag
 takes precedence. `httpIdleTimeout` only expires unused pooled connections and

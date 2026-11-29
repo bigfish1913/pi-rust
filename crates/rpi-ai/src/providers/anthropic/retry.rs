@@ -1,12 +1,9 @@
-//! Mirrors `packages/ai/src/utils/provider-retry.ts` — the retry policy shared
-//! by the OpenAI and Anthropic SDKs, made abortable.
+//! Abortable request retry policy shared by the OpenAI and Anthropic providers.
 //!
-//! The TS source wraps an `AbortSignal`-aware fetch. The Rust port wraps a
-//! `tokio_util::sync::CancellationToken`-aware async closure and reproduces the
-//! backoff math exactly: exponential `min(0.5 * 2^i, 8) * 1000` ms, jittered by
-//! `* (1 - rand*0.25)`, capped at 60s; server-requested delays via
-//! `retry-after-ms` / `retry-after` (seconds or HTTP-date) honored, with a
-//! `max_retry_delay` cap (`60000` default) that fails immediately if exceeded.
+//! Built-in request attempts return `AiError`, which carries HTTP status.
+//! The retry loop uses deterministic exponential backoff from 500 ms to 8 s.
+//! Callers supplying headers directly to `retry_delay` can use numeric
+//! `retry-after-ms` or `retry-after` values with a 60-second default cap.
 
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -21,7 +18,7 @@ const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 pub struct ProviderRequestError {
     pub status: Option<u16>,
     pub message: String,
-    /// `retry-after` header value (seconds or HTTP-date string).
+    /// Raw `retry-after` value. The delay calculator uses numeric seconds.
     pub retry_after: Option<String>,
     /// `retry-after-ms` header value (raw string).
     pub retry_after_ms: Option<String>,
@@ -88,23 +85,17 @@ pub fn retry_delay(
         }
     }
 
-    // `retry-after` (seconds, or HTTP-date).
+    // `retry-after` (numeric seconds).
     if let Some(raw) = err.retry_after.as_deref() {
         let trimmed = raw.trim();
         if let Ok(seconds) = trimmed.parse::<f64>() {
             let delay = Duration::from_millis((seconds * 1000.0) as u64);
             return validate_server_delay(delay, cap, &err.message);
         }
-        // HTTP-date — not modeled here (no clock in the no-time runtime; M3
-        // callers pass timestamps via the request closure). Fall through to
-        // exponential backoff so a malformed date never silently pins us.
+        // HTTP dates fall through to exponential backoff.
     }
 
-    // Exponential backoff: min(0.5 * 2^i, 8) * 1000 ms, * (1 - rand*0.25).
-    // We have no RNG (deterministic runtime); use a stable jitter-free
-    // approximation: the upper bound (factor 1.0). This stays within the TS
-    // range [0.75×, 1.0×] of the exponential cap, so retry storm behavior is
-    // no worse than the TS happy path.
+    // Deterministic exponential backoff, capped at eight seconds.
     let exp = (0.5f64 * 2f64.powi(retry_index as i32)).min(8.0);
     let delay_ms = (exp * 1000.0) as u64;
     Ok(Duration::from_millis(delay_ms))
@@ -150,14 +141,14 @@ async fn abortable_sleep(delay: Duration, token: &CancellationToken) -> Result<(
 /// `retryProviderRequest`.
 ///
 /// - `max_retries = None` → no retries (one attempt).
-/// - Retries only on retryable `ProviderRequestError`s (status 408/409/429/>=500
-///   or transport-level), respecting `retry-after` headers up to `max_retry_delay`.
+/// - Retries HTTP status 408/409/429/>=500 or transport failures with no status.
 /// - Cancellation interrupts an in-flight attempt (including HTTP error-body
 ///   reads) and retry backoff; a cancelled retry surfaces `AiError::Abort`.
 ///
 /// The request closure returns `Result<T, AiError>`; `AiError::Http` is the
-/// retryable arm and carries the status. Other `AiError` variants abort the
-/// loop immediately.
+/// retryable arm and carries the status. It has no response headers, so the
+/// loop uses exponential backoff and the server-delay cap is inactive. Other
+/// `AiError` variants abort the loop immediately.
 pub async fn retry_provider_request<T, F, Fut>(
     request: F,
     max_retries: Option<u32>,

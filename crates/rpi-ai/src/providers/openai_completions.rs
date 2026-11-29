@@ -26,7 +26,6 @@ use crate::types::{
     InputModality, Message, StopReason, ThinkingContent, ThinkingContentType, ThinkingLevel,
     ToolCall, ToolCallType, Usage, UserContent,
 };
-use crate::AiError;
 
 /// Provider for OpenAI's streaming Chat Completions wire protocol.
 pub struct OpenAiCompletionsProvider {
@@ -198,7 +197,7 @@ async fn run_stream(
     // A silent/stalled gateway must not leave the harness in Working forever.
     // Callers can override this through SimpleStreamOptions when needed.
     let timeout = opts.request_timeout();
-    let signal = opts.signal.clone();
+    let idle_timeout = opts.stream_idle_timeout();
     let mut request = http.post(&url).timeout(timeout);
     for (name, value) in &headers {
         request = request.header(name, value);
@@ -218,29 +217,7 @@ async fn run_stream(
     };
     drop(body);
     let response = retry_provider_request(
-        move || {
-            let request = request.clone();
-            let signal = signal.clone();
-            async move {
-                let response = tokio::select! {
-                    result = request.send() => result?,
-                    _ = signal.cancelled() => return Err(AiError::Abort {
-                        message: "Request aborted".into(),
-                    }),
-                };
-                let status = response.status();
-                if status.is_success() {
-                    Ok(response)
-                } else {
-                    let code = status.as_u16();
-                    let message = response.text().await.unwrap_or_default();
-                    Err(AiError::Http {
-                        status: Some(code),
-                        message,
-                    })
-                }
-            }
-        },
+        || request.send(idle_timeout),
         opts.max_retries,
         opts.max_retry_delay,
         &opts.signal,
@@ -258,8 +235,8 @@ async fn run_stream(
     };
 
     state.start(producer).await;
-    let mut events = SseEventStream::new(response, opts.signal.clone())
-        .with_idle_timeout(opts.stream_idle_timeout());
+    let mut events =
+        SseEventStream::new(response, opts.signal.clone()).with_idle_timeout(idle_timeout);
     loop {
         match events.next_event().await {
             Ok(Some(event)) if event.data.trim() == "[DONE]" => {

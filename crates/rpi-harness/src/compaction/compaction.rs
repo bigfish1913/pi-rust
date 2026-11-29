@@ -16,10 +16,8 @@
 //!   AssistantMessage-level retry mirroring `retryAssistantCall`'s shape
 //!   (abort-terminal, success-fast, exponential backoff, sleep honors the
 //!   cancellation token, abort-during-sleep normalized to an aborted message).
-//!   The retryability classifier is a conservative *substring* port of the TS
-//!   regex table (not full regex), because the workspace has no `regex` dep and
-//!   the compaction retry policy defaults to disabled — faux tests never retry,
-//!   so the classifier is off the hot path.
+//!   The classifier recognizes HTTP statuses and typed SSE body read failures,
+//!   with a conservative substring port of the TS table for unstructured errors.
 //! - **Retry callbacks** (`onRetryScheduled`/`onRetryAttemptStart`/
 //!   `onRetryFinished`) are omitted in v1 (telemetry-only in TS); the harness
 //!   can add a trait-hook sink later without changing the call shape.
@@ -496,9 +494,9 @@ where
     }
 }
 
-/// Conservative substring port of `isRetryableAssistantError`. Returns false
-/// for quota/billing errors (non-retryable) and true only for clearly-transient
-/// transport/server text. See module doc for the divergence note.
+/// Classify provider HTTP statuses and typed SSE body read failures. Use
+/// transient text heuristics for unstructured errors. Quota and billing
+/// errors are terminal.
 pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
     if message.stop_reason != StopReason::Error {
         return false;
@@ -520,7 +518,9 @@ pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
     if NON_RETRYABLE.iter().any(|p| lower.contains(p)) {
         return false;
     }
-    if let Some(retryable) = rpi_ai::AiError::sse_body_retryability(msg) {
+    if let Some(retryable) = rpi_ai::AiError::http_status_retryability(msg)
+        .or_else(|| rpi_ai::AiError::sse_body_retryability(msg))
+    {
         return retryable;
     }
     const RETRYABLE: &[&str] = &[
@@ -1055,6 +1055,29 @@ mod tests {
             is_retryable_assistant_error(&error(timed_out)),
             "{timed_out}"
         );
+    }
+
+    #[test]
+    fn provider_http_status_controls_assistant_retries() {
+        let mut message = AssistantMessage::empty(rpi_ai::types::Api::Faux, "p", "m", 0);
+        message.stop_reason = StopReason::Error;
+        for (text, retryable) in [
+            (
+                "http error 400: partial\n[HTTP error body idle timeout after 1s]",
+                false,
+            ),
+            ("http error 404: model 500 is unavailable", false),
+            ("http error 408: request expired", true),
+            ("http error 409: conflict", true),
+            ("http error 429: insufficient_quota", false),
+            ("http error 429: retry after a pause", true),
+            ("http error 501: gateway temporarily unavailable", true),
+            ("http error 529: gateway refused the request", true),
+            ("503 service unavailable", true),
+        ] {
+            message.error_message = Some(text.into());
+            assert_eq!(is_retryable_assistant_error(&message), retryable, "{text}");
+        }
     }
 
     #[test]
