@@ -9,10 +9,8 @@
 //! hold `Arc<dyn MutatingEnv>`; read and bash don't need it.
 //!
 //! **Critical invariant (plan §5.4): abort does NOT unblock the queue.** An
-//! aborted caller still waits for its turn, then runs `fn` (which may observe
-//! the abort and return `Err(Aborted)`), then releases. The lock guard is held
-//! across `fn().await`; a `CancellationToken` only causes `fn` to error out —
-//! it does NOT preempt mutex acquisition.
+//! A caller cancelled while waiting still acquires the lock and enters `fn`
+//! with the cancelled token. The guard stays held until `fn` settles.
 
 use std::collections::HashMap;
 use std::sync::Arc;
