@@ -10,9 +10,8 @@
 //! no editor version/CAS, rollback, or retry after an unconfirmed write: a lost
 //! acknowledgment may mean the client already committed the change.
 
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
@@ -20,6 +19,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{FileError, FileErrorCode};
+use crate::file_mutation_queue::MutationQueueRegistry;
 use crate::path_utils::normalize_tool_path;
 
 pub const MAX_FILE_IO_BYTES: usize = 256 * 1024;
@@ -133,7 +133,7 @@ struct Configuration {
 #[derive(Default)]
 pub struct FileIORouter {
     configuration: Mutex<Configuration>,
-    queues: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    queues: MutationQueueRegistry,
 }
 
 impl FileIORouter {
@@ -209,19 +209,7 @@ impl FileIORouter {
         F: for<'a> FnOnce(&'a CancellationToken) -> BoxFuture<'a, Result<R, FileError>>,
         R: Send + 'static,
     {
-        let mutex = {
-            let mut queues = self.queues.lock().await;
-            queues.retain(|_, value| value.strong_count() > 0);
-            if let Some(existing) = queues.get(absolute_path).and_then(Weak::upgrade) {
-                existing
-            } else {
-                let mutex = Arc::new(Mutex::new(()));
-                queues.insert(absolute_path.to_owned(), Arc::downgrade(&mutex));
-                mutex
-            }
-        };
-        let _guard = mutex.lock().await;
-        f(cancel).await
+        self.queues.with_key(absolute_path, cancel, f).await
     }
 }
 

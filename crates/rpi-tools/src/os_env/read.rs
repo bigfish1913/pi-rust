@@ -11,10 +11,56 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 const LINE_READ_BUFFER_SIZE: usize = 8 * 1024;
+
+/// Check the actual opened file's metadata, then cap the read itself in
+/// case the file grows after that check. The extra byte detects overflow.
+pub(super) async fn read_text_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+    cancel: Option<&CancellationToken>,
+) -> Result<Option<String>, FileError> {
+    let addressed = path.to_string_lossy();
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    // Avoid blocking while opening a special file such as a FIFO. File type
+    // is checked on the same handle before reading.
+    #[cfg(unix)]
+    options.custom_flags(nix::libc::O_NONBLOCK);
+    let file = read_io(options.open(path), &addressed, cancel).await?;
+    let metadata = read_io(file.metadata(), &addressed, cancel).await?;
+    if !metadata.is_file() {
+        let code = if metadata.is_dir() {
+            FileErrorCode::IsDirectory
+        } else {
+            FileErrorCode::Invalid
+        };
+        return Err(FileError::new(code, "expected a regular file").with_path(addressed));
+    }
+    if metadata.len() > max_bytes as u64 {
+        return Ok(None);
+    }
+
+    read_text_with_limit(file, max_bytes, &addressed, cancel).await
+}
+
+async fn read_text_with_limit(
+    reader: impl AsyncRead + Unpin,
+    max_bytes: usize,
+    addressed: &str,
+    cancel: Option<&CancellationToken>,
+) -> Result<Option<String>, FileError> {
+    let mut bytes = Vec::new();
+    let mut reader = reader.take((max_bytes as u64).saturating_add(1));
+    read_io(reader.read_to_end(&mut bytes), addressed, cancel).await?;
+    if bytes.len() > max_bytes {
+        return Ok(None);
+    }
+    decode_text(bytes, addressed).map(Some)
+}
 
 /// Read only the requested prefix. Buffered read-ahead is bounded to 8 KiB;
 /// bytes after the selected newline are neither consumed nor UTF-8 validated.
@@ -30,11 +76,11 @@ pub(super) async fn read_text_lines(
     if max_lines == Some(0) {
         return Ok(Vec::new());
     }
-    let file = line_read_io(tokio::fs::File::open(path), &addressed, cancel).await?;
+    let file = read_io(tokio::fs::File::open(path), &addressed, cancel).await?;
     read_lines_from(file, &addressed, max_lines, cancel).await
 }
 
-async fn line_read_io<T>(
+async fn read_io<T>(
     operation: impl Future<Output = std::io::Result<T>>,
     path: &str,
     cancel: Option<&CancellationToken>,
@@ -67,12 +113,12 @@ async fn read_lines_from<R: AsyncRead + Unpin>(
     let mut line = Vec::new();
     loop {
         // Check cancellation on every bounded chunk, including long lines.
-        let available = line_read_io(reader.fill_buf(), path, cancel).await?;
+        let available = read_io(reader.fill_buf(), path, cancel).await?;
         if available.is_empty() {
             // split('\n') historically returned [""] for an empty file, but
             // did not retain the extra empty item after a trailing newline.
             if !line.is_empty() || lines.is_empty() {
-                lines.push(decode_line(line, path)?);
+                lines.push(decode_text(line, path)?);
             }
             return Ok(lines);
         }
@@ -82,7 +128,7 @@ async fn read_lines_from<R: AsyncRead + Unpin>(
         line.extend_from_slice(&available[..content_len]);
         reader.consume(count);
         if newline.is_some() {
-            lines.push(decode_line(std::mem::take(&mut line), path)?);
+            lines.push(decode_text(std::mem::take(&mut line), path)?);
             if max_lines == Some(lines.len()) {
                 return Ok(lines);
             }
@@ -90,7 +136,7 @@ async fn read_lines_from<R: AsyncRead + Unpin>(
     }
 }
 
-fn decode_line(bytes: Vec<u8>, path: &str) -> Result<String, FileError> {
+fn decode_text(bytes: Vec<u8>, path: &str) -> Result<String, FileError> {
     String::from_utf8(bytes).map_err(|error| {
         FileError::new(FileErrorCode::Invalid, format!("invalid utf-8: {error}")).with_path(path)
     })
@@ -179,6 +225,18 @@ mod read_lines_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bounded_text_read_consumes_only_one_extra_byte_on_overflow() {
+        let mut input = b"abcd\xffrest".as_slice();
+        assert_eq!(
+            read_text_with_limit(&mut input, 4, "note.txt", None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(input, b"rest");
+    }
 
     #[tokio::test]
     async fn read_handle_keeps_its_generation_after_native_rename() {
