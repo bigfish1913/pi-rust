@@ -1049,8 +1049,12 @@ struct Options {
     version: Option<String>,
 }
 fn parse(kind: Option<Kind>, args: &[String]) -> Result<Options> {
+    let op = args.first().ok_or("missing resource operation")?;
     let mut o = Options {
-        op: args.first().ok_or("missing resource operation")?.clone(),
+        op: match (kind, op.as_str()) {
+            (Some(Kind::Package), "uninstall") => "remove".into(),
+            _ => op.clone(),
+        },
         kind,
         ..Default::default()
     };
@@ -1595,6 +1599,9 @@ pub(crate) fn print_snapshot_help(kind: Kind) {
         "Local {} snapshots (JSON v1):\n  list --scope project|global\n  inspect|remove NAME --scope project|global\n  install|update|reinstall NAME --path PATH --scope project|global [--version TEXT]",
         kind.command()
     );
+    if kind == Kind::Package {
+        println!("  uninstall NAME --scope project|global  Alias for remove");
+    }
 }
 
 pub(crate) fn run(kind: Kind, args: &[String]) -> i32 {
