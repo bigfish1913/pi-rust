@@ -276,6 +276,8 @@ pub struct JsonlSessionStorage {
     /// Backend-owned writer capability. Memory/Faux filesystems return `None`
     /// and intentionally retain their local-only semantics.
     writer_lease: Arc<StdMutex<Option<Box<dyn WriterLease>>>>,
+    /// Clones of one binding share a single in-flight backend acquisition.
+    writer_lease_acquisition: Arc<Mutex<()>>,
     /// Once explicitly released, this storage binding is retired and may not
     /// silently reacquire a new lease. Reopen creates a fresh binding.
     writer_lease_revoked: Arc<AtomicBool>,
@@ -309,6 +311,7 @@ impl Clone for JsonlSessionStorage {
             tail: self.tail.clone(),
             append: self.append.clone(),
             writer_lease: self.writer_lease.clone(),
+            writer_lease_acquisition: self.writer_lease_acquisition.clone(),
             writer_lease_revoked: self.writer_lease_revoked.clone(),
             needs_reconcile: self.needs_reconcile.clone(),
             uncertain: self.uncertain.clone(),
@@ -395,6 +398,7 @@ impl JsonlSessionStorage {
             tail: Arc::new(Mutex::new(())),
             append: Arc::new(Mutex::new(None)),
             writer_lease: Arc::new(StdMutex::new(None)),
+            writer_lease_acquisition: Arc::new(Mutex::new(())),
             writer_lease_revoked: Arc::new(AtomicBool::new(false)),
             needs_reconcile: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             uncertain: Arc::new(AtomicBool::new(false)),
@@ -416,11 +420,19 @@ impl JsonlSessionStorage {
     /// a lease primitive return `None` and retain their existing local-only
     /// semantics.
     pub async fn acquire_writer_lease(&self) -> SessionResult<()> {
-        if self.writer_lease_revoked.load(Ordering::Acquire) {
-            return Err(SessionError::storage(
-                "JSONL storage writer lease has been released; reopen the session",
-            ));
+        if self.writer_lease_held() {
+            return Ok(());
         }
+        let ensure_not_revoked = || {
+            if self.writer_lease_revoked.load(Ordering::Acquire) {
+                return Err(SessionError::storage(
+                    "JSONL storage writer lease has been released; reopen the session",
+                ));
+            }
+            Ok(())
+        };
+        let _acquisition = self.writer_lease_acquisition.lock().await;
+        ensure_not_revoked()?;
         if self
             .writer_lease
             .lock()
@@ -433,15 +445,14 @@ impl JsonlSessionStorage {
             self.fs.try_acquire_writer_lease(&self.metadata.path).await,
             &format!("Failed to acquire writer lease for {}", self.metadata.path),
         )?;
-        if let Some(lease) = lease {
-            let mut held = self
-                .writer_lease
-                .lock()
-                .map_err(|_| SessionError::storage("JSONL writer lease lock poisoned"))?;
-            if held.is_none() {
-                *held = Some(lease);
-            }
-        }
+        let mut held = self
+            .writer_lease
+            .lock()
+            .map_err(|_| SessionError::storage("JSONL writer lease lock poisoned"))?;
+        // Retirement may have completed while the backend was acquiring the
+        // lease. Drop that capability instead of publishing it to a retired binding.
+        ensure_not_revoked()?;
+        *held = lease;
         Ok(())
     }
 
