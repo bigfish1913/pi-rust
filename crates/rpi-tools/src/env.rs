@@ -493,6 +493,40 @@ pub trait Shell: Send + Sync {
         options: ShellExecOptions<'a>,
     ) -> Result<ShellOutput, ExecutionError>;
 
+    /// Stream merged stdout and stderr in delivery order and return the exit
+    /// code. Native backends can feed the bounded channel directly without
+    /// accumulating the output in `ShellOutput`. The default adapts existing
+    /// synchronous callbacks so custom backends can keep implementing `exec`.
+    async fn exec_streamed<'a>(
+        &'a self,
+        command: &str,
+        mut options: ShellExecOptions<'a>,
+        output: tokio::sync::mpsc::Sender<String>,
+    ) -> Result<i32, ExecutionError> {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        for callback in [&mut options.on_stdout, &mut options.on_stderr] {
+            let sender = sender.clone();
+            let mut previous = callback.take();
+            *callback = Some(Box::new(move |text| {
+                if let Some(callback) = previous.as_mut() {
+                    callback(text);
+                }
+                let _ = sender.send(text.to_owned());
+            }));
+        }
+        drop(sender);
+
+        let forward = async move {
+            while let Some(text) = receiver.recv().await {
+                if output.send(text).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(self.exec(command, options), forward);
+        result.map(|output| output.exit_code)
+    }
+
     /// Best-effort, never returns `Err`. Mirrors TS `Shell.cleanup`.
     async fn cleanup(&self);
 }

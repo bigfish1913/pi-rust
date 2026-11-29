@@ -208,10 +208,43 @@ async fn persists_truncated_full_output_to_temp_file() {
 }
 
 #[tokio::test]
+async fn byte_limited_output_reports_the_visible_range_and_saves_every_line() {
+    let (env, ctx) = fresh_context();
+    let lines: Vec<_> = (1..=150)
+        .map(|number| format!("{number:03} {}", "x".repeat(995)))
+        .collect();
+    let expected = lines.join("\n") + "\n";
+    env.register_shell("large", ShellScript::success(expected.clone()))
+        .await;
+    let tool = rpi_tools::create_bash_tool(&ctx, None);
+    let result = run_bash(tool, serde_json::json!({"command": "large"}))
+        .await
+        .expect("bash completes");
+    let truncation = &result.details["truncation"];
+    let path = result.details["full_output_path"].as_str().unwrap();
+    let full = env.read_text_file(path, None).await.unwrap();
+    let notice = text_output(&result);
+    let footer = notice.lines().last().unwrap();
+    assert_eq!(
+        (
+            truncation["output_lines"].as_u64(),
+            full.len(),
+            footer.contains("Showing lines 100-150 of 150"),
+        ),
+        (Some(51), expected.len(), true),
+        "{footer}"
+    );
+    assert_eq!(truncation["total_bytes"], expected.len());
+    assert!(full == expected, "the file must preserve all output bytes");
+    assert!(notice.starts_with(&lines[99..].join("\n")));
+}
+
+#[tokio::test]
 async fn reports_oversized_final_line_size() {
     let (env, ctx) = fresh_context();
     // One line that exceeds the 50KB byte cap → last_line_partial path.
-    let big_line: String = "0".repeat(DEFAULT_MAX_BYTES + 5000);
+    let line_bytes = DEFAULT_MAX_BYTES + 5000;
+    let big_line = "0".repeat(line_bytes) + "\n";
     env.register_shell("oneline", ShellScript::success(big_line))
         .await;
 
@@ -222,7 +255,64 @@ async fn reports_oversized_final_line_size() {
     let out = text_output(&r);
     // The TS expects "Showing last <size> of line 1 (line is <size>). Full output:".
     assert!(out.contains("Showing last"), "{out}");
-    assert!(out.contains("line 1"), "{out}");
+    let footer = out.lines().last().unwrap();
+    assert!(
+        footer.contains(&format!(
+            "line 1 (line is {})",
+            rpi_tools::format_size(line_bytes)
+        )),
+        "{footer}"
+    );
+}
+
+#[tokio::test]
+async fn native_cancellation_keeps_the_complete_captured_output() {
+    use rpi_tools::shell_output::{execute_shell_with_capture, ShellCaptureOptions};
+    use rpi_tools::{ExecutionEnv, ExecutionErrorCode, OsExecutionEnv};
+
+    let dir = tempfile::tempdir().unwrap();
+    let env: Arc<dyn ExecutionEnv> = Arc::new(OsExecutionEnv::with_cwd(dir.path().to_path_buf()));
+    let expected = "0123456789\n".repeat(DEFAULT_MAX_BYTES / 3) + "capture end marker\n";
+    std::fs::write(dir.path().join("output.txt"), &expected).unwrap();
+    let cancel = CancellationToken::new();
+    let from_callback = cancel.clone();
+    let capture = tokio::time::timeout(
+        Duration::from_secs(10),
+        execute_shell_with_capture(
+            &env,
+            "cat output.txt; sleep 30",
+            ShellCaptureOptions {
+                cancel: Some(&cancel),
+                return_execution_errors: true,
+                on_chunk: Some(Box::new(move |_chunk, progress| {
+                    if progress().output.trim_end().ends_with("capture end marker") {
+                        from_callback.cancel();
+                    }
+                })),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("cancellation must settle the shell")
+    .expect("capture must settle");
+    if let Some(error) = capture.execution_error {
+        if error.code == ExecutionErrorCode::ShellUnavailable {
+            eprintln!("skipping native capture test: {error}");
+            return;
+        }
+        panic!("native shell failed: {error}");
+    }
+    assert!(capture.cancelled);
+    assert_eq!(capture.exit_code, None);
+    let path = capture.full_output_path.expect("complete output was saved");
+    let full = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(capture.truncation.total_bytes, expected.len());
+    assert!(
+        full == expected.as_bytes(),
+        "the saved output must be complete"
+    );
 }
 
 #[tokio::test]

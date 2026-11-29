@@ -1318,12 +1318,58 @@ fn random_suffix() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-#[async_trait]
-impl Shell for OsExecutionEnv {
-    async fn exec<'a>(
-        &'a self,
+async fn drain_shell_pipe(
+    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+    mut callback: Option<Box<dyn FnMut(&str) + Send + '_>>,
+    retained: &mut String,
+    streamed: Option<&tokio::sync::mpsc::Sender<String>>,
+    stop_readers: &CancellationToken,
+    cancel: Option<&CancellationToken>,
+) {
+    use tokio::io::AsyncReadExt;
+
+    let Some(mut pipe) = pipe else { return };
+    let mut buffer = [0u8; 8192];
+    let mut decoder = crate::output_decode::StreamDecoder::new();
+    loop {
+        let count = tokio::select! {
+            biased;
+            _ = stop_readers.cancelled() => 0,
+            _ = async {
+                match cancel {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => 0,
+            result = pipe.read(&mut buffer) => result.unwrap_or(0),
+        };
+        let chunk = if count == 0 {
+            decoder.finish()
+        } else {
+            decoder.push(&buffer[..count])
+        };
+        if !chunk.is_empty() {
+            if let Some(callback) = callback.as_mut() {
+                callback(&chunk);
+            }
+            if let Some(sender) = streamed {
+                let _ = sender.send(chunk).await;
+            } else {
+                retained.push_str(&chunk);
+            }
+        }
+        if count == 0 {
+            break;
+        }
+    }
+}
+
+impl OsExecutionEnv {
+    async fn exec_inner(
+        &self,
         command: &str,
-        options: ShellExecOptions<'a>,
+        options: ShellExecOptions<'_>,
+        streamed: Option<tokio::sync::mpsc::Sender<String>>,
     ) -> Result<ShellOutput, ExecutionError> {
         // Pre-flight abort.
         check_cancel_exec(options.cancel)?;
@@ -1477,99 +1523,26 @@ impl Shell for OsExecutionEnv {
             let _ = stdin.flush().await;
         }
 
-        // Collect stdout/stderr via separate read tasks, firing callbacks.
         let mut stdout_buf = String::new();
         let mut stderr_buf = String::new();
         let cancel = options.cancel;
         let stop_readers = CancellationToken::new();
-        let mut on_stdout = options.on_stdout;
-        let mut on_stderr = options.on_stderr;
-
-        let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
-
-        let stdout_task = async {
-            if let Some(s) = stdout.as_mut() {
-                let mut buf = vec![0u8; 8192];
-                let mut decoder = crate::output_decode::StreamDecoder::new();
-                use tokio::io::AsyncReadExt;
-                loop {
-                    let read_result = tokio::select! {
-                        biased;
-                        _ = stop_readers.cancelled() => break,
-                        _ = async {
-                            match cancel {
-                                Some(token) => token.cancelled().await,
-                                None => std::future::pending::<()>().await,
-                            }
-                        } => break,
-                        result = s.read(&mut buf) => result,
-                    };
-                    let n = match read_result {
-                        Ok(0) => break,
-                        Ok(n) => n,
-                        Err(_) => break,
-                    };
-                    let chunk = decoder.push(&buf[..n]);
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    if let Some(cb) = on_stdout.as_mut() {
-                        // Callback errors are swallowed (TS sets callbackError;
-                        // v1 simplifies — the callback contract is best-effort).
-                        cb(&chunk);
-                    }
-                    stdout_buf.push_str(&chunk);
-                }
-                let tail = decoder.finish();
-                if !tail.is_empty() {
-                    if let Some(cb) = on_stdout.as_mut() {
-                        cb(&tail);
-                    }
-                    stdout_buf.push_str(&tail);
-                }
-            }
-        };
-        let stderr_task = async {
-            if let Some(s) = stderr.as_mut() {
-                let mut buf = vec![0u8; 8192];
-                let mut decoder = crate::output_decode::StreamDecoder::new();
-                use tokio::io::AsyncReadExt;
-                loop {
-                    let read_result = tokio::select! {
-                        biased;
-                        _ = stop_readers.cancelled() => break,
-                        _ = async {
-                            match cancel {
-                                Some(token) => token.cancelled().await,
-                                None => std::future::pending::<()>().await,
-                            }
-                        } => break,
-                        result = s.read(&mut buf) => result,
-                    };
-                    let n = match read_result {
-                        Ok(0) => break,
-                        Ok(n) => n,
-                        Err(_) => break,
-                    };
-                    let chunk = decoder.push(&buf[..n]);
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    if let Some(cb) = on_stderr.as_mut() {
-                        cb(&chunk);
-                    }
-                    stderr_buf.push_str(&chunk);
-                }
-                let tail = decoder.finish();
-                if !tail.is_empty() {
-                    if let Some(cb) = on_stderr.as_mut() {
-                        cb(&tail);
-                    }
-                    stderr_buf.push_str(&tail);
-                }
-            }
-        };
+        let stdout_task = drain_shell_pipe(
+            child.stdout.take(),
+            options.on_stdout,
+            &mut stdout_buf,
+            streamed.as_ref(),
+            &stop_readers,
+            cancel,
+        );
+        let stderr_task = drain_shell_pipe(
+            child.stderr.take(),
+            options.on_stderr,
+            &mut stderr_buf,
+            streamed.as_ref(),
+            &stop_readers,
+            cancel,
+        );
 
         // Wait for the child, with timeout + cancellation.
         let mut timed_out = false;
@@ -1715,6 +1688,28 @@ impl Shell for OsExecutionEnv {
             stderr: stderr_buf,
             exit_code,
         })
+    }
+}
+
+#[async_trait]
+impl Shell for OsExecutionEnv {
+    async fn exec<'a>(
+        &'a self,
+        command: &str,
+        options: ShellExecOptions<'a>,
+    ) -> Result<ShellOutput, ExecutionError> {
+        self.exec_inner(command, options, None).await
+    }
+
+    async fn exec_streamed<'a>(
+        &'a self,
+        command: &str,
+        options: ShellExecOptions<'a>,
+        output: tokio::sync::mpsc::Sender<String>,
+    ) -> Result<i32, ExecutionError> {
+        self.exec_inner(command, options, Some(output))
+            .await
+            .map(|result| result.exit_code)
     }
 
     async fn cleanup(&self) {

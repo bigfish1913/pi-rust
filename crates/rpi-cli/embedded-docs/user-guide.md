@@ -260,6 +260,8 @@ rpi --connect 127.0.0.1:9899
 
 默认工具包含 Pi 的 `read`、`bash`、`edit`、`write`，以及 rpi 自带的只读 `docs` 文档查询工具。Windows 上还会默认注册 `powershell`。`docs` 可以查询使用手册、扩展开发、Agent 项目结构、Rust 调试和架构说明。
 
+`bash` 的预览最多保留末尾 2,000 行和 50 KiB。输出超出任一上限时，工具会在结果中给出临时日志的路径，日志包含捕获到的全部净化后输出。若日志写入失败，结果仍会保留预览并标明完整输出不可用。
+
 可以通过 `.rpi/settings.json` 的 `defaultTools` 字段（或简写 `default_tools`）在未指定
 `--tools` 时限定启动工具集：
 
