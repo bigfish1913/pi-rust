@@ -8,8 +8,7 @@
 //! [`MutatingEnv`] accessor trait. The mutation-dependent tools (write, edit)
 //! hold `Arc<dyn MutatingEnv>`; read and bash don't need it.
 //!
-//! **Critical invariant (plan §5.4): abort does NOT unblock the queue.** An
-//! A caller cancelled while waiting still acquires the lock and enters `fn`
+//! Cancellation while waiting preserves the queue order. A caller cancelled while waiting still acquires the lock and enters `fn`
 //! with the cancelled token. The guard stays held until `fn` settles.
 
 use std::collections::HashMap;
