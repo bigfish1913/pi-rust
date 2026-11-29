@@ -103,6 +103,9 @@ class ReadinessWorkflowTests(unittest.TestCase):
         self.assertNotIn("auto_merge:", self.release)
         self.assertIn("vars.RPI_AUTOMERGE_APP_ID == '' && github.event_name == 'schedule'", self.release)
         self.assertIn("uses: ./.github/workflows/merge-automation-pr.yml", self.release)
+        self.assertIn("RPI_AUTOMERGE_APP_PRIVATE_KEY: ${{ secrets.RPI_AUTOMERGE_APP_PRIVATE_KEY }}", self.release)
+        release_job = self.ci.split("\n  release:\n", 1)[1].split("\n  preview-version:", 1)[0]
+        self.assertIn("secrets: inherit", release_job)
         self.assertIn("--auto --squash --delete-branch", self.release)
         self.assertIn("name: Release PR validation", self.ci)
         self.assertIn("needs: [msrv, check, test, resources, platform-startup, windows-installer, extension-compatibility]", self.ci)

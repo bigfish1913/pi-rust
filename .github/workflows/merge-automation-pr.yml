@@ -2,6 +2,9 @@ name: Merge automation PR
 
 on:
   workflow_call:
+    secrets:
+      RPI_AUTOMERGE_APP_PRIVATE_KEY:
+        required: true
     inputs:
       kind:
         required: true
