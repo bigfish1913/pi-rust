@@ -1472,10 +1472,19 @@ fn catalog(root: &Path, o: &Options) -> Result<Value> {
     checked_path(root)?;
     let (_observation_lease, busy) = observation_lease(root)?;
     let r = receipts(root)?;
-    let p = packages(root)?;
+    let p = if o.kind.is_none_or(|kind| kind == Kind::Package) {
+        packages(root)?
+    } else {
+        Packages::default()
+    };
     let native: Vec<crate::install::InstalledNativePackage> =
-        read_json(&root.join("native-packages.json"))?;
+        if o.kind.is_none_or(|kind| kind == Kind::Extension) {
+            read_json(&root.join("native-packages.json"))?
+        } else {
+            Vec::new()
+        };
     let scope = o.scope.unwrap();
+    let requested_name = (o.op == "inspect").then_some(o.name.as_deref()).flatten();
     let mut items = Vec::new();
     let mut owned = BTreeSet::new();
     let mut budget = InventoryBudget::default();
@@ -1485,6 +1494,9 @@ fn catalog(root: &Path, o: &Options) -> Result<Value> {
         .filter(|r| o.kind.is_none_or(|kind| r.kind == kind))
     {
         owned.insert(receipt.target.clone());
+        if requested_name.is_some_and(|name| receipt.name != name) {
+            continue;
+        }
         items.push(observe_bounded(root, scope, receipt, busy, &mut budget)?);
     }
     for kind in [Kind::Package, Kind::Skill, Kind::Extension]
@@ -1500,26 +1512,26 @@ fn catalog(root: &Path, o: &Options) -> Result<Value> {
         };
         for entry in entries {
             let entry = entry.map_err(err)?;
-            let target = Path::new(kind.dir()).join(entry.file_name());
+            let file_name = entry.file_name();
+            let target = Path::new(kind.dir()).join(&file_name);
             if owned.contains(&target) {
+                continue;
+            }
+            let name = if kind == Kind::Extension {
+                target.file_stem().unwrap_or_default()
+            } else {
+                &file_name
+            };
+            if requested_name.is_some_and(|requested| name != std::ffi::OsStr::new(requested)) {
                 continue;
             }
             if items.len() >= MAX_FILES {
                 return Err("catalog exceeds entry limit".into());
             }
             let name = if kind == Kind::Extension {
-                entry
-                    .path()
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_string()
+                name.to_str().unwrap_or("")
             } else {
-                entry
-                    .file_name()
-                    .to_str()
-                    .ok_or("non UTF8 candidate")?
-                    .to_string()
+                name.to_str().ok_or("non UTF8 candidate")?
             };
             let pkg = p
                 .packages
@@ -1529,7 +1541,7 @@ fn catalog(root: &Path, o: &Options) -> Result<Value> {
                 kind == Kind::Extension
                     && p.artifacts
                         .iter()
-                        .any(|a| entry.file_name() == std::ffi::OsStr::new(a))
+                        .any(|a| file_name == std::ffi::OsStr::new(a))
             });
             let inv = inventory_bounded(&entry.path(), &mut budget);
             let diagnostics = match &inv {
@@ -1539,11 +1551,8 @@ fn catalog(root: &Path, o: &Options) -> Result<Value> {
             items.push(json!({"kind":kind,"scope":scope,"identity":format!("{}:{}:{}",if scope==Scope::Project{"project"}else{"global"},kind.dir(),name),"name":name,"source":pkg.map(|p|p.source.clone()).or_else(||ext.and_then(|p|p.source.clone())),"version":pkg.and_then(|p|if p.version.is_empty(){None}else{Some(&p.version)}).or_else(||ext.filter(|p|!p.version.trim().is_empty()).map(|p|&p.version)),"ownership":if pkg.is_some()||ext.is_some(){"legacy-native"}else{"unmanaged"},"installed":pkg.is_some()||ext.is_some(),"inUse":busy,"loaded":null,"applied":null,"path":entry.path(),"observed":inv.ok(),"diagnostics":diagnostics}));
         }
     }
-    if o.op == "inspect" {
-        items.retain(|item| item["name"] == json!(o.name) && item["kind"] == json!(o.kind));
-        if items.is_empty() {
-            return Err("resource not found".into());
-        }
+    if o.op == "inspect" && items.is_empty() {
+        return Err("resource not found".into());
     }
     items.sort_by_key(|i| i["identity"].as_str().unwrap_or("").to_string());
     // When no persistent lock existed initially, first publication could have

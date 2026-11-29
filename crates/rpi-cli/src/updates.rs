@@ -71,6 +71,8 @@ impl UpdateReport {
 struct UpdateCache {
     /// Legacy aggregate timestamp retained for backward-compatible cache reads.
     checked_at: i64,
+    #[serde(default)]
+    last_successful_check_at: i64,
     rpi_latest: Option<String>,
     #[serde(default)]
     native_packages: BTreeMap<String, String>,
@@ -203,18 +205,22 @@ fn startup_http_client() -> Option<reqwest::Client> {
         .ok()
         .and_then(|settings| settings.http_proxy)
     {
-        let proxy_url = |upper, lower| {
+        let configured_proxy = |upper, lower, parse: fn(String) -> Result<_, _>| {
             [upper, lower, "ALL_PROXY", "all_proxy"]
                 .into_iter()
-                .find_map(|key| std::env::var(key).ok().filter(|value| !value.is_empty()))
-                .unwrap_or_else(|| saved.clone())
+                .filter_map(|key| std::env::var(key).ok())
+                .chain([saved.clone()])
+                .filter(|url| !url.is_empty())
+                .find_map(|url| parse(url).ok())
         };
         let no_proxy = reqwest::NoProxy::from_env();
-        let http = reqwest::Proxy::http(proxy_url("HTTP_PROXY", "http_proxy")).ok()?;
-        let https = reqwest::Proxy::https(proxy_url("HTTPS_PROXY", "https_proxy")).ok()?;
-        builder = builder
-            .proxy(http.no_proxy(no_proxy.clone()))
-            .proxy(https.no_proxy(no_proxy));
+        // Update endpoints use HTTPS. An unusable HTTP proxy must not disable
+        // that route, and an unusable HTTPS route must not fall back to direct.
+        let https = configured_proxy("HTTPS_PROXY", "https_proxy", reqwest::Proxy::https)?;
+        if let Some(http) = configured_proxy("HTTP_PROXY", "http_proxy", reqwest::Proxy::http) {
+            builder = builder.proxy(http.no_proxy(no_proxy.clone()));
+        }
+        builder = builder.proxy(https.no_proxy(no_proxy));
     }
     builder.build().ok()
 }
@@ -262,32 +268,31 @@ async fn refresh_update_cache(agent_dir: &Path, client: Option<reqwest::Client>)
             }
         });
     let rpi_check = async {
-        Some(match client.as_ref() {
+        match client.as_ref() {
             Some(client) => fetch_rpi_latest(client).await,
             None => RegistryLookup::TransientFailure,
-        })
+        }
     };
     let (rpi_result, native_results) = tokio::join!(rpi_check, collect_bounded(native_checks));
 
     let checked_at = now_ms();
-    let mut rpi_update = None;
-    if let Some(rpi_result) = rpi_result {
-        let cached_at = previous_cache
+    let checked_successfully = !matches!(rpi_result, RegistryLookup::TransientFailure)
+        || native_results
+            .iter()
+            .any(|(_, result)| !matches!(result, RegistryLookup::TransientFailure));
+    let cached_at = previous_cache
+        .as_ref()
+        .map(rpi_cache_checked_at)
+        .unwrap_or_default();
+    let (latest, used_fallback) = lookup_with_cache_fallback(
+        rpi_result,
+        previous_cache
             .as_ref()
-            .map(rpi_cache_checked_at)
-            .unwrap_or_default();
-        let fallback_allowed = timestamp_is_fresh(cached_at, checked_at);
-        let (latest, used_fallback) = lookup_with_cache_fallback(
-            rpi_result,
-            previous_cache
-                .as_ref()
-                .and_then(|cache| cache.rpi_latest.as_deref()),
-            fallback_allowed,
-        );
-        let value_checked_at =
-            resolved_checked_at(latest.as_deref(), used_fallback, cached_at, checked_at);
-        rpi_update = Some((latest, value_checked_at));
-    }
+            .and_then(|cache| cache.rpi_latest.as_deref()),
+        timestamp_is_fresh(cached_at, checked_at),
+    );
+    let value_checked_at =
+        resolved_checked_at(latest.as_deref(), used_fallback, cached_at, checked_at);
 
     let legacy_checked_at = previous_cache
         .as_ref()
@@ -303,7 +308,12 @@ async fn refresh_update_cache(agent_dir: &Path, client: Option<reqwest::Client>)
         checked_at,
     );
 
-    merge_and_write_cache(&cache_path, checked_at, rpi_update, native_packages)
+    merge_and_write_cache(
+        &cache_path,
+        checked_successfully.then_some(checked_at),
+        (latest, value_checked_at),
+        native_packages,
+    )
 }
 
 async fn collect_bounded<I, F, T>(checks: I) -> Vec<T>
@@ -386,25 +396,39 @@ fn results_with_individual_cache_fallback(
 
 fn merge_and_write_cache(
     path: &Path,
-    checked_at: i64,
-    rpi_update: Option<(Option<String>, i64)>,
+    successful_check_at: Option<i64>,
+    (latest, latest_checked_at): (Option<String>, i64),
     native_packages: RegistryCacheUpdate,
 ) -> UpdateCache {
     let _guard = UPDATE_CACHE_WRITE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut cache = read_cache(path).unwrap_or_default();
+    // Carry forward a legacy file's newest per-source observation before
+    // replacing entries that expired or were removed.
+    cache.last_successful_check_at =
+        last_successful_update_check(&cache).max(successful_check_at.unwrap_or_default());
     if cache.checked_at <= 0 {
-        cache.checked_at = checked_at;
+        cache.checked_at = successful_check_at.unwrap_or_default();
     }
-    if let Some((latest, latest_checked_at)) = rpi_update {
-        cache.rpi_latest = latest;
-        cache.freshness.rpi = latest_checked_at;
-    }
+    cache.rpi_latest = latest;
+    cache.freshness.rpi = latest_checked_at;
     cache.native_packages = native_packages.0;
     cache.freshness.native_packages = native_packages.1;
     let _ = write_cache(path, &cache);
     cache
+}
+
+fn last_successful_update_check(cache: &UpdateCache) -> i64 {
+    [
+        cache.last_successful_check_at,
+        cache.checked_at,
+        cache.freshness.rpi,
+    ]
+    .into_iter()
+    .chain(cache.freshness.native_packages.values().copied())
+    .max()
+    .unwrap_or_default()
 }
 
 fn lookup_with_cache_fallback(
@@ -1082,6 +1106,7 @@ fn clear_cached_latest_rpi() {
     let Some(mut cache) = read_cache(&path) else {
         return;
     };
+    cache.last_successful_check_at = last_successful_update_check(&cache);
     cache.rpi_latest = None;
     cache.freshness.rpi = 0;
     let _ = write_cache(&path, &cache);
@@ -2699,6 +2724,7 @@ fn write_windows_update_status(path: &Path, state: &str, message: &str) -> Resul
 #[serde(rename_all = "camelCase")]
 pub struct UpdateInventory {
     pub current_version: String,
+    /// Latest known registry observation. Failed refreshes do not advance it.
     pub last_checked_at: i64,
     pub host: UpdateInventoryEntry,
     pub extensions: Vec<UpdateInventoryEntry>,
@@ -2758,7 +2784,7 @@ fn build_inventory_from_cache() -> UpdateInventory {
         .cloned();
     UpdateInventory {
         current_version: crate::VERSION.to_owned(),
-        last_checked_at: cache.checked_at,
+        last_checked_at: last_successful_update_check(&cache),
         host: UpdateInventoryEntry {
             name: "rpi".into(),
             current: crate::VERSION.into(),
@@ -2799,6 +2825,62 @@ fn installed_extension_inventory(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inventory_timestamp_advances_only_on_authoritative_checks() {
+        let agent = real_tempdir();
+        let path = agent.path().join(super::CACHE_FILE);
+        let cached = serde_json::from_value(serde_json::json!({
+            "checkedAt": 1000,
+            "rpiLatest": "1.0.0",
+            "nativePackages": {"demo":"2.0.0"},
+            "freshness":{"rpi":2000,"nativePackages":{"demo":3000}}
+        }))
+        .unwrap();
+        super::write_cache(&path, &cached).unwrap();
+        assert_eq!(super::last_successful_update_check(&cached), 3000);
+
+        let failed = super::merge_and_write_cache(&path, None, (None, 0), Default::default());
+        assert_eq!(super::last_successful_update_check(&failed), 3000);
+        assert!(failed.native_packages.is_empty());
+        let checked =
+            super::merge_and_write_cache(&path, Some(4000), (None, 0), Default::default());
+        assert_eq!(checked.checked_at, 1000);
+        assert_eq!(super::last_successful_update_check(&checked), 4000);
+        let persisted = super::read_cache(&path).unwrap();
+        assert_eq!(super::last_successful_update_check(&persisted), 4000);
+    }
+
+    #[tokio::test]
+    async fn invalid_http_proxy_does_not_disable_a_valid_https_update_proxy() {
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let agent = real_tempdir();
+        let _restore_config = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
+        let keys = [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ];
+        let _restore_proxies = keys.map(RestoreEnv::capture);
+        for key in keys {
+            std::env::remove_var(key);
+        }
+        std::env::set_var(crate::config::CONFIG_DIR_ENV, agent.path());
+        std::fs::write(
+            agent.path().join("settings.json"),
+            r#"{"httpProxy":"http://["}"#,
+        )
+        .unwrap();
+        std::env::set_var("HTTP_PROXY", "http://[");
+        std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:1234");
+        assert!(super::startup_http_client().is_some());
+
+        std::env::remove_var("HTTPS_PROXY");
+        assert!(super::startup_http_client().is_none());
+    }
+
     #[test]
     fn update_inventory_reports_registry_updates_and_skips_local_installs() {
         let registry = crate::install::InstalledNativePackage {
