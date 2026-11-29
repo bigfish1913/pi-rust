@@ -54,6 +54,10 @@ CLI 从 `settings.json` 读取 `compaction`。可以用 `modelOverrides` 为特�
 如果一段正文在上次测量的请求中仍有效、在下一次请求中已过期，估算会减去其近似用量并计入过期提示。
 已在上次请求中过期的正文只扣除一次。会话历史仍保存完整结果，选取近期保留记录时使用历史条目预算。
 
+压缩会改变模型输入。保留尾部中旧助手回复的用量继续保存在会话历史中，当前上下文用量
+从压缩后生成的首个有效助手回复重新取得实测值。在此之前，对摘要、保留尾部及新消息
+按当前投影估算。运行中的阈值检查直接读取现有上下文，超过阈值时才复制上下文以准备摘要。
+
 [切分器](../../crates/rpi-harness/src/compaction/cut_point.rs) 从后向前累计消息 token，并选择合法的保留起点。`toolResult` 不能成为起点，以保留对应的 assistant 工具调用。预算是近似保留目标，不是严格上限。
 
 若起点落在一轮对话中间，会分为较早完整历史、本轮前缀、保留后缀。空路径或最后一个 entry 已是压缩 entry 时，准备阶段返回无操作。
@@ -63,6 +67,7 @@ CLI 从 `settings.json` 读取 `compaction`。可以用 `modelOverrides` 为特�
 [prepare_compaction / compact](../../crates/rpi-harness/src/compaction/compaction.rs) 处理摘要与原文保留：
 
 - 正式 branch 中存在旧压缩 entry 时，取出旧摘要，并将其 `retained_tail` 与之后新增的消息作为本次待切分历史。
+- 运行前和手动压缩只读取到最近一次压缩记录为止。该记录已包含待更新的摘要和累计文件信息。
 - 普通压缩生成一份结构化摘要：目标、约束、进度、关键决策、下一步、关键上下文。旧摘要通过更新提示词合并。
 - 切分一轮对话时，历史与本轮前缀分别总结后拼接；没有较早历史时仅调用前缀总结，并使用 `No prior history.` 占位。
 - 历史摘要输出预算为 `floor(0.8 * reserve_tokens)`，前缀摘要为 `floor(0.5 * reserve_tokens)`，分别受模型输出上限约束。
@@ -89,7 +94,6 @@ CLI 从 `settings.json` 读取 `compaction`。可以用 `modelOverrides` 为特�
 - 运行前摘要失败会结束 run；运行中摘要或持久化失败返回无更新，继续原上下文。
 - 运行前与手动路径使用配置的 thinking level 和 retry；运行中路径未传入这两项。
 - 运行中将消息包装为普通 entry，内存中的旧摘要不会作为正式 `CompactionEntry` 识别，因此未走 `previous_summary` 更新路径，也未继承旧 entry 的文件元数据。
-- 保留的 assistant 仍携带压缩前 usage；压缩后的估算可能继续采用该 usage，造成偏高估算和重复触发。
 - 成功后未验证最终上下文一定低于阈值；摘要输出与保留预算也不是合并后的硬上限。
 
 相关测试位于 `crates/rpi-harness/tests/compaction_cut_point.rs`、`compaction_summary.rs` 与 `compaction_split_turn.rs`。上述实现边界来自代码检查，不代表新增测试已覆盖。

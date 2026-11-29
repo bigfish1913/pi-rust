@@ -128,6 +128,7 @@ Frequently used global options:
 --api-key <key>         per-run credential override
 --base-url <url>        endpoint override
 --timeout <seconds>     LLM request timeout, default 600
+--stream-idle-timeout <seconds> maximum silence between streamed response bytes, default 300, 0 disables it
 --thinking <level>      off/minimal/low/medium/high/xhigh/max
 --print, -p             run once and exit
 --mode text|json|rpc    output mode
