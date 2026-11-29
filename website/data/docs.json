@@ -285,7 +285,7 @@
           "code": {
             "language": "rust",
             "file": "crates/rpi-tools/src/lib.rs",
-            "content": "pub trait ExecutionEnv: Send + Sync {\n    async fn read_file(&self, path: &Path) -> Result<String>;\n    async fn write_file(&self, path: &Path, content: &str) -> Result<()>;\n    async fn run_command(&self, command: &str) -> Result<CommandOutput>;\n}\n\npub fn create_grep_tool(env: Arc<dyn ExecutionEnv>) -> impl AgentTool { /* ... */ }"
+            "content": "use std::sync::Arc;\nuse rpi_agent::AgentTool;\nuse rpi_tools::{create_read_tool, ExecutionToolContext};\n\nfn read_tool(context: &ExecutionToolContext) -> Arc<dyn AgentTool> {\n    create_read_tool(context, None)\n}"
           },
           "links": [
             {

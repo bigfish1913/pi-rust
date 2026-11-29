@@ -4,7 +4,7 @@
 [![docs.rs](https://docs.rs/rpi-tools/badge.svg)](https://docs.rs/rpi-tools)
 
 The built-in agent tools and the execution environment they run against:
-`read`, `write`, `edit`, `bash`, plus `grep`, `find`, `ls` and `powershell`,
+`read`, `write`, `edit`, `bash` and `powershell`,
 implemented as `AgentTool`s that any agent built on
 [`rpi-agent`](https://crates.io/crates/rpi-agent) can use.
 
@@ -12,6 +12,13 @@ The point of the crate is the split between *what a tool does* and *where it
 runs*. Tools are written against `ExecutionEnv`, so the same `read` tool works
 against the real filesystem, an in-memory fake, or a remote backend — and the
 test suite never touches your disk.
+
+## Migrating from the standalone lookup tools
+
+The Rust exports for the standalone `find`, `grep`, `ls`, and `image` tools
+have been removed. Use `read` for supported image files. For file lookup or
+listing, use the corresponding operations in your execution environment or
+register your own `AgentTool`.
 
 ## Install
 
@@ -90,13 +97,13 @@ every other test.
 
 ## Tools available
 
-`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `powershell`.
+`read`, `write`, `edit`, `bash`, `powershell`.
 `create_*_tool` constructors all take the shared `ExecutionToolContext`;
 `create_read_tool` and `create_bash_tool` additionally take an options argument
 (`None` for the defaults).
 
-The `rpi` CLI loads `read`, `write`, `edit` and `bash` by default — the
-Pi-compatible set — and exposes the rest through the `default_tools` setting.
+The `rpi` CLI loads `read`, `write`, `edit`, `bash` and its own `docs`
+tool by default. On Windows it also registers `powershell`.
 
 ## Related crates
 

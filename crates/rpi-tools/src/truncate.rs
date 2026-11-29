@@ -15,11 +15,6 @@ pub const DEFAULT_MAX_LINES: usize = 2000;
 /// (50 KB).
 pub const DEFAULT_MAX_BYTES: usize = 50 * 1024;
 
-/// Max chars per grep match line. Mirrors `GREP_MAX_LINE_LENGTH`. JS counts
-/// UTF-16 code units; the Rust port counts `chars()` (scalar values), which
-/// matches for BMP-only text (the common grep case).
-pub const GREP_MAX_LINE_LENGTH: usize = 500;
-
 /// Which limit was the binding constraint when truncation occurred. Serializes
 /// as the lowercase `"lines"`/`"bytes"` matching the TS `truncatedBy` wire field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -324,9 +319,8 @@ pub struct TruncateLineOutput {
 }
 
 /// Truncate a single line to `max_chars` scalar values, appending
-/// `"... [truncated]"`. Mirrors `truncateLine`. Default `max_chars` =
-/// `GREP_MAX_LINE_LENGTH`. The JS count is UTF-16 code units; the Rust port
-/// counts `chars()` (scalar values) — equivalent for BMP-only text.
+/// `"... [truncated]"`. The JS count is UTF-16 code units, whereas this
+/// implementation counts scalar values.
 pub fn truncate_line(line: &str, max_chars: usize) -> TruncateLineOutput {
     let chars: Vec<char> = line.chars().collect();
     if chars.len() <= max_chars {
@@ -340,10 +334,6 @@ pub fn truncate_line(line: &str, max_chars: usize) -> TruncateLineOutput {
         text: format!("{}... [truncated]", head),
         was_truncated: true,
     }
-}
-
-pub fn truncate_line_default(line: &str) -> TruncateLineOutput {
-    truncate_line(line, GREP_MAX_LINE_LENGTH)
 }
 
 #[cfg(test)]
@@ -445,14 +435,12 @@ mod tests {
     }
 
     #[test]
-    fn truncate_line_default_appends_marker() {
-        let s: String = "x".repeat(GREP_MAX_LINE_LENGTH + 50);
-        let out = truncate_line_default(&s);
+    fn truncate_line_appends_marker_only_when_exceeding_limit() {
+        let out = truncate_line("hello", 4);
         assert!(out.was_truncated);
-        assert!(out.text.ends_with("... [truncated]"));
-        let short = "hello";
-        let out2 = truncate_line_default(short);
-        assert!(!out2.was_truncated);
-        assert_eq!(out2.text, short);
+        assert_eq!(out.text, "hell... [truncated]");
+        let out = truncate_line("hello", 5);
+        assert!(!out.was_truncated);
+        assert_eq!(out.text, "hello");
     }
 }
