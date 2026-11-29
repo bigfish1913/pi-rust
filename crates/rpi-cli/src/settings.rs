@@ -12,6 +12,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use rpi_harness::types::CompactionModelOverride;
+
 use crate::config::{self, strip_line_comments, ConfigError};
 
 /// `retry` — upstream's `RetrySettings`. `provider` is parsed but unused: it
@@ -325,13 +327,10 @@ impl Settings {
     /// Per-model compaction overrides parsed from `compaction.modelOverrides`,
     /// keyed by exact `"provider/modelId"` strings.
     ///
-    /// Mirrors upstream's `CompactionModelOverride` (`reserveTokens` and
-    /// `keepRecentTokens`, non-negative integers). Non-object entries and
-    /// negative or non-integer values are ignored so malformed entries do not
-    /// break settings loading.
-    pub fn compaction_model_overrides(
-        &self,
-    ) -> BTreeMap<String, rpi_harness::types::CompactionModelOverride> {
+    /// `reserveTokens` must allow output for both summary requests.
+    /// `keepRecentTokens` accepts non-negative integers. Invalid fields fall
+    /// back to the global value independently.
+    pub fn compaction_model_overrides(&self) -> BTreeMap<String, CompactionModelOverride> {
         let mut overrides = BTreeMap::new();
         let Some(entries) = self
             .compaction
@@ -347,14 +346,15 @@ impl Settings {
             };
             let reserve_tokens = obj
                 .get("reserveTokens")
-                .and_then(parse_non_negative_token_count);
+                .and_then(serde_json::Value::as_i64)
+                .filter(|&tokens| tokens >= CompactionModelOverride::MIN_RESERVE_TOKENS);
             let keep_recent_tokens = obj
                 .get("keepRecentTokens")
                 .and_then(parse_non_negative_token_count);
             if reserve_tokens.is_some() || keep_recent_tokens.is_some() {
                 overrides.insert(
                     model_key.clone(),
-                    rpi_harness::types::CompactionModelOverride {
+                    CompactionModelOverride {
                         reserve_tokens,
                         keep_recent_tokens,
                     },
@@ -1133,6 +1133,9 @@ mod scoped_tests {
                 "openai/gpt-5": { "keepRecentTokens": 0 },
                 "bad/not-object": 123,
                 "bad/invalid": { "reserveTokens": -1, "keepRecentTokens": 12.5 },
+                "bad/zero": { "reserveTokens": 0 },
+                "bad/one": { "reserveTokens": 1, "keepRecentTokens": 0 },
+                "good/min": { "reserveTokens": 2 },
                 "bad/mixed": { "reserveTokens": "9000", "keepRecentTokens": 25000 }
             } } }"#,
         )
@@ -1148,6 +1151,8 @@ mod scoped_tests {
                 ),
                 ("openai/gpt-5-mini".into(), ov(Some(8_000), None)),
                 ("openai/gpt-5".into(), ov(None, Some(0))),
+                ("bad/one".into(), ov(None, Some(0))),
+                ("good/min".into(), ov(Some(2), None)),
                 ("bad/mixed".into(), ov(None, Some(25_000))),
             ])
         );

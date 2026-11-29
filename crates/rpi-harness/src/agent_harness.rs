@@ -8733,6 +8733,7 @@ mod compaction_model_overrides_tests {
         harness.set_compaction_model_overrides(BTreeMap::from([
             ("acme/large".into(), ov(Some(40_000), Some(60_000))),
             ("acme/partial".into(), ov(Some(8_000), None)),
+            ("acme/tiny".into(), ov(Some(1), Some(0))),
         ]));
         assert_eq!(harness.compaction_settings(), base);
 
@@ -8745,6 +8746,9 @@ mod compaction_model_overrides_tests {
 
         harness.set_model(model("acme", "partial")).await.unwrap();
         assert_eq!(harness.compaction_settings(), cfg(8_000, 20_000));
+
+        harness.set_model(model("acme", "tiny")).await.unwrap();
+        assert_eq!(harness.compaction_settings(), cfg(base.reserve_tokens, 0));
 
         // Same modelId under a different provider must not match "acme/large".
         harness.set_model(model("other", "large")).await.unwrap();

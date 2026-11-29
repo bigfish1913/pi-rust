@@ -339,8 +339,8 @@ impl Default for CompactionSettings {
 /// Per-model overrides for [`CompactionSettings`], keyed by exact
 /// `"provider/modelId"` strings. Mirrors TS `CompactionModelOverride`.
 ///
-/// Only non-`None` fields replace the base [`CompactionSettings`]; `enabled`
-/// remains global and is not overridden per model.
+/// Valid values replace the corresponding base [`CompactionSettings`]. The
+/// base `enabled` setting also applies to models with overrides.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompactionModelOverride {
     /// Override for [`CompactionSettings::reserve_tokens`].
@@ -349,17 +349,25 @@ pub struct CompactionModelOverride {
     pub keep_recent_tokens: Option<i64>,
 }
 
+impl CompactionModelOverride {
+    /// Minimum reserve that leaves a nonzero output budget after the split-turn
+    /// summary takes half the reserve and rounds down.
+    pub const MIN_RESERVE_TOKENS: i64 = 2;
+}
+
 impl CompactionSettings {
-    /// Apply a per-model override onto these base compaction settings.
-    ///
-    /// Fields set to `Some(...)` in `override_` replace the corresponding base
-    /// value; `None` fields keep the base value. `enabled` is unchanged.
+    /// Apply a per-model override, retaining base values for omitted or invalid
+    /// fields.
     pub fn with_override(self, override_: &CompactionModelOverride) -> Self {
         Self {
             enabled: self.enabled,
-            reserve_tokens: override_.reserve_tokens.unwrap_or(self.reserve_tokens),
+            reserve_tokens: override_
+                .reserve_tokens
+                .filter(|&tokens| tokens >= CompactionModelOverride::MIN_RESERVE_TOKENS)
+                .unwrap_or(self.reserve_tokens),
             keep_recent_tokens: override_
                 .keep_recent_tokens
+                .filter(|&tokens| tokens >= 0)
                 .unwrap_or(self.keep_recent_tokens),
         }
     }
