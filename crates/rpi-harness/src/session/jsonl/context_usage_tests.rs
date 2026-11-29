@@ -159,6 +159,65 @@ fn compaction(tail: Vec<AgentMessage>) -> Entry {
     })
 }
 
+fn retained_catalog(bytes: usize, additional_turns: u8) -> AgentMessage {
+    AgentMessage::ToolResult(Box::new(rpi_ai::types::ToolResultMessage {
+        role: rpi_ai::types::ToolResultRole,
+        tool_call_id: "catalog-call".into(),
+        tool_name: "catalog".into(),
+        content: vec![rpi_ai::types::Content::text("x".repeat(bytes))],
+        details: Some(serde_json::json!({"rpi.providerContext": {
+            "action": "retain", "group": "catalog", "target": "fixture",
+            "items": ["schema"], "additionalTurns": additional_turns
+        }})),
+        usage: None,
+        added_tool_names: Vec::new(),
+        is_error: false,
+        timestamp: 0,
+    }))
+}
+
+#[tokio::test]
+async fn cold_usage_corrects_expired_prefix_without_hydrating_unrelated_history() {
+    let mut f = Fixture::default();
+    f.push(user(&"unrelated".repeat(12_000)), "main", false);
+    f.push(message(retained_catalog(80_000, 1)), "main", false);
+    f.push(message(assistant(20_100, StopReason::Stop)), "main", false);
+    assert_eq!(f.compare("main").await.tokens, 20_100);
+    f.reader.ranges.lock().unwrap().clear();
+
+    f.push(message(assistant(0, StopReason::Stop)), "main", false);
+    let usage = f.compare("main").await;
+    assert_eq!(usage.usage_tokens, 20_100);
+    assert_eq!(usage.tokens, 108 + usage.trailing_tokens);
+    assert_eq!(usage.last_usage_index, Some(2));
+    assert!(f
+        .reader
+        .ranges
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(offset, _)| *offset >= f.rows[1].0 as u64));
+}
+
+#[tokio::test]
+async fn cold_usage_counts_expiration_in_compaction_tail_and_stops_at_that_boundary() {
+    let mut f = Fixture::default();
+    f.push(message(retained_catalog(80_000, 0)), "main", false);
+    f.push(user(&"unrelated".repeat(12_000)), "main", false);
+    f.push(compaction(vec![retained_catalog(80_000, 0)]), "main", false);
+    f.push(message(assistant(20_100, StopReason::Stop)), "main", false);
+    let usage = f.compare("main").await;
+    assert_eq!(usage.tokens, 108);
+    assert_eq!(usage.last_usage_index, Some(2));
+    assert!(f
+        .reader
+        .ranges
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(offset, _)| *offset >= f.rows[2].0 as u64));
+}
+
 #[tokio::test]
 async fn context_usage_matches_canonical_all_fields_and_exact_projection_offset() {
     let mut f = Fixture::default();

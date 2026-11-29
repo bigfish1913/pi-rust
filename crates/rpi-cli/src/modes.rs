@@ -2647,9 +2647,8 @@ async fn rpc_navigate(
 
 /// How full the model's context is, measured the way compaction measures it.
 ///
-/// The branch is projected into model input first (that is what applies a
-/// compaction boundary), so the number matches what the next provider call will
-/// actually send rather than how many messages the transcript happens to hold.
+/// The estimate uses the active compaction boundary and adjusts provider usage
+/// for tools whose result bodies expire before the next request.
 async fn rpc_context_usage(lane: &Arc<dyn AgentLane>, harness: &AgentHarness) -> serde_json::Value {
     use rpi_harness::compaction::{build_session_context, estimate_context_tokens};
     use rpi_harness::session::types::{BranchBounds, EntryOrder, EntryQuery};
@@ -2697,9 +2696,10 @@ async fn rpc_context_usage(lane: &Arc<dyn AgentLane>, harness: &AgentHarness) ->
         "reserveTokens": settings.reserve_tokens,
         "keepRecentTokens": settings.keep_recent_tokens,
         "compactionEnabled": settings.enabled,
-        // False once a real provider usage report backs the number; until then
-        // it is a character-based estimate.
-        "estimated": estimate.last_usage_index.is_none(),
+        // A correction for expired bodies estimates the difference from the
+        // last measured request using the local token heuristic.
+        "estimated": estimate.last_usage_index.is_none()
+            || estimate.tokens != estimate.usage_tokens.saturating_add(estimate.trailing_tokens),
         "trailingTokens": estimate.trailing_tokens,
     })
 }
