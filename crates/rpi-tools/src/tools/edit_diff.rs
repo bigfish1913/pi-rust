@@ -6,13 +6,16 @@
 //! no-change errors, line-preserving replacement when fuzzy) →
 //! `restore_line_endings` → `generate_diff_string` + `generate_unified_patch`.
 
+use std::borrow::Cow;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use similar::{udiff::unified_diff, Algorithm, TextDiff};
 use tokio_util::sync::CancellationToken;
 
-use crate::error::FileError;
+use crate::env::check_cancel_file;
+use crate::error::{FileError, FileErrorCode};
 
 /// Max wall-clock budget for one diff computation (display diff or unified
 /// patch). `similar`'s Myers search accepts a deadline, and the elapsed check
@@ -121,7 +124,11 @@ pub fn detect_line_ending(content: &str) -> &'static str {
 
 /// `\r\n` and lone `\r` → `\n`. Mirrors `normalizeToLF`.
 pub fn normalize_to_lf(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text.to_owned()
+    }
 }
 
 /// `\n` → `ending`. Mirrors `restoreLineEndings`.
@@ -138,23 +145,22 @@ pub fn restore_line_endings(text: &str, ending: &str) -> String {
 pub fn normalize_for_fuzzy_match(text: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     let nfkc: String = text.nfkc().collect();
-    // Per-line trimEnd.
-    let trimmed: String = nfkc
-        .split('\n')
-        .map(|line| line.trim_end())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut out = String::with_capacity(trimmed.len());
-    for c in trimmed.chars() {
-        match c {
-            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => out.push('\''),
-            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => out.push('"'),
-            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
-            | '\u{2212}' => out.push('-'),
-            '\u{00A0}' | '\u{2002}' | '\u{2003}' | '\u{2004}' | '\u{2005}' | '\u{2006}'
-            | '\u{2007}' | '\u{2008}' | '\u{2009}' | '\u{200A}' | '\u{202F}' | '\u{205F}'
-            | '\u{3000}' => out.push(' '),
-            other => out.push(other),
+    let mut out = String::with_capacity(nfkc.len());
+    for (index, line) in nfkc.split('\n').enumerate() {
+        if index != 0 {
+            out.push('\n');
+        }
+        for c in line.trim_end().chars() {
+            match c {
+                '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => out.push('\''),
+                '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => out.push('"'),
+                '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+                | '\u{2212}' => out.push('-'),
+                '\u{00A0}' | '\u{2002}' | '\u{2003}' | '\u{2004}' | '\u{2005}' | '\u{2006}'
+                | '\u{2007}' | '\u{2008}' | '\u{2009}' | '\u{200A}' | '\u{202F}' | '\u{205F}'
+                | '\u{3000}' => out.push(' '),
+                other => out.push(other),
+            }
         }
     }
     out
@@ -183,16 +189,18 @@ pub fn fuzzy_find_text(content: &str, old_text: &str) -> FuzzyMatchResult {
             content_for_replacement: content.to_string(),
         };
     }
-    let fuzzy_content = normalize_for_fuzzy_match(content);
     let fuzzy_old = normalize_for_fuzzy_match(old_text);
-    if let Some(idx) = fuzzy_content.find(&fuzzy_old) {
-        return FuzzyMatchResult {
-            found: true,
-            index: idx,
-            match_length: fuzzy_old.len(),
-            used_fuzzy_match: true,
-            content_for_replacement: fuzzy_content,
-        };
+    if !fuzzy_old.trim().is_empty() {
+        let fuzzy_content = normalize_for_fuzzy_match(content);
+        if let Some(idx) = fuzzy_content.find(&fuzzy_old) {
+            return FuzzyMatchResult {
+                found: true,
+                index: idx,
+                match_length: fuzzy_old.len(),
+                used_fuzzy_match: true,
+                content_for_replacement: fuzzy_content,
+            };
+        }
     }
     FuzzyMatchResult {
         found: false,
@@ -222,12 +230,18 @@ pub struct ReplaceEdit {
 }
 
 /// A matched replacement ready to apply.
-#[derive(Clone)]
-struct MatchedEdit {
+struct MatchedEdit<'a> {
     edit_index: usize,
     match_index: usize,
     match_length: usize,
+    new_text: &'a str,
+}
+
+struct NormalizedEdit {
+    old_text: String,
+    fuzzy_old_text: String,
     new_text: String,
+    exact_match: Option<usize>,
 }
 
 /// Result of [`apply_edits_to_normalized_content`].
@@ -245,75 +259,118 @@ pub fn apply_edits_to_normalized_content(
     edits: &[ReplaceEdit],
     path: &str,
 ) -> Result<ApplyResult, FileError> {
-    let total = edits.len();
-    let normalized_edits: Vec<ReplaceEdit> = edits
-        .iter()
-        .map(|e| ReplaceEdit {
-            old_text: normalize_to_lf(&e.old_text),
-            new_text: normalize_to_lf(&e.new_text),
-        })
-        .collect();
+    apply_edits_with_cancel(normalized_content, edits, path, None)
+}
 
-    // Empty oldText check.
-    for (i, e) in normalized_edits.iter().enumerate() {
-        if e.old_text.is_empty() {
+pub(super) fn apply_edits_with_cancel(
+    normalized_content: &str,
+    edits: &[ReplaceEdit],
+    path: &str,
+    cancel: Option<&CancellationToken>,
+) -> Result<ApplyResult, FileError> {
+    let total = edits.len();
+    let mut normalized_edits = Vec::with_capacity(total);
+    for (i, edit) in edits.iter().enumerate() {
+        check_cancel_file(cancel, Some(path))?;
+        let old_text = normalize_to_lf(&edit.old_text);
+        if old_text.is_empty() {
             return Err(FileError::new(
-                crate::error::FileErrorCode::Invalid,
+                FileErrorCode::Invalid,
                 empty_old_text_error(path, i, total),
             )
             .with_path(path));
         }
-    }
-
-    let initial_matches: Vec<FuzzyMatchResult> = normalized_edits
-        .iter()
-        .map(|e| fuzzy_find_text(normalized_content, &e.old_text))
-        .collect();
-    let used_fuzzy_match = initial_matches.iter().any(|m| m.used_fuzzy_match);
-    let replacement_base_content = if used_fuzzy_match {
-        normalize_for_fuzzy_match(normalized_content)
-    } else {
-        normalized_content.to_string()
-    };
-
-    let mut matched_edits: Vec<MatchedEdit> = Vec::new();
-    for (i, e) in normalized_edits.iter().enumerate() {
-        let m = fuzzy_find_text(&replacement_base_content, &e.old_text);
-        if !m.found {
-            return Err(FileError::new(
-                crate::error::FileErrorCode::NotFound,
-                not_found_error(path, i, total),
-            )
-            .with_path(path));
-        }
-        let occurrences = count_occurrences(&replacement_base_content, &e.old_text);
-        if occurrences > 1 {
-            return Err(FileError::new(
-                crate::error::FileErrorCode::Invalid,
-                format!(
-                    "{}{}",
-                    duplicate_error(path, i, total, occurrences),
-                    duplicate_match_context(normalized_content, &e.old_text),
-                ),
-            )
-            .with_path(path));
-        }
-        matched_edits.push(MatchedEdit {
-            edit_index: i,
-            match_index: m.index,
-            match_length: m.match_length,
-            new_text: e.new_text.clone(),
+        normalized_edits.push(NormalizedEdit {
+            fuzzy_old_text: normalize_for_fuzzy_match(&old_text),
+            exact_match: normalized_content.find(&old_text),
+            old_text,
+            new_text: normalize_to_lf(&edit.new_text),
         });
     }
 
-    // Sort by match_index, check overlap.
-    matched_edits.sort_by_key(|m| m.match_index);
+    check_cancel_file(cancel, Some(path))?;
+    let fuzzy_content = normalize_for_fuzzy_match(normalized_content);
+    let mut used_fuzzy_match = false;
+    for edit in &normalized_edits {
+        check_cancel_file(cancel, Some(path))?;
+        if edit.exact_match.is_none()
+            && !edit.fuzzy_old_text.trim().is_empty()
+            && fuzzy_content.contains(&edit.fuzzy_old_text)
+        {
+            used_fuzzy_match = true;
+            break;
+        }
+    }
+    let replacement_base = if used_fuzzy_match {
+        fuzzy_content.as_str()
+    } else {
+        normalized_content
+    };
+    // Duplicate detection canonicalizes the chosen matching base. Cache
+    // that view once and use the replacement base itself for byte offsets.
+    let duplicate_base = if used_fuzzy_match {
+        Cow::Owned(normalize_for_fuzzy_match(replacement_base))
+    } else {
+        Cow::Borrowed(fuzzy_content.as_str())
+    };
+
+    let mut matched_edits = Vec::with_capacity(total);
+    for (i, edit) in normalized_edits.iter().enumerate() {
+        check_cancel_file(cancel, Some(path))?;
+        let exact = if used_fuzzy_match {
+            replacement_base.find(&edit.old_text)
+        } else {
+            edit.exact_match
+        };
+        let matched = exact.map(|idx| (idx, edit.old_text.len())).or_else(|| {
+            if used_fuzzy_match && !edit.fuzzy_old_text.trim().is_empty() {
+                replacement_base
+                    .find(&edit.fuzzy_old_text)
+                    .map(|idx| (idx, edit.fuzzy_old_text.len()))
+            } else {
+                None
+            }
+        });
+        let Some((match_index, match_length)) = matched else {
+            return Err(
+                FileError::new(FileErrorCode::NotFound, not_found_error(path, i, total))
+                    .with_path(path),
+            );
+        };
+
+        if !edit.fuzzy_old_text.is_empty() {
+            let occurrences = duplicate_base.matches(&edit.fuzzy_old_text).count();
+            if occurrences > 1 {
+                return Err(FileError::new(
+                    FileErrorCode::Invalid,
+                    format!(
+                        "{}{}",
+                        duplicate_error(path, i, total, occurrences),
+                        duplicate_match_context(
+                            normalized_content,
+                            &fuzzy_content,
+                            &edit.fuzzy_old_text,
+                        ),
+                    ),
+                )
+                .with_path(path));
+            }
+        }
+        matched_edits.push(MatchedEdit {
+            edit_index: i,
+            match_index,
+            match_length,
+            new_text: &edit.new_text,
+        });
+    }
+
+    matched_edits.sort_unstable_by_key(|m| (m.match_index, m.edit_index));
     for pair in matched_edits.windows(2) {
         let prev = &pair[0];
         let cur = &pair[1];
         if prev.match_index + prev.match_length > cur.match_index {
             return Err(FileError::new(
-                crate::error::FileErrorCode::Invalid,
+                FileErrorCode::Invalid,
                 format!(
                     "edits[{}] and edits[{}] overlap in {}. Merge them into one edit or target disjoint regions.",
                     prev.edit_index, cur.edit_index, path
@@ -323,171 +380,132 @@ pub fn apply_edits_to_normalized_content(
         }
     }
 
-    let base_content = normalized_content.to_string();
+    check_cancel_file(cancel, Some(path))?;
     let new_content = if used_fuzzy_match {
         apply_replacements_preserving_unchanged_lines(
             normalized_content,
-            &replacement_base_content,
+            replacement_base,
             &matched_edits,
         )?
     } else {
-        apply_replacements(&replacement_base_content, &matched_edits)
+        let mut out = String::with_capacity(normalized_content.len());
+        append_replacements(
+            &mut out,
+            normalized_content,
+            0..normalized_content.len(),
+            &matched_edits,
+        );
+        out
     };
 
-    if base_content == new_content {
-        return Err(FileError::new(
-            crate::error::FileErrorCode::Invalid,
-            no_change_error(path, total),
-        )
-        .with_path(path));
+    check_cancel_file(cancel, Some(path))?;
+    if normalized_content == new_content {
+        return Err(
+            FileError::new(FileErrorCode::Invalid, no_change_error(path, total)).with_path(path),
+        );
     }
 
     Ok(ApplyResult {
-        base_content,
+        base_content: normalized_content.to_owned(),
         new_content,
         used_fuzzy_match,
     })
 }
 
-/// Splice replacements in reverse match-index order. Mirrors `applyReplacements`.
-fn apply_replacements(content: &str, replacements: &[MatchedEdit]) -> String {
-    let mut result = content.to_string();
-    let mut sorted = replacements.to_vec();
-    sorted.sort_by(|a, b| b.match_index.cmp(&a.match_index));
-    for r in sorted {
-        let start = r.match_index;
-        let end = start + r.match_length;
-        if end <= result.len() {
-            result.replace_range(start..end, &r.new_text);
-        }
+/// Append a span with its sorted, disjoint replacements in one pass.
+fn append_replacements(
+    out: &mut String,
+    content: &str,
+    span: Range<usize>,
+    replacements: &[MatchedEdit<'_>],
+) {
+    let mut cursor = span.start;
+    for replacement in replacements {
+        out.push_str(&content[cursor..replacement.match_index]);
+        out.push_str(replacement.new_text);
+        cursor = replacement.match_index + replacement.match_length;
     }
-    result
+    out.push_str(&content[cursor..span.end]);
 }
 
-/// Preserve original (non-normalized) bytes on untouched lines. Mirrors
-/// `applyReplacementsPreservingUnchangedLines`.
+/// Preserve original bytes on lines that no match touched.
 fn apply_replacements_preserving_unchanged_lines(
     original_content: &str,
     base_content: &str,
-    replacements: &[MatchedEdit],
+    replacements: &[MatchedEdit<'_>],
 ) -> Result<String, FileError> {
-    let original_lines = split_lines_with_endings(original_content);
-    let base_lines = get_line_spans(base_content);
+    let original_lines: Vec<_> = original_content.split_inclusive('\n').collect();
+    let mut base_lines = get_line_spans(base_content);
+    // The final unterminated line can become empty after trimEnd.
+    if base_content.ends_with('\n') && !original_content.ends_with('\n') {
+        base_lines.push((base_content.len(), base_content.len()));
+    }
     if original_lines.len() != base_lines.len() {
         return Err(FileError::new(
-            crate::error::FileErrorCode::Invalid,
+            FileErrorCode::Invalid,
             "Cannot preserve unchanged lines because the base content has a different line count.",
         ));
     }
-    // Group replacements by line range.
-    let mut sorted = replacements.to_vec();
-    sorted.sort_by(|a, b| a.match_index.cmp(&b.match_index));
-    let mut groups: Vec<(usize, usize, Vec<MatchedEdit>)> = Vec::new();
-    for r in &sorted {
-        let range =
-            get_replacement_line_range(&base_lines, r.match_index, r.match_index + r.match_length);
-        if let Some(last) = groups.last_mut() {
-            if range.start_line < last.1 {
-                last.1 = last.1.max(range.end_line);
-                last.2.push(r.clone());
+
+    // Group matches whose touched line ranges overlap.
+    let mut groups: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+    for (i, replacement) in replacements.iter().enumerate() {
+        let lines = get_replacement_line_range(
+            &base_lines,
+            replacement.match_index,
+            replacement.match_index + replacement.match_length,
+        );
+        if let Some((group_lines, group_edits)) = groups.last_mut() {
+            if lines.start < group_lines.end {
+                group_lines.end = group_lines.end.max(lines.end);
+                group_edits.end = i + 1;
                 continue;
             }
         }
-        groups.push((range.start_line, range.end_line, vec![r.clone()]));
+        groups.push((lines, i..i + 1));
     }
 
-    let mut out = String::new();
-    let mut original_line_idx = 0usize;
-    for (start_line, end_line, reps) in &groups {
-        // Append unchanged leading lines.
-        if original_line_idx < *start_line {
-            out.push_str(&original_lines[original_line_idx..*start_line].join(""));
+    let mut out = String::with_capacity(original_content.len());
+    let mut original_line_idx = 0;
+    for (lines, edits) in groups {
+        for line in &original_lines[original_line_idx..lines.start] {
+            out.push_str(line);
         }
-        // Apply replacements to the base slice for this line group.
-        let group_start_offset = base_lines[*start_line].0;
-        let group_end_offset = base_lines[*end_line - 1].1;
-        let group_slice = &base_content[group_start_offset..group_end_offset];
-        // Offset replacements' match_index by -group_start_offset.
-        let offset_reps: Vec<MatchedEdit> = reps
-            .iter()
-            .map(|r| MatchedEdit {
-                edit_index: r.edit_index,
-                match_index: r.match_index - group_start_offset,
-                match_length: r.match_length,
-                new_text: r.new_text.clone(),
-            })
-            .collect();
-        out.push_str(&apply_replacements(group_slice, &offset_reps));
-        original_line_idx = *end_line;
+        append_replacements(
+            &mut out,
+            base_content,
+            base_lines[lines.start].0..base_lines[lines.end - 1].1,
+            &replacements[edits],
+        );
+        original_line_idx = lines.end;
     }
-    // Append remaining unchanged lines.
-    if original_line_idx < original_lines.len() {
-        out.push_str(&original_lines[original_line_idx..].join(""));
+    for line in &original_lines[original_line_idx..] {
+        out.push_str(line);
     }
     Ok(out)
-}
-
-/// Split content into lines, each preserving its trailing `\n` (or the final
-/// line without one). Mirrors `splitLinesWithEndings`.
-fn split_lines_with_endings(content: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut acc = String::new();
-    for c in content.chars() {
-        acc.push(c);
-        if c == '\n' {
-            out.push(std::mem::take(&mut acc));
-        }
-    }
-    if !acc.is_empty() {
-        out.push(acc);
-    }
-    out
 }
 
 /// `(start, end)` byte-offset spans per line. Mirrors `getLineSpans`.
 fn get_line_spans(content: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
-    let mut start = 0usize;
-    for (i, c) in content.char_indices() {
-        if c == '\n' {
-            spans.push((start, i + 1));
-            start = i + 1;
-        }
-    }
-    if start < content.len() {
-        spans.push((start, content.len()));
+    let mut start = 0;
+    for line in content.split_inclusive('\n') {
+        let end = start + line.len();
+        spans.push((start, end));
+        start = end;
     }
     spans
 }
 
-struct LineRange {
-    start_line: usize,
-    end_line: usize,
-}
-
-/// Find the line range covering `[start_offset, end_offset)`. Mirrors
-/// `getReplacementLineRange`. `end_line` is exclusive.
+/// Find the line range covering a nonempty byte span.
 fn get_replacement_line_range(
     lines: &[(usize, usize)],
     start_offset: usize,
     end_offset: usize,
-) -> LineRange {
-    let mut start_line = 0usize;
-    for (i, span) in lines.iter().enumerate() {
-        if start_offset >= span.0 && start_offset < span.1 {
-            start_line = i;
-            break;
-        }
-        start_line = i + 1;
-    }
-    let mut end_line = start_line + 1;
-    while end_line < lines.len() && lines[end_line - 1].1 < end_offset {
-        end_line += 1;
-    }
-    LineRange {
-        start_line,
-        end_line,
-    }
+) -> Range<usize> {
+    let start = lines.partition_point(|&(_, end)| end <= start_offset);
+    let end = lines.partition_point(|&(_, end)| end < end_offset) + 1;
+    start..end
 }
 
 /// `{ diff, first_changed_line }`. Mirrors `generateDiffString`.
@@ -768,21 +786,16 @@ fn duplicate_error(path: &str, i: usize, total: usize, occurrences: usize) -> St
 
 /// Show bounded diagnostics using the same normalization as duplicate detection.
 /// Line numbers refer to the original file, and snippets preserve its characters.
-fn duplicate_match_context(content: &str, old_text: &str) -> String {
+fn duplicate_match_context(content: &str, normalized: &str, needle: &str) -> String {
     const MAX_MATCHES: usize = 5;
     const MAX_LINE_CHARS: usize = 200;
-    let normalized = normalize_for_fuzzy_match(content);
-    let needle = normalize_for_fuzzy_match(old_text);
-    if needle.is_empty() {
-        return String::new();
-    }
     let mut line_starts = vec![0];
     line_starts.extend(normalized.match_indices('\n').map(|(index, _)| index + 1));
     let original_lines: Vec<&str> = content.split('\n').collect();
     let mut out = String::from(
         "\nMatching locations (line labels are diagnostic; do not include them in oldText):\n",
     );
-    for (number, (offset, _)) in normalized.match_indices(&needle).enumerate() {
+    for (number, (offset, _)) in normalized.match_indices(needle).enumerate() {
         if number == MAX_MATCHES {
             out.push_str("[More matches omitted; use read to inspect the intended region.]\n");
             break;
@@ -793,7 +806,7 @@ fn duplicate_match_context(content: &str, old_text: &str) -> String {
         let end = (line + 2).min(original_lines.len());
         for (index, text) in original_lines.iter().enumerate().take(end).skip(start) {
             let snippet: String = text.chars().take(MAX_LINE_CHARS).collect();
-            let suffix = if text.chars().count() > MAX_LINE_CHARS {
+            let suffix = if text.chars().nth(MAX_LINE_CHARS).is_some() {
                 " [line truncated]"
             } else {
                 ""
@@ -928,7 +941,8 @@ mod tests {
     #[test]
     fn duplicate_diagnostics_bound_matches_and_long_unicode_lines() {
         let content = format!("{} repeated\n", "界".repeat(1000)).repeat(20);
-        let context = duplicate_match_context(&content, "repeated");
+        let normalized = normalize_for_fuzzy_match(&content);
+        let context = duplicate_match_context(&content, &normalized, "repeated");
         assert!(context.contains("Match 5 at line 5"));
         assert!(!context.contains("Match 6"));
         assert!(context.contains("More matches omitted"));
