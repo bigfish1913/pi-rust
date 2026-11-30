@@ -388,6 +388,14 @@ fn map_remote_driver_event(event: &RemoteEvent) -> Option<DriverEvent> {
         RemoteEvent::UiDialogClosed { request_id } => {
             Some(DriverEvent::UiDialogClosed(request_id.clone()))
         }
+        RemoteEvent::ExtensionUiRequest {
+            method,
+            message,
+            notify_type,
+            ..
+        } if method == "notify" => Some(DriverEvent::Notice(
+            crate::remote::session::notification_text(message, *notify_type),
+        )),
         _ => map_remote_event(event).map(DriverEvent::Ui),
     }
 }
@@ -398,7 +406,9 @@ pub fn map_remote_event(event: &RemoteEvent) -> Option<UiEvent> {
     use crate::transcript_view::{assistant_blocks_from_value, tool_calls_from_value};
 
     match event {
-        RemoteEvent::UiDialogRequest { .. } | RemoteEvent::UiDialogClosed { .. } => None,
+        RemoteEvent::UiDialogRequest { .. }
+        | RemoteEvent::UiDialogClosed { .. }
+        | RemoteEvent::ExtensionUiRequest { .. } => None,
         RemoteEvent::AgentStart => Some(UiEvent::AgentStart),
         RemoteEvent::AgentEnd { .. } => Some(UiEvent::AgentEnd),
         RemoteEvent::RetryScheduled {

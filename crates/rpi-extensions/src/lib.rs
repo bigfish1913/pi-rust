@@ -75,7 +75,7 @@ use thiserror::Error;
 pub use actions::{
     reload_callback_from_mailbox, trampoline_runtime_action, ActionBridge, ReloadMailbox,
     ReloadModelsMailbox, ReloadModelsRequest, RuntimeActionHost, SideQuestionSink, UiDialogMailbox,
-    UiDialogRequest,
+    UiDialogRequest, UiNotification, UiNotificationLevel,
 };
 pub use cleanup::{PluginCleanupReceipt, PluginCleanupStatus};
 pub use editor_text::{EditorDraft, EditorTextEdit, EditorTextMailbox, EditorTextMode};

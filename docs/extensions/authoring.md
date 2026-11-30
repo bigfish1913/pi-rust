@@ -194,6 +194,14 @@ pub extern "C" fn rpi_plugin_shared_sessions_v1() {}
 返回结构化错误，不会进入分发。runtime action 使用 SDK 的 `RuntimeActionId`
 定义（含 `GetCliFlag`、`UiDialog`），不要自行假定数字范围。
 
+### 一次性通知
+
+`RuntimeActionId::UiNotify` 接受 `{"message":"索引已更新","notifyType":"info"}`。
+`notifyType` 兼容 Pi 的 `info`、`warning` 和 `error`，省略时按普通通知展示。
+调用返回时通知已排队。RPC 客户端收到 `type: "extension_ui_request"`、
+`method: "notify"`、`id`、`message` 和可选的 `notifyType`，无需回包。
+消息最多 4096 字节，等待展示的队列最多 32 条。
+
 ### 不写 unsafe 也能写插件
 
 ABI 的字符串与步骤返回都是裸指针，SDK 提供一组宏把契约收在自己这一侧。用它们写出的

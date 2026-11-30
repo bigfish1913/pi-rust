@@ -391,6 +391,40 @@ fn session_selectors_ignore_a_damaged_backup_of_a_healthy_session() {
 }
 
 #[test]
+fn startup_plugin_error_preserves_rpc_stdout() {
+    let fixture = Fixture::new();
+    let extensions = fixture.root.path().join("broken-extensions");
+    std::fs::create_dir(&extensions).unwrap();
+    let filename = format!("broken-fixture{}", std::env::consts::DLL_SUFFIX);
+    std::fs::write(extensions.join(&filename), "not a dynamic library").unwrap();
+
+    let output = fixture
+        .command(
+            false,
+            &[
+                "--no-session",
+                "--extensions-dir",
+                extensions.to_str().unwrap(),
+            ],
+        )
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("skipped plugin") && stderr.contains(&filename),
+        "{stderr}"
+    );
+    let frames: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(frames[0]["type"], "ready");
+    fixture.assert_no_provider_calls();
+}
+
+#[test]
 fn native_durable_can_be_disabled_with_the_transition_flag() {
     let fixture = Fixture::new();
     let mut host = fixture.start(false, &["--no-session", "--no-tools"]);

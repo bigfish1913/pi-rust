@@ -748,10 +748,33 @@ where
     let dialog_task = {
         let mailbox = ui_dialog.clone();
         let out = stdout.clone();
+        let ready = events_ready.clone();
         let stop = pump_stop.clone();
         tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = ready.cancelled() => {},
+                _ = stop.cancelled() => return,
+            }
             let mut shown = std::collections::HashSet::new();
-            while !stop.is_cancelled() {
+            loop {
+                // A stop signalled during this drain must trigger a final drain.
+                let stopping = stop.is_cancelled();
+                for notice in mailbox.take_notifications() {
+                    let event = crate::remote::protocol::RemoteEvent::ExtensionUiRequest {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        method: "notify".into(),
+                        message: notice.message,
+                        notify_type: notice.notify_type,
+                    };
+                    write_line(&out, &serde_json::to_value(event).unwrap()).await;
+                }
+                if stopping {
+                    break;
+                }
+                if stop.is_cancelled() {
+                    continue;
+                }
                 // This **is** the external UI in `--remote` mode, so it claims
                 // ownership: the local TUI must not also take from the queue.
                 mailbox.set_external_takeover(true);
@@ -780,7 +803,7 @@ where
                     write_line(&out, &serde_json::to_value(event).unwrap()).await;
                 }
                 tokio::select! {
-                    _ = stop.cancelled() => break,
+                    _ = stop.cancelled() => {},
                     _ = tokio::time::sleep(std::time::Duration::from_millis(30)) => {}
                 }
             }
@@ -5492,6 +5515,61 @@ mod tests {
             && message["id"] == 2
             && message["success"] == true));
         assert!(lane.abort().await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_notification_follows_ready_and_needs_no_response() {
+        use tokio::io::AsyncWriteExt;
+
+        let (harness, _) = rpc_test_harness("unused", 0.0).await;
+        let mailbox = rpi_extensions::UiDialogMailbox::new();
+        mailbox
+            .notify(serde_json::json!({"message":"ready"}))
+            .unwrap();
+        let (mut client, output, task) = start_test_rpc(harness, mailbox);
+        let notice = output
+            .wait_for(|line| line["type"] == "extension_ui_request")
+            .await;
+        assert_eq!(output.messages()[0]["type"], "ready");
+        assert_eq!(notice["method"], "notify");
+        assert_eq!(notice["message"], "ready");
+        assert!(notice.get("notifyType").is_none());
+        assert!(uuid::Uuid::parse_str(notice["id"].as_str().unwrap()).is_ok());
+        client
+            .write_all(b"{\"type\":\"stop\",\"id\":\"stop\"}\n")
+            .await
+            .unwrap();
+        let code = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, 0);
+    }
+
+    #[tokio::test]
+    async fn rpc_startup_notification_survives_immediate_eof() {
+        for _ in 0..32 {
+            let (harness, _) = rpc_test_harness("unused", 0.0).await;
+            let mailbox = rpi_extensions::UiDialogMailbox::new();
+            mailbox
+                .notify(serde_json::json!({"message":"queued at startup"}))
+                .unwrap();
+            let (client, output, task) = start_test_rpc(harness, mailbox);
+            drop(client);
+            let code = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(code, 0);
+            let frames = output.messages();
+            assert_eq!(frames[0]["type"], "ready");
+            let notices: Vec<_> = frames
+                .iter()
+                .filter(|frame| frame["type"] == "extension_ui_request")
+                .collect();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0]["message"], "queued at startup");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

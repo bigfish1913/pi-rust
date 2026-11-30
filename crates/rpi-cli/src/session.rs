@@ -60,8 +60,8 @@ use crate::resource_dirs::{
 };
 use crate::startup_diagnostics::{Phase, StartupSpan};
 use rpi_extensions::{
-    emit_resources_discover, ExtensionEmitter, ExtensionSession, NullDiagnostics,
-    PluginDiagnostics, PluginToolAdapter, TeeEmitter, ToolPromptMetadata,
+    emit_resources_discover, ExtensionEmitter, ExtensionSession, PluginDiagnostics,
+    PluginToolAdapter, TeeEmitter, ToolPromptMetadata,
 };
 
 // Preserve the existing public modes::rpc signature. This CLI-only attachment
@@ -794,19 +794,20 @@ fn prepare_extensions_inner(
     }
 
     let plugin_cleanup = crate::host::cli_cleanup::PluginCleanupLedger::new();
+    let diagnostics = crate::host::cli_cleanup::PluginLoadDiagnostics::new(plugin_cleanup.clone());
     let extension_register = StartupSpan::start(Phase::ExtensionRegister);
     let extension_session = if let Some(selected) = &resource_selection {
         let session = rpi_extensions::load_session_mixed_guarded(
             &[],
             &selected.extensions,
-            plugin_cleanup.clone(),
+            diagnostics.clone(),
             Some(Arc::clone(&action_bridge)),
             Some(resource_leases.clone()),
         );
         if session.loaded_paths() != selected.extensions.as_slice() {
-            return Err(BuildError::HarnessCreate(
-                "selected native extension failed to load/register".into(),
-            ));
+            let mut details = vec!["selected native extension failed to load/register".to_owned()];
+            details.extend(diagnostics.take());
+            return Err(BuildError::HarnessCreate(details.join("\n")));
         }
         if session.owns_stdio() {
             return Err(BuildError::HarnessCreate(
@@ -824,10 +825,13 @@ fn prepare_extensions_inner(
             &dirs,
             Some(Arc::clone(&action_bridge)),
             Some(resource_leases.clone()),
-            plugin_cleanup.clone(),
+            diagnostics.clone(),
             host_plugin_images.as_ref(),
         )
     };
+    for detail in diagnostics.take() {
+        eprintln!("warning: {detail}");
+    }
     if args.verbose {
         if let Some(s) = extension_session.summary() {
             eprintln!("extensions: {s}");
@@ -2252,7 +2256,7 @@ pub struct ReloadOutcome {
     pub summary: String,
     /// True iff at least one extension load warning fired (ABI mismatch / skip).
     pub had_warnings: bool,
-    /// Formatted diagnostic lines (package / skill / prompt-template warnings)
+    /// Formatted diagnostic lines (extension / package / skill / prompt-template warnings)
     /// that the caller should surface in its UI. Kept out of `eprintln!`
     /// because the TUI owns the terminal: direct stderr writes during a run
     /// would corrupt the alternate-screen input row.
@@ -2443,6 +2447,8 @@ where
         fresh_bridge.disable_stdio_claims();
     }
 
+    let diagnostics =
+        crate::host::cli_cleanup::PluginLoadDiagnostics::new(ctx.plugin_cleanup.clone());
     let extension_session = if effective_args.no_extensions {
         rpi_extensions::ExtensionSession::none()
     } else {
@@ -2453,7 +2459,7 @@ where
                 &extension_dirs,
                 Some(Arc::clone(&fresh_bridge)),
                 Some(reload_permit.host_guard()),
-                ctx.plugin_cleanup.clone(),
+                diagnostics.clone(),
                 ctx.host_plugin_images.as_ref(),
             )
         };
@@ -2677,7 +2683,8 @@ where
     };
     let context_block = format_project_context(&context_files);
 
-    let mut details: Vec<String> = Vec::new();
+    let mut details = diagnostics.take();
+    warnings |= !details.is_empty();
     if let Some(resolved) = &refreshed {
         warnings |= !resolved.compat_warnings.is_empty();
         details.extend(
@@ -3143,8 +3150,6 @@ pub(crate) fn resolve_project_trust_for(
 /// lifetime). Scan order: configured project paths, project `.rpi/extensions`,
 /// configured/global conventional paths, then any
 /// `--extensions-dir` flags (scanned after the defaults — `args.rs`).
-/// Diagnostics are a no-op sink for now; load skips/ABI mismatches surface via
-/// the `--verbose` summary.
 fn startup_extension_dirs(
     home: &crate::config::AgentHome,
     args: &Args,
@@ -3167,14 +3172,21 @@ pub(crate) fn load_extensions(
     project_trusted: bool,
     action_bridge: Option<Arc<rpi_extensions::ActionBridge>>,
 ) -> ExtensionSession {
-    load_extensions_tracked(
+    let diagnostics = crate::host::cli_cleanup::PluginLoadDiagnostics::new(
+        crate::host::cli_cleanup::PluginCleanupLedger::new(),
+    );
+    let session = load_extensions_tracked(
         home,
         args,
         cwd,
         project_trusted,
         action_bridge,
-        Arc::new(NullDiagnostics),
-    )
+        diagnostics.clone(),
+    );
+    for detail in diagnostics.take() {
+        eprintln!("warning: {detail}");
+    }
+    session
 }
 
 fn load_extensions_tracked(
@@ -6168,6 +6180,45 @@ mod tests {
             ..Args::default()
         };
         assert!(validate_settings_for_reload(&local_only, &cwd, true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn reload_collects_plugin_loader_warnings_for_the_ui() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("project");
+        let extensions = tmp.path().join("extensions");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&extensions).unwrap();
+        let home = crate::config::AgentHome::from_option(Some(tmp.path().join("agent"))).unwrap();
+        let resolved = crate::provider::resolve(
+            &home,
+            Some("anthropic"),
+            Some(crate::provider::DEFAULT_MODEL_ID),
+            None,
+            Some("test-key"),
+            None,
+        )
+        .unwrap();
+        let args = Args {
+            no_session: true,
+            extensions_dir: vec![extensions.clone()],
+            ..Args::default()
+        };
+        let (harness, _, context) = build(&home, &resolved, &args, &cwd, false).await.unwrap();
+        let filename = format!("bad-reload{}", std::env::consts::DLL_SUFFIX);
+        std::fs::write(extensions.join(&filename), "not a dynamic library").unwrap();
+
+        let outcome = reload_extension_resources(&harness, &context).await;
+        assert!(!outcome.had_errors, "{}", outcome.summary);
+        assert!(outcome.had_warnings);
+        assert!(
+            outcome
+                .details
+                .iter()
+                .any(|line| line.contains("skipped plugin") && line.contains(&filename)),
+            "{:?}",
+            outcome.details
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
