@@ -7,25 +7,25 @@
 //! `restore_line_endings` → `generate_diff_string` + `generate_unified_patch`.
 
 use std::borrow::Cow;
+use std::fmt::{self, Write};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use similar::{udiff::unified_diff, Algorithm, TextDiff};
+use similar::{udiff::unified_diff, Algorithm, DiffTag, TextDiff};
 use tokio_util::sync::CancellationToken;
 
 use crate::env::check_cancel_file;
 use crate::error::{FileError, FileErrorCode};
 
-/// Max wall-clock budget for one diff computation (display diff or unified
-/// patch). `similar`'s Myers search accepts a deadline, and the elapsed check
-/// makes a budget violation observable to callers (`diff_skipped: timeout`).
-/// The 2 MiB input cap alone does not bound runtime: ~440 KB of completely
-/// different lines can take seconds in an optimized build.
+/// Time budget for the mutation preview's shared line search and rendering.
 pub const DIFF_TIME_BUDGET: Duration = Duration::from_millis(250);
 
 /// Combined byte limit for the two inputs to a mutation preview.
 pub(super) const MAX_DIFF_INPUT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Combined UTF-8 size of the display diff and unified patch.
+const MAX_DIFF_OUTPUT_BYTES: usize = 256 * 1024;
 
 pub(super) fn diff_skipped(reason: &str) -> Value {
     json!({ "diff_skipped": reason })
@@ -47,36 +47,101 @@ pub(super) async fn mutation_diff_details(
     }
 
     let worker_cancel = cancel.clone();
-    let worker = tokio::task::spawn_blocking(move || {
-        if worker_cancel.is_cancelled() {
-            return diff_skipped("cancelled");
-        }
-        let Some(diff) = generate_diff_string_budgeted(&old, &new, 4, DIFF_TIME_BUDGET) else {
-            return diff_skipped("timeout");
-        };
-        if worker_cancel.is_cancelled() {
-            return diff_skipped("cancelled");
-        }
-        let Some(patch) = generate_unified_patch_budgeted(&path, &old, &new, DIFF_TIME_BUDGET)
-        else {
-            return diff_skipped("timeout");
-        };
-        json!({
-            "diff": diff.diff,
-            "patch": patch,
-            "first_changed_line": diff.first_changed_line,
-        })
+    let mut worker = tokio::task::spawn_blocking(move || {
+        render_mutation_preview(&path, &old, &new, &worker_cancel)
     });
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => diff_skipped("cancelled"),
-        result = worker => match result {
+        _ = cancel.cancelled() => {
+            worker.abort();
+            diff_skipped("cancelled")
+        }
+        result = &mut worker => match result {
             Ok(details) => details,
             Err(error) => {
                 tracing::warn!(%error, "file mutation preview task failed");
                 diff_skipped("diff_task_failed")
             }
         },
+    }
+}
+
+fn render_mutation_preview(path: &str, old: &str, new: &str, cancel: &CancellationToken) -> Value {
+    if cancel.is_cancelled() {
+        return diff_skipped("cancelled");
+    }
+    let started = Instant::now();
+    let parts = TextDiff::configure()
+        .timeout(DIFF_TIME_BUDGET)
+        .diff_lines(old, new);
+    if started.elapsed() > DIFF_TIME_BUDGET {
+        return diff_skipped("timeout");
+    }
+
+    let mut added = 0;
+    let mut removed = 0;
+    for op in parts.ops() {
+        if op.tag() != DiffTag::Equal {
+            added += op.new_range().len();
+            removed += op.old_range().len();
+        }
+    }
+    let line_changes = json!({ "added": added, "removed": removed });
+    let mut output = PreviewBuffer {
+        text: String::new(),
+        remaining: MAX_DIFF_OUTPUT_BYTES,
+        started,
+        cancel,
+        failure: None,
+    };
+    let result = (|| -> Result<_, fmt::Error> {
+        write_display_diff(&mut output, &parts, 4)?;
+        let display = std::mem::take(&mut output.text);
+        let mut patch = parts.unified_diff();
+        patch.context_radius(4).header(path, path);
+        write!(output, "{patch}")?;
+        Ok((display, std::mem::take(&mut output.text)))
+    })();
+    match result {
+        Ok((diff, patch)) => json!({
+            "diff": diff,
+            "patch": patch,
+            "first_changed_line": first_changed_line(&parts),
+            "line_changes": line_changes,
+        }),
+        Err(_) => json!({
+            "diff_skipped": output.failure.unwrap_or("diff_task_failed"),
+            "line_changes": line_changes,
+        }),
+    }
+}
+
+struct PreviewBuffer<'a> {
+    text: String,
+    remaining: usize,
+    started: Instant,
+    cancel: &'a CancellationToken,
+    failure: Option<&'static str>,
+}
+
+impl fmt::Write for PreviewBuffer<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let failure = if self.cancel.is_cancelled() {
+            Some("cancelled")
+        } else if self.started.elapsed() > DIFF_TIME_BUDGET {
+            Some("timeout")
+        } else if text.len() > self.remaining {
+            Some("output_too_large")
+        } else {
+            None
+        };
+        if let Some(reason) = failure {
+            self.failure = Some(reason);
+            return Err(fmt::Error);
+        }
+        self.remaining -= text.len();
+        self.text.push_str(text);
+        Ok(())
     }
 }
 
@@ -522,7 +587,7 @@ pub fn generate_diff_string(
     context_lines: usize,
 ) -> DiffResult {
     let parts = TextDiff::from_lines(old_content, new_content);
-    build_diff_result(&parts, old_content, new_content, context_lines)
+    build_diff_result(&parts, context_lines)
 }
 
 /// Budgeted display diff: `None` when the Myers search does not finish inside
@@ -541,186 +606,122 @@ pub fn generate_diff_string_budgeted(
     if started.elapsed() > budget {
         return None;
     }
-    Some(build_diff_result(
-        &parts,
-        old_content,
-        new_content,
-        context_lines,
-    ))
+    Some(build_diff_result(&parts, context_lines))
 }
 
-fn build_diff_result(
-    parts: &TextDiff<'_, '_, '_, str>,
-    old_content: &str,
-    new_content: &str,
-    context_lines: usize,
-) -> DiffResult {
-    let ops: Vec<_> = parts.ops().to_vec();
-    let old_lines: Vec<&str> = old_content.split('\n').collect();
-    let new_lines: Vec<&str> = new_content.split('\n').collect();
-    let max_line_num = old_lines.len().max(new_lines.len());
-    let line_num_width = max_line_num.to_string().len();
-
-    let mut out: Vec<String> = Vec::new();
-    let mut old_line_num = 1usize;
-    let mut new_line_num = 1usize;
-    let mut last_was_change = false;
-    let mut first_changed_line: Option<usize> = None;
-
-    for (i, op) in ops.iter().enumerate() {
-        let tag = op.tag();
-        // The raw lines for this op — sliced from the op ranges directly
-        // (mirrors TS `part.value.split("\n")` + trailing-empty pop).
-        let mut raw: Vec<&str> = match tag {
-            similar::DiffTag::Equal | similar::DiffTag::Delete => {
-                old_lines[op.old_range().start..op.old_range().end].to_vec()
-            }
-            _ => new_lines[op.new_range().start..op.new_range().end].to_vec(),
-        };
-        if raw.last().map(|s| s.is_empty()).unwrap_or(false) {
-            raw.pop();
-        }
-        let raw_len = raw.len();
-
-        let is_added = matches!(tag, similar::DiffTag::Insert | similar::DiffTag::Replace);
-        let is_removed = matches!(tag, similar::DiffTag::Delete | similar::DiffTag::Replace);
-
-        if is_added || is_removed {
-            if first_changed_line.is_none() {
-                first_changed_line = Some(new_line_num);
-            }
-            // A `Replace` op is the removed old lines followed by the added new
-            // lines, as jsdiff reports them; the two ranges may differ in length.
-            if is_removed {
-                let mut removed = &old_lines[op.old_range().start..op.old_range().end];
-                if removed.last().is_some_and(|s| s.is_empty()) {
-                    removed = &removed[..removed.len() - 1];
-                }
-                for line in removed {
-                    out.push(format!(
-                        "-{:>width$} {}",
-                        old_line_num,
-                        line,
-                        width = line_num_width
-                    ));
-                    old_line_num += 1;
-                }
-            }
-            if is_added {
-                for line in &raw {
-                    out.push(format!(
-                        "+{:>width$} {}",
-                        new_line_num,
-                        line,
-                        width = line_num_width
-                    ));
-                    new_line_num += 1;
-                }
-            }
-            last_was_change = true;
-            let _ = i; // index only needed for context lookahead below
-        } else {
-            // Equal → context lines, show a few before/after changes.
-            let next_is_change = i + 1 < ops.len()
-                && matches!(
-                    ops[i + 1].tag(),
-                    similar::DiffTag::Insert | similar::DiffTag::Delete | similar::DiffTag::Replace
-                );
-            let has_leading_change = last_was_change;
-            let has_trailing_change = next_is_change;
-
-            if has_leading_change && has_trailing_change {
-                if raw_len <= context_lines * 2 {
-                    for line in &raw {
-                        out.push(format!(
-                            " {:>width$} {}",
-                            old_line_num,
-                            line,
-                            width = line_num_width
-                        ));
-                        old_line_num += 1;
-                        new_line_num += 1;
-                    }
-                } else {
-                    let leading = &raw[..context_lines];
-                    let trailing = &raw[raw_len - context_lines..];
-                    let skipped = raw_len - leading.len() - trailing.len();
-                    for line in leading {
-                        out.push(format!(
-                            " {:>width$} {}",
-                            old_line_num,
-                            line,
-                            width = line_num_width
-                        ));
-                        old_line_num += 1;
-                        new_line_num += 1;
-                    }
-                    out.push(format!(" {:>width$} ...", "", width = line_num_width));
-                    old_line_num += skipped;
-                    new_line_num += skipped;
-                    for line in trailing {
-                        out.push(format!(
-                            " {:>width$} {}",
-                            old_line_num,
-                            line,
-                            width = line_num_width
-                        ));
-                        old_line_num += 1;
-                        new_line_num += 1;
-                    }
-                }
-            } else if has_leading_change {
-                let shown = if raw_len <= context_lines {
-                    &raw[..]
-                } else {
-                    &raw[..context_lines]
-                };
-                let skipped = raw_len - shown.len();
-                for line in shown {
-                    out.push(format!(
-                        " {:>width$} {}",
-                        old_line_num,
-                        line,
-                        width = line_num_width
-                    ));
-                    old_line_num += 1;
-                    new_line_num += 1;
-                }
-                if skipped > 0 {
-                    out.push(format!(" {:>width$} ...", "", width = line_num_width));
-                    old_line_num += skipped;
-                    new_line_num += skipped;
-                }
-            } else if has_trailing_change {
-                let skipped = raw_len.saturating_sub(context_lines);
-                if skipped > 0 {
-                    out.push(format!(" {:>width$} ...", "", width = line_num_width));
-                    old_line_num += skipped;
-                    new_line_num += skipped;
-                }
-                for line in &raw[skipped..] {
-                    out.push(format!(
-                        " {:>width$} {}",
-                        old_line_num,
-                        line,
-                        width = line_num_width
-                    ));
-                    old_line_num += 1;
-                    new_line_num += 1;
-                }
-            } else {
-                // Skip these context lines entirely.
-                old_line_num += raw_len;
-                new_line_num += raw_len;
-            }
-            last_was_change = false;
-        }
-    }
-
+fn build_diff_result(parts: &TextDiff<'_, '_, '_, str>, context_lines: usize) -> DiffResult {
+    let mut diff = String::new();
+    write_display_diff(&mut diff, parts, context_lines).expect("writing to a String cannot fail");
     DiffResult {
-        diff: out.join("\n"),
-        first_changed_line,
+        diff,
+        first_changed_line: first_changed_line(parts),
     }
+}
+
+fn first_changed_line(parts: &TextDiff<'_, '_, '_, str>) -> Option<usize> {
+    parts
+        .ops()
+        .iter()
+        .find(|op| op.tag() != DiffTag::Equal)
+        .map(|op| op.new_range().start + 1)
+}
+
+fn write_display_diff(
+    out: &mut impl fmt::Write,
+    parts: &TextDiff<'_, '_, '_, str>,
+    context_lines: usize,
+) -> fmt::Result {
+    let old = parts.old_slices();
+    let new = parts.new_slices();
+    // Preserve the existing gutter width for LF-terminated input.
+    let gutter_lines = |lines: &[&str]| {
+        lines.len() + usize::from(lines.last().is_some_and(|line| line.ends_with('\n')))
+    };
+    let width = gutter_lines(old).max(gutter_lines(new)).to_string().len();
+    let mut separator = "";
+    let ops = parts.ops();
+    for (index, op) in ops.iter().enumerate() {
+        let old_range = op.old_range();
+        let new_range = op.new_range();
+        if op.tag() == DiffTag::Equal {
+            let after_change = index > 0 && ops[index - 1].tag() != DiffTag::Equal;
+            let before_change = ops
+                .get(index + 1)
+                .is_some_and(|next| next.tag() != DiffTag::Equal);
+            if !after_change && !before_change {
+                continue;
+            }
+            let lines = &old[old_range.clone()];
+            let head = if after_change {
+                context_lines.min(lines.len())
+            } else {
+                0
+            };
+            let tail = if before_change {
+                context_lines.min(lines.len() - head)
+            } else {
+                0
+            };
+            write_diff_rows(
+                out,
+                &mut separator,
+                ' ',
+                old_range.start,
+                &lines[..head],
+                width,
+            )?;
+            let skip_until = lines.len() - tail;
+            if head < skip_until {
+                write!(out, "{separator} {:>width$} ...", "")?;
+                separator = "\n";
+            }
+            write_diff_rows(
+                out,
+                &mut separator,
+                ' ',
+                old_range.start + skip_until,
+                &lines[skip_until..],
+                width,
+            )?;
+        } else {
+            write_diff_rows(
+                out,
+                &mut separator,
+                '-',
+                old_range.start,
+                &old[old_range],
+                width,
+            )?;
+            write_diff_rows(
+                out,
+                &mut separator,
+                '+',
+                new_range.start,
+                &new[new_range],
+                width,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn write_diff_rows(
+    out: &mut impl fmt::Write,
+    separator: &mut &str,
+    sign: char,
+    offset: usize,
+    lines: &[&str],
+    width: usize,
+) -> fmt::Result {
+    for (index, line) in lines.iter().enumerate() {
+        let number = offset + index + 1;
+        // The tokenizer includes each row's delimiter, including CRLF and
+        // lone CR. An empty body still represents a real line.
+        let body = line.trim_end_matches(['\r', '\n']);
+        write!(out, "{separator}{sign}{number:>width$} {body}")?;
+        *separator = "\n";
+    }
+    Ok(())
 }
 
 /// A unified-diff patch with 4 lines of context, file headers only (no
@@ -840,6 +841,23 @@ mod tests {
         assert_eq!(detect_line_ending("a\r\nb\nc"), "\r\n");
         assert_eq!(detect_line_ending("a\nb\r\nc"), "\n");
         assert_eq!(detect_line_ending("noslash"), "\n");
+    }
+
+    #[test]
+    fn preview_writer_stops_without_appending_after_cancellation() {
+        let cancel = CancellationToken::new();
+        let mut output = PreviewBuffer {
+            text: String::new(),
+            remaining: 100,
+            started: Instant::now(),
+            cancel: &cancel,
+            failure: None,
+        };
+        output.write_str("existing").unwrap();
+        cancel.cancel();
+        assert!(output.write_str(" late").is_err());
+        assert_eq!(output.text, "existing");
+        assert_eq!(output.failure, Some("cancelled"));
     }
 
     #[test]

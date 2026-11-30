@@ -16,6 +16,8 @@
 //! - for a single removed→added pair, the changed *words* are inverse-highlighted
 //!   so you can see what moved within the line.
 
+use std::time::{Duration, Instant};
+
 use similar::TextDiff;
 
 use crate::ansi::strip_ansi;
@@ -49,6 +51,7 @@ pub fn render_diff(diff_text: &str, width: usize) -> Vec<String> {
         .max()
         .unwrap_or(1);
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let word_diff_deadline = Instant::now() + WORD_DIFF_BUDGET;
 
     let mut i = 0;
     while i < lines.len() {
@@ -91,6 +94,7 @@ pub fn render_diff(diff_text: &str, width: usize) -> Vec<String> {
                 let (rem_body, add_body) = render_intra_line_diff(
                     &replace_tabs(&removed[0].content),
                     &replace_tabs(&added[0].content),
+                    word_diff_deadline,
                 );
                 out.push(render_diff_row(
                     '-',
@@ -247,13 +251,30 @@ fn clip(line: &str, width: usize) -> String {
     }
 }
 
+const MAX_WORD_DIFF_BYTES: usize = 4 * 1024;
+const WORD_DIFF_BUDGET: Duration = Duration::from_millis(20);
+
 /// Compute a word-level diff between two lines and return the removed/added
 /// renderings with changed parts wrapped in inverse video (`\x1b[7m`).
 ///
 /// Port of `renderIntraLineDiff` (diff.ts:26). Leading whitespace is not
 /// inverse-highlighted (it would visually smear the indentation).
-fn render_intra_line_diff(old_content: &str, new_content: &str) -> (String, String) {
-    let diff = TextDiff::from_unicode_words(old_content, new_content);
+fn render_intra_line_diff(
+    old_content: &str,
+    new_content: &str,
+    deadline: Instant,
+) -> (String, String) {
+    if old_content.len().saturating_add(new_content.len()) > MAX_WORD_DIFF_BYTES
+        || Instant::now() >= deadline
+    {
+        return (old_content.to_owned(), new_content.to_owned());
+    }
+    let diff = TextDiff::configure()
+        .deadline(deadline)
+        .diff_unicode_words(old_content, new_content);
+    if Instant::now() >= deadline {
+        return (old_content.to_owned(), new_content.to_owned());
+    }
 
     let mut removed_line = String::new();
     let mut added_line = String::new();
@@ -309,6 +330,31 @@ fn inverse(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_word_diff_budget_preserves_unhighlighted_text() {
+        assert_eq!(
+            render_intra_line_diff("old", "new", Instant::now()),
+            ("old".into(), "new".into())
+        );
+    }
+
+    #[test]
+    fn mutation_preview_long_word_diff_uses_plain_colors() {
+        let removed = "oldword ".repeat(3_000);
+        let added = "newword ".repeat(3_000);
+        let input = format!("-1 {removed}\n+1 {added}");
+        let started = std::time::Instant::now();
+        let rendered = render_diff(&input, 80);
+        assert_eq!(rendered.len(), 2);
+        assert!(strip_ansi(&rendered[0]).contains("oldword"));
+        assert!(strip_ansi(&rendered[1]).contains("newword"));
+        assert!(
+            rendered.iter().all(|line| !line.contains("\x1b[7m")),
+            "long rows enabled expensive word highlighting, elapsed: {:?}",
+            started.elapsed()
+        );
+    }
 
     #[test]
     fn test_render_diff_colors_removed_and_added() {
