@@ -16,7 +16,11 @@ impl SlashCommand for HelpCommand {
         "Show available commands"
     }
     fn execute(&self, ctx: &CommandContext, _args: &str) {
-        add_help_message(&ctx.state.notice_container());
+        let registry = build_active_command_registry(
+            ctx.reload_context.args.native_durable,
+            ctx.state.extension_session.clone(),
+        );
+        add_help_message(&ctx.state.notice_container(), &registry);
         ctx.tui.request_render(false);
     }
 }
