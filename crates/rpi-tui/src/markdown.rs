@@ -102,44 +102,10 @@ impl Markdown {
     }
 
     /// Wrap one rendered line with the configured base style, re-opening the
-    /// base after nested full, italic, or foreground resets. Returns the line
-    /// unchanged when no base style is configured.
+    /// base after nested resets. Returns the line unchanged when no base style
+    /// is configured.
     fn apply_base_style(&self, line: &str) -> String {
-        let base = self.options.base_style.as_str();
-        if base.is_empty() {
-            return line.to_string();
-        }
-        let reset = "\x1b[0m";
-        let mut out = String::with_capacity(line.len() + base.len() * 4 + reset.len());
-        out.push_str(base);
-        let mut rest = line;
-        while let Some(idx) = rest.find("\x1b[") {
-            out.push_str(&rest[..idx]);
-            rest = &rest[idx..];
-            let Some(end) = rest
-                .as_bytes()
-                .iter()
-                .enumerate()
-                .skip(2)
-                .find(|(_, byte)| (0x40..=0x7e).contains(*byte))
-                .map(|(index, _)| index + 1)
-            else {
-                break;
-            };
-            let sequence = &rest[..end];
-            out.push_str(sequence);
-            // Inner emphasis closes with SGR 23, and links/colors with SGR 39.
-            // Both must restore the thinking base just like inline code's SGR 0.
-            if matches!(sequence, "\x1b[0m" | "\x1b[m" | "\x1b[23m" | "\x1b[39m") {
-                out.push_str(base);
-            }
-            rest = &rest[end..];
-        }
-        out.push_str(rest);
-        // Terminate the line so the base style cannot bleed into the next row
-        // (rendered lines are written back-to-back with no implicit reset).
-        out.push_str(reset);
-        out
+        apply_enclosing_style(line, self.options.base_style.as_str())
     }
 
     /// Set the content.
@@ -364,33 +330,14 @@ impl Markdown {
             // ---- Headers ----
             // Headings are rendered with the mdHeading color and bold text;
             // h1/h2 are additionally underlined. Markdown markers are hidden.
-            if let Some(rest) = strip_header(line, "######") {
+            if let Some((level, rest)) = parse_header(line) {
                 list_continuation_indent = None;
-                let h = bold(&colors.md_heading.fg(&self.render_inline(rest)));
-                push_wrapped(&pad, &h, cwidth, &mut lines);
-            } else if let Some(rest) = strip_header(line, "#####") {
-                list_continuation_indent = None;
-                let h = bold(&colors.md_heading.fg(&self.render_inline(rest)));
-                push_wrapped(&pad, &h, cwidth, &mut lines);
-            } else if let Some(rest) = strip_header(line, "####") {
-                list_continuation_indent = None;
-                let h = bold(&colors.md_heading.fg(&self.render_inline(rest)));
-                push_wrapped(&pad, &h, cwidth, &mut lines);
-            } else if let Some(rest) = strip_header(line, "###") {
-                list_continuation_indent = None;
-                let h = bold(&colors.md_heading.fg(&self.render_inline(rest)));
-                push_wrapped(&pad, &h, cwidth, &mut lines);
-            } else if let Some(rest) = strip_header(line, "##") {
-                list_continuation_indent = None;
-                let h = colors
-                    .md_heading
-                    .fg(&bold(&underline(&self.render_inline(rest))));
-                push_wrapped(&pad, &h, cwidth, &mut lines);
-            } else if let Some(rest) = strip_header(line, "#") {
-                list_continuation_indent = None;
-                let h = colors
-                    .md_heading
-                    .fg(&bold(&underline(&self.render_inline(rest))));
+                let heading_style = if level <= 2 {
+                    format!("{}\x1b[1m\x1b[4m", colors.md_heading.to_fg())
+                } else {
+                    format!("{}\x1b[1m", colors.md_heading.to_fg())
+                };
+                let h = apply_enclosing_style(&self.render_inline(rest), &heading_style);
                 push_wrapped(&pad, &h, cwidth, &mut lines);
             } else if let Some(item) = parse_list_item(line) {
                 let marker = match item.marker {
@@ -405,14 +352,16 @@ impl Markdown {
                     &prefix,
                     &self.render_inline(item.body),
                     cwidth,
+                    false,
                     &mut lines,
                 );
             } else if let Some((depth, body)) = parse_blockquote(line) {
                 list_continuation_indent = None;
                 let border = colors.md_quote_border.fg("│");
                 let prefix = format!("  {}", format!("{border} ").repeat(depth));
-                let body = colors.md_quote.fg(&italic(&self.render_inline(body)));
-                push_wrapped_with_prefix(&pad, &prefix, &body, cwidth, &mut lines);
+                let quote_style = format!("{}\x1b[3m", colors.md_quote.to_fg());
+                let body = apply_enclosing_style(&self.render_inline(body), &quote_style);
+                push_wrapped_with_prefix(&pad, &prefix, &body, cwidth, true, &mut lines);
             } else if line.trim().starts_with("---") || line.trim().starts_with("***") {
                 list_continuation_indent = None;
                 // Horizontal rule (capped like the TS reference), mdHr colored.
@@ -433,6 +382,7 @@ impl Markdown {
                     &" ".repeat(indent),
                     &self.render_inline(line.trim()),
                     cwidth,
+                    false,
                     &mut lines,
                 );
             } else {
@@ -859,11 +809,97 @@ fn is_partial_fence(line: &str) -> bool {
     t.chars().all(|c| c == '`' || c == '~')
 }
 
-/// Strip a leading `prefix` of `#`s followed by a space from `line`.
-fn strip_header<'a>(line: &'a str, hashes: &str) -> Option<&'a str> {
-    if let Some(rest) = line.strip_prefix(hashes) {
-        if let Some(stripped) = rest.strip_prefix(' ') {
-            return Some(stripped);
+/// Return true when an SGR prefix sets the given non-color attribute code
+/// (e.g. `"1"` bold, `"2"` dim, `"3"` italic, `"4"` underline), ignoring
+/// parameters that belong to `38;...` / `48;...` extended color values.
+fn sgr_has_attr(sgr: &str, target: &str) -> bool {
+    let mut rest = sgr;
+    while let Some(idx) = rest.find("\x1b[") {
+        rest = &rest[idx + 2..];
+        let Some(end) = rest.find('m') else {
+            break;
+        };
+        let mut params = rest[..end].split(';');
+        while let Some(param) = params.next() {
+            if param == "38" || param == "48" {
+                match params.next() {
+                    Some("5") => {
+                        let _ = params.next();
+                    }
+                    Some("2") => {
+                        for _ in 0..3 {
+                            let _ = params.next();
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if param == target {
+                return true;
+            }
+        }
+        rest = &rest[end + 1..];
+    }
+    false
+}
+
+/// Wrap `text` with an enclosing SGR style prefix, re-opening it after nested
+/// resets that would otherwise drop the enclosing attributes (full reset,
+/// foreground reset, or bold/italic/underline off when carried by `style`),
+/// and ending with a clean `\x1b[0m` reset.
+fn apply_enclosing_style(text: &str, style: &str) -> String {
+    if style.is_empty() {
+        return text.to_string();
+    }
+    let reset = "\x1b[0m";
+    let has_bold_or_dim = sgr_has_attr(style, "1") || sgr_has_attr(style, "2");
+    let has_italic = sgr_has_attr(style, "3");
+    let has_underline = sgr_has_attr(style, "4");
+    let mut out = String::with_capacity(text.len() + style.len() * 4 + reset.len());
+    out.push_str(style);
+    let mut rest = text;
+    while let Some(idx) = rest.find("\x1b[") {
+        out.push_str(&rest[..idx]);
+        rest = &rest[idx..];
+        let Some(end) = rest
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .skip(2)
+            .find(|(_, byte)| (0x40..=0x7e).contains(*byte))
+            .map(|(index, _)| index + 1)
+        else {
+            break;
+        };
+        let sequence = &rest[..end];
+        out.push_str(sequence);
+        let needs_reopen = match sequence {
+            "\x1b[0m" | "\x1b[m" | "\x1b[39m" => true,
+            "\x1b[22m" => has_bold_or_dim,
+            "\x1b[23m" => has_italic,
+            "\x1b[24m" => has_underline,
+            _ => false,
+        };
+        rest = &rest[end..];
+        if needs_reopen && !rest.is_empty() {
+            out.push_str(style);
+        }
+    }
+    out.push_str(rest);
+    // Terminate so the enclosing style cannot bleed into the next row.
+    if !out.ends_with(reset) {
+        out.push_str(reset);
+    }
+    out
+}
+
+/// Parse an ATX heading (`# ` through `###### `), returning `(level, text)`.
+fn parse_header(line: &str) -> Option<(usize, &str)> {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) {
+        if let Some(rest) = line[hashes..].strip_prefix(' ') {
+            return Some((hashes, rest));
         }
     }
     None
@@ -975,23 +1011,25 @@ where
         return;
     }
 
-    // Final column widths: everything fits naturally -> use natural widths;
-    // otherwise grow from the min widths in proportion to how far each column
-    // is from its natural width, then hand out rounding leftovers.
-    let col_w: Vec<usize> = if natural.iter().sum::<usize>() <= available {
-        natural
-            .iter()
-            .zip(&min_col)
-            .map(|(n, m)| (*n).max(*m))
-            .collect()
+    // Final column widths: everything fits naturally -> use natural widths
+    // (clamped to each column's glyph floor); otherwise grow from the min
+    // widths in proportion to how far each column is from its natural width,
+    // then hand out rounding leftovers.
+    let natural_clamped: Vec<usize> = natural
+        .iter()
+        .zip(&min_col)
+        .map(|(n, m)| (*n).max(*m))
+        .collect();
+    let col_w: Vec<usize> = if natural_clamped.iter().sum::<usize>() <= available {
+        natural_clamped
     } else {
-        let total_grow_potential: usize = natural
+        let total_grow_potential: usize = natural_clamped
             .iter()
             .zip(&min_col)
             .map(|(n, m)| n.saturating_sub(*m))
             .sum();
         let extra = available.saturating_sub(min_col.iter().sum::<usize>());
-        let mut widths: Vec<usize> = natural
+        let mut widths: Vec<usize> = natural_clamped
             .iter()
             .zip(&min_col)
             .map(|(n, m)| {
@@ -1011,7 +1049,7 @@ where
                 if remaining == 0 {
                     break;
                 }
-                if widths[i] < natural[i] {
+                if widths[i] < natural_clamped[i] {
                     widths[i] += 1;
                     remaining -= 1;
                     grew = true;
@@ -1052,7 +1090,7 @@ where
             "├{}┤",
             col_w
                 .iter()
-                .map(|w| "─".repeat(*w))
+                .map(|w| "─".repeat(*w + 2))
                 .collect::<Vec<_>>()
                 .join("┼")
         ));
@@ -1073,7 +1111,7 @@ where
                     }
                 })
                 .collect();
-            rendered.push(format!("│{}│", parts.join("│")));
+            rendered.push(format!("│ {} │", parts.join(" │ ")));
         }
         rendered
     };
@@ -1082,7 +1120,7 @@ where
         "{pad}┌{}┐",
         col_w
             .iter()
-            .map(|w| "─".repeat(*w))
+            .map(|w| "─".repeat(*w + 2))
             .collect::<Vec<_>>()
             .join("┬")
     ));
@@ -1100,7 +1138,7 @@ where
         "{pad}└{}┘",
         col_w
             .iter()
-            .map(|w| "─".repeat(*w))
+            .map(|w| "─".repeat(*w + 2))
             .collect::<Vec<_>>()
             .join("┴")
     ));
@@ -1153,15 +1191,19 @@ fn push_wrapped(pad: &str, rendered: &str, cwidth: usize, out: &mut Vec<String>)
     }
 }
 
-/// Wrap text after a semantic prefix (list bullet, quote border, etc.). The
-/// first line gets the prefix; every continuation starts under the text rather
-/// than under the marker, which makes long assistant responses much easier to
-/// scan in a narrow terminal.
+/// Wrap text after a semantic prefix (list bullet, quote border, etc.).
+///
+/// The first line always gets `prefix`. When `repeat_prefix` is `true`
+/// (e.g. blockquotes), continuation lines repeat `prefix` so the vertical
+/// quote bar stays continuous across wrapped rows; when `false` (e.g. list
+/// items), continuation lines align under the text with spaces matching
+/// `visible_width(prefix)`.
 fn push_wrapped_with_prefix(
     pad: &str,
     prefix: &str,
     rendered: &str,
     cwidth: usize,
+    repeat_prefix: bool,
     out: &mut Vec<String>,
 ) {
     let prefix_width = visible_width(prefix);
@@ -1171,9 +1213,13 @@ fn push_wrapped_with_prefix(
         out.push(format!("{pad}{prefix}"));
         return;
     }
-    let continuation = " ".repeat(prefix_width);
+    let continuation = (!repeat_prefix).then(|| " ".repeat(prefix_width));
     for (index, line) in wrapped.iter().enumerate() {
-        let line_prefix = if index == 0 { prefix } else { &continuation };
+        let line_prefix = if index == 0 {
+            prefix
+        } else {
+            continuation.as_deref().unwrap_or(prefix)
+        };
         // `wrap_text_with_ansi` preserves the separating space at a wrap
         // boundary. It is useful for paragraphs, but here it would make a
         // continuation one column farther right than the list's text.
@@ -1899,6 +1945,290 @@ mod tests {
                         lines.join("\n")
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_heading_and_blockquote_keep_outer_style_after_inline_code() {
+        let colors = theme().colors;
+        let heading_fg = colors.md_heading.to_fg();
+        let quote_fg = colors.md_quote.to_fg();
+        let code_fg = colors.md_code.to_fg();
+        let code_bg = colors.md_code_bg.to_bg();
+
+        // H1, H2 (heading color + bold + underline) and H3 (heading color + bold).
+        let heading_cases = [
+            ("# 一级 `h1_code` 后续", "h1_code", "后续", true),
+            (
+                "## 重构方案与 `rpi-tui` 视觉核查",
+                "rpi-tui",
+                "视觉核查",
+                true,
+            ),
+            (
+                "### 核心 `layout::render` 改动说明",
+                "layout::render",
+                "改动说明",
+                false,
+            ),
+        ];
+        for (source, code_token, tail, expect_underline) in heading_cases {
+            let lines = Markdown::new(source, 0, 0).render(120);
+            assert_eq!(lines.len(), 1, "expected single heading line: {lines:?}");
+            let line = &lines[0];
+            assert!(
+                line.contains(&code_bg) && line.contains(&code_fg),
+                "code chip style lost in {source:?}: {line:?}"
+            );
+            let after_code = line
+                .split(code_token)
+                .nth(1)
+                .expect("code token missing in rendered heading");
+            // Locate the slice after the code chip closes (`\x1b[0m` following the trailing chip space)
+            // and before the trailing heading text.
+            let tail_pos = after_code
+                .find(tail)
+                .unwrap_or_else(|| panic!("tail {tail:?} missing in {after_code:?}"));
+            let reopen = &after_code[..tail_pos];
+            assert!(
+                reopen.contains(&heading_fg),
+                "heading fg not restored after code in {source:?}: {reopen:?}"
+            );
+            assert!(
+                reopen.contains("\x1b[1m"),
+                "heading bold not restored after code in {source:?}: {reopen:?}"
+            );
+            if expect_underline {
+                assert!(
+                    reopen.contains("\x1b[4m"),
+                    "h1/h2 underline not restored after code in {source:?}: {reopen:?}"
+                );
+            } else {
+                assert!(
+                    !line.contains("\x1b[4m"),
+                    "h3 should not be underlined in {source:?}: {line:?}"
+                );
+            }
+            assert!(
+                after_code[tail_pos..].contains("\x1b[0m"),
+                "heading line not reset after tail in {source:?}: {line:?}"
+            );
+        }
+
+        // Blockquote (quote color + italic) with inline code.
+        let quote_lines = Markdown::new("> 引用 `quote_code` 后续文字", 0, 0).render(120);
+        assert_eq!(quote_lines.len(), 1);
+        let qline = &quote_lines[0];
+        assert!(
+            qline.contains(&code_bg) && qline.contains(&code_fg),
+            "code chip style lost in blockquote: {qline:?}"
+        );
+        let after_code = qline
+            .split("quote_code")
+            .nth(1)
+            .expect("code token missing in blockquote");
+        let tail_pos = after_code
+            .find("后续文字")
+            .expect("trailing quote text missing");
+        let reopen = &after_code[..tail_pos];
+        assert!(
+            reopen.contains(&quote_fg),
+            "quote fg not restored after code: {reopen:?}"
+        );
+        assert!(
+            reopen.contains("\x1b[3m"),
+            "quote italic not restored after code: {reopen:?}"
+        );
+        assert!(
+            after_code[tail_pos..].contains("\x1b[0m"),
+            "blockquote line not reset after tail: {qline:?}"
+        );
+
+        // Inner bold/italic reset (`\x1b[22m` / `\x1b[23m`) also restores outer style.
+        let bold_heading = Markdown::new("## 前 **粗** 后", 0, 0).render(80).join("\n");
+        let after_bold = bold_heading.split("粗").nth(1).unwrap();
+        let tail_pos = after_bold.find("后").unwrap();
+        assert!(
+            after_bold[..tail_pos].contains("\x1b[1m")
+                && after_bold[..tail_pos].contains("\x1b[4m"),
+            "heading style dropped after inner bold: {bold_heading:?}"
+        );
+
+        let italic_quote = Markdown::new("> 前 *斜* 后", 0, 0).render(80).join("\n");
+        let after_italic = italic_quote.split("斜").nth(1).unwrap();
+        let tail_pos = after_italic.find("后").unwrap();
+        assert!(
+            after_italic[..tail_pos].contains("\x1b[3m")
+                && after_italic[..tail_pos].contains(&quote_fg),
+            "quote style dropped after inner italic: {italic_quote:?}"
+        );
+    }
+
+    #[test]
+    fn test_wrapped_single_and_nested_blockquotes_repeat_quote_bars() {
+        let border_fg = theme().colors.md_quote_border.to_fg();
+
+        // Single-level long blockquote wraps onto multiple rows; every row keeps `  │ `.
+        let single_src = "> 这是一段很长的单级引用内容用于验证在窄终端宽度下自动折行后每一行都能保留左侧引用竖线";
+        let single_lines = Markdown::new(single_src, 0, 0).render(24);
+        assert!(
+            single_lines.len() >= 3,
+            "single blockquote should wrap into multiple lines: {single_lines:?}"
+        );
+        for line in &single_lines {
+            let plain = crate::ansi::strip_ansi(line);
+            assert!(
+                plain.starts_with("  │ "),
+                "wrapped single blockquote lost `│`: {plain:?}"
+            );
+            assert!(
+                line.contains(&border_fg),
+                "wrapped single blockquote lost border color: {line:?}"
+            );
+            assert!(
+                visible_width(line) <= 24,
+                "wrapped single blockquote exceeded width: {plain:?}"
+            );
+        }
+
+        // Two-level nested long blockquote wraps; every row keeps `  │ │ `.
+        let nested_src = "> > Tokio / Crossterm 嵌套引用长文本用于验证二级引用在自动折行后每一行都保留左侧双竖线";
+        let nested_lines = Markdown::new(nested_src, 0, 0).render(28);
+        assert!(
+            nested_lines.len() >= 3,
+            "nested blockquote should wrap into multiple lines: {nested_lines:?}"
+        );
+        for line in &nested_lines {
+            let plain = crate::ansi::strip_ansi(line);
+            assert!(
+                plain.starts_with("  │ │ "),
+                "wrapped nested blockquote lost `│ │`: {plain:?}"
+            );
+            assert!(
+                visible_width(line) <= 28,
+                "wrapped nested blockquote exceeded width: {plain:?}"
+            );
+        }
+
+        // Regression guard: list continuations still indent with spaces, not `•`.
+        let list_lines =
+            Markdown::new("- long list item that wraps onto a continuation line", 0, 0).render(20);
+        assert!(list_lines.len() >= 2);
+        let list_plain: Vec<String> = list_lines
+            .iter()
+            .map(|l| crate::ansi::strip_ansi(l))
+            .collect();
+        assert!(list_plain[0].starts_with("  • "));
+        for cont in &list_plain[1..] {
+            assert!(
+                cont.starts_with("    ") && !cont.contains('•'),
+                "list continuation should use space indent, not repeat bullet: {list_plain:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_markdown_table_cell_padding_matches_budget_and_aligns_borders() {
+        let src = "\
+| 方案 | 延迟 (ms) | 内存 | 说明 |
+|---|---|---|---|
+| 纯文本 | 1.2 | 9 MB | 简单实现 |
+| 混合缓存版 | 0.4 | 14 MB | 适合高频 TUI 帧渲染与长历史滚动 |";
+
+        for width in [60usize, 80, 120] {
+            let lines = Markdown::new(src, 0, 0).render(width);
+            let plain: Vec<String> = lines.iter().map(|l| crate::ansi::strip_ansi(l)).collect();
+            assert!(
+                plain.len() >= 7,
+                "expected top, header, separators, body, bottom at width {width}: {plain:#?}"
+            );
+
+            let top = plain.first().unwrap();
+            let bottom = plain.last().unwrap();
+            let expected_w = visible_width(top);
+            assert!(
+                expected_w <= width,
+                "table width {expected_w} exceeded {width}: {plain:#?}"
+            );
+            assert!(top.starts_with('┌') && top.ends_with('┐'));
+            assert!(bottom.starts_with('└') && bottom.ends_with('┘'));
+            assert_eq!(
+                visible_width(bottom),
+                expected_w,
+                "top/bottom border widths disagree at {width}: {plain:#?}"
+            );
+
+            // At 60 cols the table wraps and should utilize the full 60-col budget
+            // (previously wasted 2 * ncols = 8 cols -> only 52 cols wide).
+            if width == 60 {
+                assert_eq!(
+                    expected_w, 60,
+                    "narrow table should use full width budget with cell padding: {plain:#?}"
+                );
+            }
+
+            let top_segments: Vec<usize> = top
+                .trim_start_matches('┌')
+                .trim_end_matches('┐')
+                .split('┬')
+                .map(visible_width)
+                .collect();
+            assert_eq!(top_segments.len(), 4);
+
+            for row in &plain {
+                assert_eq!(
+                    visible_width(row),
+                    expected_w,
+                    "row width mismatch at {width}: {row:?}\n{plain:#?}"
+                );
+                if row.starts_with('├') {
+                    let mid_segments: Vec<usize> = row
+                        .trim_start_matches('├')
+                        .trim_end_matches('┤')
+                        .split('┼')
+                        .map(visible_width)
+                        .collect();
+                    assert_eq!(
+                        mid_segments, top_segments,
+                        "middle border column widths mismatch top border at {width}: {plain:#?}"
+                    );
+                } else if row.starts_with('│') {
+                    assert!(
+                        row.starts_with("│ ") && row.ends_with(" │"),
+                        "data row missing outer cell padding at {width}: {row:?}"
+                    );
+                    let inner = row
+                        .strip_prefix("│ ")
+                        .and_then(|s| s.strip_suffix(" │"))
+                        .unwrap();
+                    let cells: Vec<&str> = inner.split(" │ ").collect();
+                    assert_eq!(
+                        cells.len(),
+                        4,
+                        "data row missing internal ` │ ` padding at {width}: {row:?}"
+                    );
+                    for (cell, seg_w) in cells.iter().zip(&top_segments) {
+                        assert_eq!(
+                            visible_width(cell) + 2,
+                            *seg_w,
+                            "cell width + 2 padding must match border segment at {width}: {row:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Edge case: table with an empty column at the exact minimum grid width
+        // must never overflow `width`.
+        let empty_col_src = "| aa |  |\n|---|---|\n| aa |  |";
+        for width in [6usize, 8, 9, 10, 12] {
+            let lines = Markdown::new(empty_col_src, 0, 0).render(width);
+            for line in &lines {
+                assert!(
+                    visible_width(line) <= width,
+                    "empty-col table @ {width} overflowed: {lines:#?}"
+                );
             }
         }
     }
