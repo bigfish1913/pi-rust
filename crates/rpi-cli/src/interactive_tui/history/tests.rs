@@ -293,7 +293,7 @@ async fn byte_budget_keeps_oversized_entries_whole_and_all_variants_page() {
         );
     }
     let chat = Arc::new(Container::new());
-    render_history_entries(page.entries, &chat, None, None, false, false);
+    render_history_entries(&page.entries, None, &chat, None, None, false, false);
     let output = strip_ansi(&chat.render(100).join("\n"));
     assert!(output.contains("Model changed"));
     assert!(output.contains("Thinking level"));
@@ -544,7 +544,7 @@ fn restored_history_honors_the_hide_thinking_preference() {
         message: rpi_agent::message::AgentMessage::Assistant(Box::new(assistant)),
         terminate: None,
     });
-    render_history_entries(vec![entry], &chat, None, None, false, true);
+    render_history_entries(&[entry], None, &chat, None, None, false, true);
     let output = strip_ansi(&chat.render(100).join("\n"));
     assert!(
         !output.contains("restored reasoning"),

@@ -23,6 +23,36 @@ pub async fn select(cwd: &Path) -> Result<Option<String>, String> {
         .ok_or_else(|| format!("could not read selected session {path}"))
 }
 
+const RESUME_PICKER_MIN_PRIMARY_COLUMN_WIDTH: usize = 28;
+const RESUME_PICKER_MAX_PRIMARY_COLUMN_WIDTH: usize = 72;
+
+fn build_picker_view(items: Vec<SelectItem>) -> (Arc<Container>, Arc<SelectList>, Arc<Text>) {
+    // Allow the primary column to expand up to 72 columns on wide terminals so
+    // session names/previews are not clipped to the 32-column default, while
+    // keeping a 28-column floor so 80-column terminals still have room for the
+    // right-hand metadata (`just now · 5KB · <id>`).
+    let mut list = SelectList::new(items, 12);
+    list.set_layout(SelectListLayoutOptions {
+        min_primary_column_width: Some(RESUME_PICKER_MIN_PRIMARY_COLUMN_WIDTH),
+        max_primary_column_width: Some(RESUME_PICKER_MAX_PRIMARY_COLUMN_WIDTH),
+        truncate_primary: None,
+    });
+    let list = Arc::new(list);
+    let search = Arc::new(Text::new("  Filter: ", 0, 0));
+    let root = Arc::new(Container::new());
+    root.add_child(Arc::new(Text::new("Resume session", 2, 1)));
+    root.add_child(Arc::new(Text::new(
+        "  Type to filter · Tab: all projects · Enter to resume · Esc to cancel",
+        0,
+        0,
+    )));
+    root.add_child(Arc::new(Spacer::new(1)));
+    root.add_child(search.clone());
+    root.add_child(Arc::new(Spacer::new(1)));
+    root.add_child(list.clone());
+    (root, list, search)
+}
+
 pub(crate) async fn select_in_dir(cwd: &Path, dir: &Path) -> Result<Option<String>, String> {
     let cwd_text = cwd.to_string_lossy().into_owned();
     // Same default scope as the in-TUI `/session` picker: current project
@@ -40,28 +70,7 @@ pub(crate) async fn select_in_dir(cwd: &Path, dir: &Path) -> Result<Option<Strin
         ));
     }
 
-    // A wide primary column so the name/preview label is not clipped to the
-    // 32-column default (which showed only the timestamp prefix of the file
-    // name and made sessions indistinguishable).
-    let mut list = SelectList::new(items, 12);
-    list.set_layout(SelectListLayoutOptions {
-        min_primary_column_width: Some(56),
-        max_primary_column_width: Some(72),
-        truncate_primary: None,
-    });
-    let list = Arc::new(list);
-    let search = Arc::new(Text::new("  Filter: ", 0, 0));
-    let root = Arc::new(Container::new());
-    root.add_child(Arc::new(Text::new("Resume session", 1, 1)));
-    root.add_child(Arc::new(Text::new(
-        "  Type to filter · Tab: all projects · Enter to resume · Esc to cancel",
-        0,
-        0,
-    )));
-    root.add_child(Arc::new(Spacer::new(1)));
-    root.add_child(search.clone());
-    root.add_child(Arc::new(Spacer::new(1)));
-    root.add_child(list.clone());
+    let (root, list, search) = build_picker_view(items);
 
     let tui = Arc::new(TuiAltScreen::new(
         Box::new(ProcessTerminal::new()),
@@ -403,5 +412,67 @@ mod tests {
         );
         assert_eq!(short_session_id("abc"), "abc");
         assert_eq!(short_session_id("abcdefg中xyz"), "abcdefg中");
+    }
+
+    #[test]
+    fn picker_header_lines_share_two_column_left_indent() {
+        use rpi_tui::{strip_ansi, Component};
+
+        let (root, _, _) = build_picker_view(vec![
+            SelectItem::new("s1", "Demo session").with_description("just now · 5KB · demo-ric")
+        ]);
+        let rendered: Vec<String> = root
+            .render(120)
+            .into_iter()
+            .map(|l| strip_ansi(&l))
+            .collect();
+
+        let title = rendered
+            .iter()
+            .find(|l| l.contains("Resume session"))
+            .expect("title line must render");
+        let hint = rendered
+            .iter()
+            .find(|l| l.contains("Type to filter"))
+            .expect("hint line must render");
+        let filter = rendered
+            .iter()
+            .find(|l| l.contains("Filter:"))
+            .expect("filter line must render");
+
+        let leading_spaces = |line: &str| line.chars().take_while(|&c| c == ' ').count();
+        assert_eq!(leading_spaces(title), 2, "title indent: {title:?}");
+        assert_eq!(leading_spaces(hint), 2, "hint indent: {hint:?}");
+        assert_eq!(leading_spaces(filter), 2, "filter indent: {filter:?}");
+    }
+
+    #[test]
+    fn narrow_terminal_preserves_right_hand_session_metadata() {
+        use rpi_tui::{strip_ansi, Component};
+
+        let (root, _, _) = build_picker_view(vec![
+            SelectItem::new("s1", "Rich markdown layout audit session")
+                .with_description("just now · 5KB · demo-ric"),
+            SelectItem::new("s2", "Second follow-up check")
+                .with_description("just now · 1KB · demo-sec"),
+        ]);
+        let rendered: Vec<String> = root
+            .render(80)
+            .into_iter()
+            .map(|l| strip_ansi(&l))
+            .collect();
+
+        assert!(
+            rendered
+                .iter()
+                .any(|l| l.contains("just now · 5KB · demo-ric")),
+            "80-column picker must not clip short id metadata: {rendered:#?}"
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|l| l.contains("just now · 1KB · demo-sec")),
+            "80-column picker must not clip second row metadata: {rendered:#?}"
+        );
     }
 }

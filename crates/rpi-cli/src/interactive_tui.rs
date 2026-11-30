@@ -435,6 +435,42 @@ impl CommandRegistry {
         }
         out
     }
+
+    /// Build the `(label, description)` rows displayed by `/help`, derived
+    /// directly from registered commands (including aliases and extension
+    /// commands) plus the `/skill:<name>` invocation hint.
+    fn help_entries(&self) -> Vec<(String, String)> {
+        let mut out = Vec::with_capacity(self.commands.len() + 1);
+        let mut skill_hint_inserted = false;
+        for c in &self.commands {
+            let mut label = c.name().to_string();
+            for alias in c.aliases() {
+                label.push_str(", ");
+                label.push_str(alias);
+            }
+            let desc = c.description_owned();
+            let desc = if desc.trim().is_empty() {
+                c.description().to_string()
+            } else {
+                desc
+            };
+            if c.name() == "/skills" {
+                out.push((
+                    "/skill:<name>".to_string(),
+                    "Invoke a skill with optional instructions".to_string(),
+                ));
+                skill_hint_inserted = true;
+            }
+            out.push((label, desc));
+        }
+        if !skill_hint_inserted {
+            out.push((
+                "/skill:<name>".to_string(),
+                "Invoke a skill with optional instructions".to_string(),
+            ));
+        }
+        out
+    }
 }
 
 /// Session-owned opt-ins must drive both TUI dispatch and remote discovery.
@@ -444,6 +480,15 @@ fn build_session_command_registry(native_durable: bool) -> CommandRegistry {
     if native_durable {
         registry.register(Arc::new(NativeDurableCommand));
     }
+    registry
+}
+
+fn build_active_command_registry(
+    native_durable: bool,
+    extension_session: crate::session::ExtensionSessionCell,
+) -> CommandRegistry {
+    let mut registry = build_session_command_registry(native_durable);
+    register_extension_commands(&mut registry, extension_session);
     registry
 }
 
@@ -1068,7 +1113,7 @@ pub(crate) async fn interactive_tui_with_terminal(
         hide_thinking = persisted;
     }
 
-    // Resolve the active model once, up front. The full id feeds the TuiState
+    // Resolve the active model once, up front. The provider-qualified id feeds the TuiState
     // tracking field + the selectors/key loop (which run on a blocking thread
     // and can't await `lane.get_model()`); the provider-qualified label feeds
     // the footer, matching Pi's `(provider) model` display.
@@ -1365,12 +1410,10 @@ pub(crate) async fn interactive_tui_with_terminal(
     // prompt-template commands are merged into the autocomplete list separately
     // (they dispatch via template expansion, not the registry); built-ins come
     // first so they win on a fuzzy tie.
-    let mut command_registry = build_session_command_registry(reload_context.args.native_durable);
-    register_extension_commands(
-        &mut command_registry,
+    let registry = Arc::new(build_active_command_registry(
+        reload_context.args.native_durable,
         reload_context.extension_session.clone(),
-    );
-    let registry = Arc::new(command_registry);
+    ));
     let mut all_slash_commands = registry.visible_entries();
     all_slash_commands.extend(template_slash_commands);
     let autocomplete = AutocompleteManager::new();
@@ -1455,7 +1498,12 @@ pub(crate) async fn interactive_tui_with_terminal(
         active_theme_spec: std::sync::Mutex::new(active_theme_spec),
         theme_watcher: std::sync::Mutex::new(None),
         tui: Some(tui.clone()),
-        current_model_id: std::sync::Mutex::new(lane_model_id.clone()),
+        current_model_key: std::sync::Mutex::new(
+            lane_model
+                .as_ref()
+                .map(model_selector_key)
+                .unwrap_or_default(),
+        ),
         show_images: std::sync::Mutex::new(show_images),
         cache_miss_notices: std::sync::Mutex::new(cache_miss_notices),
         history: std::sync::Mutex::new(Vec::new()),
@@ -2891,11 +2939,11 @@ pub(crate) async fn interactive_tui_with_terminal(
             }
 
             // 3. Ctrl+Shift+F: open transcript search
-            if key
-                .modifiers
-                .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
-                && key.code == KeyCode::Char('F')
-            {
+            if keybinding_matches(
+                &keybindings_for_key,
+                &key,
+                rpi_tui::keybindings::keys::SEARCH,
+            ) {
                 state_for_key.search.activate();
                 state_for_key.search_bar.set_visible(true);
                 state_for_key.search_bar.set_query("");
@@ -3678,49 +3726,17 @@ pub(crate) async fn interactive_tui_with_terminal(
                 tui.request_render(false);
             }
             Some(TuiMessage::ShowUsage) => {
-                let stats = agent_session.usage_stats().await.ok();
-                let total = agent_session.total_usage().await.ok();
+                let overview = lane.session_view().branch_overview().await.ok();
+                let stats = if overview.is_none() {
+                    agent_session.usage_stats().await.ok()
+                } else {
+                    None
+                };
                 let snapshot = agent_session.snapshot().await.ok();
-                match stats {
-                    Some(stats) => {
-                        let mut lines = vec![
-                            "## Usage".to_string(),
-                            String::new(),
-                            format!("- messages: {}", stats.message_count),
-                            format!("- total tokens: {}", stats.total_tokens),
-                            format!("- cached tokens: {}", stats.cached_tokens),
-                            format!("- uncached tokens: {}", stats.uncached_tokens),
-                            format!("- cost: ${:.4}", stats.cost_total),
-                        ];
-                        match stats.cache_hit_ratio() {
-                            Some(ratio) => {
-                                lines.push(format!("- cache hit ratio: {:.1}%", ratio * 100.0))
-                            }
-                            None => lines.push("- cache hit ratio: n/a (no input yet)".to_string()),
-                        }
-                        if let Some(total) = total {
-                            lines.push(String::new());
-                            lines.push(format!(
-                                "- last cumulative input/output: {} / {}",
-                                total.input, total.output
-                            ));
-                        }
-                        if let Some(snapshot) = snapshot {
-                            lines.push(String::new());
-                            lines.push(format!("- lane: `{}`", snapshot.lane));
-                            lines.push(format!(
-                                "- leaf: `{}`",
-                                snapshot.leaf_id.clone().unwrap_or_else(|| "(empty)".into())
-                            ));
-                            if let Some(active) = &snapshot.active {
-                                lines.push(format!(
-                                    "- active operation: {} (`{}`)",
-                                    active.kind.as_str(),
-                                    active.run_id
-                                ));
-                            }
-                        }
-                        add_note_message(&state.notice_container(), &lines.join("\n"));
+                match resolve_usage_display_stats(stats.as_ref(), overview.as_ref()) {
+                    Some(usage) => {
+                        let markdown = format_usage_markdown(&usage, snapshot.as_ref());
+                        add_usage_message(&state.notice_container(), &markdown);
                     }
                     None => add_error_message(
                         &state.notice_container(),

@@ -68,10 +68,11 @@ impl Renderers {
     fn project(&self) -> Arc<Container> {
         let chat = Arc::new(Container::new());
         render_history_entries(
-            vec![custom_entry(
+            &[custom_entry(
                 "private-memory",
                 json!({"text": "raw fallback"}),
             )],
+            None,
             &chat,
             None,
             Some(self.session.clone()),
@@ -189,10 +190,11 @@ fn entry_text_lines_markdown_and_empty_text_keep_legacy_behavior() {
 fn entry_without_plugin_keeps_raw_fallback_and_builtin_panel_skips() {
     let chat = Arc::new(Container::new());
     render_history_entries(
-        vec![custom_entry(
+        &[custom_entry(
             "private-memory",
             json!({"text":"raw fallback"}),
         )],
+        None,
         &chat,
         None,
         None,
@@ -204,10 +206,8 @@ fn entry_without_plugin_keeps_raw_fallback_and_builtin_panel_skips() {
     let renderers = Renderers::new(&[(0, r#"{"text":"must stay skipped"}"#)]);
     let chat = Arc::new(Container::new());
     render_history_entries(
-        ["plan-mode", "todo", "todo-state"]
-            .into_iter()
-            .map(|kind| custom_entry(kind, json!({"text":"skip"})))
-            .collect(),
+        &["plan-mode", "todo", "todo-state"].map(|kind| custom_entry(kind, json!({"text":"skip"}))),
+        None,
         &chat,
         None,
         Some(renderers.session.clone()),

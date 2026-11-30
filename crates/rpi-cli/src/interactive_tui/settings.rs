@@ -15,12 +15,7 @@ pub(super) fn scoped_catalog(
     }
     let mut out: Vec<rpi_ai::Model> = catalog
         .iter()
-        .filter(|m| {
-            scoped.iter().any(|s| {
-                s.eq_ignore_ascii_case(&m.id)
-                    || s.eq_ignore_ascii_case(&format!("{}/{}", m.provider, m.id))
-            })
-        })
+        .filter(|m| is_scoped_model_selected(m, &scoped))
         .cloned()
         .collect();
     // Never strand the user: if the current model isn't in scope, keep it.
@@ -134,10 +129,12 @@ pub(super) fn settings_menu_items(
     lane_model_id: &str,
 ) -> Vec<SettingItem> {
     let current_theme = settings.theme.clone().unwrap_or_else(|| "dark".to_string());
-    let current_model = settings
-        .default_model
-        .clone()
-        .unwrap_or_else(|| lane_model_id.to_string());
+    let current_model = settings.default_model.clone().unwrap_or_else(|| {
+        lane_model_id
+            .split_once('/')
+            .map_or(lane_model_id, |(_, id)| id)
+            .to_string()
+    });
     let current_thinking = settings
         .default_thinking_level
         .clone()
@@ -385,22 +382,20 @@ pub(super) fn open_settings_theme_selector(
     editor: &Arc<Editor>,
     tui: &Arc<TuiAltScreen>,
 ) {
-    let mut items = vec![
-        SelectItem::new("dark", "Dark").with_description("Default dark theme"),
-        SelectItem::new("light", "Light").with_description("Light background"),
-        SelectItem::new("monochrome", "Monochrome").with_description("No color accents"),
-    ];
-    let registry = state
+    let custom_names: Vec<String> = state
         .theme_registry
         .read()
         .ok()
-        .map(|registry| registry.clone());
-    if let Some(registry) = registry {
-        for name in registry.names() {
-            items.push(SelectItem::new(name, name));
-        }
-    }
+        .map(|registry| registry.names().cloned().collect())
+        .unwrap_or_default();
+    let active = state
+        .active_theme_spec()
+        .or_else(|| crate::settings::load_settings().ok().and_then(|s| s.theme));
+    let (items, selected_idx) = theme_selector_items(&custom_names, active.as_deref());
     let list = Arc::new(SelectList::new(items, 10));
+    if let Some(idx) = selected_idx {
+        list.set_selected_index(idx);
+    }
 
     let state_sel = state.clone();
     let ec_sel = editor_container.clone();
@@ -468,7 +463,11 @@ pub(super) fn open_settings_model_selector(
         tui.request_render(false);
         return;
     }
+    let selected_idx = model_selector_current_index(&items, lane_model_id);
     let list = Arc::new(SelectList::new(items, 10));
+    if let Some(idx) = selected_idx {
+        list.set_selected_index(idx);
+    }
 
     let catalog_arc = catalog.to_vec();
     let state_sel = state.clone();
@@ -513,16 +512,18 @@ pub(super) fn open_settings_model_selector(
     );
 }
 
-/// Convert the authenticated runtime catalog into selector rows. Keep the
-/// model id as the value so `/model <id>` and the selection callback share one
-/// lookup path, while making the provider visible for OpenAI-compatible
-/// gateways where the same model id may exist at multiple endpoints.
+pub(super) fn model_selector_key(model: &rpi_ai::Model) -> String {
+    format!("{}/{}", model.provider, model.id)
+}
+
+/// Convert the authenticated runtime catalog into selector rows, using the
+/// provider-qualified model ID as the row value.
 pub(super) fn model_selector_items(
     catalog: &[rpi_ai::Model],
     lane_model_id: &str,
 ) -> Vec<SelectItem> {
     let mut seen = std::collections::HashSet::new();
-    catalog
+    let mut items: Vec<_> = catalog
         .iter()
         .filter(|m| {
             seen.insert((
@@ -537,12 +538,7 @@ pub(super) fn model_selector_items(
             } else {
                 m.name.clone()
             };
-            let identity = format!("{}/{}", m.provider, m.id);
-            let marker = if m.id.eq_ignore_ascii_case(lane_model_id) {
-                " (current)"
-            } else {
-                ""
-            };
+            let identity = model_selector_key(m);
             // upstream ranks provider-prefixed queries first, so the bare id
             // is not the leading token (`getModelSelectorSearchText`).
             let name = if m.name.is_empty() {
@@ -558,10 +554,40 @@ pub(super) fn model_selector_items(
             // that exists at multiple endpoints can never resolve to the wrong
             // provider (`find_model_selector_match` understands both forms).
             SelectItem::new(&identity, &label)
-                .with_description(&format!("{identity}{marker}"))
+                .with_description(&identity)
                 .with_search_text(&search_text)
         })
-        .collect()
+        .collect();
+    if let Some(index) = model_selector_current_index(&items, lane_model_id) {
+        if let Some(description) = &mut items[index].description {
+            description.push_str(" (current)");
+        }
+    }
+    items
+}
+
+/// Locate the index of the active model in the list returned by
+/// [`model_selector_items`] so `/model` and `/settings` → Default model can
+/// preselect the current entry.
+pub(super) fn model_selector_current_index(
+    items: &[SelectItem],
+    lane_model_id: &str,
+) -> Option<usize> {
+    if let Some(index) = items
+        .iter()
+        .position(|item| item.value.eq_ignore_ascii_case(lane_model_id))
+    {
+        return Some(index);
+    }
+    let mut matches = items.iter().enumerate().filter(|(_, item)| {
+        item.value
+            .split_once('/')
+            .is_some_and(|(_, id)| id.eq_ignore_ascii_case(lane_model_id))
+    });
+    match (matches.next(), matches.next()) {
+        (Some((index, _)), None) => Some(index),
+        _ => None,
+    }
 }
 
 /// Resolve a selector input by either bare model id or the qualified
@@ -577,27 +603,28 @@ pub(super) fn find_model_selector_match(
         .split_once('/')
         .filter(|(provider, id)| !provider.is_empty() && !id.is_empty())
         .map_or((None, input), |(provider, id)| (Some(provider), id));
-    let mut matches = catalog.iter().filter(|model| {
+    let mut exact = catalog.iter().filter(|model| {
         model.id.eq_ignore_ascii_case(id)
-            && provider.is_none_or(|provider| {
-                model.provider.eq_ignore_ascii_case(provider)
-                    || (provider.eq_ignore_ascii_case("anthropic")
-                        && matches!(model.api, rpi_ai::Api::AnthropicMessages))
-            })
+            && provider.is_none_or(|provider| model.provider.eq_ignore_ascii_case(provider))
     });
-    match (matches.next(), matches.next()) {
-        (Some(model), None) => Some(model.clone()),
-        (None, None) if provider.is_some() => {
-            let mut bare = catalog
-                .iter()
-                .filter(|model| model.id.eq_ignore_ascii_case(input));
-            match (bare.next(), bare.next()) {
-                (Some(model), None) => Some(model.clone()),
-                _ => None,
-            }
-        }
-        _ => None,
+    if let Some(model) = exact.next() {
+        return exact.next().is_none().then(|| model.clone());
     }
+    let provider = provider?;
+    if provider.eq_ignore_ascii_case("anthropic") {
+        let mut compatible = catalog.iter().filter(|model| {
+            model.id.eq_ignore_ascii_case(id) && matches!(model.api, rpi_ai::Api::AnthropicMessages)
+        });
+        if let Some(model) = compatible.next() {
+            return compatible.next().is_none().then(|| model.clone());
+        }
+    }
+
+    let mut bare = catalog
+        .iter()
+        .filter(|model| model.id.eq_ignore_ascii_case(input));
+    let model = bare.next()?;
+    bare.next().is_none().then(|| model.clone())
 }
 
 /// Read declarations from the live session so `/reload` updates `/provider` too.
@@ -1849,6 +1876,16 @@ pub(super) fn canonicalize_provider_input(
     }
 }
 
+/// Resolve the active thinking level for `/settings` → Default thinking:
+/// prefer the persisted `defaultThinkingLevel` when valid, otherwise fall back
+/// to the live lane thinking level.
+fn settings_thinking_current_level(
+    saved: Option<&str>,
+    live: Option<rpi_ai::types::ThinkingLevel>,
+) -> Option<rpi_ai::types::ThinkingLevel> {
+    saved.and_then(thinking_level_from_name).or(live)
+}
+
 /// Choose the default thinking level AND persist it (`/settings` → Default
 /// thinking): applies live via `lane.set_thinking_level` and saves
 /// `defaultThinkingLevel` to settings.json.
@@ -1861,20 +1898,19 @@ pub(super) fn open_settings_thinking_selector(
     catalog: &[rpi_ai::Model],
     lane_model_id: &str,
 ) {
-    let model = catalog
-        .iter()
-        .find(|m| m.id.eq_ignore_ascii_case(lane_model_id));
+    let model = find_model_selector_match(catalog, lane_model_id);
     let levels: Vec<rpi_ai::types::ThinkingLevel> = model
         .map(|m| m.supported_thinking_levels())
         .unwrap_or_else(|| {
             use rpi_ai::types::ThinkingLevel::*;
             vec![Off, Minimal, Low, Medium, High]
         });
-    let mut items: Vec<SelectItem> = Vec::new();
-    for lvl in &levels {
-        let name = thinking_level_name(*lvl);
-        items.push(SelectItem::new(name, name).with_description(thinking_level_description(*lvl)));
-    }
+    let saved_default = crate::settings::load_settings()
+        .ok()
+        .and_then(|s| s.default_thinking_level);
+    let current =
+        settings_thinking_current_level(saved_default.as_deref(), current_thinking_level(lane));
+    let (items, selected_idx) = thinking_selector_items(&levels, current);
     if items.is_empty() {
         add_note_message(
             &state.notice_container(),
@@ -1884,6 +1920,9 @@ pub(super) fn open_settings_thinking_selector(
         return;
     }
     let list = Arc::new(SelectList::new(items, 10));
+    if let Some(idx) = selected_idx {
+        list.set_selected_index(idx);
+    }
 
     let state_sel = state.clone();
     let ec_sel = editor_container.clone();
@@ -1937,10 +1976,101 @@ pub(super) fn open_settings_thinking_selector(
     );
 }
 
+fn is_scoped_model_selected(model: &rpi_ai::Model, selected: &[String]) -> bool {
+    let qualified = model_selector_key(model);
+    selected.iter().any(|entry| {
+        entry.eq_ignore_ascii_case(&model.id) || entry.eq_ignore_ascii_case(&qualified)
+    })
+}
+
+/// Build rows for `/scoped-models` showing explicit checkbox and scope status
+/// (`[x]` / `[ ]` and `<provider> · in scope` / `<provider> · off`).
+pub(super) fn scoped_models_selector_items(
+    catalog: &[rpi_ai::Model],
+    selected: &[String],
+) -> Vec<SelectItem> {
+    catalog
+        .iter()
+        .map(|m| {
+            let in_scope = is_scoped_model_selected(m, selected);
+            let checkbox = if in_scope { "[x]" } else { "[ ]" };
+            let label = format!("{checkbox} {}", m.id);
+            let status = if in_scope { "in scope" } else { "off" };
+            let description = format!("{} · {status}", m.provider);
+            let search_text = if m.name.is_empty() {
+                format!("{} {}", m.provider, m.id)
+            } else {
+                format!("{} {} {}", m.provider, m.id, m.name)
+            };
+            SelectItem::new(&model_selector_key(m), &label)
+                .with_description(&description)
+                .with_search_text(&search_text)
+        })
+        .collect()
+}
+
+/// Toggle one row. A saved bare ID covers every matching provider, so split
+/// it into explicit identities for the other providers when unchecking a row.
+fn toggle_scoped_model(set: &mut Vec<String>, catalog: &[rpi_ai::Model], key: &str) -> bool {
+    let Some((_, id)) = key.split_once('/') else {
+        return false;
+    };
+    let was_bare = set.iter().any(|entry| entry.eq_ignore_ascii_case(id));
+    let before = set.len();
+    set.retain(|entry| !entry.eq_ignore_ascii_case(key) && !entry.eq_ignore_ascii_case(id));
+    if set.len() == before {
+        set.push(key.to_string());
+        return true;
+    }
+
+    if was_bare {
+        for model in catalog
+            .iter()
+            .filter(|model| model.id.eq_ignore_ascii_case(id))
+        {
+            let other = model_selector_key(model);
+            if !other.eq_ignore_ascii_case(key)
+                && !set.iter().any(|entry| entry.eq_ignore_ascii_case(&other))
+            {
+                set.push(other);
+            }
+        }
+    }
+    false
+}
+
+/// Rebuild the `/scoped-models` rows in place after a toggle while preserving
+/// the active filter query and keeping the cursor on the toggled item.
+fn refresh_scoped_models_list(
+    list: &SelectList,
+    catalog: &[rpi_ai::Model],
+    selected: &[String],
+    filter: &str,
+    keep_value: &str,
+) {
+    let items = scoped_models_selector_items(catalog, selected);
+    let target_index = if filter.is_empty() {
+        items
+            .iter()
+            .position(|item| item.value.eq_ignore_ascii_case(keep_value))
+    } else {
+        rpi_tui::fuzzy_filter(&items, filter, |item| item.search_key())
+            .iter()
+            .position(|item| item.value.eq_ignore_ascii_case(keep_value))
+    };
+    list.set_items(items);
+    if !filter.is_empty() {
+        list.set_filter(filter);
+    }
+    if let Some(index) = target_index {
+        list.set_selected_index(index);
+    }
+}
+
 /// `/scoped-models`: a multi-toggle selector over the catalog. Selecting an
 /// item toggles it in the in-progress set (the selector stays open); Esc saves
-/// the set to settings.json and closes. The active scoped set is echoed after
-/// each toggle so the user sees the current selection.
+/// the set to settings.json and closes. The active scoped set is reflected
+/// live in every row's `[x]` / `[ ]` status and echoed after each toggle.
 pub(super) fn open_scoped_models_selector(
     state: &Arc<TuiState>,
     editor_container: &Arc<Container>,
@@ -1958,30 +2088,17 @@ pub(super) fn open_scoped_models_selector(
         .ok()
         .and_then(|s| s.scoped_models)
         .unwrap_or_default();
+    let items = scoped_models_selector_items(catalog, &seed);
     *state.scoped_edit.lock().unwrap() = Some(seed);
 
-    let mut items: Vec<SelectItem> = Vec::new();
-    for m in catalog {
-        items.push(SelectItem::new(&m.id, &m.id));
-    }
-    let list = Arc::new(SelectList::new(items, 10));
+    let mut list = SelectList::new(items, 10);
+    list.set_layout(rpi_tui::SelectListLayoutOptions {
+        min_primary_column_width: Some(24),
+        max_primary_column_width: Some(48),
+        truncate_primary: None,
+    });
+    let list = Arc::new(list);
 
-    let state_sel = state.clone();
-    let chat_sel = state.notice_container();
-    let tui_sel = tui.clone();
-    list.on_select(Arc::new(move |item| {
-        // Toggle the model in the in-progress set; the selector stays open.
-        let mut set = state_sel.scoped_edit.lock().unwrap();
-        let set = set.get_or_insert_with(Vec::new);
-        if let Some(pos) = set.iter().position(|m| m.eq_ignore_ascii_case(&item.value)) {
-            set.remove(pos);
-            add_note_message(&chat_sel, &format!("{} removed — Esc to save", item.label));
-        } else {
-            set.push(item.value.clone());
-            add_note_message(&chat_sel, &format!("{} added — Esc to save", item.label));
-        }
-        tui_sel.request_render(false);
-    }));
     let state_cancel = state.clone();
     let ec_cancel = editor_container.clone();
     let editor_cancel = editor.clone();
@@ -2017,12 +2134,236 @@ pub(super) fn open_scoped_models_selector(
         close_selector(&state_cancel, &ec_cancel, &editor_cancel, &tui_cancel);
     }));
 
-    open_selector(
-        state,
-        editor_container,
-        editor,
-        tui,
-        list,
+    let searchable = open_searchable_selector(
+        EditorUi {
+            state,
+            editor_container,
+            editor,
+            tui,
+        },
+        Some("Cycle scope"),
+        Some("Type to filter · Enter toggles · Esc saves"),
+        list.clone(),
         SelectorKind::ScopedModels,
     );
+
+    let state_sel = state.clone();
+    let chat_sel = state.notice_container();
+    let tui_sel = tui.clone();
+    let searchable_sel = Arc::downgrade(&searchable);
+    let catalog_sel = catalog.to_vec();
+    list.on_select(Arc::new(move |item| {
+        let Some(searchable) = searchable_sel.upgrade() else {
+            return;
+        };
+        // Toggle the model in the in-progress set; the selector stays open.
+        let (added, snapshot) = {
+            let mut set = state_sel.scoped_edit.lock().unwrap();
+            let set = set.get_or_insert_with(Vec::new);
+            let added = toggle_scoped_model(set, &catalog_sel, &item.value);
+            (added, set.clone())
+        };
+        let filter = searchable.input().get_value();
+        refresh_scoped_models_list(
+            searchable.list(),
+            &catalog_sel,
+            &snapshot,
+            &filter,
+            &item.value,
+        );
+        if added {
+            add_note_message(&chat_sel, &format!("{} added — Esc to save", item.value));
+        } else {
+            add_note_message(&chat_sel, &format!("{} removed — Esc to save", item.value));
+        }
+        tui_sel.request_render(false);
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpi_ai::types::ThinkingLevel;
+    use rpi_ai::{Api, Model};
+    use rpi_tui::{strip_ansi, Component};
+
+    fn sample_catalog() -> Vec<Model> {
+        vec![
+            Model::new(
+                "claude-opus-4-6",
+                "Claude Opus 4.6",
+                Api::AnthropicMessages,
+                "anthropic",
+                "https://api.anthropic.com",
+            ),
+            Model::new(
+                "claude-sonnet-4-5",
+                "Claude Sonnet 4.5",
+                Api::AnthropicMessages,
+                "anthropic",
+                "https://api.anthropic.com",
+            ),
+            Model::new(
+                "claude-haiku-4-5",
+                "Claude Haiku 4.5",
+                Api::AnthropicMessages,
+                "anthropic",
+                "https://api.anthropic.com",
+            ),
+        ]
+    }
+
+    #[test]
+    fn model_selector_current_index_matches_bare_and_qualified_ids() {
+        let catalog = sample_catalog();
+        let items = model_selector_items(&catalog, "claude-sonnet-4-5");
+        assert_eq!(
+            model_selector_current_index(&items, "claude-sonnet-4-5"),
+            Some(1)
+        );
+        assert_eq!(
+            model_selector_current_index(&items, "anthropic/claude-sonnet-4-5"),
+            Some(1)
+        );
+        assert_eq!(model_selector_current_index(&items, ""), None);
+        assert_eq!(model_selector_current_index(&items, "missing-model"), None);
+
+        let list = SelectList::new(items, 10);
+        list.set_selected_index(1);
+        assert_eq!(
+            list.get_selected_item().map(|item| item.value),
+            Some("anthropic/claude-sonnet-4-5".to_string())
+        );
+    }
+
+    #[test]
+    fn settings_thinking_current_level_prefers_saved_then_live() {
+        assert_eq!(
+            settings_thinking_current_level(Some("high"), Some(ThinkingLevel::Medium)),
+            Some(ThinkingLevel::High)
+        );
+        assert_eq!(
+            settings_thinking_current_level(None, Some(ThinkingLevel::Medium)),
+            Some(ThinkingLevel::Medium)
+        );
+        assert_eq!(
+            settings_thinking_current_level(Some("bogus"), Some(ThinkingLevel::Low)),
+            Some(ThinkingLevel::Low)
+        );
+    }
+
+    #[test]
+    fn model_selectors_distinguish_providers_with_the_same_id() {
+        let catalog = ["alpha", "beta"].map(|provider| {
+            Model::new(
+                "shared",
+                "Shared",
+                Api::OpenaiResponses,
+                provider,
+                "https://example.com",
+            )
+        });
+        let items = model_selector_items(&catalog, "beta/shared");
+        assert_eq!(model_selector_current_index(&items, "beta/shared"), Some(1));
+        assert_eq!(model_selector_current_index(&items, "shared"), None);
+        assert_eq!(items[0].description.as_deref(), Some("alpha/shared"));
+        assert_eq!(
+            items[1].description.as_deref(),
+            Some("beta/shared (current)")
+        );
+
+        let mut scope = vec!["alpha/shared".to_string()];
+        let rows = scoped_models_selector_items(&catalog, &scope);
+        assert_eq!(rows[1].description.as_deref(), Some("beta · off"));
+        assert!(toggle_scoped_model(&mut scope, &catalog, &rows[1].value));
+        assert_eq!(scope, ["alpha/shared", "beta/shared"]);
+
+        let mut legacy_scope = vec!["shared".to_string(), "gamma/other".to_string()];
+        assert!(!toggle_scoped_model(
+            &mut legacy_scope,
+            &catalog,
+            &rows[1].value
+        ));
+        assert_eq!(legacy_scope, ["gamma/other", "alpha/shared"]);
+    }
+
+    #[test]
+    fn qualified_model_match_prefers_the_named_provider_over_an_api_alias() {
+        let mut catalog = sample_catalog();
+        let mut gateway = catalog[0].clone();
+        gateway.provider = "gateway".into();
+        catalog.insert(0, gateway);
+        let found = find_model_selector_match(&catalog, "anthropic/claude-opus-4-6").unwrap();
+        assert_eq!(found.provider, "anthropic");
+    }
+
+    #[test]
+    fn scoped_models_toggle_refreshes_checkboxes_and_preserves_selection() {
+        let catalog = sample_catalog();
+        let mut selected = vec!["anthropic/claude-sonnet-4-5".to_string()];
+
+        let items = scoped_models_selector_items(&catalog, &selected);
+        assert_eq!(items[0].label, "[ ] claude-opus-4-6");
+        assert_eq!(items[0].description.as_deref(), Some("anthropic · off"));
+        assert_eq!(items[1].label, "[x] claude-sonnet-4-5");
+        assert_eq!(
+            items[1].description.as_deref(),
+            Some("anthropic · in scope")
+        );
+        assert_eq!(items[2].label, "[ ] claude-haiku-4-5");
+
+        let list = Arc::new(SelectList::new(items, 10));
+        let searchable = SearchableSelectList::new(
+            Some("Cycle scope"),
+            Some("Type to filter · Enter toggles · Esc saves"),
+            list.clone(),
+        );
+        let rendered: Vec<String> = searchable
+            .render(100)
+            .into_iter()
+            .map(|l| strip_ansi(&l))
+            .collect();
+        assert!(rendered.iter().any(|l| l.contains("Cycle scope")));
+        assert!(rendered
+            .iter()
+            .any(|l| l.contains("Enter toggles · Esc saves")));
+        assert!(rendered.iter().any(|l| l.contains("[x] claude-sonnet-4-5")));
+
+        // Toggle index 2 on and verify cursor stays on claude-haiku-4-5.
+        list.set_selected_index(2);
+        assert!(toggle_scoped_model(
+            &mut selected,
+            &catalog,
+            "anthropic/claude-haiku-4-5"
+        ));
+        refresh_scoped_models_list(&list, &catalog, &selected, "", "anthropic/claude-haiku-4-5");
+        let current = list.get_selected_item().expect("item remains selected");
+        assert_eq!(current.value, "anthropic/claude-haiku-4-5");
+        assert_eq!(current.label, "[x] claude-haiku-4-5");
+        assert_eq!(current.description.as_deref(), Some("anthropic · in scope"));
+
+        // Toggle the originally qualified entry off while a filter is active.
+        searchable.set_search_text("sonnet");
+        assert!(!toggle_scoped_model(
+            &mut selected,
+            &catalog,
+            "anthropic/claude-sonnet-4-5"
+        ));
+        refresh_scoped_models_list(
+            &list,
+            &catalog,
+            &selected,
+            &searchable.input().get_value(),
+            "anthropic/claude-sonnet-4-5",
+        );
+        let filtered_current = list
+            .get_selected_item()
+            .expect("filtered item remains selected");
+        assert_eq!(filtered_current.value, "anthropic/claude-sonnet-4-5");
+        assert_eq!(filtered_current.label, "[ ] claude-sonnet-4-5");
+        assert_eq!(
+            filtered_current.description.as_deref(),
+            Some("anthropic · off")
+        );
+    }
 }
