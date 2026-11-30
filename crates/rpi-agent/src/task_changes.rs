@@ -79,6 +79,12 @@ fn count_change_lines<'a>(lines: impl Iterator<Item = &'a str>) -> (u64, u64) {
 }
 
 fn count_changes(details: &serde_json::Value) -> (u64, u64) {
+    if let Some(counts) = details.get("line_changes") {
+        if let (Some(added), Some(removed)) = (counts["added"].as_u64(), counts["removed"].as_u64())
+        {
+            return (added, removed);
+        }
+    }
     if let Some(patch) = details.get("patch").and_then(serde_json::Value::as_str) {
         // The tools emit one file per patch. Skip headers, then count every
         // change line in the hunks, including blank lines and literal +++/---.
@@ -135,8 +141,8 @@ pub fn task_change_summary(messages: &[AgentMessage]) -> TaskChangeSummary {
             order.push(path.clone());
             (0, 0)
         });
-        entry.0 += added;
-        entry.1 += removed;
+        entry.0 = entry.0.saturating_add(added);
+        entry.1 = entry.1.saturating_add(removed);
     }
 
     let mut summary = TaskChangeSummary::default();
@@ -147,8 +153,8 @@ pub fn task_change_summary(messages: &[AgentMessage]) -> TaskChangeSummary {
             added,
             removed,
         });
-        summary.additions += added;
-        summary.deletions += removed;
+        summary.additions = summary.additions.saturating_add(added);
+        summary.deletions = summary.deletions.saturating_add(removed);
     }
     summary.files = summary.items.len() as u64;
     summary
@@ -268,6 +274,26 @@ mod tests {
         assert_eq!(summary.files, 1);
         assert_eq!(summary.additions, 0);
         assert_eq!(summary.deletions, 0);
+    }
+
+    #[test]
+    fn skipped_large_preview_keeps_derived_line_counts() {
+        let messages = [
+            assistant(
+                json!([{ "type": "toolCall", "id": "c1", "name": "write", "arguments": { "path": "large.txt" } }]),
+                1,
+            ),
+            tool_result(
+                "c1",
+                "write",
+                json!({
+                    "diff_skipped": "output_too_large",
+                    "line_changes": { "added": 50_000, "removed": 2 }
+                }),
+            ),
+        ];
+        let summary = task_change_summary(&messages);
+        assert_eq!((summary.additions, summary.deletions), (50_000, 2));
     }
 
     #[test]

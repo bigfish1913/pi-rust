@@ -220,3 +220,57 @@ async fn bash_and_powershell_schemas_expose_description() {
         );
     }
 }
+
+#[tokio::test]
+async fn mutation_preview_counts_blank_rows() {
+    let (env, ctx) = fresh_context();
+    env.seed_file("/tmp/work/notes.txt", b"alpha\nbeta\n".to_vec())
+        .await;
+
+    let result = run_write(create_write_tool(&ctx), "notes.txt", "alpha\n\nbeta\n").await;
+    assert_eq!(result.details["diff"], json!(" 1 alpha\n+2 \n 2 beta"));
+    assert_eq!(result.details["first_changed_line"], json!(2));
+}
+
+#[tokio::test]
+async fn mutation_preview_handles_carriage_return_line_endings() {
+    let (env, ctx) = fresh_context();
+    env.seed_file("/tmp/work/notes.txt", b"alpha\rbeta\r".to_vec())
+        .await;
+
+    let result = run_write(create_write_tool(&ctx), "notes.txt", "alpha\rBETA\rgamma\r").await;
+    assert_eq!(
+        result.details["diff"],
+        json!(" 1 alpha\n-2 beta\n+2 BETA\n+3 gamma"),
+        "preview details: {}",
+        result.details
+    );
+    assert_eq!(result.details["first_changed_line"], json!(2));
+}
+
+#[tokio::test]
+async fn mutation_preview_has_a_combined_output_byte_limit() {
+    let (env, ctx) = fresh_context();
+    for (path, row, lines) in [
+        ("many-lines.txt", "x\n", 50_000),
+        ("combined.txt", "abcdefghijklmnop\n", 8_000),
+    ] {
+        let content = row.repeat(lines);
+        let result = run_write(create_write_tool(&ctx), path, &content).await;
+
+        assert_eq!(env.read_text_file(path, None).await.unwrap(), content);
+        let display_bytes = result.details["diff"].as_str().map(str::len);
+        let patch_bytes = result.details["patch"].as_str().map(str::len);
+        assert_eq!(
+            result.details["diff_skipped"],
+            json!("output_too_large"),
+            "{path}: display diff {display_bytes:?} bytes, patch {patch_bytes:?} bytes"
+        );
+        assert_eq!(
+            result.details["line_changes"],
+            json!({"added": lines, "removed": 0})
+        );
+        assert!(display_bytes.is_none());
+        assert!(patch_bytes.is_none());
+    }
+}
