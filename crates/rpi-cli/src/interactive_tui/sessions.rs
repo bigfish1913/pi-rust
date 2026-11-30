@@ -574,6 +574,8 @@ pub(super) fn render_history_entries(
     show_images: bool,
     hide_thinking: bool,
 ) {
+    let mut tool_call_args: std::collections::HashMap<String, serde_json::Value> =
+        std::collections::HashMap::new();
     for e in entries {
         match e {
             Entry::Message(me) => match &me.message {
@@ -582,6 +584,9 @@ pub(super) fn render_history_entries(
                     add_user_images(chat, u, show_images);
                 }
                 AgentMessage::Assistant(a) => {
+                    for call in crate::session_driver::assistant_tool_calls(a) {
+                        tool_call_args.insert(call.id, call.args);
+                    }
                     let comp = Arc::new(AssistantMessageComponent::new(
                         AssistantMessageOptions::default(),
                     ));
@@ -619,7 +624,12 @@ pub(super) fn render_history_entries(
                     // not as part of the assistant text. Restore them as
                     // completed tool panels so resumed sessions show the
                     // command output as well as the user's prompts.
-                    let comp = Arc::new(ToolExecutionComponent::new(&result.tool_name, ""));
+                    let args_json = tool_call_args
+                        .get(&result.tool_call_id)
+                        .filter(|args| !args.is_null())
+                        .map(|args| args.to_string())
+                        .unwrap_or_default();
+                    let comp = Arc::new(ToolExecutionComponent::new(&result.tool_name, &args_json));
                     comp.set_result(&tool_result_message_text(result), result.is_error);
                     if tool_result_requests_markdown(result.details.as_ref()) {
                         comp.set_result_markdown(true);
@@ -1001,4 +1011,124 @@ pub(super) fn short_model_name(id: &str) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or(id)
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpi_ai::types::{
+        Api, AssistantMessage, Content, ToolCall, ToolCallType, ToolResultMessage, ToolResultRole,
+    };
+    use rpi_harness::session::types::{EntryBase, MessageEntry};
+    use rpi_tui::{strip_ansi, Component};
+    use serde_json::json;
+
+    #[test]
+    fn render_history_entries_restores_tool_call_arguments_for_read_and_bash() {
+        let mut assistant = AssistantMessage::empty(Api::OpenaiResponses, "test", "model", 1);
+        assistant.content = vec![
+            Content::ToolCall(ToolCall {
+                kind: ToolCallType,
+                id: "call-read".into(),
+                name: "read".into(),
+                arguments: json!({"path": "src/main.rs"}),
+                thought_signature: None,
+                namespace: None,
+                recorded: None,
+            }),
+            Content::ToolCall(ToolCall {
+                kind: ToolCallType,
+                id: "call-bash".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "cargo test --lib"}),
+                thought_signature: None,
+                namespace: None,
+                recorded: None,
+            }),
+        ];
+
+        let entries = vec![
+            Entry::Message(MessageEntry {
+                base: EntryBase {
+                    entry_type: "message".into(),
+                    id: "e1".into(),
+                    seq: 1,
+                    parent_id: None,
+                    timestamp: 1,
+                },
+                message: AgentMessage::Assistant(Box::new(assistant)),
+                terminate: None,
+            }),
+            Entry::Message(MessageEntry {
+                base: EntryBase {
+                    entry_type: "message".into(),
+                    id: "e2".into(),
+                    seq: 2,
+                    parent_id: Some("e1".into()),
+                    timestamp: 2,
+                },
+                message: AgentMessage::ToolResult(Box::new(ToolResultMessage {
+                    role: ToolResultRole,
+                    tool_call_id: "call-read".into(),
+                    tool_name: "read".into(),
+                    content: vec![Content::text("fn main() {}\n")],
+                    details: None,
+                    usage: None,
+                    added_tool_names: Vec::new(),
+                    is_error: false,
+                    timestamp: 2,
+                })),
+                terminate: None,
+            }),
+            Entry::Message(MessageEntry {
+                base: EntryBase {
+                    entry_type: "message".into(),
+                    id: "e3".into(),
+                    seq: 3,
+                    parent_id: Some("e2".into()),
+                    timestamp: 3,
+                },
+                message: AgentMessage::ToolResult(Box::new(ToolResultMessage {
+                    role: ToolResultRole,
+                    tool_call_id: "call-bash".into(),
+                    tool_name: "bash".into(),
+                    content: vec![Content::text("ok\n")],
+                    details: None,
+                    usage: None,
+                    added_tool_names: Vec::new(),
+                    is_error: false,
+                    timestamp: 3,
+                })),
+                terminate: None,
+            }),
+        ];
+
+        let chat = Arc::new(Container::new());
+        render_history_entries(entries, &chat, None, None, false, false);
+
+        let collapsed = strip_ansi(&chat.render(100).join("\n"));
+        assert!(
+            collapsed.contains("read") && collapsed.contains("src/main.rs"),
+            "restored read panel should include file path: {collapsed}"
+        );
+        assert!(
+            collapsed.contains("bash") && collapsed.contains("cargo test --lib"),
+            "restored bash panel should include command: {collapsed}"
+        );
+
+        for child in chat.get_children() {
+            if let Some(tool) = child.as_any().downcast_ref::<ToolExecutionComponent>() {
+                tool.set_expanded(true);
+            }
+        }
+        let expanded = strip_ansi(&chat.render(100).join("\n"));
+        assert!(
+            expanded.contains("args: path=src/main.rs"),
+            "expanded read panel should show args line: {expanded}"
+        );
+        assert!(
+            expanded.contains("args: command=cargo test --lib"),
+            "expanded bash panel should show args line: {expanded}"
+        );
+    }
 }

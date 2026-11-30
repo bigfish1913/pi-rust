@@ -63,6 +63,27 @@ impl KeyCombo {
         }
     }
 
+    /// Normalize ASCII letter case when `CONTROL` or `SHIFT` is held so
+    /// terminals reporting uppercase `Char('F')` and CSI-u/Kitty terminals
+    /// reporting lowercase `Char('f')` match identically.
+    fn normalized(self) -> Self {
+        let code = match self.code {
+            KeyCode::Char(c)
+                if c.is_ascii_alphabetic()
+                    && self
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::SHIFT) =>
+            {
+                KeyCode::Char(c.to_ascii_lowercase())
+            }
+            other => other,
+        };
+        Self {
+            code,
+            modifiers: self.modifiers,
+        }
+    }
+
     /// Human-readable key text for hints (mirrors upstream's `formatKeyText`,
     /// e.g. `Alt+Q`, `Ctrl+Shift+F`, `Enter`). Modifiers are ordered
     /// Ctrl, Alt, Shift, Super.
@@ -686,17 +707,17 @@ impl Keybindings {
     /// Check if a key event matches a keybinding.
     pub fn matches(&self, event: &crossterm::event::KeyEvent, binding_id: KeybindingId) -> bool {
         if let Some(combos) = self.keys_by_id.get(binding_id) {
-            let combo = KeyCombo::new(event.code, event.modifiers);
-            return combos.contains(&combo);
+            let combo = KeyCombo::new(event.code, event.modifiers).normalized();
+            return combos.iter().any(|bound| bound.normalized() == combo);
         }
         false
     }
 
     /// Get the keybinding ID for a key event.
     pub fn get_binding(&self, event: &crossterm::event::KeyEvent) -> Option<KeybindingId> {
-        let combo = KeyCombo::new(event.code, event.modifiers);
+        let combo = KeyCombo::new(event.code, event.modifiers).normalized();
         for (id, combos) in &self.keys_by_id {
-            if combos.contains(&combo) {
+            if combos.iter().any(|bound| bound.normalized() == combo) {
                 return Some(*id);
             }
         }
@@ -931,5 +952,24 @@ mod tests {
             crossterm::event::KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)
         };
         assert!(kb.matches(&event, keys::DEQUEUE));
+    }
+
+    #[test]
+    fn search_binding_matches_both_lowercase_and_uppercase_ctrl_shift_f() {
+        let kb = Keybindings::new();
+        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        let lower = crossterm::event::KeyEvent::new(KeyCode::Char('f'), mods);
+        let upper = crossterm::event::KeyEvent::new(KeyCode::Char('F'), mods);
+
+        assert!(kb.matches(&lower, keys::SEARCH));
+        assert!(kb.matches(&upper, keys::SEARCH));
+        assert_eq!(kb.get_binding(&lower), Some(keys::SEARCH));
+        assert_eq!(kb.get_binding(&upper), Some(keys::SEARCH));
+
+        // User bindings configured with uppercase letters also match lowercase events.
+        let mut custom = Keybindings::new();
+        custom.set(keys::SEARCH, vec![KeyCombo::new(KeyCode::Char('F'), mods)]);
+        assert!(custom.matches(&lower, keys::SEARCH));
+        assert!(custom.matches(&upper, keys::SEARCH));
     }
 }
