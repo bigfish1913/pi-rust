@@ -538,8 +538,10 @@ pub(super) async fn render_session_history(
     let Ok(page) = tree.branch_entry_page(&Default::default()).await else {
         return;
     };
+    let previous_assistant = previous_assistant_for_history_page(tree.as_ref(), &page).await;
     render_history_entries(
-        page.entries,
+        &page.entries,
+        previous_assistant.as_deref(),
         chat,
         transformer,
         extension_session,
@@ -565,28 +567,89 @@ fn next_history_message_id() -> u64 {
     SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
+/// A page can begin with results whose assistant call is on the previous page.
+/// Only the nearest user or assistant message can own those results.
+pub(super) async fn previous_assistant_for_history_page(
+    tree: &dyn rpi_harness::session::types::SessionTree,
+    page: &rpi_harness::session::types::BranchEntryPage,
+) -> Option<Box<rpi_ai::types::AssistantMessage>> {
+    use rpi_harness::session::types::{BranchBounds, EntryOrder, EntryQuery};
+
+    if !page.has_more_before {
+        return None;
+    }
+    let starts_with_result = page
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Message(entry) => Some(&entry.message),
+            _ => None,
+        })
+        .take_while(|message| {
+            !matches!(message, AgentMessage::Assistant(_) | AgentMessage::User(_))
+        })
+        .any(|message| matches!(message, AgentMessage::ToolResult(_)));
+    if !starts_with_result {
+        return None;
+    }
+
+    let parent = page.entries.first()?.parent_id()?;
+    let previous = tree
+        .find_entries_on_branch(
+            &EntryQuery {
+                message_boundary_only: true,
+                order: Some(EntryOrder::NewestFirst),
+                limit: Some(1),
+                ..Default::default()
+            },
+            &BranchBounds {
+                start: Some(parent.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .ok()?
+        .pop()?;
+    match previous {
+        Entry::Message(entry) => match entry.message {
+            AgentMessage::Assistant(message) => Some(message),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn history_tool_call_args(
+    assistant: Option<&rpi_ai::types::AssistantMessage>,
+) -> std::collections::HashMap<(String, String), serde_json::Value> {
+    assistant
+        .into_iter()
+        .flat_map(crate::session_driver::assistant_tool_calls)
+        .map(|call| ((call.id, call.name), call.args))
+        .collect()
+}
+
 /// Render complete entries without dropping variants or truncating large entries.
 pub(super) fn render_history_entries(
-    entries: Vec<Entry>,
+    entries: &[Entry],
+    previous_assistant: Option<&rpi_ai::types::AssistantMessage>,
     chat: &Arc<Container>,
     transformer: Option<MarkdownTransformer>,
     extension_session: Option<crate::session::ExtensionSessionCell>,
     show_images: bool,
     hide_thinking: bool,
 ) {
-    let mut tool_call_args: std::collections::HashMap<String, serde_json::Value> =
-        std::collections::HashMap::new();
+    let mut tool_call_args = history_tool_call_args(previous_assistant);
     for e in entries {
         match e {
             Entry::Message(me) => match &me.message {
                 AgentMessage::User(u) => {
+                    tool_call_args.clear();
                     add_user_message(chat, &user_message_text(u));
                     add_user_images(chat, u, show_images);
                 }
                 AgentMessage::Assistant(a) => {
-                    for call in crate::session_driver::assistant_tool_calls(a) {
-                        tool_call_args.insert(call.id, call.args);
-                    }
+                    tool_call_args = history_tool_call_args(Some(a));
                     let comp = Arc::new(AssistantMessageComponent::new(
                         AssistantMessageOptions::default(),
                     ));
@@ -625,7 +688,7 @@ pub(super) fn render_history_entries(
                     // completed tool panels so resumed sessions show the
                     // command output as well as the user's prompts.
                     let args_json = tool_call_args
-                        .get(&result.tool_call_id)
+                        .remove(&(result.tool_call_id.clone(), result.tool_name.clone()))
                         .filter(|args| !args.is_null())
                         .map(|args| args.to_string())
                         .unwrap_or_default();
@@ -1023,8 +1086,8 @@ mod tests {
     use rpi_tui::{strip_ansi, Component};
     use serde_json::json;
 
-    #[test]
-    fn render_history_entries_restores_tool_call_arguments_for_read_and_bash() {
+    #[tokio::test]
+    async fn render_history_entries_restores_tool_call_arguments_for_read_and_bash() {
         let mut assistant = AssistantMessage::empty(Api::OpenaiResponses, "test", "model", 1);
         assistant.content = vec![
             Content::ToolCall(ToolCall {
@@ -1104,7 +1167,7 @@ mod tests {
         ];
 
         let chat = Arc::new(Container::new());
-        render_history_entries(entries, &chat, None, None, false, false);
+        render_history_entries(&entries, None, &chat, None, None, false, false);
 
         let collapsed = strip_ansi(&chat.render(100).join("\n"));
         assert!(
@@ -1129,6 +1192,42 @@ mod tests {
         assert!(
             expanded.contains("args: command=cargo test --lib"),
             "expanded bash panel should show args line: {expanded}"
+        );
+
+        let harness = AgentHarness::create(Default::default()).await.unwrap();
+        for entry in entries {
+            if let Entry::Message(entry) = entry {
+                harness
+                    .session()
+                    .append_message(entry.message)
+                    .await
+                    .unwrap();
+            }
+        }
+        let tree = harness.session().view("main");
+        let page = tree
+            .branch_entry_page(&rpi_harness::session::types::BranchEntryPageQuery {
+                limit: 2,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(page.has_more_before);
+        let previous_assistant = previous_assistant_for_history_page(tree.as_ref(), &page).await;
+        let chat = Arc::new(Container::new());
+        render_history_entries(
+            &page.entries,
+            previous_assistant.as_deref(),
+            &chat,
+            None,
+            None,
+            false,
+            false,
+        );
+        let output = strip_ansi(&chat.render(100).join("\n"));
+        assert!(
+            output.contains("src/main.rs") && output.contains("cargo test --lib"),
+            "{output}"
         );
     }
 }

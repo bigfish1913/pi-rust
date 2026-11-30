@@ -304,6 +304,7 @@ async fn restore_bound(state: &Arc<TuiState>, chat: &Arc<Container>) {
     let Ok(page) = tree.branch_entry_page(&Default::default()).await else {
         return;
     };
+    let previous_assistant = previous_assistant_for_history_page(tree.as_ref(), &page).await;
     let overview = tree.branch_overview().await.ok();
     let name = tree.get_name().await.ok().flatten();
     if page.leaf_id != expected_leaf || tree.get_leaf_id().await.ok() != Some(expected_leaf) {
@@ -313,7 +314,7 @@ async fn restore_bound(state: &Arc<TuiState>, chat: &Arc<Container>) {
     if !current(&resident, generation, &storage) {
         return;
     }
-    let page_chat = render_page(state, &page.entries);
+    let page_chat = render_page(state, &page.entries, previous_assistant.as_deref());
     resident.notices = Arc::new(Container::new());
     page_chat.add_child(resident.notices.clone());
     let mut publish = || {
@@ -373,10 +374,15 @@ fn current(resident: &Resident, generation: u64, storage: &Arc<dyn SessionStorag
             .as_ref()
             .is_some_and(|bound| Arc::ptr_eq(bound, storage))
 }
-fn render_page(state: &TuiState, entries: &[Entry]) -> Arc<Container> {
+fn render_page(
+    state: &TuiState,
+    entries: &[Entry],
+    previous_assistant: Option<&rpi_ai::types::AssistantMessage>,
+) -> Arc<Container> {
     let chat = Arc::new(Container::new());
     render_history_entries(
-        entries.to_vec(),
+        entries,
+        previous_assistant,
         &chat,
         state.markdown_transformer(),
         Some(state.extension_session.clone()),
@@ -440,6 +446,10 @@ pub(super) fn request(state: Arc<TuiState>, tui: Arc<TuiAltScreen>, direction: D
             tree.branch_entry_page(&query).await.map(Some)
         }
         .await;
+        let previous_assistant = match &result {
+            Ok(Some(page)) => previous_assistant_for_history_page(tree.as_ref(), page).await,
+            _ => None,
+        };
         // A branch move or appended operation invalidates the captured snapshot.
         if tree.get_leaf_id().await.ok() != Some(expected_leaf) {
             return;
@@ -455,7 +465,7 @@ pub(super) fn request(state: Arc<TuiState>, tui: Arc<TuiAltScreen>, direction: D
         }
         match result {
             Ok(Some(page)) => {
-                let page_chat = render_page(&state, &page.entries);
+                let page_chat = render_page(&state, &page.entries, previous_assistant.as_deref());
                 resident.notices = Arc::new(Container::new());
                 page_chat.add_child(resident.notices.clone());
                 // Session writes being drained is not sufficient: the frame

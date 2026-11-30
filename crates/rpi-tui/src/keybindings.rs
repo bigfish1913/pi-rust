@@ -762,7 +762,10 @@ impl Keybindings {
 
             // Track claims
             for key in &keys {
-                key_claims.entry(*key).or_default().push(*id);
+                let claimants = key_claims.entry(key.normalized()).or_default();
+                if !claimants.contains(id) {
+                    claimants.push(*id);
+                }
             }
 
             self.keys_by_id.insert(*id, keys);
@@ -971,5 +974,27 @@ mod tests {
         custom.set(keys::SEARCH, vec![KeyCombo::new(KeyCode::Char('F'), mods)]);
         assert!(custom.matches(&lower, keys::SEARCH));
         assert!(custom.matches(&upper, keys::SEARCH));
+    }
+    #[test]
+    fn conflicts_are_reported_for_equivalent_letter_events() {
+        let mut bindings = Keybindings::new();
+        let modifiers = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        let lower = KeyCombo::new(KeyCode::Char('f'), modifiers);
+        let upper = KeyCombo::new(KeyCode::Char('F'), modifiers);
+        bindings.set(keys::SEARCH, vec![lower, upper]);
+        assert!(!bindings
+            .get_conflicts()
+            .iter()
+            .any(|conflict| conflict.key == lower));
+
+        bindings.set(keys::EXTERNAL_EDITOR, vec![upper]);
+        let conflict = bindings
+            .get_conflicts()
+            .iter()
+            .find(|conflict| conflict.key == lower)
+            .unwrap();
+        assert_eq!(conflict.keybindings.len(), 2);
+        assert!(conflict.keybindings.contains(&keys::SEARCH));
+        assert!(conflict.keybindings.contains(&keys::EXTERNAL_EDITOR));
     }
 }
