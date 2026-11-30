@@ -10,8 +10,8 @@
 //! This module is the primitive the owning extension can upsert into. It
 //! deliberately owns **no execution**:
 //!
-//! - `upsert` replaces a record by `run_id` (whole-record replacement, like the
-//!   conversation rows contract);
+//! - `upsert` replaces the owner's record by `run_id`, preserving pending
+//!   cancellation on live, cancellable runs;
 //! - `request_cancel` records **intent** only — the run owner drains it via
 //!   `take_cancel_requests` and performs the actual stop, then upserts the
 //!   terminal status;
@@ -82,8 +82,8 @@ pub struct WorkflowRunRecord {
     /// Whether the owner promises to honour `request_cancel` for this run.
     #[serde(default)]
     pub cancellable: bool,
-    /// Set by [`WorkflowRunRegistry::request_cancel`]; the owner may also clear
-    /// it by upserting the terminal record.
+    /// Set by the registry when a cancel request is accepted. Cleared once
+    /// the record is terminal or no longer cancellable.
     #[serde(default)]
     pub cancel_requested: bool,
 }
@@ -109,10 +109,18 @@ impl WorkflowRunRegistry {
         self.inner.lock().expect("workflow run registry poisoned")
     }
 
-    /// Insert or replace the record for `record.run_id` (whole-record
-    /// replacement). Evicts the oldest terminal record when over `MAX_RUNS`.
-    pub fn upsert(&self, record: WorkflowRunRecord) {
+    /// Insert or replace the owner's fields for `record.run_id`. Evicts the
+    /// oldest terminal record when over `MAX_RUNS`.
+    pub fn upsert(&self, mut record: WorkflowRunRecord) {
         let mut inner = self.lock();
+        let requested = inner
+            .runs
+            .get(&record.run_id)
+            .is_some_and(|current| current.cancel_requested);
+        record.cancel_requested = requested && record.cancellable && !record.status.is_terminal();
+        if requested && !record.cancel_requested {
+            inner.cancel_queue.retain(|id| id != &record.run_id);
+        }
         inner.runs.insert(record.run_id.clone(), record);
         while inner.runs.len() > MAX_RUNS {
             let victim = inner
@@ -227,6 +235,35 @@ mod tests {
         assert_eq!(registry.take_cancel_requests(), vec!["r1".to_string()]);
         assert!(registry.take_cancel_requests().is_empty());
         assert!(registry.get("r1").expect("record").cancel_requested);
+    }
+
+    #[test]
+    fn live_owner_updates_keep_a_cancel_request_deduplicated() {
+        let registry = WorkflowRunRegistry::new();
+        let running = record("r1", WorkflowRunStatus::Running, 1);
+        registry.upsert(running.clone());
+        assert!(registry.request_cancel("r1"));
+        registry.upsert(running.clone());
+        assert!(!registry.request_cancel("r1"));
+        assert_eq!(registry.take_cancel_requests(), ["r1"]);
+        registry.upsert(running);
+        assert!(registry.get("r1").unwrap().cancel_requested);
+        assert!(!registry.request_cancel("r1"));
+    }
+
+    #[test]
+    fn terminal_or_non_cancellable_updates_withdraw_queued_intents() {
+        let registry = WorkflowRunRegistry::new();
+        for id in ["ended", "uncancellable"] {
+            registry.upsert(record(id, WorkflowRunStatus::Running, 1));
+            assert!(registry.request_cancel(id));
+        }
+        registry.upsert(record("ended", WorkflowRunStatus::Completed, 1));
+        let mut run = record("uncancellable", WorkflowRunStatus::Running, 1);
+        run.cancellable = false;
+        registry.upsert(run);
+        assert!(registry.take_cancel_requests().is_empty());
+        assert!(registry.list().iter().all(|run| !run.cancel_requested));
     }
 
     #[test]
