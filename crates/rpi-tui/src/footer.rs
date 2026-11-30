@@ -88,6 +88,33 @@ fn sanitize(text: &str) -> String {
         .join(" ")
 }
 
+/// Minimum right-column width worth rendering for a truncated model label.
+/// Below this, only cryptic fragments (like `(anth`) fit, so we omit the right
+/// side and keep the left stats clean.
+const MIN_MODEL_RIGHT_WIDTH: usize = 4;
+
+/// Format the unstyled model + optional thinking-level label.
+fn format_model_label(model: &str, thinking_level: Option<&str>) -> String {
+    match thinking_level {
+        Some("off") => format!("{model} • thinking off"),
+        Some(lvl) => format!("{model} • {lvl}"),
+        None => model.to_string(),
+    }
+}
+
+/// Strip a leading `(provider) ` prefix from a model string, returning the
+/// remainder if it is non-empty.
+fn strip_provider_prefix(model: &str) -> Option<&str> {
+    let rest = model.strip_prefix('(')?;
+    let (_, after) = rest.split_once(") ")?;
+    let trimmed = after.trim_start();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 /// Footer component that displays status information.
 pub struct FooterComponent {
     /// Current status text (transient run state).
@@ -442,12 +469,9 @@ impl Component for FooterComponent {
 
         // ---- Line 2: stats … model ----
         let model_label = if !model.is_empty() {
-            let inner = match thinking_level {
-                Some(ref lvl) if lvl == "off" => format!("{model} • thinking off"),
-                Some(ref lvl) => format!("{model} • {lvl}"),
-                None => model.clone(),
-            };
-            colors.dim.fg(&inner)
+            colors
+                .dim
+                .fg(&format_model_label(&model, thinking_level.as_deref()))
         } else {
             String::new()
         };
@@ -504,10 +528,19 @@ impl Component for FooterComponent {
             }
         } else if left_w + min_padding <= width {
             let available = width - left_w - min_padding;
-            let truncated_right = truncate_to_width(&right_styled, available, "");
-            let rw = visible_width(&truncated_right);
-            let pad = " ".repeat(width.saturating_sub(left_w + rw));
-            format!("{left_styled}{pad}{truncated_right}")
+            if available < MIN_MODEL_RIGHT_WIDTH {
+                left_styled
+            } else {
+                let candidate = strip_provider_prefix(&model)
+                    .map(|bare| format_model_label(bare, thinking_level.as_deref()))
+                    .unwrap_or_else(|| format_model_label(&model, thinking_level.as_deref()));
+                let truncated_right = colors
+                    .dim
+                    .fg(&truncate_to_width(&candidate, available, "…"));
+                let rw = visible_width(&truncated_right);
+                let pad = " ".repeat(width.saturating_sub(left_w + rw));
+                format!("{left_styled}{pad}{truncated_right}")
+            }
         } else {
             // No room for the model; show stats truncated.
             if left_w > width {
@@ -720,5 +753,108 @@ mod tests {
         assert_eq!(format_cwd_for_footer("/home/u", Some("/home/u")), "~");
         assert_eq!(format_cwd_for_footer("/other", Some("/home/u")), "/other");
         assert_eq!(format_cwd_for_footer("/x", None), "/x");
+    }
+
+    #[test]
+    fn narrow_80_strips_provider_prefix_before_truncating_model() {
+        let footer = FooterComponent::new();
+        footer.set_model("(anthropic) claude-sonnet-4-5");
+        footer.set_usage(UsageTotals {
+            input: 12_300,
+            output: 3_400,
+            cache_read: 40_000,
+            cache_write: 1_200,
+            cost: 0.421,
+        });
+        footer.set_cache_hit_rate(Some(72.0));
+        footer.set_context_usage(Some(63.2), 200_000);
+
+        let lines = footer.render(80);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            visible_width(&lines[0]) <= 80,
+            "row exceeded 80 cols: {}",
+            visible_width(&lines[0])
+        );
+        let plain = strip_ansi(&lines[0]);
+        assert!(
+            plain.contains("claude-sonnet-4-5"),
+            "expected full model id without provider prefix: {plain:?}"
+        );
+        assert!(
+            !plain.contains("(anthropic)"),
+            "provider prefix should have been stripped to fit 80 cols: {plain:?}"
+        );
+
+        // When the bare model + thinking suffix still overflows 80 cols, it
+        // must truncate with an ellipsis rather than hard-chopping mid-word.
+        footer.set_thinking_level(Some("medium"));
+        let lines = footer.render(80);
+        assert!(
+            visible_width(&lines[0]) <= 80,
+            "row exceeded 80 cols: {}",
+            visible_width(&lines[0])
+        );
+        let plain = strip_ansi(&lines[0]);
+        assert!(
+            plain.ends_with('…'),
+            "expected ellipsis on overflowing model+thinking label: {plain:?}"
+        );
+        assert!(
+            plain.contains("claude-sonnet-4-5"),
+            "model id should take priority over provider prefix: {plain:?}"
+        );
+    }
+
+    #[test]
+    fn narrow_60_avoids_provider_fragments_and_omits_below_min_width() {
+        let footer = FooterComponent::new();
+        footer.set_model("(anthropic) claude-sonnet-4-5");
+        footer.set_usage(UsageTotals {
+            input: 12_300,
+            output: 3_400,
+            cache_read: 40_000,
+            cache_write: 1_200,
+            cost: 0.421,
+        });
+        footer.set_cache_hit_rate(Some(72.0));
+        footer.set_context_usage(Some(63.2), 200_000);
+
+        // Left stats are 54 cols + 2 padding -> available = 4 (>= MIN_MODEL_RIGHT_WIDTH):
+        // strips `(anthropic) ` and truncates bare model with `…`.
+        let lines = footer.render(60);
+        assert!(
+            visible_width(&lines[0]) <= 60,
+            "row exceeded 60 cols: {}",
+            visible_width(&lines[0])
+        );
+        let plain = strip_ansi(&lines[0]);
+        assert!(
+            !plain.contains("(anth"),
+            "must not emit broken provider fragment: {plain:?}"
+        );
+        assert!(
+            plain.ends_with("cla…"),
+            "expected compact model truncation with ellipsis: {plain:?}"
+        );
+
+        // With 1 more char on the left (available = 3 < 4), omit the right
+        // model completely instead of rendering an unreadable fragment.
+        footer.set_context_usage(Some(100.0), 200_000);
+        let lines = footer.render(60);
+        assert!(
+            visible_width(&lines[0]) <= 60,
+            "row exceeded 60 cols: {}",
+            visible_width(&lines[0])
+        );
+        let plain = strip_ansi(&lines[0]);
+        assert!(
+            plain.contains("100.0%/200k (auto)"),
+            "left stats should stay intact: {plain:?}"
+        );
+        assert!(
+            !plain.contains("cla") && !plain.contains("(an"),
+            "right model should be omitted when available < 4: {plain:?}"
+        );
     }
 }
