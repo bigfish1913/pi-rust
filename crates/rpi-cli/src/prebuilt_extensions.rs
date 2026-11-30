@@ -164,7 +164,7 @@ pub(crate) fn best_tag_version(refs: &[GitReference], name: &str) -> Option<semv
         .max()
 }
 
-fn tag_published(refs: &[GitReference], name: &str, version: &str) -> bool {
+pub(crate) fn tag_published(refs: &[GitReference], name: &str, version: &str) -> bool {
     let expected = format!("refs/tags/{name}-v{version}");
     refs.iter().any(|reference| reference.reference == expected)
 }
@@ -354,23 +354,34 @@ fn release_url(repository: &str, name: &str, version: &str, file: &str) -> Resul
 }
 
 fn select_version(versions: &[RegistryVersion], requested: Option<&str>) -> Result<String, String> {
+    let requested = requested
+        .map(semver::Version::parse)
+        .transpose()
+        .map_err(|_| "--version requires an exact semantic version")?;
+    available_version(versions, requested.as_ref()).ok_or_else(|| match requested {
+        Some(version) => format!("version {version} is absent or yanked on crates.io"),
+        None => "no non-yanked stable version is available".into(),
+    })
+}
+
+fn available_version(
+    versions: &[RegistryVersion],
+    requested: Option<&semver::Version>,
+) -> Option<String> {
     if let Some(requested) = requested {
-        let version = semver::Version::parse(requested)
-            .map_err(|_| "--version requires an exact semantic version".to_string())?;
+        let requested = requested.to_string();
         return versions
             .iter()
-            .find(|v| !v.yanked && v.num == version.to_string())
-            .map(|v| v.num.clone())
-            .ok_or_else(|| format!("version {requested} is absent or yanked on crates.io"));
+            .any(|version| !version.yanked && version.num == requested)
+            .then_some(requested);
     }
     versions
         .iter()
-        .filter(|v| !v.yanked)
-        .filter_map(|v| semver::Version::parse(&v.num).ok())
-        .filter(|v| v.pre.is_empty())
+        .filter(|version| !version.yanked)
+        .filter_map(|version| semver::Version::parse(&version.num).ok())
+        .filter(|version| version.pre.is_empty())
         .max()
-        .map(|v| v.to_string())
-        .ok_or_else(|| "no non-yanked stable version is available".into())
+        .map(|version| version.to_string())
 }
 
 pub(crate) async fn body_limited(
@@ -431,11 +442,35 @@ async fn resolve_package(
             custom_repository: true,
         });
     }
+    let data = registry_package(client, api, name)
+        .await?
+        .ok_or_else(|| format!("crates.io lookup for {name} returned 404 Not Found"))?;
+    let version = select_version(&data.versions, version)?;
+    let mut package = registry_release(data, version)?;
+    package.repository = follow_repository_move(
+        client,
+        "https://api.github.com",
+        package.repository,
+        &package.name,
+        &package.version,
+    )
+    .await;
+    Ok(package)
+}
+
+async fn registry_package(
+    client: &reqwest::Client,
+    api: &str,
+    name: &str,
+) -> Result<Option<RegistryPackage>, String> {
     let response = client
         .get(format!("{api}/{name}"))
         .send()
         .await
         .map_err(|e| format!("crates.io lookup failed: {e}"))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     if !response.status().is_success() {
         return Err(format!(
             "crates.io lookup for {name} returned {}",
@@ -453,24 +488,19 @@ async fn resolve_package(
     {
         return Err("crates.io metadata identifies a different package".into());
     }
-    let version = select_version(&data.versions, version)?;
-    let repository = repository
-        .or(data.metadata.repository.as_deref())
+    Ok(Some(data))
+}
+
+fn registry_release(data: RegistryPackage, version: String) -> Result<ResolvedPackage, String> {
+    let repository = data
+        .metadata
+        .repository
+        .as_deref()
         .ok_or("crate has no repository metadata; use --github owner/repo or --build")?;
-    let repository = canonical_repository(repository)?;
-    // `api` above is the crates.io base; repository tags live on GitHub.
-    let repository = follow_repository_move(
-        client,
-        "https://api.github.com",
-        repository,
-        &data.metadata.id,
-        &version,
-    )
-    .await;
     Ok(ResolvedPackage {
         name: data.metadata.id,
         version,
-        repository,
+        repository: canonical_repository(repository)?,
         custom_repository: false,
     })
 }
@@ -656,18 +686,24 @@ async fn fetch_manifest(
     client: &reqwest::Client,
     package: &ResolvedPackage,
 ) -> Result<(Manifest, Vec<u8>), String> {
+    read_manifest_response(request_manifest(client, package).await?, package).await
+}
+
+async fn request_manifest(
+    client: &reqwest::Client,
+    package: &ResolvedPackage,
+) -> Result<reqwest::Response, String> {
     let url = release_url(
         &package.repository,
         &package.name,
         &package.version,
         "rpi-extension.json",
     )?;
-    let response = client
-        .get(&url)
+    client
+        .get(url)
         .send()
         .await
-        .map_err(|e| format!("prebuilt manifest request failed: {e}"))?;
-    read_manifest_response(response, package).await
+        .map_err(|e| format!("prebuilt manifest request failed: {e}"))
 }
 
 async fn read_manifest_response(
@@ -714,6 +750,115 @@ pub async fn latest_compatible_version(
     Ok(Some(resolved.version))
 }
 
+pub(crate) struct PublishedExtension {
+    package: ResolvedPackage,
+    manifest: Manifest,
+    bytes: Vec<u8>,
+}
+
+pub(crate) async fn probe_install(
+    name: &str,
+    version: Option<&semver::Version>,
+) -> Result<Option<PublishedExtension>, String> {
+    let client = install_client()?;
+    let records = crate::install::installed_native_packages_strict()?;
+    if let Some(repository) = custom_repository(&records, name) {
+        let version = version.map(ToString::to_string);
+        let package = resolve_package(
+            &client,
+            CRATES_API,
+            name,
+            version.as_deref(),
+            Some(repository),
+        )
+        .await?;
+        let (manifest, bytes) = fetch_manifest(&client, &package).await?;
+        validate_manifest(&manifest, &package, host_target()?)?;
+        return Ok(Some(PublishedExtension {
+            package,
+            manifest,
+            bytes,
+        }));
+    }
+    probe_registry_install(&client, CRATES_API, name, version).await
+}
+
+async fn probe_registry_install(
+    client: &reqwest::Client,
+    api: &str,
+    name: &str,
+    version: Option<&semver::Version>,
+) -> Result<Option<PublishedExtension>, String> {
+    let Some(data) = registry_package(client, api, name).await? else {
+        return Ok(None);
+    };
+    let Some(version) = available_version(&data.versions, version) else {
+        return Ok(None);
+    };
+    // Crates.io also indexes ordinary crates. Without a supported repository
+    // there is no prebuilt release to look up for automatic installation.
+    let Ok(mut package) = registry_release(data, version) else {
+        return Ok(None);
+    };
+    let previous = package.repository.clone();
+    package.repository = moved_repository(&previous).into();
+    let mut response = request_manifest(client, &package).await?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND && package.repository != previous {
+        let current = std::mem::replace(&mut package.repository, previous.clone());
+        response = request_manifest(client, &package).await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND
+            && has_release_tag(client, &package, &current).await?
+        {
+            return Err(format!(
+                "rpi-extension.json is missing for {} {} in {current}",
+                package.name, package.version
+            ));
+        }
+    }
+    if response.status() == reqwest::StatusCode::NOT_FOUND
+        && !has_release_tag(client, &package, &previous).await?
+    {
+        return Ok(None);
+    }
+    let (manifest, bytes) = read_manifest_response(response, &package).await?;
+    validate_manifest(&manifest, &package, host_target()?)?;
+    Ok(Some(PublishedExtension {
+        package,
+        manifest,
+        bytes,
+    }))
+}
+
+async fn has_release_tag(
+    client: &reqwest::Client,
+    package: &ResolvedPackage,
+    repository: &str,
+) -> Result<bool, String> {
+    let refs = repository_tags(client, "https://api.github.com", &package.name, repository).await?;
+    Ok(tag_published(&refs, &package.name, &package.version))
+}
+
+fn install_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent(format!("rpi/{}", crate::VERSION))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn custom_repository<'a>(
+    records: &'a [crate::install::InstalledNativePackage],
+    name: &str,
+) -> Option<&'a str> {
+    records
+        .iter()
+        .find(|p| p.name == name)?
+        .prebuilt
+        .as_ref()
+        .filter(|record| record.custom_repository)
+        .map(|record| record.repository.as_str())
+}
+
 pub async fn install(
     name: &str,
     version: Option<&str>,
@@ -721,23 +866,48 @@ pub async fn install(
     force: bool,
     cdn_base: Option<&reqwest::Url>,
 ) -> Result<(), String> {
+    install_prebuilt(name, version, repository, force, cdn_base, None).await
+}
+
+pub(crate) async fn install_published(
+    name: &str,
+    release: PublishedExtension,
+    cdn_base: Option<&reqwest::Url>,
+) -> Result<(), String> {
+    eprintln!(
+        "install: detected Rust extension `{}` {}",
+        release.package.name, release.package.version
+    );
+    install_prebuilt(name, None, None, false, cdn_base, Some(release)).await
+}
+
+async fn install_prebuilt(
+    name: &str,
+    version: Option<&str>,
+    repository: Option<&str>,
+    force: bool,
+    cdn_base: Option<&reqwest::Url>,
+    published: Option<PublishedExtension>,
+) -> Result<(), String> {
     let records = crate::install::installed_native_packages_strict()?;
     let existing = records.iter().find(|p| p.name == name);
     let target = host_target()?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent(format!("rpi/{}", crate::VERSION))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let repository = repository.or_else(|| {
-        existing
-            .and_then(|p| p.prebuilt.as_ref())
-            .filter(|record| record.custom_repository)
-            .map(|r| r.repository.as_str())
-    });
-    let package = resolve_package(&client, CRATES_API, name, version, repository).await?;
+    let client = install_client()?;
+    let repository = repository.or_else(|| custom_repository(&records, name));
+    let detected = published.is_some();
+    let (package, manifest) = match published {
+        Some(published) => (
+            published.package,
+            Some((published.manifest, published.bytes)),
+        ),
+        None => (
+            resolve_package(&client, CRATES_API, name, version, repository).await?,
+            None,
+        ),
+    };
     if let Some(record) = existing.and_then(|p| p.prebuilt.as_ref()) {
-        if repository.is_none() && !same_repository_project(&record.repository, &package.repository)
+        if !same_repository_project(&record.repository, &package.repository)
+            && (detected || repository.is_none())
         {
             return Err(
                 "extension repository changed; select the new repository explicitly with --github"
@@ -767,7 +937,10 @@ pub async fn install(
         "downloading prebuilt {} {} for {target}",
         package.name, package.version
     );
-    let (manifest, manifest_bytes) = fetch_manifest(&client, &package).await?;
+    let (manifest, manifest_bytes) = match manifest {
+        Some(manifest) => manifest,
+        None => fetch_manifest(&client, &package).await?,
+    };
     let distribution = validate_manifest(&manifest, &package, target)?;
     let cdn_urls = cdn_base
         .map(|base| {
@@ -2907,6 +3080,53 @@ mod tests {
             )
         );
         assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn auto_install_distinguishes_an_absent_crate_from_registry_failure() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for status in [
+            "404 Not Found",
+            "403 Forbidden",
+            "429 Too Many Requests",
+            "503 Service Unavailable",
+        ] {
+            let (url, server) = response_with_status(status, Vec::new());
+            let result = probe_registry_install(&client, &url, "demo", None).await;
+            server.join().unwrap();
+            if status.starts_with("404") {
+                assert!(result.unwrap().is_none());
+            } else {
+                assert!(result.err().unwrap().contains(&status[..3]));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_install_ignores_crates_without_a_supported_release_repository() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (repository, explicit_error) in [
+            (None, "crate has no repository metadata"),
+            (
+                Some("https://gitlab.example.test/team/demo"),
+                "prebuilt repository must be an HTTPS GitHub repository",
+            ),
+        ] {
+            let metadata = serde_json::to_vec(&serde_json::json!({
+                "crate": {"id": "demo", "repository": repository},
+                "versions": [{"num": "1.0.0", "yanked": false}]
+            }))
+            .unwrap();
+            let (url, server) = one_response(metadata.clone());
+            let result = probe_registry_install(&client, &url, "demo", None).await;
+            server.join().unwrap();
+            assert!(result.unwrap().is_none(), "{repository:?}");
+
+            let (url, server) = one_response(metadata);
+            let explicit = resolve_package(&client, &url, "demo", None, None).await;
+            server.join().unwrap();
+            assert!(explicit.err().unwrap().contains(explicit_error));
+        }
     }
 
     #[tokio::test]

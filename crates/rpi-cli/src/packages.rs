@@ -560,6 +560,8 @@ fn global_update_args(
     if let Some(source) = &package.prebuilt {
         if source.custom_repository {
             install_args.extend(["--github".into(), source.repository.clone()]);
+        } else {
+            install_args.extend(["--kind".into(), "extension".into()]);
         }
     } else if let Some(repository) = legacy_repository {
         install_args.extend(["--github".into(), repository.to_string()]);
@@ -1017,7 +1019,7 @@ mod tests {
             assert_eq!(
                 commands,
                 [
-                    vec!["install", "rpi-im-message"],
+                    vec!["install", "rpi-im-message", "--kind", "extension"],
                     vec!["install", "cargo-extension", "--build"],
                 ]
             );
@@ -1145,6 +1147,8 @@ mod tests {
                     vec![
                         "install",
                         "rpi-im-message",
+                        "--kind",
+                        "extension",
                         "--cdn",
                         "https://assets.example.test/mirror"
                     ],

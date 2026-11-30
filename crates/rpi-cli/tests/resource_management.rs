@@ -364,8 +364,20 @@ async fn published_package_install_update_and_uninstall_use_the_same_registry() 
     });
 
     let install_url = format!("http://{address}/1.0.0/release.json");
-    cli.ok(&["package", "install", "demo", "--manifest", &install_url])
+    let installed = cli
+        .ok(&[
+            "install",
+            "demo",
+            "--kind",
+            "package",
+            "--manifest",
+            &install_url,
+        ])
         .await;
+    let installed: Value = serde_json::from_slice(&installed.stdout).unwrap();
+    assert_eq!(installed["kind"], "package");
+    assert_eq!(installed["scope"], "global");
+    assert!(!cli.root.join("agent/extensions").exists());
     let update_url = format!("http://{address}/1.1.0/release.json");
     cli.ok(&[
         "package",

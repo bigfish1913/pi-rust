@@ -9,7 +9,9 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::{identifier, Commands, Manifest};
-use crate::prebuilt_extensions::{best_tag_version, body_limited, host_target, repository_tags};
+use crate::prebuilt_extensions::{
+    best_tag_version, body_limited, host_target, repository_tags, tag_published,
+};
 
 const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
@@ -68,7 +70,11 @@ async fn apply_release(operation: &str, args: &[String]) -> i32 {
             return crate::resource_management::report_published_update_error(request.name, &error);
         }
     }
-    match stage(request).await {
+    publish_staged(operation, stage(request).await)
+}
+
+fn publish_staged(operation: &str, staged: Result<StagedRelease, String>) -> i32 {
+    match staged {
         Ok(release) => crate::resource_management::publish_release(
             &[
                 operation.into(),
@@ -136,13 +142,8 @@ fn parse_release_request<'a>(args: &[&'a str], usage: &str) -> Result<ReleaseReq
     })
 }
 
-async fn stage(request: ReleaseRequest<'_>) -> Result<StagedRelease, String> {
-    let ReleaseRequest {
-        name,
-        version,
-        manifest,
-    } = request;
-    let client = Client::builder()
+fn release_client() -> Result<Client, String> {
+    Client::builder()
         .timeout(Duration::from_secs(45))
         .user_agent(concat!("rpi/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -153,7 +154,67 @@ async fn stage(request: ReleaseRequest<'_>) -> Result<StagedRelease, String> {
             }
         }))
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) struct PublishedPackage {
+    name: String,
+    version: String,
+    url: Url,
+    asset: Url,
+    release_asset: Url,
+    archive: Archive,
+}
+
+pub(crate) async fn probe_install(
+    name: &str,
+    version: Option<&semver::Version>,
+) -> Result<Option<PublishedPackage>, String> {
+    if !identifier(name) {
+        return Ok(None);
+    }
+    let client = release_client()?;
+    let refs = repository_tags(&client, "https://api.github.com", name, REPOSITORY).await?;
+    let version = match version {
+        Some(version) if tag_published(&refs, name, &version.to_string()) => version.clone(),
+        Some(_) => return Ok(None),
+        None => match best_tag_version(&refs, name) {
+            Some(version) => version,
+            None => return Ok(None),
+        },
+    };
+    let url = published_url(name, &version)?;
+    read_release(&client, name, url, Some(version))
+        .await
+        .map(Some)
+}
+
+pub(crate) async fn install_published(release: PublishedPackage) -> i32 {
+    eprintln!(
+        "install: detected Agent package `{}` {}",
+        release.name, release.version
+    );
+    let staged = match release_client() {
+        Ok(client) => stage_release(&client, release).await,
+        Err(error) => Err(error),
+    };
+    publish_staged("install", staged)
+}
+
+fn published_url(name: &str, version: &semver::Version) -> Result<Url, String> {
+    Url::parse(&format!(
+        "{REPOSITORY}/releases/download/{name}-v{version}/release.json"
+    ))
+    .map_err(|e| e.to_string())
+}
+
+async fn stage(request: ReleaseRequest<'_>) -> Result<StagedRelease, String> {
+    let ReleaseRequest {
+        name,
+        version,
+        manifest,
+    } = request;
+    let client = release_client()?;
     let (url, version) = match manifest {
         Some(url) => (Url::parse(url).map_err(|e| e.to_string())?, None),
         None => {
@@ -166,18 +227,23 @@ async fn stage(request: ReleaseRequest<'_>) -> Result<StagedRelease, String> {
                         .ok_or_else(|| format!("no stable release tag found for {name}"))?
                 }
             };
-            let url = Url::parse(&format!(
-                "{REPOSITORY}/releases/download/{name}-v{version}/release.json"
-            ))
-            .map_err(|e| e.to_string())?;
-            (url, Some(version))
+            (published_url(name, &version)?, Some(version))
         }
     };
+    stage_release(&client, read_release(&client, name, url, version).await?).await
+}
+
+async fn read_release(
+    client: &Client,
+    name: &str,
+    url: Url,
+    version: Option<semver::Version>,
+) -> Result<PublishedPackage, String> {
     check_url(&url)?;
     if url.query().is_some() || url.fragment().is_some() {
         return Err("package manifest URL must not contain a query or fragment".into());
     }
-    let response = download(&client, url.clone())
+    let response = download(client, url.clone())
         .await
         .map_err(|error| error.to_string())?;
     let archive_base = archive_base(&url, response.url()).clone();
@@ -230,18 +296,40 @@ async fn stage(request: ReleaseRequest<'_>) -> Result<StagedRelease, String> {
     let release_asset = url
         .join(&archive.asset)
         .map_err(|error| error.to_string())?;
-    let bytes = fetch_archive(&client, asset, release_asset, &archive).await?;
+    Ok(PublishedPackage {
+        name: name.into(),
+        version: release.version,
+        url,
+        asset,
+        release_asset,
+        archive,
+    })
+}
+
+async fn stage_release(
+    client: &Client,
+    release: PublishedPackage,
+) -> Result<StagedRelease, String> {
+    let PublishedPackage {
+        name,
+        version,
+        url,
+        asset,
+        release_asset,
+        archive,
+    } = release;
+    let bytes = fetch_archive(client, asset, release_asset, &archive).await?;
     let bundle = tempfile::tempdir().map_err(|e| e.to_string())?;
     extract(&bytes, bundle.path())?;
     let root = bundle.path().canonicalize().map_err(|e| e.to_string())?;
-    let (manifest, _) = Manifest::read(&root, name, Some(&release.version))?;
+    let (manifest, _) = Manifest::read(&root, &name, Some(&version))?;
     manifest.validate_release_instructions(&root)?;
-    Commands::load(&root, name, Some(&release.version))?;
+    Commands::load(&root, &name, Some(&version))?;
     Ok(StagedRelease {
         _directory: bundle,
         root,
-        name: name.into(),
-        version: release.version,
+        name,
+        version,
         origin: url.to_string(),
     })
 }

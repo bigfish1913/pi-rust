@@ -196,7 +196,7 @@ ANTHROPIC_AUTH_TOKEN=token
 rpi auth login|check|logout
 rpi events path|tail    检查扩展事件日志（需 RPI_EVENT_LOG=1）
 rpi session gc [path...] [--dry-run]  离线剥离已被 clear_run 退役的流式帧负载
-rpi install <crate>
+rpi install <name>
 rpi uninstall <crate>
 rpi extension update [name] # 更新全部符合条件的扩展，或按名称更新
 rpi update                 # 更新 rpi CLI 自身
@@ -350,7 +350,12 @@ cargo build -p plugin-stub
 rpi --extensions-dir target/debug -p 'echo "hi"'
 ```
 
-安装预编译扩展（默认，不需要 Rust/Cargo）：
+`rpi install NAME` 根据发布清单识别 Agent 包和 Rust 扩展，并安装到全局目录。
+两边都有匹配的发布时，使用 `--kind package` 或 `--kind extension` 指定类型。
+查询失败时，命令会报告出错的来源。`--build`、`--path`、`--github`、`--cdn` 和
+`--force` 会直接选择 Rust 扩展安装流程。
+
+安装预编译扩展（不需要 Rust/Cargo）：
 
 ```bash
 rpi install rpi-todo
@@ -358,7 +363,7 @@ rpi install rpi-todo --version 0.2.0
 rpi install rpi-todo --force # 同版本重装
 ```
 
-`rpi install <包名>` 可直接安装或升级；目标版本已安装时会提示并跳过。同版本重装或降级需要 `--force`。源码构建也遵循这一规则，本地开发修改代码但未更改版本时，使用 `--force` 重装。
+对 Rust 扩展，`rpi install <扩展名>` 可直接安装或升级。目标版本已安装时会提示并跳过。同版本重装或降级需要 `--force`。源码构建也遵循这一规则，本地开发修改代码但未更改版本时，使用 `--force` 重装。
 
 安装器从 crates.io 选择最新未撤回的稳定版本，并用包的 `repository` 元数据找到 GitHub 仓库，再读取 `<包名>-v<版本>` Release 中的 `rpi-extension.json`。它按精确目标三元组匹配预编译文件，校验压缩包大小和 SHA-256、解压后的库文件 SHA-256、平台架构及声明的 SDK ABI。库文件名以 manifest 的 `library.path` 为准。同一仓库里的扩展可以独立版本发布。
 
