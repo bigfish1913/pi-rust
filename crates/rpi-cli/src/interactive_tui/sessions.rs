@@ -740,7 +740,7 @@ pub(super) fn render_history_entries(
             }
             Entry::Custom(custom) => {
                 if custom.custom_type == "plan-mode" {
-                    let mut details = custom.data.unwrap_or(serde_json::Value::Null);
+                    let mut details = custom.data.clone().unwrap_or(serde_json::Value::Null);
                     if let Some(fields) = details.as_object_mut() {
                         fields.insert("kind".into(), serde_json::json!("plan"));
                     }
@@ -752,7 +752,7 @@ pub(super) fn render_history_entries(
                     continue;
                 }
                 if matches!(custom.custom_type.as_str(), "todo" | "todo-state") {
-                    let details = custom.data.unwrap_or(serde_json::Value::Null);
+                    let details = custom.data.as_ref().unwrap_or(&serde_json::Value::Null);
                     crate::transcript_view::update_todo_list(
                         chat,
                         None,
