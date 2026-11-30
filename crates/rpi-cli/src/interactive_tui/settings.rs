@@ -603,27 +603,28 @@ pub(super) fn find_model_selector_match(
         .split_once('/')
         .filter(|(provider, id)| !provider.is_empty() && !id.is_empty())
         .map_or((None, input), |(provider, id)| (Some(provider), id));
-    let mut matches = catalog.iter().filter(|model| {
+    let mut exact = catalog.iter().filter(|model| {
         model.id.eq_ignore_ascii_case(id)
-            && provider.is_none_or(|provider| {
-                model.provider.eq_ignore_ascii_case(provider)
-                    || (provider.eq_ignore_ascii_case("anthropic")
-                        && matches!(model.api, rpi_ai::Api::AnthropicMessages))
-            })
+            && provider.is_none_or(|provider| model.provider.eq_ignore_ascii_case(provider))
     });
-    match (matches.next(), matches.next()) {
-        (Some(model), None) => Some(model.clone()),
-        (None, None) if provider.is_some() => {
-            let mut bare = catalog
-                .iter()
-                .filter(|model| model.id.eq_ignore_ascii_case(input));
-            match (bare.next(), bare.next()) {
-                (Some(model), None) => Some(model.clone()),
-                _ => None,
-            }
-        }
-        _ => None,
+    if let Some(model) = exact.next() {
+        return exact.next().is_none().then(|| model.clone());
     }
+    let provider = provider?;
+    if provider.eq_ignore_ascii_case("anthropic") {
+        let mut compatible = catalog.iter().filter(|model| {
+            model.id.eq_ignore_ascii_case(id) && matches!(model.api, rpi_ai::Api::AnthropicMessages)
+        });
+        if let Some(model) = compatible.next() {
+            return compatible.next().is_none().then(|| model.clone());
+        }
+    }
+
+    let mut bare = catalog
+        .iter()
+        .filter(|model| model.id.eq_ignore_ascii_case(input));
+    let model = bare.next()?;
+    bare.next().is_none().then(|| model.clone())
 }
 
 /// Read declarations from the live session so `/reload` updates `/provider` too.
@@ -2276,6 +2277,16 @@ mod tests {
             &rows[1].value
         ));
         assert_eq!(legacy_scope, ["gamma/other", "alpha/shared"]);
+    }
+
+    #[test]
+    fn qualified_model_match_prefers_the_named_provider_over_an_api_alias() {
+        let mut catalog = sample_catalog();
+        let mut gateway = catalog[0].clone();
+        gateway.provider = "gateway".into();
+        catalog.insert(0, gateway);
+        let found = find_model_selector_match(&catalog, "anthropic/claude-opus-4-6").unwrap();
+        assert_eq!(found.provider, "anthropic");
     }
 
     #[test]
