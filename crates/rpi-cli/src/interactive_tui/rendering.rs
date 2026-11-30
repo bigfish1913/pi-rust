@@ -308,28 +308,56 @@ pub(super) fn welcome_capability_line(label: &str, names: &[String]) -> String {
     )
 }
 
-/// Render aligned `label — description` rows into `container`.
-/// Padding is computed from plain `visible_width` BEFORE coloring so ANSI SGR
-/// escape sequences never break the em-dash column alignment.
-fn add_two_column_rows(container: &Arc<Container>, rows: &[(impl AsRef<str>, impl AsRef<str>)]) {
-    let c = current_theme().colors;
-    let col_w = rows
-        .iter()
-        .map(|(label, _)| rpi_tui::visible_width(label.as_ref()))
-        .max()
-        .unwrap_or(0);
-    for (label, desc) in rows {
-        let label = label.as_ref();
-        let pad = " ".repeat(col_w.saturating_sub(rpi_tui::visible_width(label)));
-        let row = format!(
-            "  {}{}  {}  {}",
-            c.accent.fg(label),
-            pad,
-            c.dim.fg("—"),
-            c.muted.fg(desc.as_ref())
-        );
-        container.add_child(Arc::new(Text::new(row, 1, 0)));
+struct CommandRows(Vec<(String, String)>);
+
+impl Component for CommandRows {
+    fn render(&self, width: usize) -> Vec<String> {
+        if width == 0 {
+            return Vec::new();
+        }
+
+        let colors = current_theme().colors;
+        let column_limit = width.saturating_sub(8) / 2;
+        let longest_label = self
+            .0
+            .iter()
+            .map(|(label, _)| rpi_tui::visible_width(label))
+            .filter(|label_width| *label_width <= column_limit)
+            .max()
+            .unwrap_or(0);
+
+        let mut lines = Vec::new();
+        for (label, description) in &self.0 {
+            let label_width = rpi_tui::visible_width(label);
+            let label = colors.accent.fg(label);
+            let description = colors.muted.fg(description);
+            let row = if label_width <= longest_label && width >= 8 {
+                let padding = " ".repeat(longest_label - label_width);
+                let separator = colors.dim.fg("—");
+                format!("  {label}{padding}  {separator}  {description}")
+            } else if width >= 8 {
+                format!("  {label}\n    {description}")
+            } else {
+                format!("{label}\n{description}")
+            };
+            lines.extend(Text::new(row, usize::from(width > 1), 0).render(width));
+        }
+        lines
     }
+
+    fn invalidate(&self) {}
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+fn add_two_column_rows(container: &Arc<Container>, rows: &[(impl AsRef<str>, impl AsRef<str>)]) {
+    let rows = rows
+        .iter()
+        .map(|(label, description)| (label.as_ref().to_owned(), description.as_ref().to_owned()))
+        .collect();
+    container.add_child(Arc::new(CommandRows(rows)));
 }
 
 /// Add the `/help` command listing to the chat container, derived dynamically
@@ -618,44 +646,23 @@ pub(super) fn resolve_usage_display_stats(
     stats: Option<&crate::agent_session::SessionUsageStats>,
     overview: Option<&rpi_harness::session::types::BranchOverview>,
 ) -> Option<UsageDisplayStats> {
-    if stats.is_none() && overview.is_none() {
-        return None;
-    }
-    let message_count = stats.map(|s| s.message_count).unwrap_or(0);
     if let Some(overview) = overview {
-        let overview_has_usage = overview.input > 0
-            || overview.output > 0
-            || overview.cache_read > 0
-            || overview.cache_write > 0
-            || overview.cost_total > 0.0;
-        if overview_has_usage
-            || message_count > 0
-            || stats.is_none_or(|s| {
-                s.total_tokens == 0
-                    && s.cached_tokens == 0
-                    && s.uncached_tokens == 0
-                    && s.cost_total == 0.0
-            })
-        {
-            let cached_tokens = overview.cache_read;
-            let uncached_tokens = overview.input + overview.cache_write;
-            let total_tokens =
-                overview.input + overview.output + overview.cache_read + overview.cache_write;
-            return Some(UsageDisplayStats {
-                message_count,
-                total_tokens,
-                cached_tokens,
-                uncached_tokens,
-                cost_total: overview.cost_total,
-                input_tokens: overview.input,
-                output_tokens: overview.output,
-                latest_cache_hit_rate: overview.cache_hit_rate,
-            });
-        }
+        let cached_tokens = overview.cache_read;
+        let uncached_tokens = overview.input + overview.cache_write;
+        return Some(UsageDisplayStats {
+            message_count: overview.message_count,
+            total_tokens: uncached_tokens + overview.output + cached_tokens,
+            cached_tokens,
+            uncached_tokens,
+            cost_total: overview.cost_total,
+            input_tokens: overview.input,
+            output_tokens: overview.output,
+            latest_cache_hit_rate: overview.cache_hit_rate,
+        });
     }
     let stats = stats?;
     Some(UsageDisplayStats {
-        message_count,
+        message_count: stats.message_count,
         total_tokens: stats.total_tokens,
         cached_tokens: stats.cached_tokens,
         uncached_tokens: stats.uncached_tokens,

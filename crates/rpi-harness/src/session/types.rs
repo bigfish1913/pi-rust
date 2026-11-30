@@ -1472,6 +1472,9 @@ pub struct BranchEntryPage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchOverview {
+    /// Number of persisted message entries on this branch.
+    #[serde(default)]
+    pub message_count: u64,
     pub thinking_level: String,
     pub model: Option<(String, String)>,
     pub active_tool_names: Option<Vec<String>>,

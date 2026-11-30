@@ -353,6 +353,28 @@ fn help_includes_all_registered_builtins_resume_alias_skill_hint_and_extensions(
     }
 }
 
+#[test]
+fn help_long_extension_name_does_not_expand_the_builtin_command_column() {
+    let mut registry = build_builtin_registry();
+    registry.register(Arc::new(ExtensionCommand {
+        name: format!("/{}", "long-extension-name-".repeat(5)),
+        description: "Deploy via extension".to_string(),
+        session: Arc::new(Mutex::new(rpi_extensions::ExtensionSession::none())),
+    }));
+    let chat = Arc::new(Container::new());
+    add_help_message(&chat, &registry);
+    let rows = chat.render(60);
+    assert!(rows.iter().all(|row| rpi_tui::visible_width(row) <= 60));
+    let output = strip_ansi(&rows.join("\n"));
+    assert!(
+        output
+            .lines()
+            .any(|line| line.contains("/help") && line.contains("Show available commands")),
+        "{output}"
+    );
+    assert!(output.contains("Deploy via extension"), "{output}");
+}
+
 #[tokio::test]
 async fn usage_matches_footer_branch_overview_without_lane_usage_records_or_raw_markdown() {
     let harness = AgentHarness::create(Default::default()).await.unwrap();
@@ -437,6 +459,8 @@ async fn usage_matches_footer_branch_overview_without_lane_usage_records_or_raw_
     assert!(footer_plain.contains("$0.160"), "{footer_plain}");
 
     let resolved = resolve_usage_display_stats(Some(&raw_stats), Some(&overview)).unwrap();
+    assert_eq!(raw_stats.message_count, 6);
+    assert_eq!(resolved.message_count, 4);
     assert_eq!(resolved.input_tokens, overview.input);
     assert_eq!(resolved.output_tokens, overview.output);
     assert_eq!(resolved.cached_tokens, overview.cache_read);

@@ -3721,8 +3721,12 @@ pub(crate) async fn interactive_tui_with_terminal(
                 tui.request_render(false);
             }
             Some(TuiMessage::ShowUsage) => {
-                let stats = agent_session.usage_stats().await.ok();
                 let overview = lane.session_view().branch_overview().await.ok();
+                let stats = if overview.is_none() {
+                    agent_session.usage_stats().await.ok()
+                } else {
+                    None
+                };
                 let snapshot = agent_session.snapshot().await.ok();
                 match resolve_usage_display_stats(stats.as_ref(), overview.as_ref()) {
                     Some(usage) => {
