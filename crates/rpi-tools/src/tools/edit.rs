@@ -23,7 +23,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::env::FileContent;
+use crate::env::{check_cancel_file, FileContent};
 use crate::error::{FileError, FileErrorCode};
 use crate::file_io::{
     resolve_client_path, with_tool_mutation_queue, FileIOOperation, FileIOReadRange, FileIORouter,
@@ -31,7 +31,7 @@ use crate::file_io::{
 use crate::file_mutation_queue::MutatingEnv;
 use crate::path_utils::resolve_tool_path;
 use crate::tools::edit_diff::{
-    apply_edits_to_normalized_content, detect_line_ending, mutation_diff_details, normalize_to_lf,
+    apply_edits_with_cancel, detect_line_ending, mutation_diff_details, normalize_to_lf,
     restore_line_endings, strip_bom, ApplyResult, ReplaceEdit,
 };
 use crate::tools::tool_context::ExecutionToolContext;
@@ -159,7 +159,7 @@ impl AgentTool for EditTool {
                 .await
                 .map_err(file_err_to_agent)?
         };
-        let abs_str = abs.clone();
+        let abs_str = abs;
         let client_selected = client.is_some();
 
         let env = self.env.clone();
@@ -175,10 +175,7 @@ impl AgentTool for EditTool {
             &abs_str,
             &signal,
             move |cancel: &CancellationToken| -> BoxFuture<'_, Result<ApplyResult, FileError>> {
-                let env = env.clone();
-                let edits = edits.clone();
-                let path = path.clone();
-                let abs_str = abs_for_closure.clone();
+                let abs_str = abs_for_closure;
                 async move {
                     check_abort(cancel)?;
                     let read = if let Some(client) = &client {
@@ -200,19 +197,8 @@ impl AgentTool for EditTool {
                         }
                         env.as_env().read_text_file(&abs_str, Some(cancel)).await?
                     };
-                    check_abort(cancel)?;
-
-                    let bom_res = strip_bom(&read);
-                    let bom = bom_res.bom;
-                    let content = bom_res.text;
-                    let original_ending = detect_line_ending(content);
-                    let normalized = normalize_to_lf(content);
-                    let apply = apply_edits_to_normalized_content(&normalized, &edits, &path)?;
-
-                    let final_content = format!(
-                        "{bom}{}",
-                        restore_line_endings(&apply.new_content, original_ending)
-                    );
+                    let (apply, final_content) =
+                        prepare_replacement(read, edits, path, cancel).await?;
                     check_abort(cancel)?;
                     if let Some(client) = &client {
                         client
@@ -250,6 +236,44 @@ impl AgentTool for EditTool {
             details,
             ..Default::default()
         })
+    }
+}
+
+/// Compute the replacement while the path remains locked. The worker owns
+/// only text, so cancellation can release the queue before computation stops.
+async fn prepare_replacement(
+    read: String,
+    edits: Vec<ReplaceEdit>,
+    path: String,
+    cancel: &CancellationToken,
+) -> Result<(ApplyResult, String), FileError> {
+    check_cancel_file(Some(cancel), Some(&path))?;
+    let worker_cancel = cancel.clone();
+    let worker_path = path.clone();
+    let mut worker = tokio::task::spawn_blocking(move || {
+        check_cancel_file(Some(&worker_cancel), Some(&worker_path))?;
+        let bom_res = strip_bom(&read);
+        let ending = detect_line_ending(bom_res.text);
+        let normalized = normalize_to_lf(bom_res.text);
+        let apply =
+            apply_edits_with_cancel(&normalized, &edits, &worker_path, Some(&worker_cancel))?;
+        let mut final_content = restore_line_endings(&apply.new_content, ending);
+        if !bom_res.bom.is_empty() {
+            final_content.insert_str(0, bom_res.bom);
+        }
+        Ok((apply, final_content))
+    });
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            worker.abort();
+            Err(FileError::aborted().with_path(path))
+        }
+        result = &mut worker => result.map_err(|error| {
+            FileError::new(FileErrorCode::Unknown, "edit preparation task failed")
+                .with_path(path)
+                .with_source(Box::new(error))
+        })?,
     }
 }
 
