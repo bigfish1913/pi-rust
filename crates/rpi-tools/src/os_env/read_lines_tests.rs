@@ -187,7 +187,7 @@ async fn pending_open_operation_is_cancellable() {
     let cancel = CancellationToken::new();
     // This is the same wrapper used for File::open; no platform-specific FIFO
     // or blocking filesystem operation is needed to observe an opening wait.
-    let operation = line_read_io(
+    let operation = read_io(
         std::future::pending::<std::io::Result<()>>(),
         "opening.jsonl",
         Some(&cancel),

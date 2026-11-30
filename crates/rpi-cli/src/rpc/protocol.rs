@@ -104,6 +104,9 @@ pub enum Command {
     GetToolProgramChildren,
     GetToolProgramChildPhases,
     GetToolProgramChildBody,
+    GetChildAgents,
+    GetChildAgentEvents,
+    CancelChildAgent,
     GetHistory {
         limit: Option<u64>,
         #[serde(rename = "afterSeq")]

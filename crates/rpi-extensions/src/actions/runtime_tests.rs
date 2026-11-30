@@ -223,7 +223,7 @@ async fn independent_runs_require_a_live_top_level_invocation_and_its_capability
         plugin.plugin_identity.as_ref().unwrap().0
     );
     assert_eq!(host.calls.load(Ordering::SeqCst), 1);
-    parent.invocation.as_ref().unwrap().2.cancel();
+    parent.invocation.as_ref().unwrap().signal.cancel();
     assert_eq!(
         call(
             parent.user_data() as usize,

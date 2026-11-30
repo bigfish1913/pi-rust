@@ -216,6 +216,26 @@ impl Default for InMemoryExecutionEnv {
     }
 }
 
+fn file_bytes<'a>(
+    files: &'a BTreeMap<String, InMemoryFile>,
+    abs: &str,
+) -> Result<&'a [u8], FileError> {
+    match files.get(abs) {
+        Some(f) if f.kind == FileKind::File => Ok(&f.bytes),
+        Some(f) if f.kind == FileKind::Directory => {
+            Err(FileError::new(FileErrorCode::IsDirectory, "path is a directory").with_path(abs))
+        }
+        Some(f) if f.kind == FileKind::Symlink => {
+            // Symlinks aren't really modeled here; treat as not-supported.
+            Err(
+                FileError::new(FileErrorCode::NotSupported, "symlink read unsupported")
+                    .with_path(abs),
+            )
+        }
+        _ => Err(FileError::not_found(abs)),
+    }
+}
+
 #[async_trait]
 impl FileSystem for InMemoryExecutionEnv {
     fn cwd(&self) -> &Path {
@@ -299,22 +319,27 @@ impl FileSystem for InMemoryExecutionEnv {
         check_cancel_file(cancel, Some(path))?;
         let g = self.inner.lock().await;
         let abs = Self::resolve_key(&g.cwd, path);
-        match g.files.get(&abs) {
-            Some(f) if f.kind == FileKind::File => Ok(f.bytes.clone()),
-            Some(f) if f.kind == FileKind::Directory => Err(FileError::new(
-                FileErrorCode::IsDirectory,
-                "path is a directory",
-            )
-            .with_path(&abs)),
-            Some(f) if f.kind == FileKind::Symlink => {
-                // Symlinks aren't really modeled here; treat as not-supported.
-                Err(
-                    FileError::new(FileErrorCode::NotSupported, "symlink read unsupported")
-                        .with_path(&abs),
-                )
-            }
-            _ => Err(FileError::not_found(&abs)),
+        Ok(file_bytes(&g.files, &abs)?.to_vec())
+    }
+
+    async fn read_text_file_bounded(
+        &self,
+        path: &str,
+        max_bytes: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Option<String>, FileError> {
+        check_cancel_file(cancel, Some(path))?;
+        let g = self.inner.lock().await;
+        let abs = Self::resolve_key(&g.cwd, path);
+        let bytes = file_bytes(&g.files, &abs)?;
+        if bytes.len() > max_bytes {
+            return Ok(None);
         }
+        let bytes = bytes.to_vec();
+        drop(g);
+        String::from_utf8(bytes).map(Some).map_err(|e| {
+            FileError::new(FileErrorCode::Invalid, format!("invalid utf-8: {e}")).with_path(path)
+        })
     }
 
     async fn write_file(

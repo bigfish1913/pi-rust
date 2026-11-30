@@ -14,6 +14,7 @@ impl IndependentRuns {
             parent,
             owner,
             &json!({"op":"start","input":input,"maxTurns":8,"timeoutSeconds":300}),
+            None,
         )
         .await
     }
@@ -48,8 +49,23 @@ fn job(owner: u64) -> Arc<Job> {
         cancel: CancellationToken::new(),
         invocation_signal: None,
         state: Mutex::new(State::default()),
+        observation: Arc::new(ObservedChild::new(
+            "child".into(),
+            "parent".into(),
+            None,
+            "fixture",
+        )),
     })
 }
+
+fn completed_outcome() -> HarnessRunOutcome {
+    HarnessRunOutcome::Completed {
+        leaf_id: "main".into(),
+        final_entry_id: "final".into(),
+        final_message: faux_assistant_message("report", StopReason::Stop),
+    }
+}
+
 fn delta(text: String) -> AgentEvent {
     let partial = Arc::new(faux_assistant_message("", StopReason::Stop));
     AgentEvent::MessageUpdate {
@@ -96,6 +112,43 @@ async fn child_reports_and_owner_scoped_disposal_are_independent_of_parent_trans
         .handle_run(7, &json!({"op":"dispose","runId":id}))
         .unwrap();
     assert!(manager.jobs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_child_outcome_reaches_the_rpc_roster_and_event_page() {
+    let script = FauxScript::new();
+    let mut failure = faux_assistant_message("", StopReason::Error);
+    failure.error_message = Some("child provider failed".into());
+    script.set_responses(vec![FauxStep::message(failure)]);
+    let parent = parent(script).await;
+    let manager = IndependentRuns::default();
+    let started = manager.start_test_run(&parent, 7, "report").await.unwrap();
+    let id = started["runId"].as_str().unwrap();
+    let poll = wait(&manager, id).await;
+    assert_eq!(poll["status"], "done");
+    assert_eq!(poll["result"]["status"], "failed");
+
+    let roster = manager
+        .query_observations(
+            "parent",
+            json!({"type":"get_child_agents", "version":1, "parentSessionId":"parent"}),
+        )
+        .unwrap();
+    assert_eq!(roster["children"][0]["childId"], id);
+    assert_eq!(roster["children"][0]["status"], "failed");
+
+    let page = manager
+        .query_observations(
+            "parent",
+            json!({"type":"get_child_agent_events", "version":1, "parentSessionId":"parent",
+                "epoch":roster["epoch"], "childId":id, "afterSeq":0, "limit":32}),
+        )
+        .unwrap();
+    assert!(page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| { row["event"] == json!({"type":"child_status", "status":"failed"}) }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -341,7 +394,7 @@ fn oversized_final_output_records_the_terminal_timestamp() {
         .unwrap()
         .insert("c".into(), child.clone());
 
-    child.complete(json!({"status":"completed","text":"report"}), 8);
+    child.complete(completed_outcome(), 8);
     let row = manager.roster().pop().unwrap();
     assert_eq!(row["status"], "failed");
     assert_eq!(row["error"], "child output limit exceeded");
@@ -364,7 +417,7 @@ fn stop_receipt_matches_the_winner_of_concurrent_completion() {
     let receipt = std::thread::scope(|scope| {
         scope.spawn(|| {
             barrier.wait();
-            child.complete(json!({"status":"completed","text":"report"}), 8);
+            child.complete(completed_outcome(), 8);
         });
         barrier.wait();
         manager.stop("c").unwrap()
@@ -460,7 +513,7 @@ async fn independent_run_uses_the_input_and_generic_handle() {
         json!({"input":"x".repeat(24_001),"maxTurns":1,"timeoutSeconds":10}),
         json!({"input":INPUT,"maxTurns":1,"timeoutSeconds":10,"tools":["not_registered"]}),
     ] {
-        assert!(manager.start_run(&parent, 7, &invalid).await.is_err());
+        assert!(manager.start_run(&parent, 7, &invalid, None).await.is_err());
     }
     assert!(manager.roster().is_empty());
     let started = manager
@@ -470,6 +523,7 @@ async fn independent_run_uses_the_input_and_generic_handle() {
             &json!({
                 "input":INPUT,"maxTurns":1,"timeoutSeconds":10,"tools":[]
             }),
+            None,
         )
         .await
         .unwrap();
@@ -532,6 +586,7 @@ async fn independent_run_with_zero_max_turns_completes_35_turns() {
                 "timeoutSeconds": 10,
                 "tools": ["read"],
             }),
+            None,
         )
         .await
         .unwrap();

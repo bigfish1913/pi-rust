@@ -612,6 +612,20 @@ struct RpcLifetime {
     idle_timeout: Option<std::time::Duration>,
 }
 
+fn child_observation_host(
+    session: Option<&crate::session::ExtensionSessionCell>,
+) -> Option<Arc<dyn rpi_extensions::RuntimeActionHost>> {
+    session
+        .and_then(|cell| {
+            cell.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .action_bridge()
+        })
+        .filter(|bridge| bridge.is_active())
+        .map(|bridge| bridge.clone_host())
+        .filter(|host| host.supports_child_observations())
+}
+
 async fn rpc_with_native_durable_io<R, W>(
     harness: &AgentHarness,
     mut agent_events: Option<tokio::sync::broadcast::Receiver<AgentEvent>>,
@@ -818,6 +832,20 @@ where
     };
     let package_commands = crate::resource_selection::package_commands(harness);
     let mut ready = rpc_protocol::ready(message_updates);
+    if child_observation_host(extension_session.as_ref()).is_some() {
+        use crate::extensions_actions::{
+            child_observation_capabilities, CHILD_OBSERVATION_COMMANDS,
+        };
+        ready["childAgents"] = child_observation_capabilities();
+        ready["supportedCommands"]
+            .as_array_mut()
+            .expect("ready lists commands")
+            .extend(
+                CHILD_OBSERVATION_COMMANDS
+                    .into_iter()
+                    .map(serde_json::Value::from),
+            );
+    }
     // Advertise active semantics, not merely support. Legacy clients must not
     // receive autonomous settlements that can clear another request's admission.
     if !correlated_execution {
@@ -950,6 +978,22 @@ where
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+
+        if crate::extensions_actions::CHILD_OBSERVATION_COMMANDS.contains(&kind.as_str()) {
+            let result = crate::native_durable::parse_json(raw_line)
+                .map_err(|error| error.to_string())
+                .and_then(|request| {
+                    let host = child_observation_host(extension_session.as_ref())
+                        .ok_or("child agent observations require a native extension host")?;
+                    host.child_observations(&harness.session().storage().metadata().id, request)
+                });
+            write_line(
+                &stdout,
+                &rpc_protocol::response(Some(id), &kind, result.map(Some)),
+            )
+            .await;
+            continue;
+        }
 
         if matches!(
             kind.as_str(),

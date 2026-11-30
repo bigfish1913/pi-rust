@@ -914,6 +914,30 @@ pub trait RuntimeActionHost: Send + Sync {
         Err("IndependentRun is not supported by this host".into())
     }
 
+    /// Supply the tool call ID authenticated by the invocation bridge.
+    async fn independent_run_for_tool(
+        &self,
+        owner: u64,
+        args: serde_json::Value,
+        _tool_call_id: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        self.independent_run(owner, args).await
+    }
+
+    /// Host-only child observation commands. Never dispatched by the plugin ABI.
+    fn supports_child_observations(&self) -> bool {
+        false
+    }
+
+    /// Query or cancel a child within the current parent session.
+    fn child_observations(
+        &self,
+        _parent: &str,
+        _request: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err("child observations are not supported by this host".into())
+    }
+
     /// `GetSessionBranch` — query custom entries on the current main branch.
     /// Required: non-empty `customTypes` string array. Optional: `afterSeq`
     /// (exclusive), `limit` (positive), `order` (`oldestFirst` default or
@@ -959,7 +983,7 @@ pub trait RuntimeActionHost: Send + Sync {
 /// and dropped candidate sessions cannot leave dereferenceable dangling pointers.
 pub struct ActionBridge {
     /// Some(child) only for a live host-created tool invocation.
-    invocation: Option<(bool, String, tokio_util::sync::CancellationToken)>,
+    invocation: Option<ToolInvocation>,
     execution_context: Option<serde_json::Value>,
     tool_program: Option<Arc<rpi_agent::tool_program::ToolProgram>>,
     stdio: crate::StdioLifecycle,
@@ -986,6 +1010,13 @@ pub struct ActionBridge {
     /// B5d staleness flag. Shared so [`invalidate`] flips it for every clone.
     /// `true` while this bridge is the live session's bridge.
     active: Arc<AtomicBool>,
+}
+
+struct ToolInvocation {
+    child: bool,
+    key: String,
+    signal: tokio_util::sync::CancellationToken,
+    tool_call_id: Option<String>,
 }
 
 impl ActionBridge {
@@ -1023,10 +1054,20 @@ impl ActionBridge {
             .get(&id)
             .and_then(|entry| entry.bridge.upgrade())
     }
+    #[cfg(test)]
     pub(crate) fn for_invocation(
         &self,
         child: bool,
         signal: tokio_util::sync::CancellationToken,
+    ) -> Arc<Self> {
+        self.for_tool_invocation(child, signal, None)
+    }
+
+    pub(crate) fn for_tool_invocation(
+        &self,
+        child: bool,
+        signal: tokio_util::sync::CancellationToken,
+        tool_call_id: Option<String>,
     ) -> Arc<Self> {
         let tool_program = rpi_agent::tool_program::current();
         if let Some(program) = &tool_program {
@@ -1046,7 +1087,12 @@ impl ActionBridge {
                 serde_json::Value::Bool(false);
         }
         Arc::new(Self {
-            invocation: Some((child, uuid::Uuid::new_v4().to_string(), signal)),
+            invocation: Some(ToolInvocation {
+                child,
+                key: uuid::Uuid::new_v4().to_string(),
+                signal,
+                tool_call_id,
+            }),
             execution_context,
             tool_program,
             stdio: self.stdio.clone(),
@@ -1071,7 +1117,7 @@ impl ActionBridge {
             || !self
                 .invocation
                 .as_ref()
-                .is_some_and(|(_, _, signal)| !signal.is_cancelled())
+                .is_some_and(|invocation| !invocation.signal.is_cancelled())
         {
             return Err("result reference requires a live invocation bridge".into());
         }
@@ -1089,7 +1135,7 @@ impl ActionBridge {
             || !self
                 .invocation
                 .as_ref()
-                .is_some_and(|(_, _, signal)| !signal.is_cancelled())
+                .is_some_and(|invocation| !invocation.signal.is_cancelled())
         {
             return Err("content parts require a live invocation bridge".into());
         }
@@ -1099,10 +1145,14 @@ impl ActionBridge {
             .resolve_content_parts(parts)
     }
     pub(crate) fn invocation_key(&self) -> Option<&str> {
-        self.invocation.as_ref().map(|(_, key, _)| key.as_str())
+        self.invocation
+            .as_ref()
+            .map(|invocation| invocation.key.as_str())
     }
     pub(crate) fn is_independent_invocation(&self) -> bool {
-        self.invocation.as_ref().is_some_and(|(child, _, _)| *child)
+        self.invocation
+            .as_ref()
+            .is_some_and(|invocation| invocation.child)
     }
     pub(crate) fn enter_invocation(self: &Arc<Self>) -> InvocationGuard {
         InvocationGuard {
@@ -1793,14 +1843,19 @@ fn run_action(
             args.get("op").and_then(serde_json::Value::as_str),
             Some("poll" | "cancel" | "dispose" | "release_result")
         );
-        let authenticated = bridge.invocation.as_ref().is_some_and(|(_, key, signal)| {
-            (cleanup || !signal.is_cancelled())
+        let authenticated = bridge.invocation.as_ref().is_some_and(|invocation| {
+            (cleanup || !invocation.signal.is_cancelled())
                 && (invocation_thread
                     || runtime_key.as_ref().and_then(serde_json::Value::as_str)
-                        == Some(key.as_str()))
+                        == Some(invocation.key.as_str()))
         });
         if let Some(capability) = bridge.tool_program.clone().filter(|_| authenticated) {
-            let signal = bridge.invocation.as_ref().expect("authenticated").2.clone();
+            let signal = bridge
+                .invocation
+                .as_ref()
+                .expect("authenticated")
+                .signal
+                .clone();
             bridge.runtime.spawn(async move {
                 if signal.is_cancelled() {
                     capability.cancel_all();
@@ -1825,32 +1880,26 @@ fn run_action(
             args.get("op").and_then(serde_json::Value::as_str),
             Some("poll" | "cancel" | "dispose")
         );
-        let allowed = bridge
-            .invocation
-            .as_ref()
-            .is_some_and(|(child, key, signal)| {
-                !child
-                    && (cleanup || !signal.is_cancelled())
-                    && (invocation_thread
-                        || runtime_key.as_ref().and_then(serde_json::Value::as_str)
-                            == Some(key.as_str()))
-            });
+        let allowed = bridge.invocation.as_ref().is_some_and(|invocation| {
+            !invocation.child
+                && (cleanup || !invocation.signal.is_cancelled())
+                && (invocation_thread
+                    || runtime_key.as_ref().and_then(serde_json::Value::as_str)
+                        == Some(invocation.key.as_str()))
+        });
         if !allowed {
             let _ = tx.send(Err(
                 "IndependentRun requires a live top-level tool invocation".into(),
             ));
         } else {
             let owner = bridge.plugin_identity.as_ref().map_or(0, |(id, _)| *id);
-            let signal = bridge
-                .invocation
-                .as_ref()
-                .expect("authorized invocation")
-                .2
-                .clone();
+            let invocation = bridge.invocation.as_ref().expect("authorized invocation");
+            let signal = invocation.signal.clone();
+            let tool_call_id = invocation.tool_call_id.clone();
             bridge.runtime.spawn(async move {
                 let result = rpi_agent::tool_execution_scope::with_invocation_signal(
                     signal,
-                    host.independent_run(owner, args),
+                    host.independent_run_for_tool(owner, args, tool_call_id),
                 )
                 .await;
                 let _ = tx.send(result);

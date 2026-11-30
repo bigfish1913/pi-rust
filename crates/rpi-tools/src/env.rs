@@ -22,8 +22,8 @@ use crate::error::{ExecutionError, FileError, FileErrorCode};
 
 /// `file` | `directory` | `symlink`. Mirrors TS `FileKind`.
 ///
-/// Backends detect via `symlink_metadata` (lstat) — symlinks are NOT followed
-/// automatically by any `FileSystem` method except `canonical_path`.
+/// File information describes the addressed entry. Native content reads and
+/// writes follow symlinks, and `canonical_path` resolves their targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
     File,
@@ -243,6 +243,23 @@ pub trait FileSystem: Send + Sync {
         cancel: Option<&CancellationToken>,
     ) -> Result<String, FileError>;
 
+    /// Read complete UTF-8 text if it fits in `max_bytes`. A larger file
+    /// yields `None`. The compatibility default checks the reported size and
+    /// then the returned text. Native backends can cap the underlying read.
+    async fn read_text_file_bounded(
+        &self,
+        path: &str,
+        max_bytes: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Option<String>, FileError> {
+        check_cancel_file(cancel, Some(path))?;
+        if self.file_info(path, cancel).await?.size > max_bytes as u64 {
+            return Ok(None);
+        }
+        let text = self.read_text_file(path, cancel).await?;
+        Ok((text.len() <= max_bytes).then_some(text))
+    }
+
     /// Stream-read up to `max_lines` lines (split on `\n`; `max_lines <= 0`
     /// → empty). Mirrors TS `readTextLines{maxLines}`.
     async fn read_text_lines(
@@ -425,8 +442,8 @@ pub trait FileSystem: Send + Sync {
     }
 
     /// Follows symlinks (`canonicalize`). Mirrors TS `canonicalPath`. Backends
-    /// may return `not_found` or `not_supported` for missing/unsupported paths;
-    /// callers (mutation queue) fall back to absolute path on those codes.
+    /// may return `not_found` for a missing path or `not_supported` if they
+    /// cannot resolve canonical paths.
     async fn canonical_path(
         &self,
         path: &str,
@@ -492,6 +509,40 @@ pub trait Shell: Send + Sync {
         command: &str,
         options: ShellExecOptions<'a>,
     ) -> Result<ShellOutput, ExecutionError>;
+
+    /// Stream merged stdout and stderr in delivery order and return the exit
+    /// code. Native backends can feed the bounded channel directly without
+    /// accumulating the output in `ShellOutput`. The default adapts existing
+    /// synchronous callbacks so custom backends can keep implementing `exec`.
+    async fn exec_streamed<'a>(
+        &'a self,
+        command: &str,
+        mut options: ShellExecOptions<'a>,
+        output: tokio::sync::mpsc::Sender<String>,
+    ) -> Result<i32, ExecutionError> {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        for callback in [&mut options.on_stdout, &mut options.on_stderr] {
+            let sender = sender.clone();
+            let mut previous = callback.take();
+            *callback = Some(Box::new(move |text| {
+                if let Some(callback) = previous.as_mut() {
+                    callback(text);
+                }
+                let _ = sender.send(text.to_owned());
+            }));
+        }
+        drop(sender);
+
+        let forward = async move {
+            while let Some(text) = receiver.recv().await {
+                if output.send(text).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(self.exec(command, options), forward);
+        result.map(|output| output.exit_code)
+    }
 
     /// Best-effort, never returns `Err`. Mirrors TS `Shell.cleanup`.
     async fn cleanup(&self);

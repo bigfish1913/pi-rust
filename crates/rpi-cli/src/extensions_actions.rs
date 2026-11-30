@@ -53,6 +53,9 @@ use tokio::runtime::Handle;
 use crate::session::{default_session_dir, open_session_by_id_in_dir};
 
 mod independent_runs;
+pub(crate) use independent_runs::observations::{
+    capabilities as child_observation_capabilities, COMMANDS as CHILD_OBSERVATION_COMMANDS,
+};
 
 /// Merge built-in / extension / prompt-template commands into the
 /// `ListCommands` payload.
@@ -597,6 +600,18 @@ impl RuntimeActionHost for HarnessActionHost {
     fn stop_child_agent(&self, child_id: &str) -> Result<serde_json::Value, String> {
         self.independent_runs.stop(child_id)
     }
+
+    fn supports_child_observations(&self) -> bool {
+        true
+    }
+
+    fn child_observations(
+        &self,
+        parent: &str,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.independent_runs.query_observations(parent, request)
+    }
     fn replace_model_catalog(&self, models: Vec<rpi_ai::Model>) {
         self.set_catalog(models);
     }
@@ -722,12 +737,21 @@ impl RuntimeActionHost for HarnessActionHost {
         owner: u64,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        self.independent_run_for_tool(owner, args, None).await
+    }
+
+    async fn independent_run_for_tool(
+        &self,
+        owner: u64,
+        args: serde_json::Value,
+        tool_call_id: Option<String>,
+    ) -> Result<serde_json::Value, String> {
         if rpi_agent::tool_execution_scope::is_child_execution() {
             return Err("nested independent runs are not allowed".into());
         }
         if args.get("op").and_then(serde_json::Value::as_str) == Some("start") {
             self.independent_runs
-                .start_run(&self.harness()?, owner, &args)
+                .start_run(&self.harness()?, owner, &args, tool_call_id)
                 .await
         } else {
             // Reclamation must remain possible after the parent was dropped.
