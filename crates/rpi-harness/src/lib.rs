@@ -38,3 +38,4 @@ pub mod tool_program_queries;
 pub mod tool_recovery;
 pub mod types;
 pub mod watcher;
+pub mod workflow_runs;
