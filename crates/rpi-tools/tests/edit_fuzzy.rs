@@ -279,3 +279,132 @@ async fn rejects_noop_edit() {
         "got: {m}"
     );
 }
+
+#[tokio::test]
+async fn replaces_an_exact_whitespace_target() {
+    let (env, ctx) = fresh_context();
+    seed(&env, "edit.txt", b"key\tvalue\n".to_vec()).await;
+    run_edit(
+        rpi_tools::create_edit_tool(&ctx),
+        serde_json::json!({
+            "path": "edit.txt",
+            "edits": [{ "oldText": "\t", "newText": " " }]
+        }),
+    )
+    .await
+    .expect("exact whitespace can be replaced");
+    assert_eq!(read_back(&env, "edit.txt").await, "key value\n");
+}
+
+#[tokio::test]
+async fn missing_whitespace_target_does_not_insert_text_at_start() {
+    let (env, ctx) = fresh_context();
+    let original = "keep this line\n";
+    seed(&env, "edit.txt", original.as_bytes().to_vec()).await;
+
+    for old_text in ["\t", " \n"] {
+        let result = run_edit(
+            rpi_tools::create_edit_tool(&ctx),
+            serde_json::json!({
+                "path": "edit.txt",
+                "edits": [{ "oldText": old_text, "newText": "unexpected" }]
+            }),
+        )
+        .await;
+
+        assert_eq!(read_back(&env, "edit.txt").await, original);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("Could not find the exact text"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn missing_whitespace_target_in_blank_file_returns_not_found() {
+    let (env, ctx) = fresh_context();
+    let original = "   ";
+    seed(&env, "edit.txt", original.as_bytes().to_vec()).await;
+    let result = run_edit(
+        rpi_tools::create_edit_tool(&ctx),
+        serde_json::json!({
+            "path": "edit.txt",
+            "edits": [{ "oldText": "\t", "newText": "unexpected" }]
+        }),
+    )
+    .await;
+
+    assert_eq!(read_back(&env, "edit.txt").await, original);
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("Could not find the exact text"), "{error}");
+}
+
+#[tokio::test]
+async fn fuzzy_batch_preserves_untouched_final_whitespace_line() {
+    let (env, ctx) = fresh_context();
+    let original = "don’t change   \nit’s time to edit\nother value\n   ";
+    seed(&env, "edit.txt", original.as_bytes().to_vec()).await;
+
+    run_edit(
+        rpi_tools::create_edit_tool(&ctx),
+        serde_json::json!({
+            "path": "edit.txt",
+            "edits": [
+                { "oldText": "value", "newText": "entry" },
+                { "oldText": "edit", "newText": "test" },
+                { "oldText": "it's time", "newText": "we have time" }
+            ]
+        }),
+    )
+    .await
+    .expect("fuzzy batch should preserve untouched lines");
+
+    assert_eq!(
+        read_back(&env, "edit.txt").await,
+        "don’t change   \nwe have time to test\nother entry\n   "
+    );
+}
+
+#[test]
+fn cancelled_edit_waiting_for_match_worker_does_not_write() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (env, ctx) = fresh_context();
+        seed(&env, "edit.txt", b"old\n".to_vec()).await;
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        entered_rx.await.unwrap();
+
+        let tool = rpi_tools::create_edit_tool(&ctx);
+        let signal = CancellationToken::new();
+        let execution = tool.execute(
+            "cancelled-edit",
+            serde_json::json!({
+                "path": "edit.txt",
+                "edits": [{ "oldText": "old", "newText": "new" }]
+            }),
+            signal.clone(),
+            Arc::new(|_| ()),
+        );
+        tokio::pin!(execution);
+        let queued = futures::poll!(&mut execution).is_pending();
+        signal.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), execution).await;
+        release_tx.send(()).unwrap();
+        blocker.await.unwrap();
+
+        assert!(queued);
+        assert_eq!(read_back(&env, "edit.txt").await, "old\n");
+        let error = result
+            .expect("cancellation should settle without waiting for the blocking pool")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("aborted"), "{error}");
+    });
+}
