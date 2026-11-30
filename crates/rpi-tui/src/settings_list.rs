@@ -16,13 +16,21 @@ use crate::utils::{truncate_to_width, visible_width};
 
 /// Width of the `"→ "` / `"  "` row prefix.
 const PREFIX_WIDTH: usize = 2;
-/// Width reserved for the value column so labels cannot crowd it out.
-const VALUE_COLUMN_WIDTH: usize = 15;
-/// Narrowest label column worth rendering.
+/// Minimum width reserved for the value column when sizing the label column.
+const MIN_VALUE_COLUMN_WIDTH: usize = 15;
+/// Upper bound on the value column when a row also carries a description, wide
+/// enough for full model IDs without crowding out the description entirely.
+const MAX_VALUE_COLUMN_WIDTH: usize = 36;
+/// Minimum description width worth rendering.
+const MIN_DESCRIPTION_WIDTH: usize = 10;
+/// Narrowest label column worth rendering on wide terminals.
 const MIN_LABEL_COLUMN_WIDTH: usize = 20;
 /// Widest label column; beyond this a long label is truncated with `…` so the
 /// description keeps room on wide terminals.
 const MAX_LABEL_COLUMN_WIDTH: usize = 32;
+/// Below this terminal width, cap the label column to a third of the row so
+/// narrow viewports preserve space for values and descriptions.
+const NARROW_TERMINAL_WIDTH: usize = 70;
 
 /// A setting item.
 #[derive(Debug, Clone)]
@@ -388,12 +396,18 @@ impl SettingsList {
     /// Width of the label column shared by every rendered row.
     ///
     /// Wide enough for the longest label in `filtered` so labels are never cut
-    /// mid-word, but clamped to `[MIN_LABEL_COLUMN_WIDTH, MAX_LABEL_COLUMN_WIDTH]`
-    /// and to the space left by the value column, so a narrow terminal still
-    /// shows the values.
+    /// mid-word, clamped to `[MIN_LABEL_COLUMN_WIDTH, MAX_LABEL_COLUMN_WIDTH]`,
+    /// capped to a third of narrow viewports (`width < NARROW_TERMINAL_WIDTH`),
+    /// and bounded by the space left by the value column so narrow terminals
+    /// still show the values.
     fn label_column_width(&self, filtered: &[SettingItem], width: usize) -> usize {
-        let reserved = PREFIX_WIDTH + VALUE_COLUMN_WIDTH + 1;
+        let reserved = PREFIX_WIDTH + MIN_VALUE_COLUMN_WIDTH + 1;
         let available = width.saturating_sub(reserved);
+        let narrow_cap = if width < NARROW_TERMINAL_WIDTH {
+            (width / 3).min(MAX_LABEL_COLUMN_WIDTH)
+        } else {
+            MAX_LABEL_COLUMN_WIDTH
+        };
         let widest = filtered
             .iter()
             .map(|item| visible_width(&item.label))
@@ -402,7 +416,31 @@ impl SettingsList {
         widest
             .clamp(MIN_LABEL_COLUMN_WIDTH, MAX_LABEL_COLUMN_WIDTH)
             .min(available)
+            .min(narrow_cap)
             .max(1)
+    }
+
+    /// Maximum width allowed for a row's value column.
+    ///
+    /// Lets full model IDs (e.g. 17+ chars) render untruncated whenever the
+    /// viewport has room, while reserving space for a trailing description on
+    /// rows that carry one.
+    fn value_column_width(width: usize, label_width: usize, has_description: bool) -> usize {
+        let remaining = width.saturating_sub(PREFIX_WIDTH + label_width + 1);
+        if !has_description {
+            return remaining;
+        }
+        // Only hold space for a description when the row can fit both the
+        // minimum value column and the shortest rendered description (`> 10`
+        // columns plus the 2-column gap/margin).
+        let desc_reserve = MIN_DESCRIPTION_WIDTH + 3;
+        if remaining >= MIN_VALUE_COLUMN_WIDTH + desc_reserve {
+            remaining
+                .saturating_sub(desc_reserve)
+                .min(MAX_VALUE_COLUMN_WIDTH)
+        } else {
+            remaining
+        }
     }
 
     /// Render a single setting item.
@@ -418,12 +456,12 @@ impl SettingsList {
     ) -> String {
         let prefix = if is_selected { "→ " } else { "  " };
 
-        let value_width = VALUE_COLUMN_WIDTH;
+        let value_width = Self::value_column_width(width, label_width, item.description.is_some());
 
         let label = truncate_to_width(&item.label, label_width, "…");
         let label_pad = " ".repeat(label_width.saturating_sub(visible_width(&label)));
         let key_display = format!("{label}{label_pad}");
-        let value_display = truncate_to_width(&item.value, value_width, "");
+        let value_display = truncate_to_width(&item.value, value_width, "…");
 
         let main_line = if is_selected {
             format!(
@@ -444,8 +482,8 @@ impl SettingsList {
         // Add description if available
         if let Some(ref desc) = item.description {
             let desc_width = width.saturating_sub(visible_width(&main_line) + 2);
-            if desc_width > 10 {
-                let desc_display = truncate_to_width(desc, desc_width, "");
+            if desc_width > MIN_DESCRIPTION_WIDTH {
+                let desc_display = truncate_to_width(desc, desc_width, "…");
                 format!("{} {}", main_line, (self.theme.description)(&desc_display))
             } else {
                 main_line
@@ -645,5 +683,118 @@ mod tests {
             crossterm::event::KeyModifiers::NONE,
         ));
         assert!(*cancelled.lock().unwrap());
+    }
+
+    #[test]
+    fn model_id_displays_in_full_at_80_columns_and_desc_truncates_with_ellipsis() {
+        use crate::ansi::strip_ansi;
+
+        let settings = vec![
+            SettingItem::new("model", "Default model", "claude-sonnet-4-5")
+                .with_description("Saved default model for new sessions"),
+            SettingItem::new("quiet", "Quiet startup", "false")
+                .with_description("Disable the verbose startup listing (applies on restart)"),
+            SettingItem::new("copy", "Fullscreen copy on select", "true")
+                .with_description("Copy selected text automatically in fullscreen mode"),
+        ];
+        let list = SettingsList::new(settings);
+        let lines = list.render(80);
+
+        for line in &lines {
+            assert!(
+                visible_width(line) <= 80,
+                "row exceeded 80 cols: {} ({line:?})",
+                visible_width(line)
+            );
+        }
+
+        let model_row = strip_ansi(&lines[0]);
+        assert!(
+            model_row.contains("claude-sonnet-4-5"),
+            "17-char model id must not be silently truncated to claude-sonnet-4: {model_row:?}"
+        );
+        assert!(
+            model_row.ends_with('…'),
+            "truncated description should end with ellipsis: {model_row:?}"
+        );
+
+        let quiet_row = strip_ansi(&lines[1]);
+        assert!(
+            quiet_row.ends_with('…'),
+            "long description should truncate with ellipsis: {quiet_row:?}"
+        );
+    }
+
+    #[test]
+    fn overlong_value_and_description_truncate_with_ellipsis() {
+        use crate::ansi::strip_ansi;
+
+        let settings = vec![SettingItem::new(
+            "model",
+            "Default model",
+            "anthropic/claude-sonnet-4-5-20250929-extra-long-identifier",
+        )
+        .with_description("Saved default model for new sessions across workspaces")];
+        let list = SettingsList::new(settings);
+        let lines = list.render(80);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            visible_width(&lines[0]) <= 80,
+            "row exceeded 80 cols: {}",
+            visible_width(&lines[0])
+        );
+
+        let plain = strip_ansi(&lines[0]);
+        assert!(
+            plain.matches('…').count() >= 2,
+            "expected ellipsis on both truncated value and description: {plain:?}"
+        );
+    }
+
+    #[test]
+    fn narrow_60_caps_label_column_and_fits_without_overflow() {
+        use crate::ansi::strip_ansi;
+
+        let settings = vec![
+            SettingItem::new("theme", "Theme", "dark")
+                .with_description("Color theme for the interface"),
+            SettingItem::new("model", "Default model", "claude-sonnet-4-5")
+                .with_description("Saved default model for new sessions"),
+            SettingItem::new("copy", "Fullscreen copy on select", "true")
+                .with_description("Copy selected text automatically in fullscreen mode"),
+        ];
+        let list = SettingsList::new(settings);
+        let lines = list.render(60);
+
+        for line in &lines {
+            assert!(
+                visible_width(line) <= 60,
+                "row exceeded 60 cols: {} ({line:?})",
+                visible_width(line)
+            );
+        }
+
+        let model_row = strip_ansi(&lines[1]);
+        assert!(
+            model_row.contains("claude-sonnet-4-5"),
+            "17-char model id should fit in full at 60 cols: {model_row:?}"
+        );
+        // Label column is capped at 60 / 3 = 20 cols, so values start at col 23
+        // (`PREFIX_WIDTH + 20 + 1`) instead of col 28 (`2 + 25 + 1`).
+        let value_start = visible_width(&model_row[..model_row.find("claude-sonnet-4-5").unwrap()]);
+        assert_eq!(
+            value_start, 23,
+            "expected narrow 60-col label cap of 20: {model_row:?}"
+        );
+        assert!(
+            model_row.ends_with('…'),
+            "truncated description at 60 cols should end with ellipsis: {model_row:?}"
+        );
+
+        let copy_row = strip_ansi(&lines[2]);
+        assert!(
+            copy_row.contains('…'),
+            "25-char label should truncate with ellipsis under 20-col narrow cap: {copy_row:?}"
+        );
     }
 }
