@@ -316,10 +316,8 @@ pub(super) struct TuiState {
     /// terminal window title ("rpi — working" / "rpi"). `None` in unit tests
     /// that never call `set_status` with a title.
     pub(super) tui: Option<Arc<TuiAltScreen>>,
-    /// The model id currently shown in the footer + used as the Ctrl+P
-    /// cycle anchor. Sync-tracked (updated on every `/model`/Ctrl+P switch) so
-    /// the blocking key loop can cycle without awaiting `lane.get_model()`.
-    pub(super) current_model_id: std::sync::Mutex<String>,
+    /// The provider-qualified active model used by selectors on the key thread.
+    pub(super) current_model_key: std::sync::Mutex<String>,
     /// Whether inline image rendering is enabled (`/images` toggle). Stored
     /// even though image wiring is minimal this pass — the flag is consulted
     /// where images would be shown and echoed back by `/images`.
@@ -2058,15 +2056,15 @@ impl TuiState {
         }
     }
 
-    /// The model id currently tracked as active (footer + Ctrl+P anchor).
-    pub(super) fn current_model_id(&self) -> String {
-        self.current_model_id.lock().unwrap().clone()
+    /// The provider-qualified model currently tracked as active.
+    pub(super) fn current_model_key(&self) -> String {
+        self.current_model_key.lock().unwrap().clone()
     }
 
     /// Update the tracked model id + footer label after a switch (live or
     /// cycle). Called from the `/model` on_select and the Ctrl+P handler.
     pub(super) fn set_current_model(&self, model: &rpi_ai::Model) {
-        *self.current_model_id.lock().unwrap() = model.id.clone();
+        *self.current_model_key.lock().unwrap() = model_selector_key(model);
         self.footer.set_model(&format!(
             "({}) {}",
             model.provider,
