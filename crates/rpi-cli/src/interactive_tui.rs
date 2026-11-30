@@ -2896,11 +2896,11 @@ pub(crate) async fn interactive_tui_with_terminal(
             }
 
             // 3. Ctrl+Shift+F: open transcript search
-            if key
-                .modifiers
-                .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
-                && key.code == KeyCode::Char('F')
-            {
+            if keybinding_matches(
+                &keybindings_for_key,
+                &key,
+                rpi_tui::keybindings::keys::SEARCH,
+            ) {
                 state_for_key.search.activate();
                 state_for_key.search_bar.set_visible(true);
                 state_for_key.search_bar.set_query("");
