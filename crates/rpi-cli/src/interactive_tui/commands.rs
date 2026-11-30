@@ -172,7 +172,7 @@ impl SlashCommand for ModelCommand {
                 return;
             }
         }
-        let current_id = ctx.state.current_model_id();
+        let current_id = ctx.state.current_model_key();
         open_model_selector(
             EditorUi {
                 state: &ctx.state,
@@ -259,7 +259,7 @@ impl SlashCommand for ThinkingCommand {
             ctx.tui.request_render(false);
             return;
         }
-        let current_id = ctx.state.current_model_id();
+        let current_id = ctx.state.current_model_key();
         open_thinking_selector(
             &ctx.state,
             &ctx.editor_container,
@@ -735,7 +735,7 @@ impl SlashCommand for SettingsCommand {
         "Open settings menu"
     }
     fn execute(&self, ctx: &CommandContext, _args: &str) {
-        let current_id = ctx.state.current_model_id();
+        let current_id = ctx.state.current_model_key();
         open_settings_selector(
             &ctx.state,
             &ctx.editor_container,

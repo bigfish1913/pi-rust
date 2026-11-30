@@ -1181,9 +1181,7 @@ pub(super) fn open_thinking_selector(
 ) {
     // Find the current model in the catalog to read its supported levels. If
     // absent, fall back to all levels so the selector still opens.
-    let model = catalog
-        .iter()
-        .find(|m| m.id.eq_ignore_ascii_case(lane_model_id));
+    let model = find_model_selector_match(catalog, lane_model_id);
     let levels: Vec<rpi_ai::types::ThinkingLevel> = model
         .map(|m| m.supported_thinking_levels())
         .unwrap_or_else(|| {

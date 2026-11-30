@@ -1068,7 +1068,7 @@ pub(crate) async fn interactive_tui_with_terminal(
         hide_thinking = persisted;
     }
 
-    // Resolve the active model once, up front. The full id feeds the TuiState
+    // Resolve the active model once, up front. The provider-qualified id feeds the TuiState
     // tracking field + the selectors/key loop (which run on a blocking thread
     // and can't await `lane.get_model()`); the provider-qualified label feeds
     // the footer, matching Pi's `(provider) model` display.
@@ -1455,7 +1455,12 @@ pub(crate) async fn interactive_tui_with_terminal(
         active_theme_spec: std::sync::Mutex::new(active_theme_spec),
         theme_watcher: std::sync::Mutex::new(None),
         tui: Some(tui.clone()),
-        current_model_id: std::sync::Mutex::new(lane_model_id.clone()),
+        current_model_key: std::sync::Mutex::new(
+            lane_model
+                .as_ref()
+                .map(model_selector_key)
+                .unwrap_or_default(),
+        ),
         show_images: std::sync::Mutex::new(show_images),
         cache_miss_notices: std::sync::Mutex::new(cache_miss_notices),
         history: std::sync::Mutex::new(Vec::new()),

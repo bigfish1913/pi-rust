@@ -15,12 +15,7 @@ pub(super) fn scoped_catalog(
     }
     let mut out: Vec<rpi_ai::Model> = catalog
         .iter()
-        .filter(|m| {
-            scoped.iter().any(|s| {
-                s.eq_ignore_ascii_case(&m.id)
-                    || s.eq_ignore_ascii_case(&format!("{}/{}", m.provider, m.id))
-            })
-        })
+        .filter(|m| is_scoped_model_selected(m, &scoped))
         .cloned()
         .collect();
     // Never strand the user: if the current model isn't in scope, keep it.
@@ -134,10 +129,12 @@ pub(super) fn settings_menu_items(
     lane_model_id: &str,
 ) -> Vec<SettingItem> {
     let current_theme = settings.theme.clone().unwrap_or_else(|| "dark".to_string());
-    let current_model = settings
-        .default_model
-        .clone()
-        .unwrap_or_else(|| lane_model_id.to_string());
+    let current_model = settings.default_model.clone().unwrap_or_else(|| {
+        lane_model_id
+            .split_once('/')
+            .map_or(lane_model_id, |(_, id)| id)
+            .to_string()
+    });
     let current_thinking = settings
         .default_thinking_level
         .clone()
@@ -515,16 +512,18 @@ pub(super) fn open_settings_model_selector(
     );
 }
 
-/// Convert the authenticated runtime catalog into selector rows. Keep the
-/// model id as the value so `/model <id>` and the selection callback share one
-/// lookup path, while making the provider visible for OpenAI-compatible
-/// gateways where the same model id may exist at multiple endpoints.
+pub(super) fn model_selector_key(model: &rpi_ai::Model) -> String {
+    format!("{}/{}", model.provider, model.id)
+}
+
+/// Convert the authenticated runtime catalog into selector rows, using the
+/// provider-qualified model ID as the row value.
 pub(super) fn model_selector_items(
     catalog: &[rpi_ai::Model],
     lane_model_id: &str,
 ) -> Vec<SelectItem> {
     let mut seen = std::collections::HashSet::new();
-    catalog
+    let mut items: Vec<_> = catalog
         .iter()
         .filter(|m| {
             seen.insert((
@@ -539,12 +538,7 @@ pub(super) fn model_selector_items(
             } else {
                 m.name.clone()
             };
-            let identity = format!("{}/{}", m.provider, m.id);
-            let marker = if m.id.eq_ignore_ascii_case(lane_model_id) {
-                " (current)"
-            } else {
-                ""
-            };
+            let identity = model_selector_key(m);
             // upstream ranks provider-prefixed queries first, so the bare id
             // is not the leading token (`getModelSelectorSearchText`).
             let name = if m.name.is_empty() {
@@ -560,10 +554,16 @@ pub(super) fn model_selector_items(
             // that exists at multiple endpoints can never resolve to the wrong
             // provider (`find_model_selector_match` understands both forms).
             SelectItem::new(&identity, &label)
-                .with_description(&format!("{identity}{marker}"))
+                .with_description(&identity)
                 .with_search_text(&search_text)
         })
-        .collect()
+        .collect();
+    if let Some(index) = model_selector_current_index(&items, lane_model_id) {
+        if let Some(description) = &mut items[index].description {
+            description.push_str(" (current)");
+        }
+    }
+    items
 }
 
 /// Locate the index of the active model in the list returned by
@@ -573,16 +573,21 @@ pub(super) fn model_selector_current_index(
     items: &[SelectItem],
     lane_model_id: &str,
 ) -> Option<usize> {
-    if lane_model_id.is_empty() {
-        return None;
+    if let Some(index) = items
+        .iter()
+        .position(|item| item.value.eq_ignore_ascii_case(lane_model_id))
+    {
+        return Some(index);
     }
-    items.iter().position(|item| {
-        item.value.eq_ignore_ascii_case(lane_model_id)
-            || item
-                .value
-                .split_once('/')
-                .is_some_and(|(_, id)| id.eq_ignore_ascii_case(lane_model_id))
-    })
+    let mut matches = items.iter().enumerate().filter(|(_, item)| {
+        item.value
+            .split_once('/')
+            .is_some_and(|(_, id)| id.eq_ignore_ascii_case(lane_model_id))
+    });
+    match (matches.next(), matches.next()) {
+        (Some((index, _)), None) => Some(index),
+        _ => None,
+    }
 }
 
 /// Resolve a selector input by either bare model id or the qualified
@@ -1892,9 +1897,7 @@ pub(super) fn open_settings_thinking_selector(
     catalog: &[rpi_ai::Model],
     lane_model_id: &str,
 ) {
-    let model = catalog
-        .iter()
-        .find(|m| m.id.eq_ignore_ascii_case(lane_model_id));
+    let model = find_model_selector_match(catalog, lane_model_id);
     let levels: Vec<rpi_ai::types::ThinkingLevel> = model
         .map(|m| m.supported_thinking_levels())
         .unwrap_or_else(|| {
@@ -1973,7 +1976,7 @@ pub(super) fn open_settings_thinking_selector(
 }
 
 fn is_scoped_model_selected(model: &rpi_ai::Model, selected: &[String]) -> bool {
-    let qualified = format!("{}/{}", model.provider, model.id);
+    let qualified = model_selector_key(model);
     selected.iter().any(|entry| {
         entry.eq_ignore_ascii_case(&model.id) || entry.eq_ignore_ascii_case(&qualified)
     })
@@ -1998,34 +2001,41 @@ pub(super) fn scoped_models_selector_items(
             } else {
                 format!("{} {} {}", m.provider, m.id, m.name)
             };
-            SelectItem::new(&m.id, &label)
+            SelectItem::new(&model_selector_key(m), &label)
                 .with_description(&description)
                 .with_search_text(&search_text)
         })
         .collect()
 }
 
-/// Toggle `model_id` in `set` (removing any matching bare or `provider/id`
-/// entry if already present, otherwise appending `model_id`). Returns `true`
-/// when added and `false` when removed.
-fn toggle_scoped_model(set: &mut Vec<String>, catalog: &[rpi_ai::Model], model_id: &str) -> bool {
-    let qualified = catalog
-        .iter()
-        .find(|m| m.id.eq_ignore_ascii_case(model_id))
-        .map(|m| format!("{}/{}", m.provider, m.id));
+/// Toggle one row. A saved bare ID covers every matching provider, so split
+/// it into explicit identities for the other providers when unchecking a row.
+fn toggle_scoped_model(set: &mut Vec<String>, catalog: &[rpi_ai::Model], key: &str) -> bool {
+    let Some((_, id)) = key.split_once('/') else {
+        return false;
+    };
+    let was_bare = set.iter().any(|entry| entry.eq_ignore_ascii_case(id));
     let before = set.len();
-    set.retain(|entry| {
-        !entry.eq_ignore_ascii_case(model_id)
-            && !qualified
-                .as_deref()
-                .is_some_and(|q| entry.eq_ignore_ascii_case(q))
-    });
-    if set.len() < before {
-        false
-    } else {
-        set.push(model_id.to_string());
-        true
+    set.retain(|entry| !entry.eq_ignore_ascii_case(key) && !entry.eq_ignore_ascii_case(id));
+    if set.len() == before {
+        set.push(key.to_string());
+        return true;
     }
+
+    if was_bare {
+        for model in catalog
+            .iter()
+            .filter(|model| model.id.eq_ignore_ascii_case(id))
+        {
+            let other = model_selector_key(model);
+            if !other.eq_ignore_ascii_case(key)
+                && !set.iter().any(|entry| entry.eq_ignore_ascii_case(&other))
+            {
+                set.push(other);
+            }
+        }
+    }
+    false
 }
 
 /// Rebuild the `/scoped-models` rows in place after a toggle while preserving
@@ -2234,6 +2244,41 @@ mod tests {
     }
 
     #[test]
+    fn model_selectors_distinguish_providers_with_the_same_id() {
+        let catalog = ["alpha", "beta"].map(|provider| {
+            Model::new(
+                "shared",
+                "Shared",
+                Api::OpenaiResponses,
+                provider,
+                "https://example.com",
+            )
+        });
+        let items = model_selector_items(&catalog, "beta/shared");
+        assert_eq!(model_selector_current_index(&items, "beta/shared"), Some(1));
+        assert_eq!(model_selector_current_index(&items, "shared"), None);
+        assert_eq!(items[0].description.as_deref(), Some("alpha/shared"));
+        assert_eq!(
+            items[1].description.as_deref(),
+            Some("beta/shared (current)")
+        );
+
+        let mut scope = vec!["alpha/shared".to_string()];
+        let rows = scoped_models_selector_items(&catalog, &scope);
+        assert_eq!(rows[1].description.as_deref(), Some("beta · off"));
+        assert!(toggle_scoped_model(&mut scope, &catalog, &rows[1].value));
+        assert_eq!(scope, ["alpha/shared", "beta/shared"]);
+
+        let mut legacy_scope = vec!["shared".to_string(), "gamma/other".to_string()];
+        assert!(!toggle_scoped_model(
+            &mut legacy_scope,
+            &catalog,
+            &rows[1].value
+        ));
+        assert_eq!(legacy_scope, ["gamma/other", "alpha/shared"]);
+    }
+
+    #[test]
     fn scoped_models_toggle_refreshes_checkboxes_and_preserves_selection() {
         let catalog = sample_catalog();
         let mut selected = vec!["anthropic/claude-sonnet-4-5".to_string()];
@@ -2270,11 +2315,11 @@ mod tests {
         assert!(toggle_scoped_model(
             &mut selected,
             &catalog,
-            "claude-haiku-4-5"
+            "anthropic/claude-haiku-4-5"
         ));
-        refresh_scoped_models_list(&list, &catalog, &selected, "", "claude-haiku-4-5");
+        refresh_scoped_models_list(&list, &catalog, &selected, "", "anthropic/claude-haiku-4-5");
         let current = list.get_selected_item().expect("item remains selected");
-        assert_eq!(current.value, "claude-haiku-4-5");
+        assert_eq!(current.value, "anthropic/claude-haiku-4-5");
         assert_eq!(current.label, "[x] claude-haiku-4-5");
         assert_eq!(current.description.as_deref(), Some("anthropic · in scope"));
 
@@ -2283,19 +2328,19 @@ mod tests {
         assert!(!toggle_scoped_model(
             &mut selected,
             &catalog,
-            "claude-sonnet-4-5"
+            "anthropic/claude-sonnet-4-5"
         ));
         refresh_scoped_models_list(
             &list,
             &catalog,
             &selected,
             &searchable.input().get_value(),
-            "claude-sonnet-4-5",
+            "anthropic/claude-sonnet-4-5",
         );
         let filtered_current = list
             .get_selected_item()
             .expect("filtered item remains selected");
-        assert_eq!(filtered_current.value, "claude-sonnet-4-5");
+        assert_eq!(filtered_current.value, "anthropic/claude-sonnet-4-5");
         assert_eq!(filtered_current.label, "[ ] claude-sonnet-4-5");
         assert_eq!(
             filtered_current.description.as_deref(),
