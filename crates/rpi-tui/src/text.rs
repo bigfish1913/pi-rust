@@ -79,8 +79,8 @@ impl Text {
         // per-line padding).
         let pad = " ".repeat(self.padding_x);
         let content_width = width.saturating_sub(self.padding_x).max(1);
-        for line in content.lines() {
-            let wrapped = crate::utils::wrap_text_with_ansi(line, content_width);
+        if !content.is_empty() {
+            let wrapped = crate::utils::wrap_text_with_ansi(&content, content_width);
             for wl in wrapped {
                 if self.padding_x > 0 {
                     lines.push(format!("{pad}{wl}"));
@@ -182,5 +182,41 @@ mod tests {
         let out = t.render(3);
         // No panic on ANSI content; visible width respected.
         assert!(crate::ansi::visible_width(&out[0]) <= 3);
+    }
+
+    #[test]
+    fn multiline_ansi_preserves_sgr_across_newlines_and_wraps_within_width() {
+        let styled = "\x1b[38;5;244mfirst line\nsecond line\n\nfourth line wraps here\x1b[0m";
+        let t = Text::new(styled, 1, 0);
+        let width = 16;
+        let out = t.render(width);
+        // Expect: " first line", " second line", blank line, wrapped " fourth line..."
+        assert!(out.len() >= 5, "expected wrapped lines, got: {out:?}");
+        for (idx, line) in out.iter().enumerate() {
+            assert!(
+                crate::ansi::visible_width(line) <= width,
+                "row {idx} exceeds width {width}: {line:?}"
+            );
+            let plain = crate::ansi::strip_ansi(line);
+            if !plain.trim().is_empty() {
+                assert!(
+                    line.contains("\x1b[38;5;244m"),
+                    "row {idx} lost SGR foreground across newline/wrap: {line:?}"
+                );
+                assert!(
+                    line.contains("\x1b[0m"),
+                    "row {idx} did not close SGR cleanly: {line:?}"
+                );
+            }
+        }
+        assert_eq!(crate::ansi::strip_ansi(&out[0]), " first line");
+        assert_eq!(crate::ansi::strip_ansi(&out[1]), " second line");
+        assert_eq!(crate::ansi::strip_ansi(&out[2]).trim(), "");
+    }
+
+    #[test]
+    fn empty_text_preserves_single_empty_row_without_padding_spaces() {
+        let t = Text::new("", 2, 0);
+        assert_eq!(t.render(40), vec![""]);
     }
 }

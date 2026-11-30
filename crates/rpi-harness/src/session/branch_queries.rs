@@ -289,6 +289,7 @@ pub(crate) fn overview_from_metadata<'a>(
     entries: impl IntoIterator<Item = &'a EntryMeta>,
 ) -> BranchOverview {
     let mut result = BranchOverview {
+        message_count: 0,
         thinking_level: "off".into(),
         model: None,
         active_tool_names: None,
@@ -321,7 +322,11 @@ fn update_overview(result: &mut BranchOverview, entry: &EntryMeta) {
     if entry.kind == "compaction" {
         result.context_tokens = None;
     }
-    if entry.kind != "message" || entry.assistant_model.is_none() {
+    if entry.kind != "message" {
+        return;
+    }
+    result.message_count += 1;
+    if entry.assistant_model.is_none() {
         return;
     }
     let Some(usage) = &entry.usage else { return };

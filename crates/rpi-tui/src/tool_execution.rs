@@ -799,7 +799,8 @@ pub(crate) fn format_elapsed(duration: std::time::Duration) -> String {
 /// Unix line endings and may contain tabs/control sequences from subprocesses.
 fn normalized_output_lines(output: &str) -> Vec<String> {
     let clean = strip_ansi(output).replace("\r\n", "\n").replace('\r', "\n");
-    clean
+    let trimmed = clean.strip_suffix('\n').unwrap_or(&clean);
+    trimmed
         .split('\n')
         .map(|line| {
             let expanded = line.replace('\t', "    ");
@@ -1987,5 +1988,31 @@ mod tests {
             })
             .count();
         assert_eq!(diff_body, 12, "expanded should show all 12: {expanded:?}");
+    }
+
+    #[test]
+    fn trailing_newline_does_not_render_ghost_gutter_line() {
+        assert_eq!(
+            normalized_output_lines("line1\nline2\n"),
+            vec!["line1", "line2"]
+        );
+        assert_eq!(
+            normalized_output_lines("line1\n\nline2\n"),
+            vec!["line1", "", "line2"]
+        );
+        assert_eq!(normalized_output_lines(""), vec![""]);
+
+        let tool = ToolExecutionComponent::new("read", r#"{"path":"src/main.rs"}"#);
+        tool.set_expanded(true);
+        tool.set_result("line1\nline2\n", false);
+
+        let gutter_lines: Vec<String> = tool
+            .render(80)
+            .into_iter()
+            .map(|line| strip_ansi(&line))
+            .filter(|line| line.contains('│'))
+            .map(|line| line.trim_end().to_string())
+            .collect();
+        assert_eq!(gutter_lines, vec!["  │ line1", "  │ line2"]);
     }
 }

@@ -16,7 +16,11 @@ impl SlashCommand for HelpCommand {
         "Show available commands"
     }
     fn execute(&self, ctx: &CommandContext, _args: &str) {
-        add_help_message(&ctx.state.notice_container());
+        let registry = build_active_command_registry(
+            ctx.reload_context.args.native_durable,
+            ctx.state.extension_session.clone(),
+        );
+        add_help_message(&ctx.state.notice_container(), &registry);
         ctx.tui.request_render(false);
     }
 }
@@ -172,7 +176,7 @@ impl SlashCommand for ModelCommand {
                 return;
             }
         }
-        let current_id = ctx.state.current_model_id();
+        let current_id = ctx.state.current_model_key();
         open_model_selector(
             EditorUi {
                 state: &ctx.state,
@@ -259,7 +263,7 @@ impl SlashCommand for ThinkingCommand {
             ctx.tui.request_render(false);
             return;
         }
-        let current_id = ctx.state.current_model_id();
+        let current_id = ctx.state.current_model_key();
         open_thinking_selector(
             &ctx.state,
             &ctx.editor_container,
@@ -735,7 +739,7 @@ impl SlashCommand for SettingsCommand {
         "Open settings menu"
     }
     fn execute(&self, ctx: &CommandContext, _args: &str) {
-        let current_id = ctx.state.current_model_id();
+        let current_id = ctx.state.current_model_key();
         open_settings_selector(
             &ctx.state,
             &ctx.editor_container,

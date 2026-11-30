@@ -498,7 +498,7 @@ pub(super) fn test_tui_state() -> Arc<TuiState> {
         theme_watcher: std::sync::Mutex::new(None),
         theme_registry: std::sync::RwLock::new(crate::themes::ThemeRegistry::default()),
         tui: None,
-        current_model_id: std::sync::Mutex::new(String::new()),
+        current_model_key: std::sync::Mutex::new(String::new()),
         show_images: std::sync::Mutex::new(true),
         cache_miss_notices: std::sync::Mutex::new(false),
         history: std::sync::Mutex::new(Vec::new()),
@@ -867,13 +867,13 @@ fn hot_cycle_crosses_providers_and_anchors_duplicate_ids_to_the_live_lane() {
                     first
                 );
                 assert!(cycle_model(&lane, &[], false).await.unwrap().is_none());
-                let old_id = state.current_model_id();
+                let old_id = state.current_model_key();
                 let old_footer = state.footer.render(120);
                 harness.close().await.unwrap();
                 assert!(apply_model_selection(&lane, &state, first, true)
                     .await
                     .is_err());
-                assert_eq!(state.current_model_id(), old_id);
+                assert_eq!(state.current_model_key(), old_id);
                 assert_eq!(state.footer.render(120), old_footer);
                 assert_eq!(
                     crate::settings::load_settings().unwrap().default_provider,
@@ -1921,7 +1921,7 @@ fn test_agent_event_mapping_creates_assistant_and_tool() {
         theme_watcher: std::sync::Mutex::new(None),
         theme_registry: std::sync::RwLock::new(crate::themes::ThemeRegistry::default()),
         tui: None,
-        current_model_id: std::sync::Mutex::new(String::new()),
+        current_model_key: std::sync::Mutex::new(String::new()),
         show_images: std::sync::Mutex::new(true),
         cache_miss_notices: std::sync::Mutex::new(false),
         history: std::sync::Mutex::new(Vec::new()),
@@ -3585,7 +3585,7 @@ fn test_autocomplete_slash_suggestions_render() {
         theme_watcher: std::sync::Mutex::new(None),
         theme_registry: std::sync::RwLock::new(crate::themes::ThemeRegistry::default()),
         tui: None,
-        current_model_id: std::sync::Mutex::new(String::new()),
+        current_model_key: std::sync::Mutex::new(String::new()),
         show_images: std::sync::Mutex::new(true),
         cache_miss_notices: std::sync::Mutex::new(false),
         history: std::sync::Mutex::new(Vec::new()),
@@ -3689,7 +3689,7 @@ fn test_select_list_swap_restores_editor() {
         theme_watcher: std::sync::Mutex::new(None),
         theme_registry: std::sync::RwLock::new(crate::themes::ThemeRegistry::default()),
         tui: None,
-        current_model_id: std::sync::Mutex::new(String::new()),
+        current_model_key: std::sync::Mutex::new(String::new()),
         show_images: std::sync::Mutex::new(true),
         cache_miss_notices: std::sync::Mutex::new(false),
         history: std::sync::Mutex::new(Vec::new()),
@@ -3796,7 +3796,7 @@ fn test_message_history_browse_restores_draft() {
         theme_watcher: std::sync::Mutex::new(None),
         theme_registry: std::sync::RwLock::new(crate::themes::ThemeRegistry::default()),
         tui: None,
-        current_model_id: std::sync::Mutex::new(String::new()),
+        current_model_key: std::sync::Mutex::new(String::new()),
         show_images: std::sync::Mutex::new(true),
         cache_miss_notices: std::sync::Mutex::new(false),
         history: std::sync::Mutex::new(Vec::new()),
@@ -3906,7 +3906,7 @@ fn test_accept_top_suggestion_replaces_prefix() {
         theme_watcher: std::sync::Mutex::new(None),
         theme_registry: std::sync::RwLock::new(crate::themes::ThemeRegistry::default()),
         tui: None,
-        current_model_id: std::sync::Mutex::new(String::new()),
+        current_model_key: std::sync::Mutex::new(String::new()),
         show_images: std::sync::Mutex::new(true),
         cache_miss_notices: std::sync::Mutex::new(false),
         history: std::sync::Mutex::new(Vec::new()),
@@ -4002,7 +4002,7 @@ fn autocomplete_test_state(max_visible: usize) -> Arc<TuiState> {
         theme_watcher: std::sync::Mutex::new(None),
         theme_registry: std::sync::RwLock::new(crate::themes::ThemeRegistry::default()),
         tui: None,
-        current_model_id: std::sync::Mutex::new(String::new()),
+        current_model_key: std::sync::Mutex::new(String::new()),
         show_images: std::sync::Mutex::new(true),
         cache_miss_notices: std::sync::Mutex::new(false),
         history: std::sync::Mutex::new(Vec::new()),

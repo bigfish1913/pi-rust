@@ -4,7 +4,8 @@ use std::any::Any;
 use std::sync::Mutex;
 
 use crate::component::Component;
-use crate::theme::theme;
+use crate::theme::{theme, Theme};
+use crate::utils::{truncate_to_width, visible_width};
 
 /// Search bar component that displays search query and match count.
 pub struct SearchBar {
@@ -40,17 +41,9 @@ impl SearchBar {
     pub fn is_visible(&self) -> bool {
         *self.visible.lock().unwrap()
     }
-}
 
-impl Default for SearchBar {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Component for SearchBar {
-    fn render(&self, width: usize) -> Vec<String> {
-        if !self.is_visible() {
+    fn render_with_theme(&self, width: usize, theme: &Theme) -> Vec<String> {
+        if !self.is_visible() || width == 0 {
             return vec![];
         }
 
@@ -58,7 +51,6 @@ impl Component for SearchBar {
         let match_count = *self.match_count.lock().unwrap();
         let current_match = *self.current_match.lock().unwrap();
 
-        let theme = theme();
         let colors = &theme.colors;
 
         // Build search bar text
@@ -76,24 +68,52 @@ impl Component for SearchBar {
         let left = format!("{} Search: {}", search_icon, query);
         let right = match_info;
 
-        // Calculate padding
-        let left_len = left.chars().count();
-        let right_len = right.chars().count();
-        let padding = if width > left_len + right_len + 2 {
-            width - left_len - right_len - 2
+        // Measure visible display widths (emoji and CJK glyphs take 2 cells).
+        let left_width = visible_width(&left);
+        let right_width = visible_width(&right);
+        let trailing = 2usize;
+
+        let line = if right.is_empty() {
+            let fitted_left = truncate_to_width(&left, width, "…");
+            let pad = width.saturating_sub(visible_width(&fitted_left));
+            format!("{}{}", colors.accent.fg(&fitted_left), " ".repeat(pad))
+        } else if left_width + right_width + trailing < width {
+            let padding = width - left_width - right_width - trailing;
+            format!(
+                "{}{}{}{}",
+                colors.accent.fg(&left),
+                " ".repeat(padding),
+                colors.dim.fg(&right),
+                " ".repeat(trailing)
+            )
+        } else if right_width + 1 < width {
+            let max_left = width - right_width - 1;
+            let fitted_left = truncate_to_width(&left, max_left, "…");
+            let padding = width - visible_width(&fitted_left) - right_width;
+            format!(
+                "{}{}{}",
+                colors.accent.fg(&fitted_left),
+                " ".repeat(padding),
+                colors.dim.fg(&right),
+            )
         } else {
-            1
+            let fitted_left = truncate_to_width(&left, width, "…");
+            colors.accent.fg(&fitted_left)
         };
 
-        let line = format!(
-            "{}{}{}{}",
-            colors.background.fg(&left),
-            " ".repeat(padding),
-            colors.dim.fg(&right),
-            " ".repeat(2)
-        );
-
         vec![line]
+    }
+}
+
+impl Default for SearchBar {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Component for SearchBar {
+    fn render(&self, width: usize) -> Vec<String> {
+        self.render_with_theme(width, &theme())
     }
 
     fn invalidate(&self) {
@@ -125,5 +145,45 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("test"));
         assert!(lines[0].contains("1/5"));
+        assert!(visible_width(&lines[0]) <= 80);
+    }
+
+    #[test]
+    fn test_search_bar_cjk_width_and_foreground_color() {
+        let bar = SearchBar::new();
+        bar.set_visible(true);
+        bar.set_query("重构方案与视觉核查");
+        bar.set_match_info(1, 12);
+
+        let mut custom_theme = Theme::default();
+        custom_theme.colors.background = crate::theme::Color::Rgb(10, 20, 30);
+
+        for width in [80, 40, 24, 12, 4] {
+            let lines = bar.render_with_theme(width, &custom_theme);
+            assert_eq!(lines.len(), 1, "width={width}");
+            let rendered_width = visible_width(&lines[0]);
+            assert!(
+                rendered_width <= width,
+                "width={width}, rendered_width={rendered_width}, line={:?}",
+                lines[0]
+            );
+            assert!(
+                !lines[0].contains(&custom_theme.colors.background.to_fg()),
+                "search bar must not use background color as foreground: {:?}",
+                lines[0]
+            );
+            assert!(
+                lines[0].contains(&custom_theme.colors.accent.to_fg()),
+                "search bar should use a readable foreground token: {:?}",
+                lines[0]
+            );
+        }
+
+        // Also verify default theme does not emit background token as foreground.
+        let default_theme = Theme::default();
+        let default_lines = bar.render_with_theme(80, &default_theme);
+        assert_eq!(default_lines.len(), 1);
+        assert_eq!(visible_width(&default_lines[0]), 80);
+        assert!(!default_lines[0].contains(&default_theme.colors.background.to_fg()));
     }
 }
