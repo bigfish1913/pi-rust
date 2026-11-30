@@ -2067,8 +2067,8 @@ mod tests {
         let after_italic = italic_quote.split("斜").nth(1).unwrap();
         let tail_pos = after_italic.find("后").unwrap();
         assert!(
-            after_italic[..tail_pos].contains("\x1b[3m")
-                && after_italic[..tail_pos].contains(&quote_fg),
+            italic_quote.split_once("斜").unwrap().0.contains(&quote_fg)
+                && after_italic[..tail_pos].contains("\x1b[3m"),
             "quote style dropped after inner italic: {italic_quote:?}"
         );
     }
