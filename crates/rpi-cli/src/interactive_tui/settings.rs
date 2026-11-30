@@ -2150,10 +2150,12 @@ pub(super) fn open_scoped_models_selector(
     let state_sel = state.clone();
     let chat_sel = state.notice_container();
     let tui_sel = tui.clone();
-    let list_sel = list.clone();
-    let input_sel = searchable.input().clone();
+    let searchable_sel = Arc::downgrade(&searchable);
     let catalog_sel = catalog.to_vec();
     list.on_select(Arc::new(move |item| {
+        let Some(searchable) = searchable_sel.upgrade() else {
+            return;
+        };
         // Toggle the model in the in-progress set; the selector stays open.
         let (added, snapshot) = {
             let mut set = state_sel.scoped_edit.lock().unwrap();
@@ -2161,8 +2163,14 @@ pub(super) fn open_scoped_models_selector(
             let added = toggle_scoped_model(set, &catalog_sel, &item.value);
             (added, set.clone())
         };
-        let filter = input_sel.get_value();
-        refresh_scoped_models_list(&list_sel, &catalog_sel, &snapshot, &filter, &item.value);
+        let filter = searchable.input().get_value();
+        refresh_scoped_models_list(
+            searchable.list(),
+            &catalog_sel,
+            &snapshot,
+            &filter,
+            &item.value,
+        );
         if added {
             add_note_message(&chat_sel, &format!("{} added — Esc to save", item.value));
         } else {
