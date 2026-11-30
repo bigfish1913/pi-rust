@@ -853,7 +853,8 @@ fn apply_enclosing_style(text: &str, style: &str) -> String {
         return text.to_string();
     }
     let reset = "\x1b[0m";
-    let has_bold_or_dim = sgr_has_attr(style, "1") || sgr_has_attr(style, "2");
+    let has_bold = sgr_has_attr(style, "1");
+    let has_dim = sgr_has_attr(style, "2");
     let has_italic = sgr_has_attr(style, "3");
     let has_underline = sgr_has_attr(style, "4");
     let mut out = String::with_capacity(text.len() + style.len() * 4 + reset.len());
@@ -874,16 +875,23 @@ fn apply_enclosing_style(text: &str, style: &str) -> String {
         };
         let sequence = &rest[..end];
         out.push_str(sequence);
-        let needs_reopen = match sequence {
-            "\x1b[0m" | "\x1b[m" | "\x1b[39m" => true,
-            "\x1b[22m" => has_bold_or_dim,
-            "\x1b[23m" => has_italic,
-            "\x1b[24m" => has_underline,
-            _ => false,
-        };
         rest = &rest[end..];
-        if needs_reopen && !rest.is_empty() {
-            out.push_str(style);
+        if rest.is_empty() {
+            continue;
+        }
+        match sequence {
+            "\x1b[0m" | "\x1b[m" | "\x1b[39m" => out.push_str(style),
+            "\x1b[22m" => {
+                if has_bold {
+                    out.push_str("\x1b[1m");
+                }
+                if has_dim {
+                    out.push_str("\x1b[2m");
+                }
+            }
+            "\x1b[23m" if has_italic => out.push_str("\x1b[3m"),
+            "\x1b[24m" if has_underline => out.push_str("\x1b[4m"),
+            _ => {}
         }
     }
     out.push_str(rest);
@@ -2051,7 +2059,7 @@ mod tests {
         let tail_pos = after_bold.find("后").unwrap();
         assert!(
             after_bold[..tail_pos].contains("\x1b[1m")
-                && after_bold[..tail_pos].contains("\x1b[4m"),
+                && !after_bold[..tail_pos].contains("\x1b[24m"),
             "heading style dropped after inner bold: {bold_heading:?}"
         );
 
@@ -2062,6 +2070,22 @@ mod tests {
             after_italic[..tail_pos].contains("\x1b[3m")
                 && after_italic[..tail_pos].contains(&quote_fg),
             "quote style dropped after inner italic: {italic_quote:?}"
+        );
+    }
+
+    #[test]
+    fn nested_bold_in_heading_does_not_reset_link_color() {
+        let colors = theme().colors;
+        let link = colors.md_link.to_fg();
+        let heading = colors.md_heading.to_fg();
+        assert_ne!(link, heading);
+        let output = Markdown::new("## [**boldword** linktail](https://example.com)", 0, 0)
+            .render(120)
+            .join("\n");
+        let (before_tail, _) = output.split_once("linktail").unwrap();
+        assert!(
+            before_tail.rfind(&link).unwrap() > before_tail.rfind(&heading).unwrap(),
+            "{output:?}"
         );
     }
 
