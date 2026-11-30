@@ -180,7 +180,11 @@ pub(super) fn open_model_selector(
         tui.request_render(false);
         return None;
     }
+    let selected_idx = model_selector_current_index(&items, lane_model_id);
     let list = Arc::new(SelectList::new(items, 10));
+    if let Some(idx) = selected_idx {
+        list.set_selected_index(idx);
+    }
 
     // Capture the catalog + lane so the on_select closure can resolve the
     // chosen Model and apply it. `on_select` fires on the blocking key thread,
@@ -387,11 +391,7 @@ pub(super) fn open_session_selector(
     };
     let description = description.to_string();
     let mut list = SelectList::new(items, 10);
-    list.set_layout(rpi_tui::SelectListLayoutOptions {
-        min_primary_column_width: Some(56),
-        max_primary_column_width: Some(72),
-        truncate_primary: None,
-    });
+    list.set_layout(session_selector_layout());
     let list = Arc::new(list);
 
     let state_sel = state.clone();
@@ -455,6 +455,17 @@ pub(super) fn toggle_session_scope(state: &Arc<TuiState>) -> bool {
     list.set_items(session_selector_items(state, next));
     list.set_filter(&filter);
     true
+}
+
+/// Layout options for the `/session` picker: allow wide titles up to 72
+/// columns while keeping a 28-column floor so 80-column terminals retain room
+/// for right-hand metadata (`5KB · <id>`).
+fn session_selector_layout() -> rpi_tui::SelectListLayoutOptions {
+    rpi_tui::SelectListLayoutOptions {
+        min_primary_column_width: Some(28),
+        max_primary_column_width: Some(72),
+        truncate_primary: None,
+    }
 }
 
 /// Build rows for one scope. The All view prefixes each row with its project so
@@ -695,6 +706,52 @@ pub(super) async fn open_tree_selector(
     );
 }
 
+/// Build theme picker rows (built-in presets + discovered custom themes),
+/// annotating the active theme (defaulting to `"dark"`) with `" (current)"`
+/// and returning its index for preselection.
+pub(super) fn theme_selector_items<S: AsRef<str>>(
+    custom_names: impl IntoIterator<Item = S>,
+    active_theme: Option<&str>,
+) -> (Vec<SelectItem>, Option<usize>) {
+    let active = active_theme
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("dark");
+    let presets = [
+        ("dark", "Dark", "Default dark theme"),
+        ("light", "Light", "Light background"),
+        ("monochrome", "Monochrome", "No color accents"),
+    ];
+    let mut items = Vec::new();
+    let mut selected_idx = None;
+    for (value, label, desc) in presets {
+        let is_current = value.eq_ignore_ascii_case(active);
+        if is_current {
+            selected_idx = Some(items.len());
+        }
+        let description = if is_current {
+            format!("{desc} (current)")
+        } else {
+            desc.to_string()
+        };
+        items.push(SelectItem::new(value, label).with_description(&description));
+    }
+    for name in custom_names {
+        let name = name.as_ref();
+        let is_current = name.eq_ignore_ascii_case(active);
+        if is_current && selected_idx.is_none() {
+            selected_idx = Some(items.len());
+        }
+        let item = if is_current {
+            SelectItem::new(name, name).with_description("Custom theme (current)")
+        } else {
+            SelectItem::new(name, name)
+        };
+        items.push(item);
+    }
+    (items, selected_idx)
+}
+
 /// Build + open the `/theme` selector. Built-in presets come first, then any
 /// discovered custom themes (project + global theme dirs). Selecting applies
 /// the theme live and persists it; custom themes are parsed only on select.
@@ -704,22 +761,18 @@ pub(super) fn open_theme_selector(
     editor: &Arc<Editor>,
     tui: &Arc<TuiAltScreen>,
 ) {
-    let mut items = vec![
-        SelectItem::new("dark", "Dark").with_description("Default dark theme"),
-        SelectItem::new("light", "Light").with_description("Light background"),
-        SelectItem::new("monochrome", "Monochrome").with_description("No color accents"),
-    ];
-    let registry = state
+    let custom_names: Vec<String> = state
         .theme_registry
         .read()
         .ok()
-        .map(|registry| registry.clone());
-    if let Some(registry) = registry {
-        for name in registry.names() {
-            items.push(SelectItem::new(name, name));
-        }
-    }
+        .map(|registry| registry.names().cloned().collect())
+        .unwrap_or_default();
+    let active = state.active_theme_spec();
+    let (items, selected_idx) = theme_selector_items(&custom_names, active.as_deref());
     let list = Arc::new(SelectList::new(items, 10));
+    if let Some(idx) = selected_idx {
+        list.set_selected_index(idx);
+    }
 
     let state_sel = state.clone();
     let ec_sel = editor_container.clone();
@@ -774,6 +827,28 @@ const ADD_PROVIDER_VALUE: &str = "__add_provider__";
 /// Sentinel value for the "Remove provider" row in the `/provider` picker.
 const REMOVE_PROVIDER_VALUE: &str = "__remove_provider__";
 
+/// Trailing management actions appended to the `/provider` picker. Both rows
+/// use single-column ASCII prefix signs (`+` / `-`) so their labels stay
+/// vertically aligned and fit comfortably without truncation.
+fn provider_action_items() -> [SelectItem; 2] {
+    [
+        SelectItem::new(ADD_PROVIDER_VALUE, "+ Add new provider")
+            .with_description("Interactive form → writes ~/.rpi/agent/models.json")
+            .with_search_text("add new provider"),
+        SelectItem::new(REMOVE_PROVIDER_VALUE, "- Remove provider")
+            .with_description("Delete a models.json provider")
+            .with_search_text("remove delete provider"),
+    ]
+}
+
+fn provider_selector_layout() -> rpi_tui::SelectListLayoutOptions {
+    rpi_tui::SelectListLayoutOptions {
+        min_primary_column_width: Some(20),
+        max_primary_column_width: Some(36),
+        truncate_primary: None,
+    }
+}
+
 /// Pick a provider for the current session; the async loop applies and saves it.
 pub(super) fn open_provider_selector(
     state: &Arc<TuiState>,
@@ -797,17 +872,10 @@ pub(super) fn open_provider_selector(
         return;
     }
     // The trailing actions turn the picker into a small management surface.
-    items.push(
-        SelectItem::new(ADD_PROVIDER_VALUE, "＋ Add new provider")
-            .with_description("Interactive form → writes ~/.rpi/agent/models.json")
-            .with_search_text("add new provider"),
-    );
-    items.push(
-        SelectItem::new(REMOVE_PROVIDER_VALUE, "− Remove provider configuration")
-            .with_description("Delete a models.json provider")
-            .with_search_text("remove delete provider"),
-    );
-    let list = Arc::new(SelectList::new(items, 10));
+    items.extend(provider_action_items());
+    let mut list = SelectList::new(items, 10);
+    list.set_layout(provider_selector_layout());
+    let list = Arc::new(list);
 
     let state_sel = state.clone();
     let ec_sel = editor_container.clone();
@@ -1021,12 +1089,45 @@ pub(super) fn thinking_level_description(level: rpi_ai::types::ThinkingLevel) ->
     match level {
         Off => "Off — No reasoning",
         Minimal => "Minimal — Brief reasoning (~1k tokens)",
-        Low => "Low — Light reasoning (~1k tokens)",
+        Low => "Low — Light reasoning (~2k tokens)",
         Medium => "Medium — Moderate reasoning (~80% of max)",
         High => "High — Extensive reasoning (~95% of max)",
         Xhigh => "Xhigh — Near-maximal reasoning",
         Max => "Max — Maximum reasoning",
     }
+}
+
+/// Best-effort synchronous read of the lane's active thinking level, matching
+/// [`open_tools_selector`]'s `Handle::try_current()` pattern.
+pub(super) fn current_thinking_level(
+    lane: &Arc<dyn AgentLane>,
+) -> Option<rpi_ai::types::ThinkingLevel> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) => h.block_on(async { lane.get_thinking_level().await }).ok(),
+        Err(_) => None,
+    }
+}
+
+/// Build `/thinking` and `/settings` → Default thinking rows, annotating the
+/// active level with `" (current)"` and returning its index for preselection.
+pub(super) fn thinking_selector_items(
+    levels: &[rpi_ai::types::ThinkingLevel],
+    current: Option<rpi_ai::types::ThinkingLevel>,
+) -> (Vec<SelectItem>, Option<usize>) {
+    let mut items = Vec::with_capacity(levels.len());
+    let mut selected_idx = None;
+    for (idx, lvl) in levels.iter().enumerate() {
+        let name = thinking_level_name(*lvl);
+        let base_desc = thinking_level_description(*lvl);
+        let desc = if current == Some(*lvl) {
+            selected_idx = Some(idx);
+            format!("{base_desc} (current)")
+        } else {
+            base_desc.to_string()
+        };
+        items.push(SelectItem::new(name, name).with_description(&desc));
+    }
+    (items, selected_idx)
 }
 
 /// The lowercase serialized name of a [`ThinkingLevel`] (matches its
@@ -1089,11 +1190,8 @@ pub(super) fn open_thinking_selector(
             use rpi_ai::types::ThinkingLevel::*;
             vec![Off, Minimal, Low, Medium, High]
         });
-    let mut items: Vec<SelectItem> = Vec::new();
-    for lvl in &levels {
-        let name = thinking_level_name(*lvl);
-        items.push(SelectItem::new(name, name).with_description(thinking_level_description(*lvl)));
-    }
+    let current = current_thinking_level(lane);
+    let (items, selected_idx) = thinking_selector_items(&levels, current);
     if items.is_empty() {
         add_note_message(
             &state.notice_container(),
@@ -1103,6 +1201,9 @@ pub(super) fn open_thinking_selector(
         return;
     }
     let list = Arc::new(SelectList::new(items, 10));
+    if let Some(idx) = selected_idx {
+        list.set_selected_index(idx);
+    }
 
     let state_sel = state.clone();
     let ec_sel = editor_container.clone();
@@ -1583,5 +1684,167 @@ mod tree_preview_tests {
         assert_eq!(tree_current_index(&entries, None), None);
         assert_eq!(tree_current_index(&entries, Some("gone")), None);
         assert_eq!(tree_current_index(&[], Some("e1")), None);
+    }
+}
+
+#[cfg(test)]
+mod selector_regression_tests {
+    use super::*;
+    use rpi_ai::types::ThinkingLevel;
+    use rpi_tui::{strip_ansi, visible_width, Component};
+
+    #[test]
+    fn thinking_level_description_low_matches_2k_budget() {
+        assert!(
+            thinking_level_description(ThinkingLevel::Minimal).contains("~1k tokens"),
+            "minimal should remain ~1k tokens"
+        );
+        assert!(
+            thinking_level_description(ThinkingLevel::Low).contains("~2k tokens"),
+            "low must describe ~2k tokens (2048 budget), got: {}",
+            thinking_level_description(ThinkingLevel::Low)
+        );
+    }
+
+    #[test]
+    fn thinking_selector_items_mark_and_preselect_current_level() {
+        let levels = [
+            ThinkingLevel::Off,
+            ThinkingLevel::Minimal,
+            ThinkingLevel::Low,
+            ThinkingLevel::Medium,
+            ThinkingLevel::High,
+        ];
+        let (items, selected_idx) = thinking_selector_items(&levels, Some(ThinkingLevel::Medium));
+        assert_eq!(selected_idx, Some(3));
+        assert!(
+            items[3]
+                .description
+                .as_deref()
+                .unwrap_or_default()
+                .ends_with(" (current)"),
+            "active level must carry (current): {:?}",
+            items[3]
+        );
+        for (idx, item) in items.iter().enumerate() {
+            if idx != 3 {
+                assert!(
+                    !item
+                        .description
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("(current)"),
+                    "non-active level must not carry (current): {item:?}"
+                );
+            }
+        }
+        let list = SelectList::new(items, 10);
+        list.set_selected_index(selected_idx.unwrap());
+        assert_eq!(
+            list.get_selected_item().map(|item| item.value),
+            Some("medium".to_string())
+        );
+    }
+
+    #[test]
+    fn theme_selector_items_default_to_dark_and_mark_active_theme() {
+        let (default_items, default_idx) = theme_selector_items::<&str>([], None);
+        assert_eq!(default_idx, Some(0));
+        assert_eq!(default_items[0].value, "dark");
+        assert!(default_items[0]
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .ends_with(" (current)"));
+
+        let (light_items, light_idx) = theme_selector_items(["nord", "solarized"], Some("light"));
+        assert_eq!(light_idx, Some(1));
+        assert!(light_items[1]
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .ends_with(" (current)"));
+        assert!(!light_items[0]
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .contains("(current)"));
+        let list = SelectList::new(light_items, 10);
+        list.set_selected_index(light_idx.unwrap());
+        assert_eq!(
+            list.get_selected_item().map(|item| item.value),
+            Some("light".to_string())
+        );
+
+        let (custom_items, custom_idx) =
+            theme_selector_items(["nord", "solarized"], Some("solarized"));
+        assert_eq!(custom_idx, Some(4));
+        assert_eq!(custom_items[4].value, "solarized");
+        assert!(custom_items[4]
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .ends_with(" (current)"));
+    }
+
+    #[test]
+    fn provider_action_items_align_prefixes_and_avoid_truncation() {
+        let actions = provider_action_items();
+        let add_prefix = actions[0].label.chars().next().unwrap().to_string();
+        let remove_prefix = actions[1].label.chars().next().unwrap().to_string();
+        assert_eq!(
+            visible_width(&add_prefix),
+            visible_width(&remove_prefix),
+            "prefix signs must have identical display width"
+        );
+        assert_eq!(visible_width(&add_prefix), 1);
+
+        let mut list = SelectList::new(actions.to_vec(), 10);
+        list.set_layout(provider_selector_layout());
+        for width in [80, 120] {
+            let lines: Vec<String> = list
+                .render(width)
+                .into_iter()
+                .map(|l| strip_ansi(&l))
+                .collect();
+            let add_line = lines
+                .iter()
+                .find(|l| l.contains("+ Add new provider"))
+                .expect("add row must not be truncated");
+            let remove_line = lines
+                .iter()
+                .find(|l| l.contains("- Remove provider"))
+                .expect("remove row must not be truncated");
+            let add_word_col = visible_width(&add_line[..add_line.find("Add").unwrap()]);
+            let remove_word_col =
+                visible_width(&remove_line[..remove_line.find("Remove").unwrap()]);
+            assert_eq!(
+                add_word_col, remove_word_col,
+                "Add and Remove must align vertically at width {width}: {lines:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_selector_layout_keeps_metadata_visible_at_80_columns() {
+        let layout = session_selector_layout();
+        assert_eq!(layout.min_primary_column_width, Some(28));
+        assert_eq!(layout.max_primary_column_width, Some(72));
+
+        let mut list = SelectList::new(
+            vec![SelectItem::new("s1", "Rich markdown layout audit")
+                .with_description("5KB · demo-ric")],
+            10,
+        );
+        list.set_layout(layout);
+        let rendered: Vec<String> = list
+            .render(80)
+            .into_iter()
+            .map(|l| strip_ansi(&l))
+            .collect();
+        assert!(
+            rendered.iter().any(|l| l.contains("5KB · demo-ric")),
+            "80-column /session row must preserve short id metadata: {rendered:#?}"
+        );
     }
 }
