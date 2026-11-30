@@ -239,6 +239,17 @@ impl RemoteSession {
     pub fn apply_event(&mut self, event: &RemoteEvent) {
         match event {
             RemoteEvent::UiDialogRequest { .. } | RemoteEvent::UiDialogClosed { .. } => {}
+            RemoteEvent::ExtensionUiRequest {
+                method,
+                message,
+                notify_type,
+                ..
+            } => {
+                if method == "notify" {
+                    self.transcript
+                        .push_notice(notification_text(message, *notify_type));
+                }
+            }
             RemoteEvent::AgentStart => {
                 self.streaming = true;
                 self.retry_attempt = None;
@@ -378,6 +389,20 @@ impl RemoteSession {
             }
         }
     }
+}
+
+pub(crate) fn notification_text(
+    message: &str,
+    level: Option<rpi_extensions::UiNotificationLevel>,
+) -> String {
+    use rpi_extensions::UiNotificationLevel::{Error, Info, Warning};
+    let mut text = match level.unwrap_or(Info) {
+        Info => String::new(),
+        Warning => "warning: ".to_owned(),
+        Error => "error: ".to_owned(),
+    };
+    text.extend(message.chars().filter(|&ch| !ch.is_control() || ch == '\n'));
+    text
 }
 
 #[cfg(test)]

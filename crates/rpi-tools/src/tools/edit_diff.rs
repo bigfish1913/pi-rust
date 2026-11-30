@@ -8,7 +8,9 @@
 
 use std::time::{Duration, Instant};
 
+use serde_json::{json, Value};
 use similar::{udiff::unified_diff, Algorithm, TextDiff};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::FileError;
 
@@ -18,6 +20,62 @@ use crate::error::FileError;
 /// The 2 MiB input cap alone does not bound runtime: ~440 KB of completely
 /// different lines can take seconds in an optimized build.
 pub const DIFF_TIME_BUDGET: Duration = Duration::from_millis(250);
+
+/// Combined byte limit for the two inputs to a mutation preview.
+pub(super) const MAX_DIFF_INPUT_BYTES: usize = 2 * 1024 * 1024;
+
+pub(super) fn diff_skipped(reason: &str) -> Value {
+    json!({ "diff_skipped": reason })
+}
+
+/// Build optional details only after the mutation has succeeded. A failed,
+/// oversized or cancelled preview leaves the successful write result intact.
+pub(super) async fn mutation_diff_details(
+    path: String,
+    old: String,
+    new: String,
+    cancel: &CancellationToken,
+) -> Value {
+    if cancel.is_cancelled() {
+        return diff_skipped("cancelled");
+    }
+    if old.len().saturating_add(new.len()) > MAX_DIFF_INPUT_BYTES {
+        return diff_skipped("content_too_large");
+    }
+
+    let worker_cancel = cancel.clone();
+    let worker = tokio::task::spawn_blocking(move || {
+        if worker_cancel.is_cancelled() {
+            return diff_skipped("cancelled");
+        }
+        let Some(diff) = generate_diff_string_budgeted(&old, &new, 4, DIFF_TIME_BUDGET) else {
+            return diff_skipped("timeout");
+        };
+        if worker_cancel.is_cancelled() {
+            return diff_skipped("cancelled");
+        }
+        let Some(patch) = generate_unified_patch_budgeted(&path, &old, &new, DIFF_TIME_BUDGET)
+        else {
+            return diff_skipped("timeout");
+        };
+        json!({
+            "diff": diff.diff,
+            "patch": patch,
+            "first_changed_line": diff.first_changed_line,
+        })
+    });
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => diff_skipped("cancelled"),
+        result = worker => match result {
+            Ok(details) => details,
+            Err(error) => {
+                tracing::warn!(%error, "file mutation preview task failed");
+                diff_skipped("diff_task_failed")
+            }
+        },
+    }
+}
 
 /// Result of [`strip_bom`].
 pub struct BomResult<'a> {

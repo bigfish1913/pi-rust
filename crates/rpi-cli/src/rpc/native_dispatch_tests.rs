@@ -37,6 +37,141 @@ async fn stop(client: &mut tokio::io::DuplexStream, task: tokio::task::JoinHandl
 }
 
 #[tokio::test]
+async fn child_observation_commands_require_an_active_host() {
+    let (harness, _) = rpc_test_harness("unused", 0.0).await;
+    let parent = harness.session().storage().metadata().id;
+    let (mut client, output, task) =
+        start_test_rpc(harness, rpi_extensions::UiDialogMailbox::new());
+    let ready = output.wait_for(|frame| frame["type"] == "ready").await;
+    assert!(ready.get("childAgents").is_none());
+    assert!(!ready["supportedCommands"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("get_child_agents")));
+    send(
+        &mut client,
+        json!({"type":"get_child_agents","id":"children","version":1,"parentSessionId":parent}),
+    )
+    .await;
+    assert_eq!(
+        output.wait_for(|frame| frame["id"] == "children").await["success"],
+        false
+    );
+    stop(&mut client, task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_observation_rpc_binds_cursors_and_cancels_only_one_sibling() {
+    use rpi_extensions::RuntimeActionHost;
+
+    let provider = FauxProvider::new(
+        FauxScript::new()
+            .with_text("slow A")
+            .with_text("slow B")
+            .with_tokens_per_second(0.1),
+    );
+    let harness = AgentHarness::create(rpi_harness::types::AgentHarnessOptions {
+        model: provider.default_model().clone(),
+        models: vec![provider],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let parent = harness.session().storage().metadata().id;
+    let (host, cell) = crate::extensions_actions::HarnessActionHost::new_empty(
+        vec![],
+        std::env::temp_dir(),
+        tokio::runtime::Handle::current(),
+        Default::default(),
+        rpi_extensions::ToolCallContext::default(),
+    );
+    crate::extensions_actions::HarnessActionHost::set_harness(&cell, Arc::new(harness.clone()));
+    let host = Arc::new(host);
+    let bridge = rpi_extensions::ActionBridge::new(tokio::runtime::Handle::current(), host.clone());
+    let extensions = rpi_extensions::ExtensionSession::from_parts(
+        Arc::new(rpi_extensions::ExtensionRegistry::new().snapshot()),
+        rpi_extensions::PluginKeepalive::empty(),
+        Vec::new(),
+        Some(bridge),
+    );
+    let (mut client, output, task) = super::tests::start_test_rpc_with_lifecycle(
+        harness.clone(),
+        rpi_extensions::UiDialogMailbox::new(),
+        Some(Arc::new(Mutex::new(extensions))),
+    );
+    let ready = output.wait_for(|frame| frame["type"] == "ready").await;
+    assert_eq!(
+        ready["childAgents"],
+        crate::extensions_actions::child_observation_capabilities()
+    );
+
+    let args = json!({"op":"start", "input":"example task", "maxTurns":1,"timeoutSeconds":30});
+    let first = host
+        .independent_run_for_tool(42, args.clone(), Some("tool-a".into()))
+        .await
+        .unwrap()["runId"]
+        .clone();
+    let second = host
+        .independent_run_for_tool(42, args, Some("tool-b".into()))
+        .await
+        .unwrap()["runId"]
+        .clone();
+    send(
+        &mut client,
+        json!({"type":"get_child_agents","id":"list","version":1,"parentSessionId":parent}),
+    )
+    .await;
+    let list = output.wait_for(|frame| frame["id"] == "list").await;
+    let rows = list["data"]["children"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{list}");
+    assert!(rows
+        .iter()
+        .any(|row| row["childId"] == first && row["parentToolCallId"] == "tool-a"));
+    let epoch = list["data"]["epoch"].clone();
+
+    for (request, scope, requested_epoch) in [
+        ("wrong-parent", json!("elsewhere"), epoch.clone()),
+        ("stale-epoch", json!(parent), json!("old-epoch")),
+    ] {
+        send(&mut client, json!({"type":"cancel_child_agent","id":request,"version":1,"parentSessionId":scope,"epoch":requested_epoch,"childId":first})).await;
+        assert_eq!(
+            output.wait_for(|frame| frame["id"] == request).await["success"],
+            false
+        );
+    }
+    send(&mut client, json!({"type":"cancel_child_agent","id":"cancel","version":1,"parentSessionId":parent,"epoch":epoch,"childId":first})).await;
+    assert_eq!(
+        output.wait_for(|frame| frame["id"] == "cancel").await["data"]["status"],
+        "cancelled"
+    );
+    assert_eq!(
+        host.independent_run(42, json!({"op":"poll","runId":second}))
+            .await
+            .unwrap()["status"],
+        "running"
+    );
+    host.independent_run(42, json!({"op":"dispose","runId":first}))
+        .await
+        .unwrap();
+
+    send(&mut client, json!({"type":"get_child_agent_events","id":"events","version":1,"parentSessionId":parent,"epoch":epoch,"childId":first,"afterSeq":0,"limit":32})).await;
+    let page = output.wait_for(|frame| frame["id"] == "events").await;
+    assert!(
+        page["data"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["event"]["type"] == "child_status"
+                && event["event"]["status"] == "failed"),
+        "{page}"
+    );
+    host.independent_run(42, json!({"op":"dispose","runId":second}))
+        .await
+        .unwrap();
+    stop(&mut client, task).await;
+}
+
+#[tokio::test]
 async fn production_stop_run_fences_compaction_before_admission() {
     use rpi_harness::session::types::RecordQuery;
 

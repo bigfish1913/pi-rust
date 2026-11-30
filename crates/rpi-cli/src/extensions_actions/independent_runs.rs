@@ -7,13 +7,16 @@ use std::time::Duration;
 use futures::FutureExt;
 use rpi_agent::{AgentEmitter, AgentEvent};
 use rpi_ai::types::AssistantMessageEvent;
-use rpi_harness::agent_harness::{AgentHarness, ChildHarness};
+use rpi_harness::agent_harness::{AgentHarness, ChildHarness, HarnessRunOutcome};
 use rpi_harness::session::memory::{InMemorySessionStorage, SystemClock};
 use rpi_harness::session::session::DefaultIdGenerator;
 use rpi_harness::session::types::SessionMetadata;
 use rpi_harness::session::Session;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
+
+pub(super) mod observations;
+use observations::{Observations, ObservedChild};
 
 const MAX_JOBS: usize = 16;
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
@@ -32,6 +35,7 @@ pub(super) struct IndependentRuns {
     revoked: Arc<Mutex<HashSet<u64>>>,
     active: Arc<AtomicUsize>,
     tasks: crate::host::cli_tasks::CliTaskScope,
+    observations: Arc<Mutex<Observations>>,
 }
 
 // Owned preparation holds the shared registry state and its own admission.
@@ -41,6 +45,7 @@ struct RunPreparation {
     active: Arc<AtomicUsize>,
     admission: crate::host::cli_tasks::CliTaskAdmission,
     signal: CancellationToken,
+    observations: Arc<Mutex<Observations>>,
 }
 
 struct Permit(Arc<AtomicUsize>);
@@ -55,6 +60,7 @@ struct Job {
     cancel: CancellationToken,
     invocation_signal: Option<CancellationToken>,
     state: Mutex<State>,
+    observation: Arc<ObservedChild>,
 }
 
 #[derive(Default)]
@@ -79,6 +85,7 @@ struct Start {
     turns: u32,
     timeout: u64,
     tools: Option<Vec<String>>,
+    tool_call_id: Option<String>,
 }
 
 impl State {
@@ -99,13 +106,16 @@ impl Job {
         if transitioned {
             state.error = Some(error.into());
             state.mark_finished();
+            self.observation.finished(true, state.turns);
         }
         drop(state);
         self.cancel.cancel();
         transitioned
     }
 
-    fn complete(&self, mut outcome: Value, turns: u32) {
+    fn complete(&self, outcome: HarnessRunOutcome, turns: u32) {
+        let completed = matches!(&outcome, HarnessRunOutcome::Completed { .. });
+        let mut outcome = crate::extensions_actions::run_outcome_json(outcome);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.is_finished() {
             return;
@@ -122,12 +132,15 @@ impl Job {
             state.result = Some(outcome);
         }
         state.mark_finished();
+        self.observation
+            .finished(!completed || state.error.is_some(), state.turns);
     }
 
     fn observe(&self, event: AgentEvent) {
         let mut limit_hit = false;
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.observation.observe(&event);
             if state.is_finished() {
                 return;
             }
@@ -146,6 +159,7 @@ impl Job {
                     {
                         state.error = Some("child output limit exceeded".into());
                         state.mark_finished();
+                        self.observation.finished(true, state.turns);
                         limit_hit = true;
                     } else {
                         state.bytes += delta.len();
@@ -270,6 +284,7 @@ impl IndependentRuns {
         parent: &AgentHarness,
         owner: u64,
         args: &Value,
+        tool_call_id: Option<String>,
     ) -> Result<Value, String> {
         let input = args
             .get("input")
@@ -284,6 +299,7 @@ impl IndependentRuns {
                 turns: bounded_number(args, "maxTurns", 0, 32)? as u32,
                 timeout: bounded_number(args, "timeoutSeconds", 10, 1800)?,
                 tools: parse_tools(args)?,
+                tool_call_id,
             },
         )
         .await
@@ -363,6 +379,7 @@ impl IndependentRuns {
             active: self.active.clone(),
             admission: self.tasks.admit()?,
             signal: self.tasks.signal(),
+            observations: self.observations.clone(),
         };
         self.tasks
             .call(Self::prepare_start(
@@ -395,8 +412,16 @@ impl IndependentRuns {
             turns,
             timeout,
             tools,
+            tool_call_id,
         } = request;
         let id = parent.session().id_generator().next();
+        let parent_id = parent.session().storage().metadata().id.clone();
+        let observation = Arc::new(ObservedChild::new(
+            id.clone(),
+            parent_id.clone(),
+            tool_call_id,
+            &input,
+        ));
         let job = Arc::new(Job {
             owner,
             cancel: preparation.signal.child_token(),
@@ -405,6 +430,7 @@ impl IndependentRuns {
                 started_ms: now_ms(),
                 ..State::default()
             }),
+            observation: observation.clone(),
         });
         // Reserve before awaiting construction so concurrent starts cannot exceed the cap.
         let permit;
@@ -447,7 +473,7 @@ impl IndependentRuns {
                 SessionMetadata {
                     id: id.clone(),
                     created_at: 0,
-                    parent_session_id: Some(parent.session().storage().metadata().id.clone()),
+                    parent_session_id: Some(parent_id),
                 },
                 Arc::new(SystemClock),
                 Arc::new(DefaultIdGenerator::new()),
@@ -470,6 +496,11 @@ impl IndependentRuns {
             }
         };
         let worker = job.clone();
+        preparation
+            .observations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remember(observation);
         let execution_scope = child.execution_scope.clone();
         let cleanup_harness = child.harness.clone();
         let settlement = preparation.admission.clone();
@@ -566,10 +597,7 @@ async fn run_child(
     };
     if let Some(result) = result {
         match result {
-            Ok(result) => job.complete(
-                crate::extensions_actions::run_outcome_json(result.outcome),
-                turns,
-            ),
+            Ok(result) => job.complete(result.outcome, turns),
             Err(error) => {
                 job.fail(format!("child run failed: {error}"));
             }

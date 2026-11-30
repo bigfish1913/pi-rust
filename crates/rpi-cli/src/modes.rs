@@ -612,6 +612,20 @@ struct RpcLifetime {
     idle_timeout: Option<std::time::Duration>,
 }
 
+fn child_observation_host(
+    session: Option<&crate::session::ExtensionSessionCell>,
+) -> Option<Arc<dyn rpi_extensions::RuntimeActionHost>> {
+    session
+        .and_then(|cell| {
+            cell.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .action_bridge()
+        })
+        .filter(|bridge| bridge.is_active())
+        .map(|bridge| bridge.clone_host())
+        .filter(|host| host.supports_child_observations())
+}
+
 async fn rpc_with_native_durable_io<R, W>(
     harness: &AgentHarness,
     mut agent_events: Option<tokio::sync::broadcast::Receiver<AgentEvent>>,
@@ -734,10 +748,33 @@ where
     let dialog_task = {
         let mailbox = ui_dialog.clone();
         let out = stdout.clone();
+        let ready = events_ready.clone();
         let stop = pump_stop.clone();
         tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = ready.cancelled() => {},
+                _ = stop.cancelled() => return,
+            }
             let mut shown = std::collections::HashSet::new();
-            while !stop.is_cancelled() {
+            loop {
+                // A stop signalled during this drain must trigger a final drain.
+                let stopping = stop.is_cancelled();
+                for notice in mailbox.take_notifications() {
+                    let event = crate::remote::protocol::RemoteEvent::ExtensionUiRequest {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        method: "notify".into(),
+                        message: notice.message,
+                        notify_type: notice.notify_type,
+                    };
+                    write_line(&out, &serde_json::to_value(event).unwrap()).await;
+                }
+                if stopping {
+                    break;
+                }
+                if stop.is_cancelled() {
+                    continue;
+                }
                 // This **is** the external UI in `--remote` mode, so it claims
                 // ownership: the local TUI must not also take from the queue.
                 mailbox.set_external_takeover(true);
@@ -766,7 +803,7 @@ where
                     write_line(&out, &serde_json::to_value(event).unwrap()).await;
                 }
                 tokio::select! {
-                    _ = stop.cancelled() => break,
+                    _ = stop.cancelled() => {},
                     _ = tokio::time::sleep(std::time::Duration::from_millis(30)) => {}
                 }
             }
@@ -795,6 +832,20 @@ where
     };
     let package_commands = crate::resource_selection::package_commands(harness);
     let mut ready = rpc_protocol::ready(message_updates);
+    if child_observation_host(extension_session.as_ref()).is_some() {
+        use crate::extensions_actions::{
+            child_observation_capabilities, CHILD_OBSERVATION_COMMANDS,
+        };
+        ready["childAgents"] = child_observation_capabilities();
+        ready["supportedCommands"]
+            .as_array_mut()
+            .expect("ready lists commands")
+            .extend(
+                CHILD_OBSERVATION_COMMANDS
+                    .into_iter()
+                    .map(serde_json::Value::from),
+            );
+    }
     // Advertise active semantics, not merely support. Legacy clients must not
     // receive autonomous settlements that can clear another request's admission.
     if !correlated_execution {
@@ -927,6 +978,22 @@ where
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+
+        if crate::extensions_actions::CHILD_OBSERVATION_COMMANDS.contains(&kind.as_str()) {
+            let result = crate::native_durable::parse_json(raw_line)
+                .map_err(|error| error.to_string())
+                .and_then(|request| {
+                    let host = child_observation_host(extension_session.as_ref())
+                        .ok_or("child agent observations require a native extension host")?;
+                    host.child_observations(&harness.session().storage().metadata().id, request)
+                });
+            write_line(
+                &stdout,
+                &rpc_protocol::response(Some(id), &kind, result.map(Some)),
+            )
+            .await;
+            continue;
+        }
 
         if matches!(
             kind.as_str(),
@@ -5448,6 +5515,61 @@ mod tests {
             && message["id"] == 2
             && message["success"] == true));
         assert!(lane.abort().await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_notification_follows_ready_and_needs_no_response() {
+        use tokio::io::AsyncWriteExt;
+
+        let (harness, _) = rpc_test_harness("unused", 0.0).await;
+        let mailbox = rpi_extensions::UiDialogMailbox::new();
+        mailbox
+            .notify(serde_json::json!({"message":"ready"}))
+            .unwrap();
+        let (mut client, output, task) = start_test_rpc(harness, mailbox);
+        let notice = output
+            .wait_for(|line| line["type"] == "extension_ui_request")
+            .await;
+        assert_eq!(output.messages()[0]["type"], "ready");
+        assert_eq!(notice["method"], "notify");
+        assert_eq!(notice["message"], "ready");
+        assert!(notice.get("notifyType").is_none());
+        assert!(uuid::Uuid::parse_str(notice["id"].as_str().unwrap()).is_ok());
+        client
+            .write_all(b"{\"type\":\"stop\",\"id\":\"stop\"}\n")
+            .await
+            .unwrap();
+        let code = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, 0);
+    }
+
+    #[tokio::test]
+    async fn rpc_startup_notification_survives_immediate_eof() {
+        for _ in 0..32 {
+            let (harness, _) = rpc_test_harness("unused", 0.0).await;
+            let mailbox = rpi_extensions::UiDialogMailbox::new();
+            mailbox
+                .notify(serde_json::json!({"message":"queued at startup"}))
+                .unwrap();
+            let (client, output, task) = start_test_rpc(harness, mailbox);
+            drop(client);
+            let code = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(code, 0);
+            let frames = output.messages();
+            assert_eq!(frames[0]["type"], "ready");
+            let notices: Vec<_> = frames
+                .iter()
+                .filter(|frame| frame["type"] == "extension_ui_request")
+                .collect();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0]["message"], "queued at startup");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

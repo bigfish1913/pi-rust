@@ -854,6 +854,17 @@ impl FileSystem for OsExecutionEnv {
         })
     }
 
+    async fn read_text_file_bounded(
+        &self,
+        path: &str,
+        max_bytes: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Option<String>, FileError> {
+        check_cancel_file(cancel, Some(path))?;
+        let abs = self.resolve_path(path);
+        read::read_text_file_bounded(&abs, max_bytes, cancel).await
+    }
+
     async fn read_text_lines(
         &self,
         path: &str,
@@ -895,7 +906,7 @@ impl FileSystem for OsExecutionEnv {
             }
         }
         check_cancel_file(cancel, Some(&abs.to_string_lossy()))?;
-        write_cancellable(&abs, content.as_bytes(), cancel).await
+        write_cancellable(abs, content, cancel).await
     }
 
     async fn write_new_file(
@@ -1287,30 +1298,31 @@ async fn read_cancellable(
     res.map_err(|e| io_to_file_error(e, Some(&path.to_string_lossy())))
 }
 
-/// Write bytes to a file (truncate), honoring cooperative cancellation.
+/// Observe cancellation immediately before opening the destination. Once
+/// truncation can begin, wait for the write and report its actual I/O result.
 async fn write_cancellable(
-    path: &Path,
-    bytes: &[u8],
+    path: PathBuf,
+    content: FileContent,
     cancel: Option<&CancellationToken>,
 ) -> Result<(), FileError> {
-    use tokio::io::AsyncWriteExt;
-    let f = tokio::fs::File::create(path)
-        .await
-        .map_err(|e| io_to_file_error(e, Some(&path.to_string_lossy())))?;
-    let write = async {
-        let mut f = f;
-        f.write_all(bytes).await?;
-        f.flush().await?;
-        Ok::<(), std::io::Error>(())
-    };
-    let res = match cancel {
-        Some(t) => tokio::select! {
-            r = write => r,
-            _ = t.cancelled() => return Err(FileError::aborted().with_path(path.to_string_lossy())),
-        },
-        None => write.await,
-    };
-    res.map_err(|e| io_to_file_error(e, Some(&path.to_string_lossy())))
+    let task_path = path.clone();
+    let cancel = cancel.cloned();
+    tokio::task::spawn_blocking(move || {
+        let path = task_path.to_string_lossy();
+        check_cancel_file(cancel.as_ref(), Some(&path))?;
+        let write = || -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&task_path)?;
+            file.write_all(content.as_bytes())?;
+            file.flush()
+        };
+        write().map_err(|error| io_to_file_error(error, Some(&path)))
+    })
+    .await
+    .map_err(|error| {
+        FileError::new(FileErrorCode::Unknown, "file write task failed")
+            .with_path(path.to_string_lossy())
+            .with_source(Box::new(error))
+    })?
 }
 
 fn random_suffix() -> String {
@@ -1873,6 +1885,48 @@ mod stdin_transport_tests {
 #[cfg(test)]
 mod durability_tests {
     use super::*;
+
+    #[test]
+    fn queued_overwrite_cancelled_before_open_preserves_existing_bytes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("note.txt");
+            std::fs::write(&path, b"original").unwrap();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            entered_rx.await.unwrap();
+
+            let signal = CancellationToken::new();
+            let write = write_cancellable(
+                path.clone(),
+                FileContent::Text("replacement".into()),
+                Some(&signal),
+            );
+            tokio::pin!(write);
+            let queued = futures::poll!(&mut write).is_pending();
+            signal.cancel();
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+
+            assert!(queued, "overwrite should be queued on the blocking pool");
+            let result = write.await;
+            let contents = std::fs::read(&path).unwrap();
+            assert_eq!(
+                contents, b"original",
+                "queued cancellation changed the file (write result: {result:?})"
+            );
+            assert_eq!(result.unwrap_err().code, FileErrorCode::Aborted);
+        });
+    }
 
     #[tokio::test]
     async fn os_backend_syncs_staged_file_and_publication_directory() {

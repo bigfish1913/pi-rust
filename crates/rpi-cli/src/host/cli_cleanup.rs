@@ -3,6 +3,67 @@
 use rpi_extensions::{PluginCleanupReceipt, PluginCleanupStatus, PluginDiagnostics};
 use std::sync::{Arc, Mutex};
 
+/// Collect user-facing diagnostics for one load attempt while preserving its
+/// cleanup receipts in the session ledger.
+pub(crate) struct PluginLoadDiagnostics {
+    cleanup: Arc<PluginCleanupLedger>,
+    messages: Mutex<(Vec<String>, usize)>,
+}
+
+impl PluginLoadDiagnostics {
+    pub(crate) fn new(cleanup: Arc<PluginCleanupLedger>) -> Arc<Self> {
+        Arc::new(Self {
+            cleanup,
+            messages: Mutex::default(),
+        })
+    }
+
+    fn push(&self, message: &str) {
+        let mut messages = self.messages.lock().unwrap_or_else(|e| e.into_inner());
+        if messages.0.len() >= 32 {
+            messages.1 = messages.1.saturating_add(1);
+        } else {
+            let mut limit = 2048.min(message.len());
+            while !message.is_char_boundary(limit) {
+                limit -= 1;
+            }
+            let mut line: String = message[..limit]
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect();
+            if limit < message.len() {
+                line.push('…');
+            }
+            messages.0.push(format!("extension: {line}"));
+        }
+    }
+
+    pub(crate) fn take(&self) -> Vec<String> {
+        let (mut messages, suppressed) =
+            std::mem::take(&mut *self.messages.lock().unwrap_or_else(|e| e.into_inner()));
+        if suppressed != 0 {
+            messages.push(format!(
+                "extension: {suppressed} additional warnings suppressed"
+            ));
+        }
+        messages
+    }
+}
+
+impl PluginDiagnostics for PluginLoadDiagnostics {
+    fn warn(&self, message: &str) {
+        self.push(message);
+    }
+
+    fn unsupported(&self, message: &str) {
+        self.push(message);
+    }
+
+    fn track_cleanup(&self, receipt: PluginCleanupReceipt) {
+        self.cleanup.track_cleanup(receipt);
+    }
+}
+
 const MAX_PENDING_RECEIPTS: usize = 1024;
 #[derive(Default)]
 struct State {

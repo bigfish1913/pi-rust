@@ -91,6 +91,26 @@ struct UiDialogEntry {
     cancelled: bool,
 }
 
+/// The notification levels supported by Pi's `ctx.ui.notify`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiNotificationLevel {
+    Info,
+    Warning,
+    Error,
+}
+
+/// A fire-and-forget notification queued for the current UI.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UiNotification {
+    pub message: String,
+    pub notify_type: Option<UiNotificationLevel>,
+}
+
+const MAX_UI_NOTIFICATIONS: usize = 32;
+const MAX_UI_NOTIFICATION_BYTES: usize = 4096;
+
 struct UiDialogState {
     attached: bool,
     /// Monotonic local attachment generation used to retire stale UI bridges
@@ -104,6 +124,7 @@ struct UiDialogState {
     /// to reach *that* client — the terminal is not where the user is looking.
     external_takeover: bool,
     pending: VecDeque<String>,
+    notifications: VecDeque<UiNotification>,
     active: HashMap<String, UiDialogEntry>,
     cancelled_tool_calls: std::collections::HashSet<String>,
 }
@@ -130,10 +151,36 @@ impl UiDialogMailbox {
                 attachment_generation: 0,
                 external_takeover: false,
                 pending: VecDeque::new(),
+                notifications: VecDeque::new(),
                 active: HashMap::new(),
                 cancelled_tool_calls: std::collections::HashSet::new(),
             })),
         }
+    }
+
+    /// Queue a Pi-style notification with `message` and optional `notifyType`.
+    pub fn notify(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        let notification: UiNotification = serde_json::from_value(args)
+            .map_err(|error| format!("invalid UI notification: {error}"))?;
+        if notification.message.trim().is_empty()
+            || notification.message.len() > MAX_UI_NOTIFICATION_BYTES
+        {
+            return Err("notification message must contain 1–4096 bytes".into());
+        }
+        let mut state = self.state.lock().map_err(|_| "UI mailbox unavailable")?;
+        if state.notifications.len() >= MAX_UI_NOTIFICATIONS {
+            return Err("UI notification queue is full".into());
+        }
+        state.notifications.push_back(notification);
+        Ok(serde_json::json!({"queued":true}))
+    }
+
+    /// Drain notifications without opening or completing any dialog request.
+    pub fn take_notifications(&self) -> VecDeque<UiNotification> {
+        self.state
+            .lock()
+            .map(|mut state| std::mem::take(&mut state.notifications))
+            .unwrap_or_default()
     }
 
     /// Mark an interactive consumer as available. Re-attaching starts a new
@@ -867,6 +914,30 @@ pub trait RuntimeActionHost: Send + Sync {
         Err("IndependentRun is not supported by this host".into())
     }
 
+    /// Supply the tool call ID authenticated by the invocation bridge.
+    async fn independent_run_for_tool(
+        &self,
+        owner: u64,
+        args: serde_json::Value,
+        _tool_call_id: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        self.independent_run(owner, args).await
+    }
+
+    /// Host-only child observation commands. Never dispatched by the plugin ABI.
+    fn supports_child_observations(&self) -> bool {
+        false
+    }
+
+    /// Query or cancel a child within the current parent session.
+    fn child_observations(
+        &self,
+        _parent: &str,
+        _request: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err("child observations are not supported by this host".into())
+    }
+
     /// `GetSessionBranch` — query custom entries on the current main branch.
     /// Required: non-empty `customTypes` string array. Optional: `afterSeq`
     /// (exclusive), `limit` (positive), `order` (`oldestFirst` default or
@@ -912,7 +983,7 @@ pub trait RuntimeActionHost: Send + Sync {
 /// and dropped candidate sessions cannot leave dereferenceable dangling pointers.
 pub struct ActionBridge {
     /// Some(child) only for a live host-created tool invocation.
-    invocation: Option<(bool, String, tokio_util::sync::CancellationToken)>,
+    invocation: Option<ToolInvocation>,
     execution_context: Option<serde_json::Value>,
     tool_program: Option<Arc<rpi_agent::tool_program::ToolProgram>>,
     stdio: crate::StdioLifecycle,
@@ -939,6 +1010,13 @@ pub struct ActionBridge {
     /// B5d staleness flag. Shared so [`invalidate`] flips it for every clone.
     /// `true` while this bridge is the live session's bridge.
     active: Arc<AtomicBool>,
+}
+
+struct ToolInvocation {
+    child: bool,
+    key: String,
+    signal: tokio_util::sync::CancellationToken,
+    tool_call_id: Option<String>,
 }
 
 impl ActionBridge {
@@ -976,10 +1054,20 @@ impl ActionBridge {
             .get(&id)
             .and_then(|entry| entry.bridge.upgrade())
     }
+    #[cfg(test)]
     pub(crate) fn for_invocation(
         &self,
         child: bool,
         signal: tokio_util::sync::CancellationToken,
+    ) -> Arc<Self> {
+        self.for_tool_invocation(child, signal, None)
+    }
+
+    pub(crate) fn for_tool_invocation(
+        &self,
+        child: bool,
+        signal: tokio_util::sync::CancellationToken,
+        tool_call_id: Option<String>,
     ) -> Arc<Self> {
         let tool_program = rpi_agent::tool_program::current();
         if let Some(program) = &tool_program {
@@ -999,7 +1087,12 @@ impl ActionBridge {
                 serde_json::Value::Bool(false);
         }
         Arc::new(Self {
-            invocation: Some((child, uuid::Uuid::new_v4().to_string(), signal)),
+            invocation: Some(ToolInvocation {
+                child,
+                key: uuid::Uuid::new_v4().to_string(),
+                signal,
+                tool_call_id,
+            }),
             execution_context,
             tool_program,
             stdio: self.stdio.clone(),
@@ -1024,7 +1117,7 @@ impl ActionBridge {
             || !self
                 .invocation
                 .as_ref()
-                .is_some_and(|(_, _, signal)| !signal.is_cancelled())
+                .is_some_and(|invocation| !invocation.signal.is_cancelled())
         {
             return Err("result reference requires a live invocation bridge".into());
         }
@@ -1042,7 +1135,7 @@ impl ActionBridge {
             || !self
                 .invocation
                 .as_ref()
-                .is_some_and(|(_, _, signal)| !signal.is_cancelled())
+                .is_some_and(|invocation| !invocation.signal.is_cancelled())
         {
             return Err("content parts require a live invocation bridge".into());
         }
@@ -1052,10 +1145,14 @@ impl ActionBridge {
             .resolve_content_parts(parts)
     }
     pub(crate) fn invocation_key(&self) -> Option<&str> {
-        self.invocation.as_ref().map(|(_, key, _)| key.as_str())
+        self.invocation
+            .as_ref()
+            .map(|invocation| invocation.key.as_str())
     }
     pub(crate) fn is_independent_invocation(&self) -> bool {
-        self.invocation.as_ref().is_some_and(|(child, _, _)| *child)
+        self.invocation
+            .as_ref()
+            .is_some_and(|invocation| invocation.child)
     }
     pub(crate) fn enter_invocation(self: &Arc<Self>) -> InvocationGuard {
         InvocationGuard {
@@ -1500,6 +1597,7 @@ async fn dispatch(
         RuntimeActionId::ReloadModels => host.reload_models(args).await,
         RuntimeActionId::GetCliFlag => host.get_cli_flag(args).await,
         RuntimeActionId::UiDialog => ui_dialog.handle(args),
+        RuntimeActionId::UiNotify => ui_dialog.notify(args),
         // UI-only action: handled by the bridge (no harness call), exactly like
         // `UiDialog`. Written straight into the shared registry the TUI polls.
         RuntimeActionId::SetStatus => ext_status.handle(args),
@@ -1745,14 +1843,19 @@ fn run_action(
             args.get("op").and_then(serde_json::Value::as_str),
             Some("poll" | "cancel" | "dispose" | "release_result")
         );
-        let authenticated = bridge.invocation.as_ref().is_some_and(|(_, key, signal)| {
-            (cleanup || !signal.is_cancelled())
+        let authenticated = bridge.invocation.as_ref().is_some_and(|invocation| {
+            (cleanup || !invocation.signal.is_cancelled())
                 && (invocation_thread
                     || runtime_key.as_ref().and_then(serde_json::Value::as_str)
-                        == Some(key.as_str()))
+                        == Some(invocation.key.as_str()))
         });
         if let Some(capability) = bridge.tool_program.clone().filter(|_| authenticated) {
-            let signal = bridge.invocation.as_ref().expect("authenticated").2.clone();
+            let signal = bridge
+                .invocation
+                .as_ref()
+                .expect("authenticated")
+                .signal
+                .clone();
             bridge.runtime.spawn(async move {
                 if signal.is_cancelled() {
                     capability.cancel_all();
@@ -1777,37 +1880,34 @@ fn run_action(
             args.get("op").and_then(serde_json::Value::as_str),
             Some("poll" | "cancel" | "dispose")
         );
-        let allowed = bridge
-            .invocation
-            .as_ref()
-            .is_some_and(|(child, key, signal)| {
-                !child
-                    && (cleanup || !signal.is_cancelled())
-                    && (invocation_thread
-                        || runtime_key.as_ref().and_then(serde_json::Value::as_str)
-                            == Some(key.as_str()))
-            });
+        let allowed = bridge.invocation.as_ref().is_some_and(|invocation| {
+            !invocation.child
+                && (cleanup || !invocation.signal.is_cancelled())
+                && (invocation_thread
+                    || runtime_key.as_ref().and_then(serde_json::Value::as_str)
+                        == Some(invocation.key.as_str()))
+        });
         if !allowed {
             let _ = tx.send(Err(
                 "IndependentRun requires a live top-level tool invocation".into(),
             ));
         } else {
             let owner = bridge.plugin_identity.as_ref().map_or(0, |(id, _)| *id);
-            let signal = bridge
-                .invocation
-                .as_ref()
-                .expect("authorized invocation")
-                .2
-                .clone();
+            let invocation = bridge.invocation.as_ref().expect("authorized invocation");
+            let signal = invocation.signal.clone();
+            let tool_call_id = invocation.tool_call_id.clone();
             bridge.runtime.spawn(async move {
                 let result = rpi_agent::tool_execution_scope::with_invocation_signal(
                     signal,
-                    host.independent_run(owner, args),
+                    host.independent_run_for_tool(owner, args, tool_call_id),
                 )
                 .await;
                 let _ = tx.send(result);
             });
         }
+    } else if action == RuntimeActionId::UiNotify {
+        // One-way UI writes finish here even on a current-thread runtime.
+        let _ = tx.send(ui_dialog.notify(args));
     } else if action == RuntimeActionId::SetStatus {
         // Same reasoning as `UiDialog`: this action never touches the harness,
         // so it must not need a Tokio worker. A plugin calling it from inside a
@@ -1962,8 +2062,10 @@ mod tests {
             RuntimeActionId::try_from(33),
             Ok(RuntimeActionId::IndependentRun)
         );
+        // UiNotify writes only to the UI mailbox.
+        assert_eq!(RuntimeActionId::try_from(34), Ok(RuntimeActionId::UiNotify));
         assert!(
-            RuntimeActionId::try_from(34).is_err(),
+            RuntimeActionId::try_from(35).is_err(),
             "a new RuntimeActionId was added: re-verify that host-only child-agent control \
              (un-owner-scoped roster/stop) is still unreachable from the plugin ABI"
         );
@@ -2758,6 +2860,61 @@ mod tests {
         assert_eq!(mailbox.pending_len(), 1);
         mailbox.take_pending().unwrap();
         assert!(mailbox.take_pending().is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ui_notify_routes_synchronously_and_never_opens_a_dialog() {
+        let mailbox = UiDialogMailbox::new();
+        let bridge = ActionBridge::with_ui_dialog(
+            Handle::current(),
+            Arc::new(MockHost {
+                prompt: String::new(),
+                saw: Mutex::new(Vec::new()),
+            }),
+            mailbox.clone(),
+        );
+        let mut out = StbString::empty();
+        assert_eq!(
+            trampoline_runtime_action(
+                u32::from(RuntimeActionId::UiNotify),
+                StbStringRef::from_str(r#"{"message":"loaded","notifyType":"warning"}"#),
+                &mut out,
+                bridge.user_data(),
+            ),
+            0
+        );
+        let _reply = unsafe {
+            rpi_plugin_sdk::callbacks::OwnedString::from_raw(out, Some(crate::host_free_string))
+        };
+        let mut batch = mailbox.take_notifications();
+        let notice = batch.pop_front().unwrap();
+        assert_eq!(notice.message, "loaded");
+        assert_eq!(notice.notify_type, Some(UiNotificationLevel::Warning));
+        assert!(batch.is_empty());
+        assert_eq!(mailbox.pending_len(), 0);
+    }
+
+    #[test]
+    fn ui_notification_queue_rejects_invalid_and_excess_messages() {
+        let mailbox = UiDialogMailbox::new();
+        assert!(mailbox
+            .notify(serde_json::json!({"message":"too big".repeat(1000)}))
+            .is_err());
+        assert!(mailbox
+            .notify(serde_json::json!({"message":"text","notifyType":"debug"}))
+            .is_err());
+        for index in 0..MAX_UI_NOTIFICATIONS {
+            mailbox
+                .notify(serde_json::json!({"message":index.to_string()}))
+                .unwrap();
+        }
+        assert!(mailbox
+            .notify(serde_json::json!({"message":"full"}))
+            .is_err());
+        let batch = mailbox.take_notifications();
+        assert_eq!(batch.len(), MAX_UI_NOTIFICATIONS);
+        assert_eq!(batch[0].message, "0");
+        assert_eq!(batch[0].notify_type, None);
     }
 
     /// `ListCommands` must route through the trampoline to the host method, and

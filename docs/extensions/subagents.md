@@ -85,6 +85,20 @@
 未知或已释放 handle 返回错误。handle 绑定创建它的插件 owner，其他插件
 不能通过知道 ID 来读取、取消或释放任务，JSON 不能伪造 owner。
 
+## 父会话 RPC 观察
+
+启用了原生扩展桥接的 RPC 宿主通过 `ready.childAgents` 声明 v1。
+控制父会话的客户端可调用 `get_child_agents`、`get_child_agent_events`
+和 `cancel_child_agent`。请求携带 `version: 1` 和 `parentSessionId`。
+事件与取消请求还携带列表返回的 `epoch` 和 `childId`。`parentToolCallId`
+由宿主从已认证的工具调用取得。
+
+事件查询使用 `afterSeq` 和 `limit`。每页最多 32 条 / 128 KiB，客户端从
+`nextSeq` 继续。宿主最多保留 32 个子任务，每个 256 条 / 1 MiB。
+超大的单条事件显示为 `observation_gap`，游标早于保留范围时返回
+`resyncRequired`。`dispose` 后仍可读取保留的记录，宿主重启会产生新 epoch。
+取消响应表示宿主已接受取消信号，任务清理仍由原生运行器执行。
+
 ## 继承与清理边界
 
 - 子任务在新的内存 Session 中运行，不产生持久化会话文件，也不复制或修改父历史。
