@@ -9,6 +9,7 @@ use super::component::Component;
 use super::fuzzy::fuzzy_filter;
 use crate::utils::{truncate_to_width, visible_width};
 
+const DEFAULT_MIN_PRIMARY_COLUMN_WIDTH: usize = 1;
 const DEFAULT_PRIMARY_COLUMN_WIDTH: usize = 32;
 const PRIMARY_COLUMN_GAP: usize = 2;
 const MIN_DESCRIPTION_WIDTH: usize = 10;
@@ -442,13 +443,11 @@ impl SelectList {
         let raw_min = self
             .layout
             .min_primary_column_width
-            .or(self.layout.max_primary_column_width)
-            .unwrap_or(DEFAULT_PRIMARY_COLUMN_WIDTH);
+            .unwrap_or(DEFAULT_MIN_PRIMARY_COLUMN_WIDTH);
         let raw_max = self
             .layout
             .max_primary_column_width
-            .or(self.layout.min_primary_column_width)
-            .unwrap_or(DEFAULT_PRIMARY_COLUMN_WIDTH);
+            .unwrap_or_else(|| DEFAULT_PRIMARY_COLUMN_WIDTH.max(raw_min));
 
         let min = raw_min.min(raw_max).max(1);
         let max = raw_min.max(raw_max).max(1);
@@ -498,7 +497,7 @@ impl SelectList {
 
                 if remaining > MIN_DESCRIPTION_WIDTH {
                     let truncated_desc =
-                        truncate_to_width(&normalize_single_line(description), remaining, "");
+                        truncate_to_width(&normalize_single_line(description), remaining, "…");
                     if is_selected {
                         return (self.theme.selected_text)(&format!(
                             "{}{}{}{}",
@@ -536,7 +535,7 @@ impl SelectList {
         if let Some(ref truncate_fn) = self.layout.truncate_primary {
             truncate_fn(display, max_width, column_width)
         } else {
-            truncate_to_width(display, max_width, "")
+            truncate_to_width(display, max_width, "…")
         }
     }
 }
@@ -678,5 +677,119 @@ mod tests {
             &["one".to_string(), "two".to_string()]
         );
         assert!(list.render(40)[0].contains("[x]"));
+    }
+
+    #[test]
+    fn default_layout_shrinks_primary_column_to_widest_item() {
+        use crate::ansi::strip_ansi;
+
+        let items = vec![
+            SelectItem::new("m1", "Claude Sonnet 4.5").with_description("anthropic · 200k"),
+            SelectItem::new("m2", "GPT-5").with_description("openai · 128k"),
+        ];
+        let list = SelectList::new(items, 5);
+        let lines = list.render(80);
+        let row0 = strip_ansi(&lines[0]);
+        let row1 = strip_ansi(&lines[1]);
+
+        // "Claude Sonnet 4.5" is 17 cols + 2 gap = 19 primary width (plus 2
+        // prefix -> description starts at col 21, not the old hardcoded 34).
+        let desc_col0 = visible_width(&row0[..row0.find("anthropic").unwrap()]);
+        let desc_col1 = visible_width(&row1[..row1.find("openai").unwrap()]);
+        assert_eq!(desc_col0, 21, "unexpected primary column width: {row0:?}");
+        assert_eq!(desc_col1, 21, "rows must share aligned column: {row1:?}");
+    }
+
+    #[test]
+    fn truncates_primary_and_cjk_description_with_ellipsis() {
+        use crate::ansi::strip_ansi;
+
+        let items = vec![
+            SelectItem::new("e1", "message #2").with_description(
+                "e1 — 请检查 `src/main.rs` 并给出重构方案，包含性能基准与回滚步骤说明",
+            ),
+            SelectItem::new(
+                "long",
+                "very-long-primary-label-that-exceeds-thirty-two-columns",
+            )
+            .with_description("short desc"),
+        ];
+        let list = SelectList::new(items, 5);
+
+        let lines_80 = list.render(80);
+        for line in &lines_80 {
+            assert!(
+                visible_width(line) <= 80,
+                "row exceeded 80 cols: {} ({line:?})",
+                visible_width(line)
+            );
+        }
+        let cjk_row = strip_ansi(&lines_80[0]);
+        assert!(
+            cjk_row.ends_with('…'),
+            "truncated CJK description must end with ellipsis: {cjk_row:?}"
+        );
+        let long_primary_row = strip_ansi(&lines_80[1]);
+        assert!(
+            long_primary_row.contains('…'),
+            "truncated primary label must include ellipsis: {long_primary_row:?}"
+        );
+
+        // Narrow width without room for description still truncates primary with `…`.
+        let lines_30 = list.render(30);
+        for line in &lines_30 {
+            assert!(
+                visible_width(line) <= 30,
+                "row exceeded 30 cols: {} ({line:?})",
+                visible_width(line)
+            );
+        }
+        let narrow_long = strip_ansi(&lines_30[1]);
+        assert!(
+            narrow_long.ends_with('…'),
+            "narrow primary truncation must end with ellipsis: {narrow_long:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_min_primary_column_width_is_respected_and_clamped_on_narrow() {
+        use crate::ansi::strip_ansi;
+
+        let items = vec![
+            SelectItem::new("s1", "short session").with_description("2m ago"),
+            SelectItem::new(
+                "s2",
+                "a-session-title-that-is-longer-than-sixty-columns-for-narrow-check",
+            )
+            .with_description("5m ago"),
+        ];
+        let mut list = SelectList::new(items, 5);
+        list.set_layout(SelectListLayoutOptions {
+            min_primary_column_width: Some(56),
+            max_primary_column_width: Some(72),
+            truncate_primary: None,
+        });
+
+        let wide = list.render(120);
+        let wide_row0 = strip_ansi(&wide[0]);
+        let desc_col = visible_width(&wide_row0[..wide_row0.find("2m ago").unwrap()]);
+        assert!(
+            desc_col >= 58,
+            "explicit min_primary_column_width=56 must be respected on wide viewport: {wide_row0:?}"
+        );
+
+        let narrow = list.render(60);
+        for line in &narrow {
+            assert!(
+                visible_width(line) <= 60,
+                "narrow row exceeded 60 cols: {} ({line:?})",
+                visible_width(line)
+            );
+        }
+        let narrow_row1 = strip_ansi(&narrow[1]);
+        assert!(
+            narrow_row1.contains('…'),
+            "narrow clamped primary label should truncate with ellipsis: {narrow_row1:?}"
+        );
     }
 }
