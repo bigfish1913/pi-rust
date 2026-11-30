@@ -308,12 +308,35 @@ pub(super) fn welcome_capability_line(label: &str, names: &[String]) -> String {
     )
 }
 
-/// Add the `/help` command listing to the chat container.
-pub(super) fn add_help_message(container: &Arc<Container>) {
+/// Render aligned `label — description` rows into `container`.
+/// Padding is computed from plain `visible_width` BEFORE coloring so ANSI SGR
+/// escape sequences never break the em-dash column alignment.
+fn add_two_column_rows(container: &Arc<Container>, rows: &[(impl AsRef<str>, impl AsRef<str>)]) {
     let c = current_theme().colors;
-    // Section header + a thin themed rule, then a two-column command table:
-    // `cmd` in accent, `— desc` in muted. The old single-space layout made
-    // the description column wander depending on command length.
+    let col_w = rows
+        .iter()
+        .map(|(label, _)| rpi_tui::visible_width(label.as_ref()))
+        .max()
+        .unwrap_or(0);
+    for (label, desc) in rows {
+        let label = label.as_ref();
+        let pad = " ".repeat(col_w.saturating_sub(rpi_tui::visible_width(label)));
+        let row = format!(
+            "  {}{}  {}  {}",
+            c.accent.fg(label),
+            pad,
+            c.dim.fg("—"),
+            c.muted.fg(desc.as_ref())
+        );
+        container.add_child(Arc::new(Text::new(row, 1, 0)));
+    }
+}
+
+/// Add the `/help` command listing to the chat container, derived dynamically
+/// from `registry` so every registered command, alias, and extension command
+/// stays in sync with dispatch.
+pub(super) fn add_help_message(container: &Arc<Container>, registry: &CommandRegistry) {
+    let c = current_theme().colors;
     container.add_child(Arc::new(Text::new(
         c.md_heading.fg(&tui_bold("📚 Available Commands")),
         1,
@@ -321,46 +344,8 @@ pub(super) fn add_help_message(container: &Arc<Container>) {
     )));
     container.add_child(Arc::new(Spacer::new(1)));
 
-    let cmds: &[(&str, &str)] = &[
-        ("/help, /?", "Show this help message"),
-        ("/clear, /new", "Clear the conversation"),
-        ("/exit, /quit, /q", "Exit the application"),
-        ("/version, /v", "Show version information"),
-        ("/changelog", "Show recent release changes"),
-        (
-            "/history",
-            "Browse older/newer/latest history (default: older)",
-        ),
-        ("/model, /m", "Choose a model (live switch)"),
-        (
-            "/provider",
-            "Switch provider now, or add/remove provider configuration",
-        ),
-        ("/thinking, /think", "Set reasoning depth (selector)"),
-        ("/tools", "Toggle built-in tools on/off"),
-        ("/images", "Toggle inline image rendering"),
-        ("/session", "List saved sessions"),
-        ("/theme", "Choose a theme (selector)"),
-        ("/context", "Browse loaded resources (Esc to close)"),
-        ("/compact", "Compact the conversation"),
-        ("/copy", "Copy last reply to clipboard"),
-        ("/hotkeys", "Show keyboard shortcuts"),
-        ("/skill:<name>", "Invoke a skill with optional instructions"),
-        (
-            "/skills",
-            "List skills (legacy invocation: /skills <name> [instructions])",
-        ),
-    ];
-    let cmd_w = cmds.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
-    for (cmd, desc) in cmds {
-        let row = format!(
-            "  {:<cmd_w$}  {}  {}",
-            c.accent.fg(cmd),
-            c.dim.fg("—"),
-            c.muted.fg(desc)
-        );
-        container.add_child(Arc::new(Text::new(row, 1, 0)));
-    }
+    let cmds = registry.help_entries();
+    add_two_column_rows(container, &cmds);
     container.add_child(Arc::new(Spacer::new(1)));
 }
 
@@ -490,16 +475,7 @@ pub(super) fn add_hotkeys_message(container: &Arc<Container>) {
         ("PageUp/Down", "Scroll transcript by one page"),
         ("Home / End", "Jump to transcript start / latest output"),
     ];
-    let key_w = keys.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
-    for (key, desc) in keys {
-        let row = format!(
-            "  {:<key_w$}  {}  {}",
-            c.accent.fg(key),
-            c.dim.fg("—"),
-            c.muted.fg(desc)
-        );
-        container.add_child(Arc::new(Text::new(row, 1, 0)));
-    }
+    add_two_column_rows(container, keys);
     container.add_child(Arc::new(Spacer::new(1)));
 }
 
@@ -613,14 +589,157 @@ pub(super) fn sanitize_error_message(text: &str) -> String {
     }
 }
 
+/// Resolved usage totals shown by `/usage`, unified with the footer's
+/// current-branch `BranchOverview` so resumed/imported/branched sessions never
+/// report zeros or include off-branch totals.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct UsageDisplayStats {
+    pub(super) message_count: u64,
+    pub(super) total_tokens: i64,
+    pub(super) cached_tokens: i64,
+    pub(super) uncached_tokens: i64,
+    pub(super) cost_total: f64,
+    pub(super) input_tokens: i64,
+    pub(super) output_tokens: i64,
+    pub(super) latest_cache_hit_rate: Option<f64>,
+}
+
+impl UsageDisplayStats {
+    pub(super) fn cache_hit_ratio(&self) -> Option<f64> {
+        let input = self.cached_tokens + self.uncached_tokens;
+        if input <= 0 {
+            return None;
+        }
+        Some(self.cached_tokens as f64 / input as f64)
+    }
+}
+
+pub(super) fn resolve_usage_display_stats(
+    stats: Option<&crate::agent_session::SessionUsageStats>,
+    overview: Option<&rpi_harness::session::types::BranchOverview>,
+) -> Option<UsageDisplayStats> {
+    if stats.is_none() && overview.is_none() {
+        return None;
+    }
+    let message_count = stats.map(|s| s.message_count).unwrap_or(0);
+    if let Some(overview) = overview {
+        let overview_has_usage = overview.input > 0
+            || overview.output > 0
+            || overview.cache_read > 0
+            || overview.cache_write > 0
+            || overview.cost_total > 0.0;
+        if overview_has_usage
+            || message_count > 0
+            || stats.is_none_or(|s| {
+                s.total_tokens == 0
+                    && s.cached_tokens == 0
+                    && s.uncached_tokens == 0
+                    && s.cost_total == 0.0
+            })
+        {
+            let cached_tokens = overview.cache_read;
+            let uncached_tokens = overview.input + overview.cache_write;
+            let total_tokens =
+                overview.input + overview.output + overview.cache_read + overview.cache_write;
+            return Some(UsageDisplayStats {
+                message_count,
+                total_tokens,
+                cached_tokens,
+                uncached_tokens,
+                cost_total: overview.cost_total,
+                input_tokens: overview.input,
+                output_tokens: overview.output,
+                latest_cache_hit_rate: overview.cache_hit_rate,
+            });
+        }
+    }
+    let stats = stats?;
+    Some(UsageDisplayStats {
+        message_count,
+        total_tokens: stats.total_tokens,
+        cached_tokens: stats.cached_tokens,
+        uncached_tokens: stats.uncached_tokens,
+        cost_total: stats.cost_total,
+        input_tokens: stats.uncached_tokens,
+        output_tokens: stats
+            .total_tokens
+            .saturating_sub(stats.cached_tokens + stats.uncached_tokens),
+        latest_cache_hit_rate: None,
+    })
+}
+
+pub(super) fn format_usage_markdown(
+    usage: &UsageDisplayStats,
+    snapshot: Option<&rpi_harness::agent_harness::LaneSnapshot>,
+) -> String {
+    let mut lines = vec![
+        "## Usage".to_string(),
+        String::new(),
+        format!("- messages: {}", usage.message_count),
+        format!("- total tokens: {}", usage.total_tokens),
+        format!("- cached tokens: {}", usage.cached_tokens),
+        format!("- uncached tokens: {}", usage.uncached_tokens),
+        format!("- cost: ${:.4}", usage.cost_total),
+    ];
+    match usage.cache_hit_ratio() {
+        Some(ratio) => {
+            let pct = ratio * 100.0;
+            match usage.latest_cache_hit_rate {
+                Some(latest) if (pct - latest).abs() >= 0.05 => lines.push(format!(
+                    "- cache hit ratio: {:.1}% (latest: {:.1}%)",
+                    pct, latest
+                )),
+                _ => lines.push(format!("- cache hit ratio: {:.1}%", pct)),
+            }
+        }
+        None => lines.push("- cache hit ratio: n/a (no input yet)".to_string()),
+    }
+    lines.push(String::new());
+    lines.push(format!(
+        "- input / output: {} / {}",
+        usage.input_tokens, usage.output_tokens
+    ));
+    if let Some(snapshot) = snapshot {
+        lines.push(String::new());
+        lines.push(format!("- lane: `{}`", snapshot.lane));
+        lines.push(format!(
+            "- leaf: `{}`",
+            snapshot.leaf_id.clone().unwrap_or_else(|| "(empty)".into())
+        ));
+        if let Some(active) = &snapshot.active {
+            lines.push(format!(
+                "- active operation: {} (`{}`)",
+                active.kind.as_str(),
+                active.run_id
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Render `/usage` markdown through `Markdown` so headings and inline code
+/// render with theme styling rather than exposing raw `##` or backticks.
+pub(super) fn add_usage_message(container: &Arc<Container>, markdown: &str) {
+    container.add_child(Arc::new(Markdown::new(markdown.to_owned(), 1, 0)));
+    container.add_child(Arc::new(Spacer::new(1)));
+}
+
 /// Add a neutral note (e.g. unsupported-command message) to the chat container.
 pub(super) fn add_note_message(container: &Arc<Container>, text: &str) {
     let c = current_theme().colors;
-    container.add_child(Arc::new(Text::new(
-        format!("  {} {}", c.info.fg("ℹ"), c.muted.fg(text)),
-        1,
-        0,
-    )));
+    let mut lines = text.split('\n');
+    let first = lines.next().unwrap_or("");
+    let first = first.strip_suffix('\r').unwrap_or(first);
+    let mut formatted = format!("  {} {}", c.info.fg("ℹ"), c.muted.fg(first));
+    for continuation in lines {
+        let continuation = continuation.strip_suffix('\r').unwrap_or(continuation);
+        formatted.push('\n');
+        if !continuation.is_empty() {
+            formatted.push_str("    ");
+            formatted.push_str(&c.muted.fg(continuation));
+        }
+    }
+    container.add_child(Arc::new(Text::new(formatted, 1, 0)));
     container.add_child(Arc::new(Spacer::new(1)));
 }
 
