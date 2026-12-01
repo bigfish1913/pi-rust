@@ -113,7 +113,9 @@ pub use tool_result_transform::{
     with_tool_result_transform, InactiveToolResultRegistry,
 };
 mod panel;
-pub use panel::{ExtensionPanel, PanelAnchor, PanelHighlight, PanelHighlightColor, PanelLayout};
+pub use panel::{
+    ExtensionPanel, FooterVisibility, PanelAnchor, PanelHighlight, PanelHighlightColor, PanelLayout,
+};
 pub use tool::{PluginToolAdapter, PluginToolHandle, ToolCallContext};
 pub use translate::{
     dispatch_data_event, dispatch_data_event_claiming, dispatch_empty_event,

@@ -267,7 +267,7 @@ Use `RuntimeActionId::UiComponent` (22). Each plugin owns its own component IDs.
 Register once, then send content updates without repeating the layout:
 
 ```json
-{"op":"register","id":"monitor","type":"text","slot":"footer.after","order":10,"width":240,"maxHeight":1,"border":false,"visible":false}
+{"op":"register","id":"monitor","type":"text","slot":"editor.below","anchor":"top-center","order":10,"width":240,"maxHeight":1,"border":false,"visible":false}
 {"op":"update","id":"monitor","text":"TPS 252 · TTFT 0.42s"}
 {"op":"show","id":"monitor"}
 {"op":"configure","id":"monitor","slot":"sidebar.right","width":40,"maxHeight":8}
@@ -282,22 +282,35 @@ Updating an unregistered ID returns an error. Plugin unload removes its componen
 Use `RuntimeActionId::SetStatus` with `key` and `value` for legacy footer statuses;
 the old `panel` payload has been removed.
 
-Slots: `footer.after`, `sidebar.left`, `sidebar.right`, `overlay`.
-Components sort by `order` (default 0), then plugin identity and ID.
-Layout fields: `anchor`, `offsetX`, `offsetY`, `width`, `maxHeight`,
-`minScreenWidth`, `border`. Anchors use the nine conventional positions from
-`top-left` to `bottom-right`, with `left-center` and `right-center`.
+`editor.above` and `editor.below` render immediately above and below the prompt
+editor in both regular and fullscreen modes. `footer.after` renders after the
+built-in footer. These slots default to left alignment. Set `anchor` to
+`top-left`, `top-center`, or `top-right` for horizontal alignment. Regular-mode
+sidebars use the same alignment rules. Components in a slot sort by `order`
+(default 0), then plugin identity and ID.
+
+`register` and `configure` accept `anchor`, `offsetX`, `offsetY`, `width`,
+`maxHeight`, `minScreenWidth`, `border`, and `footerVisibility`. Anchors use the
+nine conventional positions from `top-left` to `bottom-right`, with
+`left-center` and `right-center`.
 Width is 4–240 columns, maxHeight is 1–80 rows. Content is limited to 64 lines,
 2048 UTF-8 bytes per line and 256 bytes per title. Controls are stripped by the
 renderer and Unicode display widths are respected. Each plugin may register 32
 components. Invalid changes preserve the previous state.
 
-Footer rows render below usage in both terminal modes. Sidebars reserve space in
-fullscreen mode; native scrollback shows their content above the editor. Overlays
-use the visible transcript viewport. Passive components do not change input focus.
-Headless hosts store components without rendering them. Older hosts reject action 22;
-plugins should handle that error. This API supports text components; interactive
-questions continue to use `UiDialog`.
+`footerVisibility` is a request from a visible, populated `editor.above`,
+`editor.below`, or `footer.after` component at widths that meet `minScreenWidth`.
+`context` keeps the directory, branch and session row. `hidden` hides the built-in
+footer. `full` withdraws the request. The user opts in with `--tui-footer auto`.
+When several components request different modes, `hidden` takes precedence over
+`context`. Hiding or removing a component withdraws its request.
+
+`sidebar.left` and `sidebar.right` reserve space in fullscreen mode. In regular
+mode they appear above the editor. `overlay` uses the visible transcript viewport.
+Passive components leave input focus with the current editor. Headless hosts store
+the components without rendering them. Older hosts may reject new slots or fields,
+or action 22 itself. Plugins can fall back to `footer.after` without
+`footerVisibility`. Use `UiDialog` for interactive questions.
 
 ## Why a hand-written C ABI
 
