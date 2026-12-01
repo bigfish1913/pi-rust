@@ -24,7 +24,6 @@ pub mod hooks;
 pub mod message;
 pub mod queue;
 pub mod stream_fn;
-pub mod task_changes;
 pub mod tool_execution_scope;
 pub mod tool_program;
 pub mod tool_program_observation;
@@ -49,7 +48,6 @@ pub use hooks::{
 pub use message::{AgentMessage, AgentMessageRole, CustomMessage};
 pub use queue::PendingMessageQueue;
 pub use stream_fn::{async_stream_fn, stream_fn, AsyncStreamFn, StreamFn, StreamSource};
-pub use task_changes::{task_change_summary, TaskChangeSummary, TaskChangedFile, MUTATING_TOOLS};
 pub use tool_result_context::{
     has_tool_result_context_directive, is_transient_tool_result, ToolResultContextRetention,
     EXPIRED_TOOL_RESULT_TEXT,
