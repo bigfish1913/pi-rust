@@ -45,8 +45,7 @@ struct View {
 }
 struct ViewPresentation {
     show_terminal_progress: bool,
-    footer: Arc<FooterComponent>,
-    footer_panels: Arc<dyn Component>,
+    editor_panels: panels::EditorPanels,
 }
 
 impl View {
@@ -61,8 +60,7 @@ impl View {
     ) -> Arc<Self> {
         let ViewPresentation {
             show_terminal_progress,
-            footer,
-            footer_panels,
+            editor_panels,
         } = presentation;
         let header = Arc::new(Text::new("BTW", 0, 0));
         let queued = Arc::new(Text::new("", 0, 0));
@@ -96,9 +94,11 @@ impl View {
             )))
             .shrink(0)
             .max_size(1),
+            StackEntry::new(editor_panels.above),
             StackEntry::new(editor.clone()).min_size(3).max_size(8),
-            StackEntry::new(footer.clone()),
-            StackEntry::new(footer_panels.clone()),
+            StackEntry::new(editor_panels.below),
+            StackEntry::new(editor_panels.footer),
+            StackEntry::new(editor_panels.after_footer),
         ]));
         let view = Arc::new(Self {
             owner,
@@ -306,8 +306,7 @@ pub(super) struct SideQuestionUi {
     suspended: bool,
     regular: bool,
     show_terminal_progress: bool,
-    footer: Arc<FooterComponent>,
-    footer_panels: Arc<dyn Component>,
+    editor_panels: panels::EditorPanels,
     revision: Option<u64>,
     session_id: String,
     focus_revision: u64,
@@ -319,8 +318,7 @@ impl SideQuestionUi {
         editor: Arc<Editor>,
         regular: bool,
         show_terminal_progress: bool,
-        footer: Arc<FooterComponent>,
-        footer_panels: Arc<dyn Component>,
+        editor_panels: panels::EditorPanels,
     ) -> Self {
         let workspace = Arc::new(HStack::from_entries(vec![StackEntry::new(main.clone())
             .basis(0)
@@ -336,8 +334,7 @@ impl SideQuestionUi {
             suspended: false,
             regular,
             show_terminal_progress,
-            footer,
-            footer_panels,
+            editor_panels,
             revision: None,
             session_id: String::new(),
             focus_revision: 0,
@@ -447,8 +444,7 @@ impl SideQuestionUi {
                         keys.clone(),
                         ViewPresentation {
                             show_terminal_progress: self.show_terminal_progress,
-                            footer: self.footer.clone(),
-                            footer_panels: self.footer_panels.clone(),
+                            editor_panels: self.editor_panels.clone(),
                         },
                     )
                 });

@@ -5,6 +5,14 @@ use rpi_tui::terminal::{InputEvent, Terminal, TerminalInfo};
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+fn editor_panels() -> panels::EditorPanels {
+    panels::EditorPanels::new(
+        rpi_extensions::ExtensionStatusMailbox::new(),
+        Arc::new(FooterComponent::new()),
+        crate::args::TuiFooter::Full,
+    )
+}
+
 struct TestTerminal(Arc<AtomicUsize>);
 impl Terminal for TestTerminal {
     fn info(&self) -> TerminalInfo {
@@ -92,14 +100,7 @@ impl Fixture {
             StackEntry::new(main_scroll.clone()).basis(0).grow(1),
             StackEntry::new(editor.clone()).shrink(0),
         ]));
-        let ui = SideQuestionUi::new(
-            main,
-            editor,
-            false,
-            true,
-            Arc::new(FooterComponent::new()),
-            Arc::new(Text::new("", 0, 0)),
-        );
+        let ui = SideQuestionUi::new(main, editor, false, true, editor_panels());
         let mut fixture = Self {
             ui,
             tui,
@@ -394,14 +395,7 @@ async fn regular_mode_uses_a_height_bounded_full_screen_and_restores_main_draft(
     let mut f = Fixture::new(false).await;
     let main = f.ui.main.clone();
     let editor = f.ui.main_editor.clone();
-    f.ui = SideQuestionUi::new(
-        main,
-        editor,
-        true,
-        true,
-        Arc::new(FooterComponent::new()),
-        Arc::new(Text::new("", 0, 0)),
-    );
+    f.ui = SideQuestionUi::new(main, editor, true, true, editor_panels());
     f.sync(true);
     let view = f.ui.view().unwrap();
     view.update(&snapshot(&format!(
