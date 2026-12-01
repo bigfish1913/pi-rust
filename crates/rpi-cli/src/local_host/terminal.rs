@@ -32,12 +32,22 @@ pub(super) struct TerminalRequest {
     pub footer: TuiFooter,
     pub theme: Option<String>,
     pub no_themes: bool,
-    geometry: Geometry,
+    geometry: AttachmentGeometry,
     images: ImageSupport,
 }
 
 fn footer_is_full(footer: &TuiFooter) -> bool {
     *footer == TuiFooter::Full
+}
+
+// Older Hosts ignore extra fields inside geometry, while TerminalRequest
+// itself denies unknown fields.
+#[derive(Deserialize, Serialize)]
+struct AttachmentGeometry {
+    #[serde(flatten)]
+    size: Geometry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    osc52_max_encoded_length: Option<usize>,
 }
 
 impl TerminalRequest {
@@ -48,7 +58,10 @@ impl TerminalRequest {
             footer: args.tui_footer,
             theme: args.theme.clone(),
             no_themes: args.no_themes,
-            geometry: Geometry::read(&terminal),
+            geometry: AttachmentGeometry {
+                size: Geometry::read(&terminal),
+                osc52_max_encoded_length: crate::interactive_tui::attachment_osc52_limit(&terminal),
+            },
             images: match rpi_tui::terminal_image::detect_capabilities().protocol {
                 ImageProtocol::None => ImageSupport::None,
                 ImageProtocol::Kitty => ImageSupport::Kitty,
@@ -117,6 +130,7 @@ struct Shared {
     forced: CancellationToken,
     idle_timeout: Option<Duration>,
     images: ImageSupport,
+    osc52_max_encoded_length: Option<usize>,
 }
 
 impl HostTerminal {
@@ -162,6 +176,10 @@ impl HostTerminal {
 
     pub(crate) fn idle_timeout(&self) -> Option<Duration> {
         self.shared.idle_timeout
+    }
+
+    pub(crate) fn osc52_max_encoded_length(&self) -> Option<usize> {
+        self.shared.osc52_max_encoded_length
     }
 
     pub(crate) fn image_capabilities(&self) -> TerminalCapabilities {
@@ -222,6 +240,17 @@ impl Terminal for HostTerminal {
             data = &data[end..];
         }
         buffer.push_str(data);
+    }
+
+    fn write_and_flush(&self, data: &str) -> io::Result<()> {
+        if !self.is_closing() {
+            self.write(data);
+            self.flush();
+            if !self.is_closing() {
+                return Ok(());
+            }
+        }
+        Err(io::ErrorKind::BrokenPipe.into())
     }
 
     fn hide_cursor(&self) {
@@ -295,12 +324,16 @@ pub(super) async fn serve(
     let (output_tx, mut output_rx) = mpsc::channel(QUEUE_CAPACITY);
     let disconnected = CancellationToken::new();
     let forced = CancellationToken::new();
-    if request.geometry.columns == 0 || request.geometry.rows == 0 {
+    let AttachmentGeometry {
+        size,
+        osc52_max_encoded_length,
+    } = request.geometry;
+    if size.columns == 0 || size.rows == 0 {
         return Err("terminal dimensions must be positive".into());
     }
     let terminal = HostTerminal {
         shared: Arc::new(Shared {
-            geometry: Mutex::new(request.geometry),
+            geometry: Mutex::new(size),
             output: output_tx,
             input: Mutex::new(input_rx),
             buffer: Mutex::new(String::new()),
@@ -308,6 +341,7 @@ pub(super) async fn serve(
             forced: forced.clone(),
             idle_timeout,
             images: request.images,
+            osc52_max_encoded_length,
         }),
     };
     let reader = tokio::spawn({

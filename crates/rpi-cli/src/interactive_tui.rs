@@ -39,9 +39,9 @@ mod history;
 mod sessions;
 use sessions::*;
 mod run;
-#[cfg(unix)]
-pub(crate) use run::edit_draft;
 use run::*;
+#[cfg(unix)]
+pub(crate) use run::{attachment_osc52_limit, edit_draft};
 mod terminal;
 pub(crate) use terminal::InteractiveTerminal;
 use terminal::TerminalInput;
@@ -2253,8 +2253,9 @@ pub(crate) async fn interactive_tui_with_terminal(
                                 .and_then(|s| s.fullscreen_copy_on_select)
                                 .unwrap_or(true);
                             if auto_copy
-                                && copy_mouse_selection_with(&tui_for_key, copy_to_clipboard)
-                                    == Some(false)
+                                && copy_mouse_selection_with(&tui_for_key, |text| {
+                                    copy_to_clipboard(&terminal_for_key, &tui_for_key, text)
+                                }) == Some(false)
                             {
                                 add_note_message(
                                     &state_for_key.notice_container(),
@@ -2585,7 +2586,9 @@ pub(crate) async fn interactive_tui_with_terminal(
                     rpi_tui::keybindings::keys::MESSAGE_COPY,
                 )
             {
-                match copy_mouse_selection_with(&tui_for_key, copy_to_clipboard) {
+                match copy_mouse_selection_with(&tui_for_key, |text| {
+                    copy_to_clipboard(&terminal_for_key, &tui_for_key, text)
+                }) {
                     Some(copied) => add_note_message(
                         &state_for_key.notice_container(),
                         if copied {
@@ -2598,7 +2601,7 @@ pub(crate) async fn interactive_tui_with_terminal(
                         if editor_for_key.has_selection() && editor_for_key.copy_selection() {
                             add_note_message(&state_for_key.notice_container(), "Copied!");
                         } else {
-                            copy_last_assistant(&state_for_key);
+                            copy_last_assistant(&state_for_key, &terminal_for_key, &tui_for_key);
                         }
                     }
                 }
@@ -3620,7 +3623,7 @@ pub(crate) async fn interactive_tui_with_terminal(
                 }
             }
             Some(TuiMessage::Copy) => {
-                copy_last_assistant(&state);
+                copy_last_assistant(&state, &terminal, &tui);
                 tui.request_render(false);
             }
             Some(TuiMessage::Exit) => {
@@ -3670,7 +3673,7 @@ pub(crate) async fn interactive_tui_with_terminal(
                 tui.request_render(false);
             }
             Some(TuiMessage::ShareSession) => {
-                share_session(harness, &state.notice_container()).await;
+                share_session(harness, &state.notice_container(), &terminal, &tui).await;
                 tui.request_render(false);
             }
             Some(TuiMessage::SetSessionName(name)) => {

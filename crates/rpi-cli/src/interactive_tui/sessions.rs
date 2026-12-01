@@ -5,7 +5,12 @@ use super::*;
 /// `/share`: mirror the TS intent (share the session). With the `gh` CLI on
 /// PATH, create a gist of the exported markdown; otherwise fall back to the
 /// clipboard (best-effort) and note the local path.
-pub(super) async fn share_session(harness: &AgentHarness, chat: &Arc<Container>) {
+pub(super) async fn share_session(
+    harness: &AgentHarness,
+    chat: &Arc<Container>,
+    session: &InteractiveTerminal,
+    tui: &TuiAltScreen,
+) {
     use std::process::Stdio;
 
     // Reuse the export builder for the transcript text.
@@ -71,8 +76,7 @@ pub(super) async fn share_session(harness: &AgentHarness, chat: &Arc<Container>)
     } else {
         add_note_message(chat, "gh CLI not found — falling back to the clipboard.");
     }
-    // Clipboard fallback (or transcript echo when the clipboard feature is off).
-    if copy_to_clipboard(&md) {
+    if copy_to_clipboard(session, tui, &md) {
         add_note_message(chat, "Session transcript copied to the clipboard.");
     } else {
         add_note_message(

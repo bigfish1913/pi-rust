@@ -2,6 +2,7 @@ use super::*;
 use rpi_tui::Component;
 
 mod autocomplete_flicker;
+mod clipboard_osc52;
 #[cfg(all(feature = "clipboard", not(target_os = "android")))]
 mod clipboard_persistence;
 mod context_panel;
