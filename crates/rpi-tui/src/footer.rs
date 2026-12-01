@@ -154,6 +154,16 @@ pub struct FooterComponent {
 }
 
 impl FooterComponent {
+    /// Render the directory, branch and session name on their own.
+    pub fn render_context(&self, width: usize) -> Vec<String> {
+        let pwd = self.pwd_line();
+        if pwd.is_empty() {
+            return vec![];
+        }
+        let styled = theme().colors.dim.fg(&pwd);
+        vec![truncate_to_width(&styled, width, "…")]
+    }
+
     /// Create a new footer component.
     pub fn new() -> Self {
         Self {
@@ -454,18 +464,7 @@ impl Component for FooterComponent {
         let hints = self.hints.lock().unwrap().clone();
         let thinking_level = self.thinking_level.lock().unwrap().clone();
 
-        // ---- Line 1: pwd (branch) • session ----
-        let pwd = self.pwd_line();
-        let mut lines: Vec<String> = Vec::new();
-        if !pwd.is_empty() {
-            let styled = colors.dim.fg(&pwd);
-            let row = if visible_width(&styled) > width {
-                truncate_to_width(&styled, width, "…")
-            } else {
-                styled
-            };
-            lines.push(row);
-        }
+        let mut lines = self.render_context(width);
 
         // ---- Line 2: stats … model ----
         let model_label = if !model.is_empty() {

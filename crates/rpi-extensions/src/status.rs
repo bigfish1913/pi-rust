@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::{FooterVisibility, PanelLayout};
+
 /// Shared, cloneable handle to the extension status registry.
 ///
 /// Every clone refers to the same map: the host hands one clone to the action
@@ -103,6 +105,7 @@ impl ExtensionStatusMailbox {
                 "width",
                 "maxHeight",
                 "minScreenWidth",
+                "footerVisibility",
                 "border",
             ],
             "configure" => &[
@@ -116,6 +119,7 @@ impl ExtensionStatusMailbox {
                 "width",
                 "maxHeight",
                 "minScreenWidth",
+                "footerVisibility",
                 "border",
             ],
             "update" => &["op", "id", "text", "title", "highlights"],
@@ -154,7 +158,9 @@ impl ExtensionStatusMailbox {
                 if op == "register" || op == "configure" {
                     if let Some(slot) = args.get("slot") {
                         let (layout, anchor) = match slot.as_str().ok_or("invalid slot")? {
-                            "footer.after" => ("footer", "top-right"),
+                            "footer.after" => ("footer", "top-left"),
+                            "editor.above" => ("editor-above", "top-left"),
+                            "editor.below" => ("editor-below", "top-left"),
                             "sidebar.left" => ("sidebar", "top-left"),
                             "sidebar.right" => ("sidebar", "top-right"),
                             "overlay" => ("overlay", "top-right"),
@@ -171,6 +177,7 @@ impl ExtensionStatusMailbox {
                         "width",
                         "maxHeight",
                         "minScreenWidth",
+                        "footerVisibility",
                         "border",
                     ] {
                         if let Some(v) = args.get(field) {
@@ -239,10 +246,22 @@ impl ExtensionStatusMailbox {
 
     /// Snapshot declarative panels separately from the legacy footer registry.
     pub fn panels(&self) -> BTreeMap<String, crate::ExtensionPanel> {
+        self.visible_panels(|_| true)
+    }
+
+    /// Snapshot only the visible panels for a given layout.
+    pub fn panels_in(&self, layout: PanelLayout) -> BTreeMap<String, crate::ExtensionPanel> {
+        self.visible_panels(|spec| spec.layout == layout)
+    }
+
+    fn visible_panels(
+        &self,
+        include: impl Fn(&crate::ExtensionPanel) -> bool,
+    ) -> BTreeMap<String, crate::ExtensionPanel> {
         let mut panels = BTreeMap::new();
         if let Ok(entries) = self.components.lock() {
             for ((owner, id), (spec, visible)) in entries.iter() {
-                if *visible {
+                if *visible && include(spec) {
                     panels.insert(
                         format!(
                             "component:{:010}:{owner}:{id}",
@@ -254,6 +273,32 @@ impl ExtensionStatusMailbox {
             }
         }
         panels
+    }
+
+    /// Resolve the strongest request from a visible, populated dock component.
+    pub fn requested_footer_visibility(&self, width: usize) -> FooterVisibility {
+        self.components
+            .lock()
+            .ok()
+            .and_then(|entries| {
+                entries
+                    .values()
+                    .filter(|(spec, visible)| {
+                        *visible
+                            && width >= 4.max(spec.min_screen_width)
+                            && matches!(
+                                spec.layout,
+                                PanelLayout::Footer
+                                    | PanelLayout::EditorAbove
+                                    | PanelLayout::EditorBelow
+                            )
+                            && (!spec.title.trim().is_empty()
+                                || spec.lines.iter().any(|line| !line.trim().is_empty()))
+                    })
+                    .map(|(spec, _)| spec.footer_visibility)
+                    .max()
+            })
+            .unwrap_or_default()
     }
 
     /// Render visible footer entries, omitting keys consumed by richer UI.
@@ -374,6 +419,54 @@ mod tests {
             .unwrap();
         assert_eq!(m.panels().len(), 1);
     }
+    #[test]
+    fn editor_slots_can_be_reconfigured_without_losing_content() {
+        use serde_json::json;
+
+        let mailbox = ExtensionStatusMailbox::new();
+        mailbox
+            .component(
+                1,
+                json!({
+                    "op": "register", "id": "status", "slot": "editor.above",
+                    "anchor": "top-center", "footerVisibility": "context"
+                }),
+            )
+            .unwrap();
+        mailbox
+            .component(1, json!({"op": "update", "id": "status", "text": "ready"}))
+            .unwrap();
+        let panels = mailbox.panels_in(PanelLayout::EditorAbove);
+        let panel = panels.values().next().unwrap();
+        assert_eq!(panel.anchor, crate::PanelAnchor::TopCenter);
+        assert_eq!(panel.footer_visibility, FooterVisibility::Context);
+        assert_eq!(panel.lines, ["ready"]);
+
+        mailbox
+            .component(
+                1,
+                json!({
+                    "op": "configure", "id": "status", "slot": "editor.below"
+                }),
+            )
+            .unwrap();
+        assert!(mailbox.panels_in(PanelLayout::EditorAbove).is_empty());
+        let panels = mailbox.panels_in(PanelLayout::EditorBelow);
+        let panel = panels.values().next().unwrap();
+        assert_eq!(panel.anchor, crate::PanelAnchor::TopLeft);
+        assert_eq!(panel.lines, ["ready"]);
+        assert_eq!(panel.footer_visibility, FooterVisibility::Context);
+        assert!(mailbox
+            .component(
+                1,
+                json!({
+                    "op": "configure", "id": "status", "footerVisibility": "invalid"
+                })
+            )
+            .is_err());
+        assert_eq!(mailbox.panels_in(PanelLayout::EditorBelow), panels);
+    }
+
     #[test]
     fn set_and_clear_round_trip() {
         let mailbox = ExtensionStatusMailbox::new();

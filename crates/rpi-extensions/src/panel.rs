@@ -23,6 +23,24 @@ pub enum PanelLayout {
     Overlay,
     Sidebar,
     Footer,
+    EditorAbove,
+    EditorBelow,
+}
+
+/// Built-in footer visibility requested by a docked text component.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FooterVisibility {
+    #[default]
+    Full,
+    Context,
+    Hidden,
+}
+
+impl FooterVisibility {
+    fn is_full(&self) -> bool {
+        *self == Self::Full
+    }
 }
 
 /// Theme colors for literal text highlights; terminal escapes are never accepted.
@@ -47,6 +65,8 @@ pub struct ExtensionPanel {
     pub order: i32,
     #[serde(default)]
     pub layout: PanelLayout,
+    #[serde(default, skip_serializing_if = "FooterVisibility::is_full")]
+    pub footer_visibility: FooterVisibility,
     #[serde(default)]
     pub anchor: PanelAnchor,
     #[serde(default)]
