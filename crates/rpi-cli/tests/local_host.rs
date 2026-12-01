@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
@@ -641,7 +642,16 @@ async fn capacity_probe() {
     daemon.kill().await.unwrap();
 }
 
-async fn open_terminal(socket: &Path, workspace: &Path, regular: bool) -> Client {
+async fn open_terminal(
+    socket: &Path,
+    workspace: &Path,
+    regular: bool,
+    osc52_limit: Option<usize>,
+) -> Client {
+    let mut geometry = json!({"columns": 100, "rows": 30, "width": 0, "height": 0});
+    if let Some(limit) = osc52_limit {
+        geometry["osc52_max_encoded_length"] = json!(limit);
+    }
     let mut client = Client::connect(socket).await;
     client
         .send(json!({
@@ -649,7 +659,7 @@ async fn open_terminal(socket: &Path, workspace: &Path, regular: bool) -> Client
             "workspace": workspace,
             "terminal": {
                 "regular": regular, "theme": null, "no_themes": true, "images": "None",
-                "geometry": {"columns": 100, "rows": 30, "width": 0, "height": 0}
+                "geometry": geometry
             }
         }))
         .await;
@@ -698,6 +708,60 @@ async fn terminal_text(client: &mut Client, needle: &str) -> String {
 }
 
 #[tokio::test]
+async fn terminal_attachment_uses_client_osc52_limit_for_copy() {
+    let root = tempfile::Builder::new()
+        .prefix("rh-copy-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("project");
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    write_fixture(&agent, provider.local_addr().unwrap());
+    let mut daemon = spawn_daemon(root.path(), &agent, None, &root.path().join("sessions"));
+    let socket = agent.join("local-host-v1/rpc.sock");
+
+    for (regular, limit) in [(true, 256), (false, 4), (true, 0)] {
+        let mut client = timeout(
+            Duration::from_secs(8),
+            open_terminal(&socket, &workspace, regular, Some(limit)),
+        )
+        .await
+        .expect("timed out opening a clipboard test attachment");
+        terminal_submit(&mut client, "reply for clipboard").await;
+        let (mut upstream, _) = timeout(Duration::from_secs(8), provider.accept())
+            .await
+            .expect("timed out waiting for the clipboard test provider request")
+            .unwrap();
+        assert!(provider_request(&mut upstream)
+            .await
+            .contains("reply for clipboard"));
+        complete(&mut upstream).await;
+        terminal_text(&mut client, "area response").await;
+        terminal_submit(&mut client, "/copy").await;
+
+        if limit == 256 {
+            let encoded =
+                base64::engine::general_purpose::STANDARD.encode("area response ".repeat(8));
+            terminal_text(&mut client, &format!("\x1b]52;c;{encoded}\x07")).await;
+        } else {
+            // A following command gives the TUI a chance to process the copy
+            // even if the history worker has just retired the live notices.
+            terminal_submit(&mut client, "/name clipboard-check-complete").await;
+            let output = terminal_text(&mut client, "Session renamed to").await;
+            assert!(!output.contains("\x1b]52;"), "{output:?}");
+        }
+        terminal_key(&mut client, "d", 2).await;
+        assert_eq!(
+            client.until(|frame| frame.get("Finished").is_some()).await["Finished"],
+            0
+        );
+    }
+    daemon.kill().await.unwrap();
+}
+
+#[tokio::test]
 async fn terminal_attachment_runs_native_session_commands_in_the_host() {
     let extension = resource_fixture::Fixture::build().await;
     timeout(Duration::from_secs(30), async {
@@ -726,8 +790,8 @@ async fn terminal_attachment_runs_native_session_commands_in_the_host() {
         let mut daemon = spawn_daemon(root.path(), &agent, None, &sessions);
         let socket = agent.join("local-host-v1/rpc.sock");
         let (mut regular, mut fullscreen) = tokio::join!(
-            open_terminal(&socket, &workspace, true),
-            open_terminal(&socket, &workspace, false)
+            open_terminal(&socket, &workspace, true, None),
+            open_terminal(&socket, &workspace, false, None)
         );
         assert!(!terminal_text(&mut regular, "echo")
             .await

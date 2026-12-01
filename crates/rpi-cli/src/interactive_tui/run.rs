@@ -441,7 +441,11 @@ pub(super) fn copy_mouse_selection_with(
 /// `/copy`: copy the last assistant reply to the clipboard. Best-effort —
 /// when no clipboard is available (or the `clipboard` feature is off), prints a
 /// hint instead. Mirrors the TS `/copy` (copies `this.messages.at(-1)` text).
-pub(super) fn copy_last_assistant(state: &Arc<TuiState>) {
+pub(super) fn copy_last_assistant(
+    state: &Arc<TuiState>,
+    session: &InteractiveTerminal,
+    tui: &TuiAltScreen,
+) {
     let text = state.last_assistant_text.lock().unwrap().clone();
     if text.is_empty() {
         add_note_message(
@@ -450,7 +454,7 @@ pub(super) fn copy_last_assistant(state: &Arc<TuiState>) {
         );
         return;
     }
-    if copy_to_clipboard(&text) {
+    if copy_to_clipboard(session, tui, &text) {
         add_note_message(
             &state.notice_container(),
             "Copied last reply to the clipboard.",
@@ -497,7 +501,7 @@ fn with_shared_clipboard<T>(f: impl FnOnce(&mut arboard::Clipboard) -> T) -> Opt
     Some(f(slot.as_mut()?))
 }
 
-/// Default OSC 52 base64 payload cap, mirroring upstream's 100k.
+/// Default OSC 52 base64 payload cap.
 pub(super) const DEFAULT_OSC52_MAX_ENCODED_LENGTH: usize = 100_000;
 
 /// OSC 52 base64 payload cap, overridable via `RPI_OSC52_MAX_ENCODED_LENGTH`.
@@ -514,44 +518,34 @@ pub(super) fn osc52_max_encoded_length() -> usize {
     }
 }
 
-/// Build the OSC 52 set-clipboard escape sequence, or `None` when the payload
-/// exceeds the OSC 52 size limit (see [`osc52_max_encoded_length`]).
-pub(super) fn osc52_sequence(text: &str) -> Option<String> {
-    use base64::Engine as _;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-    (encoded.len() <= osc52_max_encoded_length()).then(|| format!("\x1b]52;c;{encoded}\x07"))
+/// Build the OSC 52 set-clipboard escape sequence within the encoded size limit.
+pub(super) fn osc52_sequence(text: &str, limit: usize) -> Option<String> {
+    if base64::encoded_len(text.len(), true)? > limit {
+        return None;
+    }
+    let mut sequence = String::from("\x1b]52;c;");
+    base64::engine::general_purpose::STANDARD.encode_string(text, &mut sequence);
+    sequence.push('\x07');
+    Some(sequence)
 }
 
-/// Emit the text through the terminal via OSC 52 so the *client* terminal —
-/// which owns the clipboard over SSH — receives the copy. Returns `false` when
-/// the payload is oversized, stdout is not a TTY, or the write fails.
-pub(super) fn emit_osc52(text: &str) -> bool {
-    use std::io::Write as _;
-    let Some(sequence) = osc52_sequence(text) else {
-        return false;
-    };
-    let mut stdout = std::io::stdout().lock();
-    if !stdout.is_terminal() {
-        return false;
-    }
-    // One `write_all` under the stdout lock, mirroring upstream's single
-    // `process.stdout.write`; the lock keeps render output from interleaving.
-    if stdout.write_all(sequence.as_bytes()).is_err() {
-        return false;
-    }
-    stdout.flush().is_ok()
+pub(super) fn emit_osc52(terminal: &dyn rpi_tui::Terminal, text: &str, limit: usize) -> bool {
+    limit != 0
+        && terminal.is_tty()
+        && osc52_sequence(text, limit)
+            .is_some_and(|sequence| terminal.write_and_flush(&sequence).is_ok())
 }
 
-/// Remote sessions reach the clipboard of the *client* terminal only through
-/// OSC 52, so it is emitted even when the native write succeeded (over SSH the
-/// native write lands on the server's clipboard). `PI_CLIPBOARD_OSC52=1`
-/// covers remote clients that leave no SSH markers, such as multiplexer
-/// attaches or IDE daemons — same escape hatch as upstream.
+/// Explicitly prefer OSC 52 even when no SSH or Mosh marker is present.
+fn osc52_forced() -> bool {
+    std::env::var_os("PI_CLIPBOARD_OSC52").is_some_and(|v| v == "1")
+}
+
 pub(super) fn is_remote_session() -> bool {
     std::env::var_os("SSH_CONNECTION").is_some()
         || std::env::var_os("SSH_CLIENT").is_some()
         || std::env::var_os("MOSH_CONNECTION").is_some()
-        || std::env::var_os("PI_CLIPBOARD_OSC52").is_some_and(|v| v == "1")
+        || osc52_forced()
 }
 
 /// Without a display the terminal is the only clipboard route (containers,
@@ -563,31 +557,52 @@ pub(super) fn is_headless_linux() -> bool {
         && std::env::var_os("TERMUX_VERSION").is_none()
 }
 
-/// OSC 52 applies whenever the native clipboard cannot serve the user: remote
-/// sessions (clipboard lives on the client terminal) or display-less Linux.
-pub(super) fn should_emit_osc52() -> bool {
-    is_remote_session() || is_headless_linux()
+/// An attachment advertises its OSC 52 limit for SSH and headless clients.
+/// `None` selects the native clipboard on the local desktop. `Some(0)`
+/// disables writes when the attaching terminal cannot receive OSC 52.
+#[cfg(unix)]
+pub(crate) fn attachment_osc52_limit(terminal: &dyn rpi_tui::Terminal) -> Option<usize> {
+    if !is_remote_session() && !is_headless_linux() {
+        return None;
+    }
+    let usable = terminal.is_tty()
+        && (std::env::var_os("TERM").is_none_or(|term| term != "dumb") || osc52_forced());
+    Some(if usable {
+        osc52_max_encoded_length()
+    } else {
+        0
+    })
 }
 
-/// Best-effort clipboard write. Enabled only with the `clipboard` feature
-/// (`arboard`) on non-Android platforms; otherwise returns `false` so the
-/// caller degrades to a hint.
-#[cfg(all(feature = "clipboard", not(target_os = "android")))]
-pub(super) fn copy_to_clipboard(text: &str) -> bool {
-    let native =
-        with_shared_clipboard(|clipboard| clipboard.set_text(text).is_ok()).unwrap_or(false);
-    if should_emit_osc52() {
-        // Oversized OSC 52 falls back to the native result, matching upstream.
-        return emit_osc52(text) || native;
+pub(super) fn copy_to_clipboard(
+    session: &InteractiveTerminal,
+    tui: &TuiAltScreen,
+    text: &str,
+) -> bool {
+    match session {
+        InteractiveTerminal::Process => {
+            let terminal = tui.terminal();
+            if is_remote_session() {
+                return emit_osc52(terminal, text, osc52_max_encoded_length());
+            }
+            (is_headless_linux() && emit_osc52(terminal, text, osc52_max_encoded_length()))
+                || write_native_clipboard(text)
+        }
+        #[cfg(unix)]
+        InteractiveTerminal::Host(attachment) => match attachment.osc52_max_encoded_length() {
+            Some(limit) => emit_osc52(tui.terminal(), text, limit),
+            None => write_native_clipboard(text),
+        },
     }
-    native
+}
+
+#[cfg(all(feature = "clipboard", not(target_os = "android")))]
+pub(super) fn write_native_clipboard(text: &str) -> bool {
+    with_shared_clipboard(|clipboard| clipboard.set_text(text).is_ok()).unwrap_or(false)
 }
 
 #[cfg(any(not(feature = "clipboard"), target_os = "android"))]
-pub(super) fn copy_to_clipboard(text: &str) -> bool {
-    if should_emit_osc52() {
-        return emit_osc52(text);
-    }
+fn write_native_clipboard(_text: &str) -> bool {
     false
 }
 

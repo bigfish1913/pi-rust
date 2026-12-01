@@ -157,7 +157,11 @@ async fn command_notices_remain_visible_on_older_history_pages() {
     let retired_page_notices = state.notice_container();
     notify(Ok("old-page-theme-notice".into()));
     notify(Err("old-page-theme-error".into()));
-    copy_last_assistant(&state);
+    copy_last_assistant(
+        &state,
+        &crate::interactive_tui::InteractiveTerminal::Process,
+        &tui,
+    );
     let content = text(&state);
     assert!(content.contains("Nothing to copy yet"), "{content}");
     assert!(content.contains("old-page-theme-notice"), "{content}");

@@ -113,6 +113,13 @@ pub trait Terminal: Send + Sync {
     /// Write raw bytes to the terminal.
     fn write(&self, data: &str);
 
+    /// Write and flush raw bytes, reporting output errors where supported.
+    fn write_and_flush(&self, data: &str) -> io::Result<()> {
+        self.write(data);
+        self.flush();
+        Ok(())
+    }
+
     /// Hide the cursor.
     fn hide_cursor(&self);
 
@@ -325,6 +332,12 @@ impl Terminal for ProcessTerminal {
         if let Ok(mut writer) = self.writer.lock() {
             let _ = writer.write_all(data.as_bytes());
         }
+    }
+
+    fn write_and_flush(&self, data: &str) -> io::Result<()> {
+        let mut writer = self.writer.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
+        writer.write_all(data.as_bytes())?;
+        writer.flush()
     }
 
     fn hide_cursor(&self) {

@@ -1979,6 +1979,11 @@ impl Terminal for TerminalProxy {
         let _ = self.with(|terminal| terminal.write(data));
     }
 
+    fn write_and_flush(&self, data: &str) -> std::io::Result<()> {
+        self.with(|terminal| terminal.write_and_flush(data))
+            .unwrap_or_else(|| Err(std::io::ErrorKind::BrokenPipe.into()))
+    }
+
     fn hide_cursor(&self) {
         let _ = self.with(|terminal| terminal.hide_cursor());
     }

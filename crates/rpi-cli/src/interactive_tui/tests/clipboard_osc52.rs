@@ -7,41 +7,23 @@
 
 use super::*;
 
-/// Serialize env reads against `osc52_limit_is_configurable_via_env`, which
-/// mutates `RPI_OSC52_MAX_ENCODED_LENGTH` under the shared lock.
-fn with_env_lock<T>(body: impl FnOnce() -> T) -> T {
-    let _guard = crate::config::test_support::env_lock().lock().unwrap();
-    body()
-}
-
 #[test]
 fn osc52_sequence_encodes_text() {
-    with_env_lock(|| {
-        let sequence = osc52_sequence("hi").unwrap();
-        // "hi" base64-encodes to "aGk=".
-        assert_eq!(sequence, "\x1b]52;c;aGk=\x07");
-    })
+    let sequence = osc52_sequence("hi", DEFAULT_OSC52_MAX_ENCODED_LENGTH).unwrap();
+    assert_eq!(sequence, "\x1b]52;c;aGk=\x07");
 }
 
 #[test]
 fn osc52_sequence_encodes_multibyte_text() {
-    with_env_lock(|| {
-        let sequence = osc52_sequence("你好").unwrap();
-        // "你好" is UTF-8 0xE4 0xBD 0xA0 0xE5 0xA5 0xBD → "5L2g5aW9".
-        assert!(sequence.contains("5L2g5aW9"));
-    })
+    let sequence = osc52_sequence("你好", DEFAULT_OSC52_MAX_ENCODED_LENGTH).unwrap();
+    assert_eq!(sequence, "\x1b]52;c;5L2g5aW9\x07");
 }
 
 #[test]
 fn osc52_sequence_rejects_oversized_payload() {
-    with_env_lock(|| {
-        // 100_000 base64 chars correspond to 75_000 raw bytes; one byte more
-        // pushes the encoding past the cap.
-        let at_limit = osc52_sequence(&"a".repeat(75_000));
-        assert!(at_limit.is_some(), "75_000 raw bytes must fit");
-        let oversized = osc52_sequence(&"a".repeat(75_001));
-        assert!(oversized.is_none(), "75_001 raw bytes must be rejected");
-    })
+    let limit = DEFAULT_OSC52_MAX_ENCODED_LENGTH;
+    assert!(osc52_sequence(&"a".repeat(75_000), limit).is_some());
+    assert!(osc52_sequence(&"a".repeat(75_001), limit).is_none());
 }
 
 #[test]
@@ -55,14 +37,15 @@ fn osc52_limit_is_configurable_via_env() {
 
     // A smaller cap rejects payloads the default accepts.
     std::env::set_var("RPI_OSC52_MAX_ENCODED_LENGTH", "4");
-    assert_eq!(osc52_max_encoded_length(), 4);
-    assert!(osc52_sequence("hello").is_none(), "8 base64 chars exceed 4");
-    assert!(osc52_sequence("ab").is_some(), "4 base64 chars fit");
+    let limit = osc52_max_encoded_length();
+    assert_eq!(limit, 4);
+    assert!(osc52_sequence("hello", limit).is_none());
+    assert!(osc52_sequence("ab", limit).is_some());
 
     // `0` disables the cap entirely.
     std::env::set_var("RPI_OSC52_MAX_ENCODED_LENGTH", "0");
     assert_eq!(osc52_max_encoded_length(), usize::MAX);
-    assert!(osc52_sequence(&"a".repeat(200_000)).is_some());
+    assert!(osc52_sequence(&"a".repeat(200_000), osc52_max_encoded_length()).is_some());
 
     // Invalid values fall back to the default instead of erroring.
     std::env::set_var("RPI_OSC52_MAX_ENCODED_LENGTH", "not-a-number");
@@ -149,5 +132,10 @@ fn headless_linux_detected_without_display() {
 fn emit_osc52_degrades_without_a_tty() {
     // Tests run with piped/captured stdout; the TTY guard must refuse to
     // write escape sequences there rather than corrupting the stream.
-    assert!(!emit_osc52("tty-guard probe"));
+    let terminal = ProcessTerminal::new();
+    assert!(!emit_osc52(
+        &terminal,
+        "tty-guard probe",
+        DEFAULT_OSC52_MAX_ENCODED_LENGTH
+    ));
 }
