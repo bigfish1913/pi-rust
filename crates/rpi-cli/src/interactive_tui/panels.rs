@@ -670,7 +670,10 @@ mod tests {
     #[test]
     fn footer_monitor_follows_usage_row_and_hides_without_taking_sidebar_space() {
         let mailbox = rpi_extensions::ExtensionStatusMailbox::new();
-        let monitor = Arc::new(FooterPanels(mailbox.clone()));
+        let monitor = Arc::new(DockedPanels {
+            mailbox: mailbox.clone(),
+            layout: PanelLayout::Footer,
+        });
         assert!(monitor.render(120).is_empty());
         set_component(&mailbox,serde_json::json!({"key":"monitor","panel":{"version":1,"layout":"footer","width":240,"maxHeight":1,"border":false,"lines":["Turns 1 · Steps 87 · TPS 252 · TTFT 0.42s · Latency 2.1s · TPM 15.1k"]}})).unwrap();
         let root = VStack::from_children(vec![
