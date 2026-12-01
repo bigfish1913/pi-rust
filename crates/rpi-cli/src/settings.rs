@@ -114,11 +114,10 @@ pub struct Settings {
     #[serde(default)]
     pub session_dir: Option<PathBuf>,
 
-    /// Custom shell binary. upstream's `shellPath`. Applied to the execution
-    /// environment when the session is built (`rpi_tools::OsExecutionEnv::
-    /// with_shell_path`); rpi-tools validates it before the first spawn and
-    /// refuses the WSL launcher. `RPI_BASH_PATH` overrides discovery when this
-    /// is unset.
+    /// Custom shell binary (upstream's `shellPath`) used by the `bash` tool
+    /// and interactive shell commands. rpi-tools validates it before spawning
+    /// and refuses the WSL launcher. On Windows, `RPI_BASH_PATH` overrides
+    /// discovery when this is unset.
     #[serde(default)]
     pub shell_path: Option<String>,
 
@@ -1022,8 +1021,6 @@ mod scoped_tests {
             settings.shell_command_prefix.as_deref(),
             Some("shopt -s expand_aliases")
         );
-        // `shellPath` is parsed (native's shape round-trips) but nothing consumes
-        // it yet — see its doc comment for why.
         let with_shell: Settings =
             serde_json::from_str(r#"{"shellPath": "/usr/bin/zsh"}"#).unwrap();
         assert_eq!(with_shell.shell_path.as_deref(), Some("/usr/bin/zsh"));

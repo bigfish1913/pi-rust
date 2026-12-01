@@ -89,14 +89,6 @@ const NON_INTERACTIVE_SHELL_ENV: &[(&str, &str)] = &[
 /// exist, or that names the WSL stub, is an error — never a silent fallback.
 pub const BASH_PATH_ENV: &str = "RPI_BASH_PATH";
 
-/// UTF-8 defaults for a bash child on Windows. Without them a shell inherits
-/// the ANSI/OEM code page (`CP936` on Chinese Windows) and emits that encoding,
-/// which the decoder then has to guess line by line. Git Bash understands
-/// `C.UTF-8`; setting it makes its own utilities emit UTF-8. Applied before the
-/// inherit loop, so an explicit host export still wins.
-#[cfg(windows)]
-const UTF8_SHELL_ENV: &[(&str, &str)] = &[("LANG", "C.UTF-8"), ("LC_ALL", "C.UTF-8")];
-
 /// How the command is fed to the shell. Mirrors `commandTransport`.
 #[derive(Clone, Copy, Debug)]
 enum CommandTransport {
@@ -484,6 +476,16 @@ fn git_install_root(git_exe: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
+fn git_bash_at(root: &Path) -> Option<PathBuf> {
+    [
+        root.join("bin").join("bash.exe"),
+        root.join("usr").join("bin").join("bash.exe"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
 /// Locate a Windows bash. Order: explicit `RPI_BASH_PATH`, known Git install
 /// roots, the install root of `git.exe` on PATH (covers custom drives), then
 /// `where bash.exe` with every WSL launcher skipped. There is no cmd.exe
@@ -505,10 +507,12 @@ async fn windows_probe_bash() -> Result<ShellConfig, ExecutionError> {
         return validate_bash_path(Path::new(raw), BASH_PATH_ENV).map(bash_shell_config);
     }
 
-    let mut roots = windows_git_install_roots();
-    // `git.exe` may live on a drive no ProgramFiles variable mentions. The
-    // root is derived from where `where` reports it, so this also works for a
-    // portable install whose `cmd\` directory is the one on PATH.
+    let roots = windows_git_install_roots();
+    if let Some(shell) = roots.iter().find_map(|root| git_bash_at(root)) {
+        return Ok(bash_shell_config(shell));
+    }
+
+    // Portable installs may expose only their `cmd\` directory on PATH.
     if let Some(found) = run_command(
         "where",
         &["git.exe"],
@@ -516,26 +520,13 @@ async fn windows_probe_bash() -> Result<ShellConfig, ExecutionError> {
     )
     .await
     {
-        for line in found.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(root) = git_install_root(Path::new(line)) {
-                if !roots.contains(&root) {
-                    roots.push(root);
-                }
-            }
-        }
-    }
-    for root in &roots {
-        for candidate in [
-            root.join("bin").join("bash.exe"),
-            root.join("usr").join("bin").join("bash.exe"),
-        ] {
-            if candidate.is_file() {
-                return Ok(bash_shell_config(candidate));
-            }
+        let shell = found
+            .lines()
+            .filter_map(|line| git_install_root(Path::new(line.trim())))
+            .filter(|root| !roots.contains(root))
+            .find_map(|root| git_bash_at(&root));
+        if let Some(shell) = shell {
+            return Ok(bash_shell_config(shell));
         }
     }
 
@@ -1600,14 +1591,11 @@ impl OsExecutionEnv {
         for (k, v) in NON_INTERACTIVE_SHELL_ENV {
             cmd.env(k, v);
         }
-        // UTF-8 output from the default bash shell (a host-provided shell, such
-        // as PowerShell, is left alone). Also before the inherit loop: a host
-        // that exports its own locale keeps it.
+        // Default Git Bash to UTF-8 while preserving explicit POSIX locale
+        // overrides. LC_ALL would mask LANG and the individual LC_* values.
         #[cfg(windows)]
         if options.shell.is_none() {
-            for (k, v) in UTF8_SHELL_ENV {
-                cmd.env(k, v);
-            }
+            cmd.env("LANG", "C.UTF-8");
         }
         // Environment: inherit + shell_env + per-call. The host's own private
         // plumbing (`HOST_PRIVATE_ENV`) is skipped: it describes *this* process,

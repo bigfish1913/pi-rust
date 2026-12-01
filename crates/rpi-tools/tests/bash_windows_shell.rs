@@ -35,14 +35,15 @@ macro_rules! shell_or_skip {
 
 #[tokio::test]
 async fn resolves_git_bash_with_utf8_output_and_host_cwd() {
-    // The UTF-8 defaults are inherited-env defaults: clear any host locale so
-    // this test measures the defaults, not the developer's shell.
-    std::env::remove_var("LANG");
-    std::env::remove_var("LC_ALL");
-
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(temp.path().join("marker.txt"), "cwd-reached").unwrap();
-    let env = OsExecutionEnv::with_cwd(temp.path().to_path_buf());
+    let environment = std::env::vars()
+        .filter(|(name, _)| {
+            let name = name.to_ascii_uppercase();
+            name != "LANG" && !name.starts_with("LC_")
+        })
+        .collect();
+    let env = OsExecutionEnv::with_cwd(temp.path().to_path_buf()).with_environment(environment);
     shell_or_skip!(env);
 
     let out = env
@@ -88,7 +89,18 @@ async fn resolves_git_bash_with_utf8_output_and_host_cwd() {
         )
         .await
         .expect("locale");
-    assert_eq!(out.stdout, "C.UTF-8|C.UTF-8");
+    assert_eq!(out.stdout, "C.UTF-8|");
+    let out = env
+        .exec(
+            r#"printf '%s|%s' "${LANG:-}" "${LC_ALL:-}""#,
+            ShellExecOptions {
+                env: Some([("LANG".to_string(), "C".to_string())].into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("explicit locale");
+    assert_eq!(out.stdout, "C|");
 }
 
 /// Native Windows programs run from bash still write the console code page
