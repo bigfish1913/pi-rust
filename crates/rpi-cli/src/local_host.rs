@@ -596,6 +596,7 @@ async fn serve_session(
         } else {
             crate::args::TuiMode::Fullscreen
         };
+        args.tui_footer = terminal.footer;
         args.theme = terminal.theme.clone();
         args.no_themes = terminal.no_themes;
     }

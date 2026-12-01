@@ -1,6 +1,10 @@
 //! Generic passive plugin panels. No plugin names or domain metrics live here.
 use super::*;
-use rpi_extensions::{ExtensionPanel, PanelAnchor, PanelHighlightColor, PanelLayout};
+use crate::args::TuiFooter;
+use rpi_extensions::{
+    ExtensionPanel, ExtensionStatusMailbox, FooterVisibility, PanelAnchor, PanelHighlightColor,
+    PanelLayout,
+};
 use rpi_tui::ansi::visible_width;
 use rpi_tui::tui::OverlayHandle;
 use rpi_tui::{OverlayAnchor, OverlayOptions};
@@ -8,15 +12,86 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Panel(Mutex<ExtensionPanel>);
-/// Generic plugin rows below the built-in usage footer, in both terminal modes.
-pub(super) struct FooterPanels(pub rpi_extensions::ExtensionStatusMailbox);
-impl Component for FooterPanels {
+/// Shared chrome for the main and side-question editors.
+#[derive(Clone)]
+pub(super) struct EditorPanels {
+    pub above: Arc<dyn Component>,
+    pub below: Arc<dyn Component>,
+    pub footer: Arc<dyn Component>,
+    pub after_footer: Arc<dyn Component>,
+}
+
+impl EditorPanels {
+    pub(super) fn new(
+        mailbox: ExtensionStatusMailbox,
+        footer: Arc<FooterComponent>,
+        mode: TuiFooter,
+    ) -> Self {
+        let rows = |layout| {
+            Arc::new(DockedPanels {
+                mailbox: mailbox.clone(),
+                layout,
+            })
+        };
+        Self {
+            above: rows(PanelLayout::EditorAbove),
+            below: rows(PanelLayout::EditorBelow),
+            after_footer: rows(PanelLayout::Footer),
+            footer: Arc::new(BuiltinFooter {
+                mailbox,
+                footer,
+                mode,
+            }),
+        }
+    }
+}
+
+struct BuiltinFooter {
+    mailbox: ExtensionStatusMailbox,
+    footer: Arc<FooterComponent>,
+    mode: TuiFooter,
+}
+
+impl Component for BuiltinFooter {
     fn render(&self, width: usize) -> Vec<String> {
-        self.0
-            .panels()
+        let visibility = match self.mode {
+            TuiFooter::Full => FooterVisibility::Full,
+            TuiFooter::Context => FooterVisibility::Context,
+            TuiFooter::Hidden => FooterVisibility::Hidden,
+            TuiFooter::Auto => self.mailbox.requested_footer_visibility(width),
+        };
+        match visibility {
+            FooterVisibility::Full => self.footer.render(width),
+            FooterVisibility::Context => self.footer.render_context(width),
+            FooterVisibility::Hidden => vec![],
+        }
+    }
+    fn invalidate(&self) {
+        self.footer.invalidate();
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+struct DockedPanels {
+    mailbox: ExtensionStatusMailbox,
+    layout: PanelLayout,
+}
+
+impl Component for DockedPanels {
+    fn render(&self, width: usize) -> Vec<String> {
+        self.mailbox
+            .panels_in(self.layout)
             .into_values()
-            .filter(|p| p.layout == PanelLayout::Footer && width >= p.min_screen_width)
-            .flat_map(|spec| Panel(Mutex::new(spec)).render(width))
+            .filter(|spec| width >= spec.min_screen_width)
+            .flat_map(|spec| {
+                let anchor = spec.anchor;
+                Panel(Mutex::new(spec))
+                    .render(width)
+                    .into_iter()
+                    .map(move |row| align_row(row, width, anchor))
+            })
             .collect()
     }
     fn invalidate(&self) {}
@@ -35,21 +110,11 @@ impl Component for RegularPanels {
         if !self.enabled {
             return vec![];
         }
-        let mut rows = Vec::new();
-        for spec in self
-            .mailbox
-            .panels()
-            .into_values()
-            .filter(|p| p.layout == PanelLayout::Sidebar && width >= p.min_screen_width)
-        {
-            let left = left_anchor(spec.anchor);
-            let panel = Panel(Mutex::new(spec));
-            for row in panel.render(width) {
-                let padding = " ".repeat(width.saturating_sub(visible_width(&row)));
-                rows.push(if left { row } else { format!("{padding}{row}") });
-            }
+        DockedPanels {
+            mailbox: self.mailbox.clone(),
+            layout: PanelLayout::Sidebar,
         }
-        rows
+        .render(width)
     }
     fn invalidate(&self) {}
     fn as_any(&self) -> &dyn std::any::Any {
@@ -158,6 +223,20 @@ fn options(spec: &ExtensionPanel, bottom_margin: usize) -> OverlayOptions {
         ..Default::default()
     }
 }
+fn align_row(row: String, width: usize, anchor: PanelAnchor) -> String {
+    let remaining = width.saturating_sub(visible_width(&row));
+    let padding = match anchor {
+        PanelAnchor::TopLeft | PanelAnchor::LeftCenter | PanelAnchor::BottomLeft => 0,
+        PanelAnchor::TopCenter | PanelAnchor::Center | PanelAnchor::BottomCenter => remaining / 2,
+        PanelAnchor::TopRight | PanelAnchor::RightCenter | PanelAnchor::BottomRight => remaining,
+    };
+    if padding == 0 {
+        row
+    } else {
+        format!("{}{row}", " ".repeat(padding))
+    }
+}
+
 fn left_anchor(anchor: PanelAnchor) -> bool {
     matches!(
         anchor,
@@ -442,6 +521,116 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn editor_and_footer_rows_align_by_display_width_and_keep_order() {
+        use serde_json::json;
+
+        let mailbox = ExtensionStatusMailbox::new();
+        let footer = Arc::new(FooterComponent::new());
+        footer.set_session_name(Some("fixture-session"));
+        footer.set_model("fixture-model");
+        let dock = EditorPanels::new(mailbox.clone(), footer, TuiFooter::Full);
+        for (id, slot, anchor, order, text) in [
+            ("a", "editor.above", "top-left", 1, "left"),
+            ("b", "editor.above", "center", 0, "状态\nready"),
+            ("c", "editor.below", "bottom-right", 0, "right"),
+            ("d", "footer.after", "bottom-center", 0, "legacy"),
+        ] {
+            mailbox
+                .component(
+                    1,
+                    json!({"op": "register", "id": id, "slot": slot,
+                "anchor": anchor, "order": order, "width": 40, "maxHeight": 2, "border": false}),
+                )
+                .unwrap();
+            mailbox
+                .component(1, json!({"op": "update", "id": id, "text": text}))
+                .unwrap();
+        }
+        let stack = Arc::new(VStack::from_entries(vec![
+            StackEntry::new(dock.above.clone()),
+            StackEntry::new(Arc::new(Text::new("editor", 0, 0))),
+            StackEntry::new(dock.below.clone()),
+            StackEntry::new(dock.footer.clone()),
+            StackEntry::new(dock.after_footer.clone()),
+        ]));
+        let width = 72;
+        let regular = stack.render(width);
+        let fullscreen = rpi_tui::layout::render_layout_frame(stack, width, regular.len()).lines;
+        for rows in [regular, fullscreen] {
+            let rows: Vec<_> = rows.iter().map(|row| strip_ansi(row)).collect();
+            assert_eq!(rows.len(), 8);
+            assert_eq!(rows[0].trim_end(), format!("{}状态", " ".repeat(34)));
+            assert_eq!(rows[1].trim_end(), format!("{}ready", " ".repeat(33)));
+            assert_eq!(rows[2].trim_end(), "left");
+            assert_eq!(rows[3].trim_end(), "editor");
+            assert_eq!(rows[4], format!("{}right", " ".repeat(67)));
+            assert_eq!(rows[5].trim_end(), "fixture-session");
+            assert!(rows[6].ends_with("fixture-model"));
+            assert_eq!(rows[7].trim_end(), format!("{}legacy", " ".repeat(33)));
+        }
+        assert!(dock.above.render(3).is_empty());
+        for panel in [dock.above, dock.below, dock.after_footer] {
+            assert!(panel.render(4).iter().all(|row| visible_width(row) <= 4));
+        }
+    }
+
+    #[test]
+    fn footer_overrides_require_opt_in_and_follow_component_visibility() {
+        use serde_json::json;
+
+        let mailbox = ExtensionStatusMailbox::new();
+        let footer = Arc::new(FooterComponent::new());
+        footer.set_cwd("/work/project");
+        let render = |mode, width| {
+            BuiltinFooter {
+                mailbox: mailbox.clone(),
+                footer: footer.clone(),
+                mode,
+            }
+            .render(width)
+        };
+        let full = footer.render(80);
+        let context = footer.render_context(80);
+        assert_eq!(full.len(), 2);
+        assert_eq!(context.len(), 1);
+        assert!(render(TuiFooter::Hidden, 80).is_empty());
+        assert_eq!(render(TuiFooter::Context, 80), context);
+
+        for (owner, slot, visibility, width) in [
+            (1, "editor.above", "context", 0),
+            (2, "editor.below", "hidden", 70),
+            (3, "overlay", "hidden", 0),
+        ] {
+            mailbox
+                .component(
+                    owner,
+                    json!({"op": "register", "id": "status", "slot": slot,
+                "footerVisibility": visibility, "minScreenWidth": width}),
+                )
+                .unwrap();
+        }
+        assert_eq!(render(TuiFooter::Auto, 80), full);
+        for owner in 1..=3 {
+            mailbox
+                .component(
+                    owner,
+                    json!({"op": "update", "id": "status", "text": "ready"}),
+                )
+                .unwrap();
+        }
+        assert_eq!(render(TuiFooter::Full, 80), full);
+        assert!(render(TuiFooter::Auto, 80).is_empty());
+        assert_eq!(render(TuiFooter::Auto, 60), footer.render_context(60));
+        mailbox
+            .component(2, json!({"op": "hide", "id": "status"}))
+            .unwrap();
+        assert_eq!(render(TuiFooter::Auto, 80), context);
+        mailbox.remove_owner(1);
+        assert_eq!(render(TuiFooter::Auto, 80), full);
+    }
+
     #[test]
     fn text_highlights_use_theme_colors_and_clip_without_leaking_terminal_controls() {
         let mailbox = rpi_extensions::ExtensionStatusMailbox::new();
@@ -455,7 +644,10 @@ mod tests {
         mailbox.component(1, serde_json::json!({"op":"update","id":"sample",
             "text":"正常 \u{1b}[2JTTFT 30.0s Err1",
             "highlights":[{"text":"TTFT 30.0s","color":"warning"},{"text":"Err1","color":"error"}]})).unwrap();
-        let footer = FooterPanels(mailbox.clone());
+        let footer = DockedPanels {
+            mailbox: mailbox.clone(),
+            layout: PanelLayout::Footer,
+        };
         let colors = current_theme().colors;
         let line = footer.render(80).pop().unwrap();
         assert_eq!(rpi_tui::strip_ansi(&line), "正常 TTFT 30.0s Err1");
@@ -478,7 +670,10 @@ mod tests {
     #[test]
     fn footer_monitor_follows_usage_row_and_hides_without_taking_sidebar_space() {
         let mailbox = rpi_extensions::ExtensionStatusMailbox::new();
-        let monitor = Arc::new(FooterPanels(mailbox.clone()));
+        let monitor = Arc::new(DockedPanels {
+            mailbox: mailbox.clone(),
+            layout: PanelLayout::Footer,
+        });
         assert!(monitor.render(120).is_empty());
         set_component(&mailbox,serde_json::json!({"key":"monitor","panel":{"version":1,"layout":"footer","width":240,"maxHeight":1,"border":false,"lines":["Turns 1 · Steps 87 · TPS 252 · TTFT 0.42s · Latency 2.1s · TPM 15.1k"]}})).unwrap();
         let root = VStack::from_children(vec![

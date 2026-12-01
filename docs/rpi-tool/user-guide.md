@@ -178,6 +178,7 @@ ANTHROPIC_AUTH_TOKEN=token
 --offline               禁用启动时的网络检查
 --export <file>         把 JSONL 会话导出为 HTML
 --tui-mode <mode>       TUI buffer：regular 或 fullscreen
+--tui-footer <mode>     原生 TUI 页脚：full、context、hidden 或 auto
 --system-prompt <text>  替换默认系统提示词
 --append-system-prompt <text>  追加系统提示词（可重复）
 --debug-system-prompt   把解析后的系统提示词各段打印到 stderr
@@ -227,6 +228,10 @@ Windows 会暂存更新，等待当前进程退出后完成替换。稳定版不
 macOS 默认使用 `regular` 模式，由终端提供原生滚动和文本选择。其他平台默认使用 `fullscreen` 模式，由 TUI 在备用屏幕管理滚动。可用 `--tui-mode regular|fullscreen` 切换。
 
 两种模式都可以用 `/history older`、`/history newer` 和 `/history latest` 翻页。全屏模式支持 `PageUp` / `PageDown` 和鼠标滚轮。在全屏模式按 `Ctrl+Shift+F` 搜索当前历史页，按 Enter 或 Shift+Enter 跳到下一条或上一条命中。
+
+### TUI 页脚
+
+`--tui-footer full` 默认显示内置页脚。`context` 仅显示目录、分支与会话名，`hidden` 隐藏内置页脚，`auto` 允许可见的插件面板请求隐藏内置页脚。两种终端模式都支持这些选项。插件面板 `editor.above` 和 `editor.below` 分别紧贴输入框上下，`footer.after` 位于内置页脚之后。
 
 ### macOS 键盘与插件面板
 

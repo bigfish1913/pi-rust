@@ -15,6 +15,8 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::args::TuiFooter;
+
 use super::terminal_event::EventDef;
 use super::{read_json, write_json};
 
@@ -26,10 +28,16 @@ const QUEUE_CAPACITY: usize = 128;
 #[serde(deny_unknown_fields)]
 pub(super) struct TerminalRequest {
     pub regular: bool,
+    #[serde(default, skip_serializing_if = "footer_is_full")]
+    pub footer: TuiFooter,
     pub theme: Option<String>,
     pub no_themes: bool,
     geometry: Geometry,
     images: ImageSupport,
+}
+
+fn footer_is_full(footer: &TuiFooter) -> bool {
+    *footer == TuiFooter::Full
 }
 
 impl TerminalRequest {
@@ -37,6 +45,7 @@ impl TerminalRequest {
         let terminal = ProcessTerminal::new();
         Self {
             regular: args.tui_mode == crate::args::TuiMode::Regular,
+            footer: args.tui_footer,
             theme: args.theme.clone(),
             no_themes: args.no_themes,
             geometry: Geometry::read(&terminal),
@@ -481,5 +490,28 @@ async fn attach_terminal(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn terminal_request_preserves_compatibility_for_the_default_footer() {
+        let legacy = json!({
+            "regular": true, "theme": null, "no_themes": false, "images": "None",
+            "geometry": {"columns": 80, "rows": 24, "width": 0, "height": 0}
+        });
+        let mut request: TerminalRequest = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(request.footer, TuiFooter::Full);
+        assert_eq!(serde_json::to_value(&request).unwrap(), legacy);
+
+        request.footer = TuiFooter::Auto;
+        let configured = serde_json::to_value(request).unwrap();
+        assert_eq!(configured["footer"], "auto");
+        let request: TerminalRequest = serde_json::from_value(configured).unwrap();
+        assert_eq!(request.footer, TuiFooter::Auto);
     }
 }

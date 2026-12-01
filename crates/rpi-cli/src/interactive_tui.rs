@@ -1595,7 +1595,7 @@ pub(crate) async fn interactive_tui_with_terminal(
 
     // ---- Layout root (built ONCE; mirrors TS fullscreenLayoutRoot) ----
     // root = VStack[ scrollview(basis:0 grow:1 shrink:1 min:1), dock(shrink:1) ]
-    // dock  = VStack[ status(auto), autocomplete(auto), editor_container(shrink:0 min:3), footer(auto) ]
+    // dock holds status, autocomplete, the editor with its panel slots, and the footer.
     //
     // The scrollview gets `basis(0)` so the constrained stack allocator starts
     // it at zero height and grows it to fill the space the dock does not need
@@ -1606,8 +1606,11 @@ pub(crate) async fn interactive_tui_with_terminal(
     let editor_container = Arc::new(Container::new());
     editor_container.add_child(editor.clone());
 
-    let footer_panels: Arc<dyn Component> =
-        Arc::new(panels::FooterPanels(reload_context.ext_status.clone()));
+    let editor_panels = panels::EditorPanels::new(
+        reload_context.ext_status.clone(),
+        footer.clone(),
+        args.tui_footer,
+    );
     let dock = Arc::new(VStack::from_children(vec![
         StackChild::Entry(StackEntry::new(Arc::new(panels::RegularPanels {
             mailbox: reload_context.ext_status.clone(),
@@ -1616,6 +1619,7 @@ pub(crate) async fn interactive_tui_with_terminal(
         StackChild::Entry(StackEntry::new(state.pending_container().clone())),
         StackChild::Entry(StackEntry::new(status_container.clone())),
         StackChild::Entry(StackEntry::new(autocomplete_container.clone())),
+        StackChild::Entry(StackEntry::new(editor_panels.above.clone())),
         // NOTE: no Spacer here. The scroll content already ends with a blank line
         // (`document_container`), and a second one in the dock stacked into a
         // two-row gap between the last message and the input box. One row of
@@ -1626,9 +1630,10 @@ pub(crate) async fn interactive_tui_with_terminal(
                 .shrink(0)
                 .min_size(3),
         ),
+        StackChild::Entry(StackEntry::new(editor_panels.below.clone())),
         StackChild::Entry(StackEntry::new(state.search_bar.clone())),
-        StackChild::Entry(StackEntry::new(footer.clone())),
-        StackChild::Entry(StackEntry::new(footer_panels.clone())),
+        StackChild::Entry(StackEntry::new(editor_panels.footer.clone())),
+        StackChild::Entry(StackEntry::new(editor_panels.after_footer.clone())),
     ]));
 
     let transcript_stack = Arc::new(rpi_tui::HStack::from_entries(vec![StackEntry::new(
@@ -1654,8 +1659,7 @@ pub(crate) async fn interactive_tui_with_terminal(
         editor.clone(),
         matches!(args.tui_mode, crate::args::TuiMode::Regular),
         show_terminal_progress,
-        footer.clone(),
-        footer_panels,
+        editor_panels,
     )));
     tui.set_layout_root(Some(side_ui.lock().unwrap().root()));
     tui.set_focus(Some(editor.clone()));
