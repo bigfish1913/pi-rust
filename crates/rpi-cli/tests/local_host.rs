@@ -741,22 +741,32 @@ async fn terminal_attachment_uses_client_osc52_limit_for_copy() {
         terminal_text(&mut client, "area response").await;
         terminal_submit(&mut client, "/copy").await;
 
+        terminal_submit(&mut client, "/exit").await;
+        let output = timeout(Duration::from_secs(8), async {
+            let mut output = String::new();
+            loop {
+                let frame = client.next().await;
+                if let Some(code) = frame.get("Finished") {
+                    assert_eq!(code, 0);
+                    break output;
+                }
+                if let Some(text) = frame["Write"].as_str() {
+                    output.push_str(text);
+                }
+            }
+        })
+        .await
+        .expect("clipboard test attachment did not finish");
         if limit == 256 {
             let encoded =
                 base64::engine::general_purpose::STANDARD.encode("area response ".repeat(8));
-            terminal_text(&mut client, &format!("\x1b]52;c;{encoded}\x07")).await;
+            assert!(
+                output.contains(&format!("\x1b]52;c;{encoded}\x07")),
+                "{output:?}"
+            );
         } else {
-            // A following command gives the TUI a chance to process the copy
-            // even if the history worker has just retired the live notices.
-            terminal_submit(&mut client, "/name clipboard-check-complete").await;
-            let output = terminal_text(&mut client, "Session renamed to").await;
             assert!(!output.contains("\x1b]52;"), "{output:?}");
         }
-        terminal_key(&mut client, "d", 2).await;
-        assert_eq!(
-            client.until(|frame| frame.get("Finished").is_some()).await["Finished"],
-            0
-        );
     }
     daemon.kill().await.unwrap();
 }
