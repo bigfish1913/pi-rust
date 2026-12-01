@@ -263,7 +263,7 @@ async fn run_inner() -> i32 {
         Some("uninstall") => return crate::install::uninstall(&argv[1..]),
         Some("extension") => return crate::packages::run_extension(&argv[1..]),
         Some("resource") => return crate::resource_management::run_legacy(&argv[1..]),
-        Some("skill") => {
+        Some("skill" | "skills") => {
             return crate::resource_management::run(
                 crate::resource_management::Kind::Skill,
                 &argv[1..],
