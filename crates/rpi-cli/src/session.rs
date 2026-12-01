@@ -4924,9 +4924,13 @@ mod tests {
                 panic!("unexpected bash error: {error}");
             };
             let expected = format!("Configured shellPath not found: {}", expected.display());
-            assert!(result.content.iter().any(|item| matches!(
-                item, rpi_agent::TextContentOrImage::Text(text) if text.text.contains(&expected)
-            )), "{:?}", result.content);
+            assert!(
+                result.content.iter().any(|item| matches!(
+                    item, rpi_agent::TextContentOrImage::Text(text) if text.text.contains(&expected)
+                )),
+                "{:?}",
+                result.content
+            );
         }
 
         async fn assert_manual_shell_path(context: &ReloadContext, shell: &Path) {
