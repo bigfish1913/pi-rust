@@ -419,6 +419,61 @@ async fn real_shell_honors_fallback_and_explicit_timeouts() {
     }
 }
 
+/// End-to-end through the tool (not just the env): the captured output of a
+/// real Git Bash keeps Chinese text intact. Before the Windows shell fix the
+/// resolved shell was the WSL launcher, whose failure message is UTF-16LE, so
+/// the tool returned garbage instead of either output or a readable error.
+#[cfg(windows)]
+#[tokio::test]
+async fn real_shell_bash_tool_returns_utf8_chinese_output() {
+    use rpi_tools::{ExecutionErrorCode, OsExecutionEnv, Shell, ShellExecOptions};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Arc::new(OsExecutionEnv::with_cwd(tmp.path().to_path_buf()));
+    match env.exec("true", ShellExecOptions::default()).await {
+        Ok(_) => {}
+        Err(error) if error.code == ExecutionErrorCode::ShellUnavailable => {
+            eprintln!("skipping: no usable bash on this host ({error})");
+            return;
+        }
+        Err(error) => panic!("unexpected shell error: {error:?}"),
+    }
+    let ctx = ExecutionToolContext::new(env, None);
+    let tool = rpi_tools::create_bash_tool(&ctx, None);
+    let result = run_bash(
+        tool,
+        serde_json::json!({ "command": r#"printf '中文输出\n'"# }),
+    )
+    .await
+    .expect("bash tool runs a real Git Bash");
+    let out = text_output(&result);
+    assert_eq!(out, "中文输出\n");
+    assert!(!out.contains('\u{fffd}'), "garbled output: {out:?}");
+}
+
+/// A shell that cannot run must surface as an error the model can read. The
+/// WSL launcher configured as the shell is the concrete case: it is rejected
+/// before spawning, and the rejection must reach the tool result rather than
+/// be swallowed into an empty success.
+#[cfg(windows)]
+#[tokio::test]
+async fn bash_tool_surfaces_a_rejected_wsl_shell() {
+    use rpi_tools::OsExecutionEnv;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Arc::new(
+        OsExecutionEnv::with_cwd(tmp.path().to_path_buf())
+            .with_shell_path(std::path::PathBuf::from(r"C:\Windows\System32\bash.exe")),
+    );
+    let ctx = ExecutionToolContext::new(env, None);
+    let tool = rpi_tools::create_bash_tool(&ctx, None);
+    let err = run_bash(tool, serde_json::json!({ "command": "echo hi" }))
+        .await
+        .expect_err("a rejected shell must not look like success");
+    let msg = err_text(&err);
+    assert!(msg.contains("WSL"), "{msg}");
+}
+
 /// Fork issue #14 PR-B, compatibility version: keep `isError` semantics but
 /// classify the failure in `details`. Pins the whole "how did the call end"
 /// axis: command failed / cancelled / timed out / shell transport failed, plus

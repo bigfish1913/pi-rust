@@ -114,10 +114,11 @@ pub struct Settings {
     #[serde(default)]
     pub session_dir: Option<PathBuf>,
 
-    /// Custom shell binary. upstream's `shellPath`. Parsed for fidelity, but
-    /// **not consumed yet**: nothing in pi-tools carries a shell binary, so
-    /// honouring it means plumbing one through `BashToolOptions` /
-    /// `ShellCaptureOptions` first.
+    /// Custom shell binary. upstream's `shellPath`. Applied to the execution
+    /// environment when the session is built (`rpi_tools::OsExecutionEnv::
+    /// with_shell_path`); rpi-tools validates it before the first spawn and
+    /// refuses the WSL launcher. `RPI_BASH_PATH` overrides discovery when this
+    /// is unset.
     #[serde(default)]
     pub shell_path: Option<String>,
 

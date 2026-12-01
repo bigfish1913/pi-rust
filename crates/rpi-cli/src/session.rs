@@ -1016,7 +1016,7 @@ pub async fn build_prepared(
     action_host.set_catalog(catalog.clone());
 
     // ---- Execution env + tools ----
-    let env = Arc::new(OsExecutionEnv::with_cwd(cwd.to_path_buf()));
+    let env = Arc::new(execution_env(cwd));
     let env_dyn: Arc<dyn rpi_tools::ExecutionEnv> = env.clone();
     let mut_env: Arc<dyn rpi_tools::MutatingEnv> = env.clone();
     let _registry = Arc::new(MutationQueueRegistry::new());
@@ -2954,6 +2954,28 @@ fn load_reload_settings_snapshot(
     Ok(Some(ReloadSettingsSnapshot { global, project }))
 }
 
+/// Build the execution environment rooted at `cwd`, honoring the `shellPath`
+/// setting. The path is passed through as-is; rpi-tools validates it before the
+/// first spawn and rejects the WSL launcher. `RPI_BASH_PATH` is the deploy-time
+/// override discovery reads when no setting is present; auto-discovery itself
+/// prefers Git Bash.
+fn execution_env(cwd: &Path) -> OsExecutionEnv {
+    let mut env = OsExecutionEnv::with_cwd(cwd.to_path_buf());
+    match crate::settings::load_settings() {
+        Ok(settings) => {
+            if let Some(shell) = settings.shell_path.as_deref().map(str::trim) {
+                if !shell.is_empty() {
+                    env = env.with_shell_path(PathBuf::from(shell));
+                }
+            }
+        }
+        // Missing settings are `Ok(default)`; a broken file must still be
+        // visible, but it should not stop the session from starting.
+        Err(error) => tracing::warn!("settings unavailable; shellPath not applied: {error}"),
+    }
+    env
+}
+
 /// Validate every settings document that this reload will consume before
 /// replacing any live extension, bridge, or harness resource.
 #[cfg(test)]
@@ -3387,9 +3409,9 @@ pub fn bash_options_for(
         .unwrap_or(rpi_tools::tools::bash::DEFAULT_BASH_TIMEOUT_SECONDS);
     // Saved user defaults, matching how `defaultTools` is read in `build_tools`.
     // `shellCommandPrefix` is prepended to every command (upstream's key for
-    // alias/`shopt` setup). Native's `shellPath` is *not* wired: neither
-    // `BashToolOptions` nor `ShellCaptureOptions` carries a shell binary today, so
-    // honouring it means plumbing one through pi-tools first.
+    // alias/`shopt` setup). `shellPath` is applied earlier, when the session's
+    // execution environment is built (see `execution_env`): `BashToolOptions`
+    // itself still carries no shell binary.
     let settings = home.settings().unwrap_or_default();
     BashToolOptions {
         command_prefix: settings.shell_command_prefix.clone(),
@@ -4869,6 +4891,46 @@ mod runtime_session_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `shellPath` is a real configuration surface, not a parsed-but-ignored
+    /// key. The observable proof is the refusal path: a WSL launcher configured
+    /// here reaches rpi-tools, which rejects it before spawning. If the setting
+    /// were still ignored, discovery would find Git Bash and this would pass.
+    #[cfg(windows)]
+    #[test]
+    fn shell_path_setting_reaches_the_execution_env() {
+        use rpi_tools::{ExecutionErrorCode, Shell, ShellExecOptions};
+
+        struct RestoreConfigDir(Option<std::ffi::OsString>);
+        impl Drop for RestoreConfigDir {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var(crate::config::CONFIG_DIR_ENV, value),
+                    None => std::env::remove_var(crate::config::CONFIG_DIR_ENV),
+                }
+            }
+        }
+
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join("agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::write(
+            agent.join("settings.json"),
+            r#"{"shellPath": "C:\\Windows\\System32\\bash.exe"}"#,
+        )
+        .unwrap();
+        std::env::set_var(crate::config::CONFIG_DIR_ENV, &agent);
+
+        let env = execution_env(tmp.path());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let error = runtime
+            .block_on(async { env.exec("true", ShellExecOptions::default()).await })
+            .expect_err("the configured WSL launcher must be refused");
+        assert_eq!(error.code, ExecutionErrorCode::ShellUnavailable);
+        assert!(error.to_string().contains("WSL"), "{error}");
+    }
 
     #[test]
     fn settlement_bridge_follows_reload_and_releases_its_session_with_the_bus() {
