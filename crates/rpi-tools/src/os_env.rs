@@ -7,12 +7,24 @@
 //! → `canonicalize`-style normalize, relative → `cwd.join`. No env-var or
 //! `~user` expansion. No symlink resolution (that's `canonical_path`).
 //!
-//! Shell detection (\[`getShellConfig`\]): explicit override → Windows
-//! git-bash probe (`ProgramFiles\Git\bin\bash.exe`, `ProgramFiles(x86)\…`) →
-//! `where bash.exe` → POSIX `/bin/bash` → `which bash` → `/bin/sh` fallback
-//! (POSIX only). **No cmd.exe fallback** on Windows — failure is
-//! `ExecutionError::ShellUnavailable`. Legacy WSL bash (`System32\bash.exe`)
-//! uses `bash -s` stdin transport to avoid argv parse bugs.
+//! Shell detection (\[`getShellConfig`\]): explicit override → `RPI_BASH_PATH`
+//! → Windows git-bash probe (`ProgramFiles\Git\bin\bash.exe`,
+//! `ProgramFiles(x86)\…`, the install root of `git.exe` on PATH) →
+//! `where bash.exe` minus WSL → POSIX `/bin/bash` → `which bash` →
+//! `/bin/sh` fallback (POSIX only). **No cmd.exe fallback** on Windows —
+//! failure is `ExecutionError::ShellUnavailable`. Legacy WSL bash
+//! (`System32\bash.exe`) keeps its `bash -s` stdin transport, but discovery
+//! never selects it and an explicit WSL path is refused.
+//!
+//! **WSL bash is deliberately not used**: the `System32\bash.exe` stub either
+//! fails because no distro is installed (exit 1, message written in UTF-16LE,
+//! which decodes as garbage) or runs commands inside Linux, where the caller's
+//! `G:\...` cwd does not exist. An explicit `RPI_BASH_PATH` /
+//! `with_shell_path` pointing at WSL is rejected rather than silently
+//! accepted.
+//!
+//! Windows Bash defaults to `LANG=C.UTF-8` and honors explicit locale values.
+//! Output that is not UTF-8 still falls back to the console code page.
 //!
 //! Kill tree: Windows terminates the shell's job object, falling back to
 //! `taskkill /F /T /PID`; POSIX `kill -PG` (process group, since the child is
@@ -69,8 +81,14 @@ const NON_INTERACTIVE_SHELL_ENV: &[(&str, &str)] = &[
     ("SSH_ASKPASS_REQUIRE", "never"),
 ];
 
+/// Env var that pins the Bash executable on Windows. Checked before any
+/// discovery so a host can point every session at one known-good Git Bash (a
+/// portable/GitHub-Desktop install, or a custom drive). A value that does not
+/// exist, or that names the WSL stub, is an error — never a silent fallback.
+pub const BASH_PATH_ENV: &str = "RPI_BASH_PATH";
+
 /// How the command is fed to the shell. Mirrors `commandTransport`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum CommandTransport {
     /// Append the command as the last argv element (`bash -c <cmd>`).
     Argv,
@@ -79,6 +97,7 @@ enum CommandTransport {
 }
 
 /// Resolved shell config. Mirrors `ShellConfig`.
+#[derive(Debug)]
 struct ShellConfig {
     shell: PathBuf,
     args: Vec<String>,
@@ -279,40 +298,29 @@ impl OsExecutionEnv {
 
     /// Detect + return the shell config, or `ShellUnavailable`. Mirrors
     /// `getShellConfig`.
+    ///
+    /// Precedence on Windows: host-configured `shellPath` (settings /
+    /// `with_shell_path`) → `RPI_BASH_PATH` → auto-discovery. A configured
+    /// path is validated here, so a WSL launcher or a missing file fails with
+    /// an actionable error instead of falling back to discovery.
     async fn get_shell_config(&self) -> Result<ShellConfig, ExecutionError> {
         // Explicit override. Shell discovery happens on the hot path immediately
         // before spawning a command. Keep this probe synchronous: putting a
         // `tokio::fs` metadata future here can queue work on Tokio's blocking
         // pool and leave a tool run waiting before it has even created a child.
         if let Some(sp) = &self.shell_path {
-            if sp.is_file() {
-                return Ok(bash_shell_config(sp.clone()));
-            }
-            return Err(ExecutionError::new(
-                ExecutionErrorCode::ShellUnavailable,
-                format!("Custom shell path not found: {}", sp.display()),
-            ));
+            return validate_bash_path(sp, "Configured shellPath").map(bash_shell_config);
         }
         // Windows probe.
         #[cfg(windows)]
         {
-            if let Some(cfg) = windows_probe_bash().await {
-                return Ok(cfg);
-            }
-            return Err(ExecutionError::new(
-                ExecutionErrorCode::ShellUnavailable,
-                "bash not found. Install Git for Windows / MSYS2 / Cygwin, or set shellPath.",
-            ));
+            windows_probe_bash().await
         }
         // POSIX.
         #[cfg(not(windows))]
         {
             if std::path::Path::new("/bin/bash").is_file() {
-                return Ok(ShellConfig {
-                    shell: PathBuf::from("/bin/bash"),
-                    args: vec!["-c".to_string()],
-                    transport: CommandTransport::Argv,
-                });
+                return Ok(bash_shell_config(PathBuf::from("/bin/bash")));
             }
             // `which bash` fallback.
             if let Some(found) =
@@ -320,19 +328,11 @@ impl OsExecutionEnv {
             {
                 let trimmed = found.trim();
                 if !trimmed.is_empty() && std::path::Path::new(trimmed).is_file() {
-                    return Ok(ShellConfig {
-                        shell: PathBuf::from(trimmed),
-                        args: vec!["-c".to_string()],
-                        transport: CommandTransport::Argv,
-                    });
+                    return Ok(bash_shell_config(PathBuf::from(trimmed)));
                 }
             }
             // sh fallback.
-            return Ok(ShellConfig {
-                shell: PathBuf::from("sh"),
-                args: vec!["-c".to_string()],
-                transport: CommandTransport::Argv,
-            });
+            Ok(bash_shell_config(PathBuf::from("sh")))
         }
     }
 }
@@ -396,28 +396,140 @@ fn bash_shell_config(shell: PathBuf) -> ShellConfig {
 }
 
 fn is_legacy_wsl_bash_path(p: &Path) -> bool {
-    let s = p.to_string_lossy().replace('/', "\\").to_lowercase();
-    let re = regex::Regex::new(r"^[a-z]:\\windows\\(?:system32|sysnative)\\bash\.exe$").unwrap();
-    re.is_match(&s)
+    let s = p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    s.ends_with("\\windows\\system32\\bash.exe") || s.ends_with("\\windows\\sysnative\\bash.exe")
+}
+
+/// Check an explicitly configured bash path. Refusing WSL and missing files
+/// here keeps the failure at the configuration seam instead of surfacing as a
+/// garbled command result later.
+fn validate_bash_path(path: &Path, source: &str) -> Result<PathBuf, ExecutionError> {
+    if is_legacy_wsl_bash_path(path) {
+        return Err(ExecutionError::new(
+            ExecutionErrorCode::ShellUnavailable,
+            format!(
+                "{source} points at the WSL launcher ({}). The bash tool needs Git Bash \
+                 (or another MSYS2/Cygwin bash) so Windows paths and the host cwd work; \
+                 point {BASH_PATH_ENV} at e.g. C:\\Program Files\\Git\\bin\\bash.exe.",
+                path.display()
+            ),
+        ));
+    }
+    if !path.is_file() {
+        return Err(ExecutionError::new(
+            ExecutionErrorCode::ShellUnavailable,
+            format!("{source} not found: {}", path.display()),
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Git for Windows install roots from the usual locations. Kept separate from
+/// the PATH probe so a machine with Git in `D:\Git` (nothing in
+/// `%ProgramFiles%`) is still covered.
+#[cfg(windows)]
+fn windows_git_install_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push = |root: PathBuf| {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    };
+    for var in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+        if let Some(base) = std::env::var_os(var) {
+            push(PathBuf::from(base).join("Git"));
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        // Per-user Git installs (`git update` and some installers).
+        push(PathBuf::from(local).join("Programs").join("Git"));
+    }
+    roots
+}
+
+/// The install root implied by a `git.exe` path:
+/// `<root>\cmd\git.exe`, `<root>\bin\git.exe`, or
+/// `<root>\mingw64\bin\git.exe`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn git_install_root(git_exe: &Path) -> Option<PathBuf> {
+    let dir = git_exe.parent()?;
+    let dir_name = dir.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if dir_name == "cmd" {
+        return dir.parent().map(Path::to_path_buf);
+    }
+    if dir_name == "bin" {
+        let parent = dir.parent()?;
+        if matches!(
+            parent
+                .file_name()?
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .as_str(),
+            "mingw64" | "mingw32"
+        ) {
+            return parent.parent().map(Path::to_path_buf);
+        }
+        return Some(parent.to_path_buf());
+    }
+    None
 }
 
 #[cfg(windows)]
-async fn windows_probe_bash() -> Option<ShellConfig> {
-    let pf = std::env::var("ProgramFiles").ok();
-    let pf86 = std::env::var("ProgramFiles(x86)").ok();
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(p) = pf {
-        candidates.push(PathBuf::from(p).join("Git").join("bin").join("bash.exe"));
+fn git_bash_at(root: &Path) -> Option<PathBuf> {
+    [
+        root.join("bin").join("bash.exe"),
+        root.join("usr").join("bin").join("bash.exe"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
+/// Locate a Windows bash. Order: explicit `RPI_BASH_PATH`, known Git install
+/// roots, the install root of `git.exe` on PATH (covers custom drives), then
+/// `where bash.exe` with every WSL launcher skipped. There is no cmd.exe
+/// fallback: nothing found is `ShellUnavailable`.
+#[cfg(windows)]
+async fn windows_probe_bash() -> Result<ShellConfig, ExecutionError> {
+    if let Some(raw) = std::env::var_os(BASH_PATH_ENV) {
+        let raw = raw.to_string_lossy();
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err(ExecutionError::new(
+                ExecutionErrorCode::ShellUnavailable,
+                format!(
+                    "{BASH_PATH_ENV} is set but empty; point it at Git Bash \
+                     (e.g. C:\\Program Files\\Git\\bin\\bash.exe)."
+                ),
+            ));
+        }
+        return validate_bash_path(Path::new(raw), BASH_PATH_ENV).map(bash_shell_config);
     }
-    if let Some(p) = pf86 {
-        candidates.push(PathBuf::from(p).join("Git").join("bin").join("bash.exe"));
+
+    let roots = windows_git_install_roots();
+    if let Some(shell) = roots.iter().find_map(|root| git_bash_at(root)) {
+        return Ok(bash_shell_config(shell));
     }
-    for c in &candidates {
-        if tokio::fs::metadata(c).await.is_ok() {
-            return Some(bash_shell_config(c.clone()));
+
+    // Portable installs may expose only their `cmd\` directory on PATH.
+    if let Some(found) = run_command(
+        "where",
+        &["git.exe"],
+        std::time::Duration::from_millis(5000),
+    )
+    .await
+    {
+        let shell = found
+            .lines()
+            .filter_map(|line| git_install_root(Path::new(line.trim())))
+            .filter(|root| !roots.contains(root))
+            .find_map(|root| git_bash_at(&root));
+        if let Some(shell) = shell {
+            return Ok(bash_shell_config(shell));
         }
     }
-    // `where bash.exe`.
+
+    // `where bash.exe` — first non-WSL candidate. On a stock machine the only
+    // hit is System32\bash.exe (WSL), which is exactly what must not be used.
     if let Some(found) = run_command(
         "where",
         &["bash.exe"],
@@ -425,12 +537,27 @@ async fn windows_probe_bash() -> Option<ShellConfig> {
     )
     .await
     {
-        let first = found.lines().next().unwrap_or("").trim().to_string();
-        if !first.is_empty() && tokio::fs::metadata(&first).await.is_ok() {
-            return Some(bash_shell_config(PathBuf::from(first)));
+        for line in found.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let candidate = PathBuf::from(line);
+            if candidate.is_file() && !is_legacy_wsl_bash_path(&candidate) {
+                return Ok(bash_shell_config(candidate));
+            }
         }
     }
-    None
+
+    Err(ExecutionError::new(
+        ExecutionErrorCode::ShellUnavailable,
+        format!(
+            "bash not found. Install Git for Windows \
+             (https://git-scm.com/download/win), or set {BASH_PATH_ENV} to its \
+             bin\\bash.exe. The WSL launcher (C:\\Windows\\System32\\bash.exe) is not \
+             supported: it cannot run Windows-path commands in the host cwd."
+        ),
+    ))
 }
 
 /// Run a quick command, capture stdout, with a timeout. Mirrors `runCommand`
@@ -1462,6 +1589,12 @@ impl OsExecutionEnv {
         for (k, v) in NON_INTERACTIVE_SHELL_ENV {
             cmd.env(k, v);
         }
+        // Default Git Bash to UTF-8 while preserving explicit POSIX locale
+        // overrides. LC_ALL would mask LANG and the individual LC_* values.
+        #[cfg(windows)]
+        if options.shell.is_none() {
+            cmd.env("LANG", "C.UTF-8");
+        }
         // Environment: inherit + shell_env + per-call. The host's own private
         // plumbing (`HOST_PRIVATE_ENV`) is skipped: it describes *this* process,
         // not the shell or anything the shell runs, and inheriting it makes a
@@ -1988,6 +2121,125 @@ mod durability_tests {
         next.verify_fence().unwrap();
         assert_eq!(std::fs::read_to_string(lock).unwrap(), "2");
         drop(inherited);
+    }
+}
+
+/// Shell discovery on Windows. The bug these guard: on a machine with Git for
+/// Windows installed outside `%ProgramFiles%` (e.g. `D:\Git`), the old probe
+/// missed it and fell through to `where bash.exe`, whose first hit is the WSL
+/// launcher in `System32` — a stub that exits 1 writing UTF-16LE.
+#[cfg(all(test, windows))]
+mod windows_shell_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// `RPI_BASH_PATH` is process-global, so these tests must not overlap.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Clears `RPI_BASH_PATH` even if an assertion panics.
+    struct EnvGuard;
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var(BASH_PATH_ENV);
+        }
+    }
+
+    #[test]
+    fn wsl_launcher_is_recognised_on_any_drive_and_separator() {
+        for path in [
+            r"C:\Windows\System32\bash.exe",
+            r"c:\windows\system32\BASH.EXE",
+            "C:/Windows/System32/bash.exe",
+            r"D:\Windows\Sysnative\bash.exe",
+        ] {
+            assert!(is_legacy_wsl_bash_path(Path::new(path)), "{path}");
+        }
+        for path in [
+            r"D:\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            r"C:\msys64\usr\bin\bash.exe",
+            r"C:\Windows\System32\notbash.exe",
+        ] {
+            assert!(!is_legacy_wsl_bash_path(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn git_exe_maps_to_its_install_root() {
+        for (exe, root) in [
+            (r"D:\Git\cmd\git.exe", r"D:\Git"),
+            (r"D:\Git\bin\git.exe", r"D:\Git"),
+            (r"D:\Git\mingw64\bin\git.exe", r"D:\Git"),
+            (r"D:\Git\mingw32\bin\git.exe", r"D:\Git"),
+        ] {
+            assert_eq!(
+                git_install_root(Path::new(exe)),
+                Some(PathBuf::from(root)),
+                "{exe}"
+            );
+        }
+        // Not a Git for Windows layout: do not invent a root.
+        assert_eq!(git_install_root(Path::new(r"D:\tools\git.exe")), None);
+    }
+
+    #[test]
+    fn wsl_launcher_is_refused_before_it_reaches_the_spawn() {
+        let error = validate_bash_path(
+            Path::new(r"C:\Windows\System32\bash.exe"),
+            "Configured shellPath",
+        )
+        .expect_err("WSL is not a supported shell");
+        assert_eq!(error.code, ExecutionErrorCode::ShellUnavailable);
+        assert!(error.to_string().contains("WSL"), "{error}");
+        assert!(error.to_string().contains(BASH_PATH_ENV), "{error}");
+    }
+
+    #[tokio::test]
+    async fn explicit_bash_path_env_wins_over_discovery() {
+        let _lock = lock_env();
+        let _guard = EnvGuard;
+        let temp = tempfile::tempdir().unwrap();
+        let fake = temp.path().join("bash.exe");
+        std::fs::write(&fake, b"").unwrap();
+        std::env::set_var(BASH_PATH_ENV, &fake);
+
+        let config = windows_probe_bash().await.expect("explicit bash path");
+        assert_eq!(config.shell, fake);
+        assert_eq!(config.args, vec!["-c".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn missing_explicit_bash_path_fails_loudly() {
+        let _lock = lock_env();
+        let _guard = EnvGuard;
+        let missing = std::env::temp_dir().join("rpi-no-such-bash.exe");
+        std::env::set_var(BASH_PATH_ENV, &missing);
+
+        let error = windows_probe_bash()
+            .await
+            .expect_err("a broken override must not fall back");
+        assert_eq!(error.code, ExecutionErrorCode::ShellUnavailable);
+        assert!(error.to_string().contains(BASH_PATH_ENV), "{error}");
+        assert!(error.to_string().contains("not found"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn wsl_explicit_bash_path_fails_loudly() {
+        let _lock = lock_env();
+        let _guard = EnvGuard;
+        std::env::set_var(BASH_PATH_ENV, r"C:\Windows\System32\bash.exe");
+
+        let error = windows_probe_bash()
+            .await
+            .expect_err("WSL must not be accepted as the shell");
+        assert_eq!(error.code, ExecutionErrorCode::ShellUnavailable);
+        assert!(error.to_string().contains("WSL"), "{error}");
     }
 }
 

@@ -1016,7 +1016,7 @@ pub async fn build_prepared(
     action_host.set_catalog(catalog.clone());
 
     // ---- Execution env + tools ----
-    let env = Arc::new(OsExecutionEnv::with_cwd(cwd.to_path_buf()));
+    let env = Arc::new(execution_env(home, cwd));
     let env_dyn: Arc<dyn rpi_tools::ExecutionEnv> = env.clone();
     let mut_env: Arc<dyn rpi_tools::MutatingEnv> = env.clone();
     let _registry = Arc::new(MutationQueueRegistry::new());
@@ -1789,6 +1789,7 @@ pub async fn build_prepared(
         action_bridge: action_bridge_cell,
         tool_context,
         file_io,
+        execution_env: Arc::new(std::sync::Mutex::new(env)),
         catalog: Arc::new(std::sync::RwLock::new(catalog)),
         providers,
         runtime: runtime.clone(),
@@ -2084,6 +2085,8 @@ pub struct ReloadContext {
     ephemeral_sessions_only: bool,
     /// One neutral router for all built-ins, including those reconstructed on reload.
     pub file_io: Arc<rpi_tools::file_io::FileIORouter>,
+    /// The shell environment currently bound to the built-in tools.
+    execution_env: Arc<std::sync::Mutex<Arc<OsExecutionEnv>>>,
     /// The live extension-session cell (swapped on reload).
     pub extension_session: ExtensionSessionCell,
     /// The process-lifetime durable-tool binding. Reloaded tool instances must
@@ -2172,6 +2175,10 @@ pub struct ReloadContext {
 }
 
 impl ReloadContext {
+    pub(crate) fn shell_execution_env(&self) -> Arc<dyn rpi_tools::ExecutionEnv> {
+        self.execution_env.lock().unwrap().clone()
+    }
+
     pub(crate) fn session_dir(&self) -> PathBuf {
         // The fallback also supports contexts constructed by embedding hosts.
         self.args
@@ -2389,6 +2396,7 @@ where
                 };
             }
         };
+    let env = Arc::new(execution_env(&ctx.home, &ctx.cwd));
     after_prepare();
     let PreparedReloadInputs {
         extension_dirs,
@@ -2631,7 +2639,6 @@ where
     }
 
     // ---- 4. Re-run the Part-A loaders (same precedence + --no-* gates) ----
-    let env = Arc::new(rpi_tools::OsExecutionEnv::with_cwd(ctx.cwd.clone()));
     let env_dyn: Arc<dyn rpi_tools::ExecutionEnv> = env.clone();
 
     let mut skills: Vec<rpi_harness::types::Skill> = Vec::new();
@@ -2882,7 +2889,9 @@ where
 
     ctx.tool_context
         .set_project_resources_allowed(project_trusted);
-    let _ = harness.set_tools(tools, Some(active)).await;
+    if harness.set_tools(tools, Some(active)).await.is_ok() {
+        *ctx.execution_env.lock().unwrap() = env;
+    }
 
     let summary = format!(
         "Reloaded {} plugin(s), {} skill(s), {} prompt(s).",
@@ -2952,6 +2961,26 @@ fn load_reload_settings_snapshot(
         None
     };
     Ok(Some(ReloadSettingsSnapshot { global, project }))
+}
+
+/// Build the execution environment rooted at `cwd` using the agent home's
+/// `shellPath`. rpi-tools validates the configured path before spawning. On
+/// Windows, it checks `RPI_BASH_PATH` before discovery when the setting is unset.
+fn execution_env(home: &crate::config::AgentHome, cwd: &Path) -> OsExecutionEnv {
+    let mut env = OsExecutionEnv::with_cwd(cwd.to_path_buf());
+    match home.settings() {
+        Ok(settings) => {
+            if let Some(shell) = settings.shell_path.as_deref().map(str::trim) {
+                if !shell.is_empty() {
+                    env = env.with_shell_path(PathBuf::from(shell));
+                }
+            }
+        }
+        // Missing settings are `Ok(default)`; a broken file must still be
+        // visible, but it should not stop the session from starting.
+        Err(error) => tracing::warn!("settings unavailable; shellPath not applied: {error}"),
+    }
+    env
 }
 
 /// Validate every settings document that this reload will consume before
@@ -3387,9 +3416,9 @@ pub fn bash_options_for(
         .unwrap_or(rpi_tools::tools::bash::DEFAULT_BASH_TIMEOUT_SECONDS);
     // Saved user defaults, matching how `defaultTools` is read in `build_tools`.
     // `shellCommandPrefix` is prepended to every command (upstream's key for
-    // alias/`shopt` setup). Native's `shellPath` is *not* wired: neither
-    // `BashToolOptions` nor `ShellCaptureOptions` carries a shell binary today, so
-    // honouring it means plumbing one through pi-tools first.
+    // alias/`shopt` setup). `shellPath` is applied earlier, when the session's
+    // execution environment is built (see `execution_env`): `BashToolOptions`
+    // itself still carries no shell binary.
     let settings = home.settings().unwrap_or_default();
     BashToolOptions {
         command_prefix: settings.shell_command_prefix.clone(),
@@ -4869,6 +4898,106 @@ mod runtime_session_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shell_path_follows_each_explicit_home_at_startup_and_reload() {
+        async fn assert_shell_path(harness: &AgentHarness, expected: &Path) {
+            let bash = harness
+                .get_tools()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|tool| tool.tool.schema().name == "bash")
+                .unwrap();
+            // A missing executable reports the exact configured path on every platform.
+            let error = bash
+                .tool
+                .execute(
+                    "shell-path-test",
+                    serde_json::json!({"command": "true"}),
+                    tokio_util::sync::CancellationToken::new(),
+                    Arc::new(|_| {}),
+                )
+                .await
+                .expect_err("the configured shell does not exist");
+            let rpi_agent::AgentError::StructuredTool(result) = error else {
+                panic!("unexpected bash error: {error}");
+            };
+            let expected = format!("Configured shellPath not found: {}", expected.display());
+            assert!(
+                result.content.iter().any(|item| matches!(
+                    item, rpi_agent::TextContentOrImage::Text(text) if text.text.contains(&expected)
+                )),
+                "{:?}",
+                result.content
+            );
+        }
+
+        async fn assert_manual_shell_path(context: &ReloadContext, shell: &Path) {
+            let error = context
+                .shell_execution_env()
+                .exec("true", Default::default())
+                .await
+                .expect_err("the configured shell does not exist");
+            assert!(
+                error.to_string().contains(&shell.display().to_string()),
+                "{error}"
+            );
+        }
+
+        fn write_shell_path(agent: &Path, shell: &Path) {
+            std::fs::write(
+                agent.join("settings.json"),
+                serde_json::json!({"shellPath": shell}).to_string(),
+            )
+            .unwrap();
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        let args = Args {
+            trust_override: Some(false),
+            no_session: true,
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_context_files: true,
+            ..Args::default()
+        };
+        let mut sessions = Vec::new();
+        for name in ["first-agent", "second-agent"] {
+            let agent = cwd.join(name);
+            std::fs::create_dir(&agent).unwrap();
+            let home = crate::config::AgentHome::from_option(Some(agent.clone())).unwrap();
+            let shell = agent.join("missing-bash.exe");
+            write_shell_path(&agent, &shell);
+            let resolved = crate::provider::resolve(
+                &home,
+                Some("anthropic"),
+                Some(crate::provider::DEFAULT_MODEL_ID),
+                None,
+                Some("test-key"),
+                None,
+            )
+            .unwrap();
+            let (harness, _, context) = build(&home, &resolved, &args, cwd, false).await.unwrap();
+            sessions.push((harness, context, shell));
+        }
+        for (harness, _, shell) in &sessions {
+            assert_shell_path(harness, shell).await;
+        }
+
+        let (harness, context, original_shell) = &sessions[0];
+        let updated_shell = cwd.join("updated-bash.exe");
+        write_shell_path(original_shell.parent().unwrap(), &updated_shell);
+        assert_manual_shell_path(context, original_shell).await;
+        let outcome = reload_extension_resources(harness, context).await;
+        assert!(!outcome.had_errors, "{}", outcome.summary);
+        assert_shell_path(harness, &updated_shell).await;
+        assert_manual_shell_path(context, &updated_shell).await;
+        let (other_harness, _, other_shell) = &sessions[1];
+        assert_shell_path(other_harness, other_shell).await;
+    }
 
     #[test]
     fn settlement_bridge_follows_reload_and_releases_its_session_with_the_bus() {

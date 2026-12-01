@@ -269,7 +269,7 @@ rpi --connect 127.0.0.1:9899
 
 `bash` 的预览最多保留末尾 2,000 行和 50 KiB。输出超出任一上限时，工具会在结果中给出临时日志的路径，日志包含捕获到的全部净化后输出。若日志写入失败，结果仍会保留预览并标明完整输出不可用。
 
-旧版 WSL Bash 通过标准输入接收脚本。写入脚本期间会同时读取命令输出，超时和取消也在这一阶段生效。
+在当前 AgentHome 的 `settings.json` 中设置 `shellPath`，可以为 `bash` 工具和 `!`、`!!` 指定 shell 可执行文件。修改后执行 `/reload` 生效。Windows 上，如果未设置 `shellPath`，rpi 会先检查 `RPI_BASH_PATH`，再查找已知 Git Bash 安装位置和 `PATH`。请使用 Git Bash、MSYS2 或 Cygwin 的 Bash。rpi 会跳过旧版 WSL Bash 启动器，并在显式配置指向该启动器时报告错误。
 
 同一文件的本地 `edit` 和 `write` 会排队。文件尚未创建时，经目录符号链接访问也会使用同一个队列。
 
