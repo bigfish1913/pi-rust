@@ -23,10 +23,8 @@
 //! `with_shell_path` pointing at WSL is rejected rather than silently
 //! accepted.
 //!
-//! Spawned bash children get `LANG`/`LC_ALL` UTF-8 defaults on Windows so
-//! their output is UTF-8 rather than the ANSI/OEM code page; the decoder still
-//! falls back to the console code page for output that is not UTF-8 (native
-//! Windows programs run from bash keep writing GBK).
+//! Windows Bash defaults to `LANG=C.UTF-8` and honors explicit locale values.
+//! Output that is not UTF-8 still falls back to the console code page.
 //!
 //! Kill tree: Windows terminates the shell's job object, falling back to
 //! `taskkill /F /T /PID`; POSIX `kill -PG` (process group, since the child is
