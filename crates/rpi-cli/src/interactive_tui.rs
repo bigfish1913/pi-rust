@@ -721,8 +721,7 @@ fn start_user_bash(ctx: &CommandContext, command: &str, exclude_from_context: bo
     ctx.state.transcript_container().add_child(comp.clone());
     ctx.tui.request_render(false);
 
-    let env: Arc<dyn rpi_tools::ExecutionEnv> =
-        Arc::new(rpi_tools::OsExecutionEnv::with_cwd(ctx.cwd.clone()));
+    let env = ctx.reload_context.shell_execution_env();
     let tui = ctx.tui.clone();
     let tx = ctx.tx.clone();
     let cwd = ctx.cwd.clone();
@@ -747,19 +746,25 @@ fn start_user_bash(ctx: &CommandContext, command: &str, exclude_from_context: bo
             rpi_tools::shell_output::execute_shell_with_capture(&env, &command_owned, options)
                 .await;
 
-        // `Ok` carries the real exit code/cancellation; `Err` is a transport
-        // level failure (spawn failure, invalid env) which we surface inline.
         let (exit_code, cancelled, output, truncated, full_output_path) = match result {
-            Ok(capture) => (
-                capture.exit_code,
-                capture.cancelled,
-                capture.output.clone(),
-                capture.truncated,
-                capture
-                    .full_output_path
-                    .as_ref()
-                    .map(|path| path.to_string_lossy().into_owned()),
-            ),
+            Ok(capture) => {
+                let mut output = capture.output;
+                if let Some(error) = capture.execution_error {
+                    if !output.is_empty() {
+                        output.push_str("\n\n");
+                    }
+                    output.push_str(&format!("Bash command failed: {error}"));
+                }
+                (
+                    capture.exit_code,
+                    capture.cancelled,
+                    output,
+                    capture.truncated,
+                    capture
+                        .full_output_path
+                        .map(|path| path.to_string_lossy().into_owned()),
+                )
+            }
             Err(error) => (
                 None,
                 false,
