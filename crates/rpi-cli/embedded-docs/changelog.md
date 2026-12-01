@@ -11,6 +11,47 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
+## [0.35.0](https://github.com/bigfish1913/pi-rust/compare/v0.34.0...v0.35.0) - 2026-12-01
+
+### Added
+
+- *(cli)* detect published package kind on install ([#483](https://github.com/bigfish1913/pi-rust/pull/483))
+- *(extensions)* surface plugin diagnostics and Pi-style notices ([#480](https://github.com/bigfish1913/pi-rust/pull/480))
+- *(rpc)* expose bounded child-agent observations ([#479](https://github.com/bigfish1913/pi-rust/pull/479))
+- session-scoped workflow-run registry primitive ([#491](https://github.com/bigfish1913/pi-rust/pull/491))
+
+### Fixed
+
+- *(tools)* bound mutation previews and preserve changed lines ([#505](https://github.com/bigfish1913/pi-rust/pull/505))
+- *(cli)* release the scoped model picker on close
+- *(cli)* prefer exact model providers over API aliases
+- *(cli)* preserve custom entry rendering with borrowed history pages
+- *(tui)* restore tool arguments across history pages
+- *(cli)* scope usage counts to the branch and bound help columns
+- *(cli)* preserve provider identity in model selectors
+- *(cli)* deduplicate first-run welcome banner and use dynamic borders ([#493](https://github.com/bigfish1913/pi-rust/pull/493))
+- *(tools)* make edit matching bounded and cancellable ([#496](https://github.com/bigfish1913/pi-rust/pull/496))
+- *(cli)* align /help and /hotkeys columns, sync /help registry, and fix /usage stats and multiline notices
+- *(tui)* fix Ctrl+Shift+F search keybinding, SearchBar rendering, and history tool panels
+- *(cli)* preselect current item and fix alignment/layout in TUI selectors
+- *(tui)* add ellipsis and smarter column widths in Footer, SettingsList, and SelectList ([#498](https://github.com/bigfish1913/pi-rust/pull/498))
+- *(tui)* preserve nested colors when restoring Markdown emphasis
+- *(tui)* fix Markdown heading styles, wrapped blockquotes, and table cell padding
+
+### Other
+
+- *(agent)* remove session task change summary ([#507](https://github.com/bigfish1913/pi-rust/pull/507))
+- Merge branch 'codex/review-pr-500' into codex/tui-pr-review-fixes
+- Merge branches 'codex/review-pr-500' and 'codex/review-pr-502' into codex/tui-pr-review-fixes
+- Merge branch 'codex/review-pr-504' into codex/tui-pr-review-fixes
+- Merge branch 'codex/review-pr-502' into codex/tui-pr-review-fixes
+- Merge remote-tracking branch 'origin/main' into codex/review-pr-502
+- Merge remote-tracking branch 'origin/main' into codex/review-pr-504
+- Merge remote-tracking branch 'origin/main' into codex/review-pr-500
+- *(tools)* bound file mutation bookkeeping and preview reads ([#488](https://github.com/bigfish1913/pi-rust/pull/488))
+- Merge branch 'main' into codex/tui-pr-review-fixes
+- *(tui)* verify selective Markdown style restoration
+
 ## [0.34.0](https://github.com/bigfish1913/pi-rust/compare/v0.33.0...v0.34.0) - 2026-11-29
 
 ### Added
