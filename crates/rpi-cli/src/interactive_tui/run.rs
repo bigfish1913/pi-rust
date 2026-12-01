@@ -497,16 +497,97 @@ fn with_shared_clipboard<T>(f: impl FnOnce(&mut arboard::Clipboard) -> T) -> Opt
     Some(f(slot.as_mut()?))
 }
 
+/// Default OSC 52 base64 payload cap, mirroring upstream's 100k.
+pub(super) const DEFAULT_OSC52_MAX_ENCODED_LENGTH: usize = 100_000;
+
+/// OSC 52 base64 payload cap, overridable via `RPI_OSC52_MAX_ENCODED_LENGTH`.
+/// `0` disables the cap entirely (some terminals accept arbitrarily large
+/// payloads); invalid values fall back to the default.
+pub(super) fn osc52_max_encoded_length() -> usize {
+    match std::env::var("RPI_OSC52_MAX_ENCODED_LENGTH") {
+        Ok(value) => match value.trim().parse::<usize>() {
+            Ok(0) => usize::MAX,
+            Ok(limit) => limit,
+            Err(_) => DEFAULT_OSC52_MAX_ENCODED_LENGTH,
+        },
+        Err(_) => DEFAULT_OSC52_MAX_ENCODED_LENGTH,
+    }
+}
+
+/// Build the OSC 52 set-clipboard escape sequence, or `None` when the payload
+/// exceeds the OSC 52 size limit (see [`osc52_max_encoded_length`]).
+pub(super) fn osc52_sequence(text: &str) -> Option<String> {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    (encoded.len() <= osc52_max_encoded_length()).then(|| format!("\x1b]52;c;{encoded}\x07"))
+}
+
+/// Emit the text through the terminal via OSC 52 so the *client* terminal —
+/// which owns the clipboard over SSH — receives the copy. Returns `false` when
+/// the payload is oversized, stdout is not a TTY, or the write fails.
+pub(super) fn emit_osc52(text: &str) -> bool {
+    use std::io::Write as _;
+    let Some(sequence) = osc52_sequence(text) else {
+        return false;
+    };
+    let mut stdout = std::io::stdout().lock();
+    if !stdout.is_terminal() {
+        return false;
+    }
+    // One `write_all` under the stdout lock, mirroring upstream's single
+    // `process.stdout.write`; the lock keeps render output from interleaving.
+    if stdout.write_all(sequence.as_bytes()).is_err() {
+        return false;
+    }
+    stdout.flush().is_ok()
+}
+
+/// Remote sessions reach the clipboard of the *client* terminal only through
+/// OSC 52, so it is emitted even when the native write succeeded (over SSH the
+/// native write lands on the server's clipboard). `PI_CLIPBOARD_OSC52=1`
+/// covers remote clients that leave no SSH markers, such as multiplexer
+/// attaches or IDE daemons — same escape hatch as upstream.
+pub(super) fn is_remote_session() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_some()
+        || std::env::var_os("SSH_CLIENT").is_some()
+        || std::env::var_os("MOSH_CONNECTION").is_some()
+        || std::env::var_os("PI_CLIPBOARD_OSC52").is_some_and(|v| v == "1")
+}
+
+/// Without a display the terminal is the only clipboard route (containers,
+/// headless machines), so OSC 52 becomes the fallback write.
+pub(super) fn is_headless_linux() -> bool {
+    cfg!(target_os = "linux")
+        && std::env::var_os("DISPLAY").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        && std::env::var_os("TERMUX_VERSION").is_none()
+}
+
+/// OSC 52 applies whenever the native clipboard cannot serve the user: remote
+/// sessions (clipboard lives on the client terminal) or display-less Linux.
+pub(super) fn should_emit_osc52() -> bool {
+    is_remote_session() || is_headless_linux()
+}
+
 /// Best-effort clipboard write. Enabled only with the `clipboard` feature
 /// (`arboard`) on non-Android platforms; otherwise returns `false` so the
 /// caller degrades to a hint.
 #[cfg(all(feature = "clipboard", not(target_os = "android")))]
 pub(super) fn copy_to_clipboard(text: &str) -> bool {
-    with_shared_clipboard(|clipboard| clipboard.set_text(text).is_ok()).unwrap_or(false)
+    let native =
+        with_shared_clipboard(|clipboard| clipboard.set_text(text).is_ok()).unwrap_or(false);
+    if should_emit_osc52() {
+        // Oversized OSC 52 falls back to the native result, matching upstream.
+        return emit_osc52(text) || native;
+    }
+    native
 }
 
 #[cfg(any(not(feature = "clipboard"), target_os = "android"))]
-pub(super) fn copy_to_clipboard(_text: &str) -> bool {
+pub(super) fn copy_to_clipboard(text: &str) -> bool {
+    if should_emit_osc52() {
+        return emit_osc52(text);
+    }
     false
 }
 
