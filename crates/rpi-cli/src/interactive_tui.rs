@@ -39,9 +39,9 @@ mod history;
 mod sessions;
 use sessions::*;
 mod run;
+use run::*;
 #[cfg(unix)]
 pub(crate) use run::{attachment_osc52_limit, edit_draft};
-use run::*;
 mod terminal;
 pub(crate) use terminal::InteractiveTerminal;
 use terminal::TerminalInput;
