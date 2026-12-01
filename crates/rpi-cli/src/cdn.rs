@@ -182,6 +182,12 @@ async fn download_one(
 ) -> Result<Vec<u8>, String> {
     let response = client
         .get(url)
+        // Per-request override: the shared install client caps every request at
+        // 15s (fine for manifests), but a multi-megabyte archive on a slow link
+        // legitimately takes longer — the cut-off surfaced as reqwest's
+        // "error decoding response body" mid-body. The size limit + sha256
+        // below remain the real integrity guards.
+        .timeout(std::time::Duration::from_secs(300))
         .send()
         .await
         .map_err(|error| format!("{label} request failed: {error}"))?;

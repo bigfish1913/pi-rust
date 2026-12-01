@@ -840,7 +840,12 @@ async fn has_release_tag(
 
 fn install_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
+        // 60s client-level cap: metadata (crates.io / GitHub API / manifests)
+        // is small but GitHub TLS handshakes intermittently take >15s on lossy
+        // links ("error sending request" clusters). Archives override with a
+        // 300s per-request timeout in cdn::download_one; the size limits +
+        // sha256 verification remain the actual integrity guards.
+        .timeout(std::time::Duration::from_secs(60))
         .user_agent(format!("rpi/{}", crate::VERSION))
         .build()
         .map_err(|e| e.to_string())
