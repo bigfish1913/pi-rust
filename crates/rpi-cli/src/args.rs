@@ -119,6 +119,17 @@ impl Default for TuiMode {
     }
 }
 
+/// Visibility of the native interactive footer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TuiFooter {
+    #[default]
+    Full,
+    Context,
+    Hidden,
+    Auto,
+}
+
 /// The parsed argument set. Mirrors TS `Args`. Unknown long flags are retained
 /// for extension consumption; unknown short flags remain hard errors.
 #[derive(Debug, Clone, Default)]
@@ -152,6 +163,8 @@ pub struct Args {
     /// buffer. macOS defaults to regular so native selection and terminal
     /// scrollback remain available together; other platforms use fullscreen.
     pub tui_mode: TuiMode,
+    /// `--tui-footer full|context|hidden|auto` controls the built-in footer.
+    pub tui_footer: TuiFooter,
 
     /// `--list-models [search]`: list the merged model catalog and exit.
     /// `Some("")` represents the bare flag; `None` means absent.
@@ -487,6 +500,20 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
                     };
                 }
             }
+            "--tui-footer" => {
+                if let Some(value) = take_value(&mut result, "--tui-footer") {
+                    host_tui_arg_count += if inline.is_some() { 1 } else { 2 };
+                    match value.as_str() {
+                        "full" => result.tui_footer = TuiFooter::Full,
+                        "context" => result.tui_footer = TuiFooter::Context,
+                        "hidden" => result.tui_footer = TuiFooter::Hidden,
+                        "auto" => result.tui_footer = TuiFooter::Auto,
+                        other => result.errors.push(format!(
+                            "Invalid --tui-footer \"{other}\". Valid: full, context, hidden, auto"
+                        )),
+                    }
+                }
+            }
             "--continue" | "-c" => result.continue_session = true,
             "--resume" | "-r" => result.resume = true,
             "--host" => {
@@ -768,7 +795,7 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
         && args.len() != host_arg_count + host_tui_arg_count
     {
         result.errors.push(
-            "Host TUI accepts --tui-mode, --theme and --no-themes; prompt options require --mini"
+            "Host TUI accepts --tui-mode, --tui-footer, --theme and --no-themes; prompt options require --mini"
                 .into(),
         );
     }
@@ -920,6 +947,7 @@ pub fn print_help() {
   --token <token>                Auth token for `--connect` (printed by `--server`; may also
                                  be provided via the RPI_SERVER_TOKEN env var)
   --tui-mode <mode>              TUI buffer: regular or fullscreen (macOS default: regular)
+  --tui-footer <mode>            Native TUI footer: full (default), context, hidden, or auto
   --list-models [search]         List available models (with optional fuzzy search)
   --offline                      Disable startup network operations (same as RPI_OFFLINE=1)
   --export <file>                Export a JSONL session to HTML and exit
@@ -1721,6 +1749,26 @@ mod tests {
         );
         let invalid = parse_args(&s(&["--tui-mode", "split"]));
         assert!(!invalid.errors.is_empty());
+    }
+
+    #[test]
+    fn tui_footer_parses_and_validates() {
+        assert_eq!(parse_args(&[]).tui_footer, TuiFooter::Full);
+        for (value, mode) in [
+            ("full", TuiFooter::Full),
+            ("context", TuiFooter::Context),
+            ("hidden", TuiFooter::Hidden),
+            ("auto", TuiFooter::Auto),
+        ] {
+            let args = parse_args(&s(&["--host=work", &format!("--tui-footer={value}")]));
+            assert!(args.errors.is_empty(), "{:?}", args.errors);
+            assert_eq!(args.tui_footer, mode);
+        }
+        let args = parse_args(&s(&["--tui-footer", "hidden"]));
+        assert!(args.errors.is_empty());
+        assert_eq!(args.tui_footer, TuiFooter::Hidden);
+        assert!(!parse_args(&s(&["--tui-footer=invalid"])).errors.is_empty());
+        assert!(!parse_args(&s(&["--tui-footer"])).errors.is_empty());
     }
 
     #[test]
