@@ -3269,6 +3269,19 @@ async fn rpc_configure_external_tools(
     {
         return Err("cannot configure external tools while a run is active".into());
     }
+    let prompt_append = msg
+        .get("appendSystemPrompt")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|text| {
+                    !text.trim().is_empty()
+                        && text.len() <= crate::rpc::protocol::MAX_CLIENT_PROMPT_BYTES
+                })
+                .map(str::to_owned)
+                .ok_or("appendSystemPrompt must be a nonblank string of at most 8192 bytes")
+        })
+        .transpose()?;
     let definitions: Vec<ExternalToolDefinition> =
         serde_json::from_value(msg["tools"].clone()).map_err(|e| e.to_string())?;
     let mut registry = harness.get_tools().await.map_err(|e| e.to_string())?;
@@ -3309,8 +3322,7 @@ async fn rpc_configure_external_tools(
             .map(|def| HarnessTool::new(create_external_tool(def, backend.clone()))),
     );
     harness
-        .set_tools(registry, Some(active.clone()))
-        .await
+        .set_client_tools(registry, active.clone(), prompt_append)
         .map_err(|e| e.to_string())?;
     *old_names = names.clone();
     Ok(serde_json::json!({"tools": names, "activeTools": active}))

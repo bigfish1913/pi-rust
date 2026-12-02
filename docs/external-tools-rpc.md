@@ -22,6 +22,14 @@ alphanumeric/underscore/hyphen names, 8 KiB descriptions, object schemas with
 descriptors do not establish trusted read-only provenance for any future mode
 implementation.
 
+A `ready` frame with `externalTools.maxAppendSystemPromptBytes` advertises an
+optional `appendSystemPrompt` string on `configure_external_tools`. The host
+appends it to the composed system prompt for this RPC session. Provide a
+nonblank string within the advertised UTF-8 byte limit. The host updates the
+contribution atomically with the tool batch. Omitting the field removes the
+previous contribution. It is held in memory and is subject to the same idle and
+exact-resource restrictions as tool configuration.
+
 ### Supported schema subset
 
 Default JSON Schema draft is Draft 7. Explicit built-in Draft 4, 6 and 7

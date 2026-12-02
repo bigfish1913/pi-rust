@@ -792,6 +792,7 @@ struct HarnessInner {
     driving: DrivingMode,
     tool_execution: HarnessToolExecution,
     system_prompt: Option<String>,
+    client_prompt_append: Option<String>,
     /// Provider registry; the harness resolves by `model.provider`.
     models: Vec<Arc<dyn AiProvider>>,
     /// Optional caller-supplied converter; if `None` the harness-level
@@ -1264,6 +1265,7 @@ impl AgentHarness {
             driving: options.drive,
             tool_execution: options.tool_execution,
             system_prompt: options.system_prompt,
+            client_prompt_append: None,
             models: options.models,
             to_provider_messages: options.to_provider_messages,
             entry_projectors: options.entry_projectors,
@@ -2877,6 +2879,26 @@ impl AgentHarness {
         tools: Vec<HarnessTool>,
         active_names: Option<Vec<String>>,
     ) -> HarnessResult<()> {
+        self.replace_tools(tools, active_names, None)
+    }
+
+    /// Replace the connection's tools and prompt contribution atomically. The
+    /// contribution remains separate from the composed host prompt and history.
+    pub fn set_client_tools(
+        &self,
+        tools: Vec<HarnessTool>,
+        active_names: Vec<String>,
+        prompt_append: Option<String>,
+    ) -> HarnessResult<()> {
+        self.replace_tools(tools, Some(active_names), Some(prompt_append))
+    }
+
+    fn replace_tools(
+        &self,
+        tools: Vec<HarnessTool>,
+        active_names: Option<Vec<String>>,
+        client_prompt: Option<Option<String>>,
+    ) -> HarnessResult<()> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err(HarnessError::closed());
@@ -2890,6 +2912,9 @@ impl AgentHarness {
             .unwrap_or_else(|| tools.iter().map(|t| t.tool.schema().name.clone()).collect());
         inner.tools = tools;
         inner.active_tool_names = active;
+        if let Some(append) = client_prompt {
+            inner.client_prompt_append = append;
+        }
         Ok(())
     }
 
@@ -4329,7 +4354,13 @@ impl AgentHarness {
                     .collect()
             },
             tools: inner.tools.clone(),
-            system_prompt: inner.system_prompt.clone(),
+            system_prompt: match (&inner.system_prompt, &inner.client_prompt_append) {
+                (Some(base), Some(append)) if !base.is_empty() => {
+                    Some(format!("{base}\n\n{append}"))
+                }
+                (_, Some(append)) => Some(append.clone()),
+                (base, None) => base.clone(),
+            },
             resources: inner.resources.clone(),
             stream_options: inner.stream_options.clone(),
             retry: inner.retry.clone(),
