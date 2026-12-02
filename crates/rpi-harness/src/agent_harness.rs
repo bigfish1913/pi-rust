@@ -4354,13 +4354,8 @@ impl AgentHarness {
                     .collect()
             },
             tools: inner.tools.clone(),
-            system_prompt: match (&inner.system_prompt, &inner.client_prompt_append) {
-                (Some(base), Some(append)) if !base.is_empty() => {
-                    Some(format!("{base}\n\n{append}"))
-                }
-                (_, Some(append)) => Some(append.clone()),
-                (base, None) => base.clone(),
-            },
+            system_prompt: inner.system_prompt.clone(),
+            client_prompt_append: inner.client_prompt_append.clone(),
             resources: inner.resources.clone(),
             stream_options: inner.stream_options.clone(),
             retry: inner.retry.clone(),
@@ -4391,11 +4386,9 @@ impl AgentHarness {
             .collect()
     }
 
-    /// Compose the system prompt: base prompt + skills listing. The base prompt
-    /// the CLI hands the harness already carries the `append` + `context`
-    /// sections (folded in by `session.rs` via `compose_system_prompt` before
-    /// `AgentHarness::create`), so here the harness only appends the
-    /// `<available_skills>` listing — the one section it owns itself.
+    /// Compose the provider prompt from the host's base prompt, this session's
+    /// client contribution, and the skills listing. The host base already
+    /// includes startup append and project context sections.
     ///
     /// **Read-tool gate** (pi `skills.ts:335-336`): the skills listing is
     /// injected only when the `read` tool is in `active_tool_names`. The model
@@ -4405,6 +4398,7 @@ impl AgentHarness {
     /// `format_skills_for_system_prompt`.
     fn compose_prompt(
         base: Option<&str>,
+        client_prompt_append: Option<&str>,
         resources: &AgentHarnessResources,
         active_tool_names: &[String],
     ) -> String {
@@ -4414,7 +4408,7 @@ impl AgentHarness {
         } else {
             &[]
         };
-        compose_system_prompt(base, skills, None, None)
+        compose_system_prompt(base, skills, None, client_prompt_append)
     }
 
     /// Reserve an entry id. Exposed so a settle observer can name an entry in a
@@ -5238,6 +5232,7 @@ impl AgentHarness {
         };
         let system_prompt = Self::compose_prompt(
             snap.system_prompt.as_deref(),
+            snap.client_prompt_append.as_deref(),
             &snap.resources,
             &snap.active_tool_names,
         );
@@ -6055,6 +6050,9 @@ struct ConfigSnapshot {
     active_tool_names: Vec<String>,
     tools: Vec<HarnessTool>,
     system_prompt: Option<String>,
+    // Child harnesses inherit the host prompt, while only this session's
+    // provider requests include its RPC client's contribution.
+    client_prompt_append: Option<String>,
     resources: AgentHarnessResources,
     stream_options: AgentHarnessStreamOptions,
     retry: RetryPolicy,

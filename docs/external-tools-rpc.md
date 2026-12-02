@@ -27,8 +27,10 @@ optional `appendSystemPrompt` string on `configure_external_tools`. The host
 appends it to the composed system prompt for this RPC session. Provide a
 nonblank string within the advertised UTF-8 byte limit. The host updates the
 contribution atomically with the tool batch. Omitting the field removes the
-previous contribution. It is held in memory and is subject to the same idle and
-exact-resource restrictions as tool configuration.
+previous contribution. It remains in memory for this RPC session. Independent
+runs and side questions inherit the host prompt without the client's
+contribution. The same idle and exact-resource restrictions apply as for tool
+configuration.
 
 ### Supported schema subset
 
