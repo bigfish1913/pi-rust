@@ -39,7 +39,7 @@ struct View {
     turns: Mutex<HashMap<String, TurnView>>,
     submitting: AtomicBool,
     host: Arc<dyn RuntimeActionHost>,
-    runtime: tokio::runtime::Handle,
+    tasks: settlement::SessionWriteTasks,
     tui: Weak<TuiAltScreen>,
     show_terminal_progress: bool,
 }
@@ -53,7 +53,7 @@ impl View {
         owner: u64,
         id: String,
         host: Arc<dyn RuntimeActionHost>,
-        runtime: tokio::runtime::Handle,
+        tasks: settlement::SessionWriteTasks,
         tui: &Arc<TuiAltScreen>,
         keys: Arc<rpi_tui::keybindings::Keybindings>,
         presentation: ViewPresentation,
@@ -113,7 +113,7 @@ impl View {
             turns: Mutex::new(HashMap::new()),
             submitting: AtomicBool::new(false),
             host,
-            runtime,
+            tasks,
             tui: Arc::downgrade(tui),
             show_terminal_progress,
         });
@@ -134,7 +134,7 @@ impl View {
             return;
         }
         let view = self.clone();
-        self.runtime.spawn(async move {
+        self.tasks.spawn(async move {
             let result = view
                 .host
                 .side_question_ui(
@@ -165,7 +165,7 @@ impl View {
     }
     fn action(self: &Arc<Self>, op: &'static str) {
         let view = self.clone();
-        self.runtime.spawn(async move {
+        self.tasks.spawn(async move {
             if let Err(error) = view
                 .host
                 .side_question_ui(view.owner, view.id.clone(), json!({"op":op}))
@@ -277,16 +277,11 @@ impl View {
 /// stack at the terminal's actual height rather than printing all transcript rows.
 struct RegularView {
     view: Arc<View>,
-    tui: Weak<TuiAltScreen>,
+    height: usize,
 }
 impl Component for RegularView {
     fn render(&self, width: usize) -> Vec<String> {
-        let height = self
-            .tui
-            .upgrade()
-            .map(|t| t.terminal().rows())
-            .unwrap_or(24);
-        rpi_tui::layout::render_layout_frame(self.view.root.clone(), width, height).lines
+        rpi_tui::layout::render_layout_frame(self.view.root.clone(), width, self.height).lines
     }
     fn invalidate(&self) {
         self.view.root.invalidate();
@@ -307,10 +302,11 @@ pub(super) struct SideQuestionUi {
     regular: bool,
     show_terminal_progress: bool,
     editor_panels: panels::EditorPanels,
+    tasks: settlement::SessionWriteTasks,
     revision: Option<u64>,
     session_id: String,
     focus_revision: u64,
-    geometry: Option<(usize, bool, Option<String>)>,
+    geometry: Option<(usize, Option<usize>, bool, Option<String>)>,
 }
 impl SideQuestionUi {
     pub(super) fn new(
@@ -319,6 +315,7 @@ impl SideQuestionUi {
         regular: bool,
         show_terminal_progress: bool,
         editor_panels: panels::EditorPanels,
+        tasks: settlement::SessionWriteTasks,
     ) -> Self {
         let workspace = Arc::new(HStack::from_entries(vec![StackEntry::new(main.clone())
             .basis(0)
@@ -335,6 +332,7 @@ impl SideQuestionUi {
             regular,
             show_terminal_progress,
             editor_panels,
+            tasks,
             revision: None,
             session_id: String::new(),
             focus_revision: 0,
@@ -389,7 +387,6 @@ impl SideQuestionUi {
         self.sync_host(
             tui,
             host,
-            ctx.runtime.clone(),
             parent.session().storage().metadata().id.clone(),
             keys,
             allowed,
@@ -400,7 +397,6 @@ impl SideQuestionUi {
         &mut self,
         tui: &Arc<TuiAltScreen>,
         host: Option<Arc<dyn RuntimeActionHost>>,
-        runtime: tokio::runtime::Handle,
         session_id: String,
         keys: Arc<rpi_tui::keybindings::Keybindings>,
         allowed: bool,
@@ -439,7 +435,7 @@ impl SideQuestionUi {
                         s["owner"].as_u64().unwrap_or(0),
                         id,
                         host.as_ref().unwrap().clone(),
-                        runtime.clone(),
+                        self.tasks.clone(),
                         tui,
                         keys.clone(),
                         ViewPresentation {
@@ -466,7 +462,10 @@ impl SideQuestionUi {
         let suspended = !allowed;
         let resuming = self.suspended && !suspended;
         self.suspended = suspended;
-        let width = tui.width();
+        let size = tui.terminal().info();
+        let width = size.columns;
+        // Main-screen rendering holds the terminal lock while calling components.
+        let regular_height = self.regular.then_some(size.rows);
         let side_only = self.regular || width < 100;
         if resuming {
             self.focus(self.active.is_some() && self.focused, tui);
@@ -474,7 +473,7 @@ impl SideQuestionUi {
         if self.active.is_some() && !suspended && side_only && !self.focused {
             self.focus(true, tui);
         }
-        let geometry = (width, suspended, self.active.clone());
+        let geometry = (width, regular_height, suspended, self.active.clone());
         if self.geometry.as_ref() != Some(&geometry) {
             self.workspace.clear();
             if let Some(view) = self.view().filter(|_| !suspended) {
@@ -496,11 +495,8 @@ impl SideQuestionUi {
                         },
                     );
                 }
-                let side: Arc<dyn Component> = if self.regular {
-                    Arc::new(RegularView {
-                        view,
-                        tui: Arc::downgrade(tui),
-                    })
+                let side: Arc<dyn Component> = if let Some(height) = regular_height {
+                    Arc::new(RegularView { view, height })
                 } else {
                     view.root.clone()
                 };

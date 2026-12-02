@@ -772,6 +772,88 @@ async fn terminal_attachment_uses_client_osc52_limit_for_copy() {
 }
 
 #[tokio::test]
+async fn terminal_attachment_releases_session_writer_on_exit_and_disconnect() {
+    timeout(Duration::from_secs(30), async {
+        let root = tempfile::Builder::new().prefix("rh-").tempdir().unwrap();
+        let agent = root.path().join("agent");
+        let workspace = root.path().join("project");
+        let sessions = root.path().join("sessions");
+        std::fs::create_dir(&agent).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        write_fixture(&agent, provider.local_addr().unwrap());
+        let mut daemon = spawn_daemon(root.path(), &agent, None, &sessions);
+        let socket = agent.join("local-host-v1/rpc.sock");
+
+        for (regular, prompt, selector_open, streaming) in [
+            (true, "before idle exit", false, false),
+            (false, "before disconnect with model selector", true, false),
+            (false, "before disconnect while streaming", false, true),
+            (true, "before exit while streaming", false, true),
+        ] {
+            let mut terminal = open_terminal(&socket, &workspace, regular, None).await;
+            terminal_submit(&mut terminal, prompt).await;
+            let (mut upstream, _) = provider.accept().await.unwrap();
+            assert!(provider_request(&mut upstream).await.contains(prompt));
+            if streaming {
+                upstream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .await
+                    .unwrap();
+                let text = "partial response ".repeat(8);
+                let delta = json!({"choices":[{"index":0,"delta":{"content":text}}]});
+                chunk(&mut upstream, &format!("data: {delta}\n\n")).await;
+                terminal_text(&mut terminal, "partial response").await;
+            } else {
+                complete(&mut upstream).await;
+                terminal_text(&mut terminal, "area response").await;
+            }
+            if selector_open {
+                terminal_submit(&mut terminal, "/model").await;
+                terminal_text(&mut terminal, "Select model").await;
+            }
+
+            if regular {
+                terminal_submit(&mut terminal, "/exit").await;
+                let finished = terminal
+                    .until(|frame| frame.get("Finished").is_some())
+                    .await;
+                assert_eq!(finished["Finished"], 0);
+            } else {
+                terminal.0.get_mut().shutdown().await.unwrap();
+            }
+            terminal.0.read_to_end(&mut Vec::new()).await.unwrap();
+            drop(terminal);
+            if streaming {
+                assert_eq!(upstream.read(&mut [0]).await.unwrap(), 0);
+            }
+
+            let (journal, _) = journals(&sessions)
+                .into_iter()
+                .find(|(_, text)| text.contains(prompt))
+                .expect("terminal session journal must contain the prompt");
+            let mut reopened = Client::connect(&socket).await;
+            reopened
+                .send(json!({"version": 1, "workspace": workspace, "rpc": {
+                    "session": journal, "no_session": false, "native_durable": false,
+                    "snapshots": true, "permission_gate": false, "bypass": false
+                }}))
+                .await;
+            let reply = reopened.next().await;
+            assert_eq!(reply["type"], "opened", "{reply}");
+            assert_eq!(reply["host_pid"].as_u64(), daemon.id().map(u64::from));
+            reopened.until(|frame| frame["type"] == "ready").await;
+            assert!(reopened.history().await.contains(prompt));
+            reopened.0.get_mut().shutdown().await.unwrap();
+            reopened.0.read_to_end(&mut Vec::new()).await.unwrap();
+        }
+        daemon.kill().await.unwrap();
+    })
+    .await
+    .expect("terminal session did not retire and reopen");
+}
+
+#[tokio::test]
 async fn terminal_attachment_runs_native_session_commands_in_the_host() {
     let extension = resource_fixture::Fixture::build().await;
     timeout(Duration::from_secs(30), async {

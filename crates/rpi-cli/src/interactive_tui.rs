@@ -285,6 +285,7 @@ struct CommandContext {
     // Ordinary output uses state.notice_container(). Do not expose the
     // assembled root: appending there places output after the live slot.
     tui: Arc<TuiAltScreen>,
+    terminal: InteractiveTerminal,
     tx: mpsc::UnboundedSender<TuiMessage>,
     state: Arc<TuiState>,
     editor: Arc<Editor>,
@@ -1235,6 +1236,10 @@ pub(crate) async fn interactive_tui_with_terminal(
         );
         return 1;
     }
+    if terminal.is_closing() {
+        ask_user_bridge.shutdown();
+        return 0;
+    }
     tui.set_main_screen_mode(matches!(args.tui_mode, crate::args::TuiMode::Regular));
 
     // Keep startup output in the retained header, not loose chat children:
@@ -1341,11 +1346,14 @@ pub(crate) async fn interactive_tui_with_terminal(
     // editor fires `on_change` for keystrokes and for programmatic
     // `clear`/`set_text`, so the color also resets after a `!command` submits.
     {
-        let editor_for_change = editor.clone();
+        let editor_for_change = Arc::downgrade(&editor);
         editor.on_change(Arc::new(move |text: &str| {
+            let Some(editor) = editor_for_change.upgrade() else {
+                return;
+            };
             let colors = current_theme().colors;
             let is_bash = text.trim_start().starts_with('!');
-            editor_for_change.set_border_color(if is_bash {
+            editor.set_border_color(if is_bash {
                 Some(colors.bash_mode)
             } else {
                 None
@@ -1660,6 +1668,7 @@ pub(crate) async fn interactive_tui_with_terminal(
         matches!(args.tui_mode, crate::args::TuiMode::Regular),
         show_terminal_progress,
         editor_panels,
+        state.session_write_tasks.clone(),
     )));
     tui.set_layout_root(Some(side_ui.lock().unwrap().root()));
     tui.set_focus(Some(editor.clone()));
@@ -1693,8 +1702,9 @@ pub(crate) async fn interactive_tui_with_terminal(
         cwd.clone(),
     ));
     let streaming = event_rx.is_some();
-    let ctx = CommandContext {
+    let ctx = Arc::new(CommandContext {
         tui: tui.clone(),
+        terminal: terminal.clone(),
         tx: tx.clone(),
         state: state.clone(),
         editor: editor.clone(),
@@ -1707,11 +1717,15 @@ pub(crate) async fn interactive_tui_with_terminal(
         reload_context: Arc::new(reload_context.clone()),
         session: agent_session.clone(),
         streaming,
-    };
+    });
 
-    let ctx_for_cb = ctx.clone();
+    // The editor owns this callback, and the context owns the editor.
+    let ctx_for_cb = Arc::downgrade(&ctx);
     let registry_for_cb = registry.clone();
     editor.on_submit(Arc::new(move |text: &str| {
+        let Some(ctx_for_cb) = ctx_for_cb.upgrade() else {
+            return;
+        };
         let text = text.trim();
         if text.is_empty() && ctx_for_cb.state.pending_images.lock().unwrap().is_empty() {
             return;
@@ -3404,7 +3418,8 @@ pub(crate) async fn interactive_tui_with_terminal(
 
     // ---- Main loop: process submitted input + lifecycle messages ----
     loop {
-        if terminal.is_closing() || !*running.lock().unwrap() {
+        // A normal /exit cancels active work but still follows commands already in the queue.
+        if terminal.is_interrupted() || !*running.lock().unwrap() {
             break;
         }
         match rx.recv().await {
@@ -3800,7 +3815,7 @@ pub(crate) async fn interactive_tui_with_terminal(
                 let tx = ctx.tx.clone();
                 let provider_result = provider.clone();
                 let action_result = action.clone();
-                tokio::spawn(async move {
+                state.session_write_tasks.spawn(async move {
                     let result = match snapshot {
                         Some(snapshot) => {
                             let provider_call = provider.clone();
@@ -4028,7 +4043,6 @@ pub(crate) async fn interactive_tui_with_terminal(
     }
 
     // ---- Shutdown ----
-    state.history_page.invalidate();
     let mut key_handle = Some(key_handle);
     let mut exit_code = 0;
     if args.native_durable || terminal.is_host() {
@@ -4039,9 +4053,9 @@ pub(crate) async fn interactive_tui_with_terminal(
         if key_handle.take().unwrap().await.is_err() {
             exit_code = 1;
         }
+        state.end_provider_auth();
         if terminal.is_host() {
             state.cancel_user_bash();
-            state.end_provider_auth();
         }
     }
     if args.native_durable {
@@ -4082,7 +4096,19 @@ pub(crate) async fn interactive_tui_with_terminal(
     reload_context.mailbox.clear();
     reload_bridge_handle.abort();
     let _ = reload_bridge_handle.await;
+    state.history_page.shutdown().await;
     tui.stop(Default::default());
+
+    // Modal callbacks can own the state and renderer. Drop every copy of the
+    // active widgets after input and rendering have stopped.
+    tui.set_focus(None);
+    editor_container.clear();
+    state.active_selector.lock().unwrap().take();
+    state.active_extension_editor.lock().unwrap().take();
+    state.active_extension_input.lock().unwrap().take();
+    state.active_extension_cancel.lock().unwrap().take();
+    state.active_provider_input.lock().unwrap().take();
+    state.active_provider_select.lock().unwrap().take();
 
     // upstream prints how to resume the session after an interactive exit so
     // a terminal that scrolled away can be recovered. Mirrors

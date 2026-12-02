@@ -83,7 +83,7 @@ impl SlashCommand for ExitCommand {
     }
     fn execute(&self, ctx: &CommandContext, _args: &str) {
         ctx.state.cancel_js_preparation();
-        let _ = ctx.tx.send(TuiMessage::Exit);
+        ctx.terminal.request_exit(&ctx.tx);
     }
 }
 

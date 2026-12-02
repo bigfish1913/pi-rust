@@ -294,6 +294,7 @@ async fn commands_and_extension_messages_use_the_visible_transcript_slot() {
     let (tx, _rx) = mpsc::unbounded_channel();
     let mut ctx = CommandContext {
         tui: tui.clone(),
+        terminal: InteractiveTerminal::Process,
         tx,
         editor: initial_state.editor.clone(),
         editor_container: Arc::new(Container::new()),

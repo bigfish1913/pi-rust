@@ -635,9 +635,13 @@ async fn serve_session(
         Err(message) => return write_json(&mut output, &OpenReply::Error { message }).await,
     };
     if let Some(terminal) = open.terminal {
-        write_json(&mut output, &OpenReply::TerminalOpened).await?;
+        if let Err(error) = write_json(&mut output, &OpenReply::TerminalOpened).await {
+            retire_local_session(&harness, &context).await?;
+            return Err(error);
+        }
         return terminal::serve(
             &harness,
+            &context,
             terminal,
             idle_timeout,
             (input, output),
@@ -670,7 +674,7 @@ async fn serve_session(
     {
         // The bridge exits as soon as it reads Error. Keep the rejection
         // private until a subsequent open can claim the transcript writer.
-        retire_rpc_session(&harness, &context).await?;
+        retire_local_session(&harness, &context).await?;
         return write_json(&mut output, &OpenReply::Error { message }).await;
     }
     let opened = write_json(
@@ -697,14 +701,16 @@ async fn serve_session(
         )
         .await;
     }
-    retire_rpc_session(&harness, &context).await?;
+    retire_local_session(&harness, &context).await?;
     opened
 }
 
-async fn retire_rpc_session(
+async fn retire_local_session(
     harness: &rpi_harness::agent_harness::AgentHarness,
     context: &crate::session::ReloadContext,
 ) -> Result<(), String> {
+    context.action_host.begin_auxiliary_shutdown();
+    context.action_host.wait_auxiliary_shutdown().await?;
     harness
         .wait_for_idle()
         .await
@@ -714,7 +720,7 @@ async fn retire_rpc_session(
         .retire_runtime_bindings()
         .await
         .map_err(|error| error.to_string())?;
-    context.plugin_resources.close_for_local_rpc().await?;
+    context.plugin_resources.close_for_local_host().await?;
     let storage = harness.session().storage();
     storage.drain().await;
     storage.release_writer_lease();

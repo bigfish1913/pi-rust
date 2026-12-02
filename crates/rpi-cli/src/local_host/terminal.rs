@@ -1,7 +1,7 @@
 //! Run the native TUI against a terminal owned by the attaching CLI process.
 
 use std::io;
-use std::sync::{mpsc as blocking, Arc, Mutex};
+use std::sync::{mpsc as blocking, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event};
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::BufReader;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use crate::args::TuiFooter;
 
@@ -127,7 +127,8 @@ struct Shared {
     input: Mutex<blocking::Receiver<Input>>,
     buffer: Mutex<String>,
     disconnected: CancellationToken,
-    forced: CancellationToken,
+    closing: CancellationToken,
+    forced: OnceLock<bool>,
     idle_timeout: Option<Duration>,
     images: ImageSupport,
     osc52_max_encoded_length: Option<usize>,
@@ -167,11 +168,16 @@ impl HostTerminal {
     }
 
     pub(crate) fn is_closing(&self) -> bool {
-        self.shared.disconnected.is_cancelled() || self.shared.forced.is_cancelled()
+        self.shared.disconnected.is_cancelled() || self.shared.closing.is_cancelled()
     }
 
-    pub(crate) fn force_close(&self) {
-        self.shared.forced.cancel();
+    pub(crate) fn is_interrupted(&self) -> bool {
+        self.shared.disconnected.is_cancelled() || self.shared.forced.get() == Some(&true)
+    }
+
+    pub(crate) fn request_close(&self, forced: bool) {
+        let _ = self.shared.forced.set(forced);
+        self.shared.closing.cancel();
     }
 
     pub(crate) fn idle_timeout(&self) -> Option<Duration> {
@@ -243,10 +249,10 @@ impl Terminal for HostTerminal {
     }
 
     fn write_and_flush(&self, data: &str) -> io::Result<()> {
-        if !self.is_closing() {
+        if !self.is_interrupted() {
             self.write(data);
             self.flush();
-            if !self.is_closing() {
+            if !self.is_interrupted() {
                 return Ok(());
             }
         }
@@ -315,6 +321,7 @@ impl Terminal for HostTerminal {
 
 pub(super) async fn serve(
     harness: &AgentHarness,
+    context: &crate::session::ReloadContext,
     request: TerminalRequest,
     idle_timeout: Option<Duration>,
     (mut input, mut output): (BufReader<OwnedReadHalf>, OwnedWriteHalf),
@@ -323,12 +330,12 @@ pub(super) async fn serve(
     let (input_tx, input_rx) = blocking::sync_channel(QUEUE_CAPACITY);
     let (output_tx, mut output_rx) = mpsc::channel(QUEUE_CAPACITY);
     let disconnected = CancellationToken::new();
-    let forced = CancellationToken::new();
     let AttachmentGeometry {
         size,
         osc52_max_encoded_length,
     } = request.geometry;
     if size.columns == 0 || size.rows == 0 {
+        super::retire_local_session(harness, context).await?;
         return Err("terminal dimensions must be positive".into());
     }
     let terminal = HostTerminal {
@@ -338,13 +345,14 @@ pub(super) async fn serve(
             input: Mutex::new(input_rx),
             buffer: Mutex::new(String::new()),
             disconnected: disconnected.clone(),
-            forced: forced.clone(),
+            closing: CancellationToken::new(),
+            forced: OnceLock::new(),
             idle_timeout,
             images: request.images,
             osc52_max_encoded_length,
         }),
     };
-    let reader = tokio::spawn({
+    let reader = AbortOnDropHandle::new(tokio::spawn({
         let terminal = terminal.clone();
         async move {
             while let Ok(Some(message)) = read_json::<Input>(&mut input).await {
@@ -360,8 +368,8 @@ pub(super) async fn serve(
             }
             terminal.shared.disconnected.cancel();
         }
-    });
-    let writer = tokio::spawn({
+    }));
+    let writer = AbortOnDropHandle::new(tokio::spawn({
         let disconnected = disconnected.clone();
         async move {
             while let Some(message) = output_rx.recv().await {
@@ -376,45 +384,61 @@ pub(super) async fn serve(
             }
             Ok(())
         }
-    });
-    // Keep the TUI alive through normal shutdown and native session settlement.
-    // A disconnected or forcibly closed terminal must also release an active turn.
-    let stop = async {
-        tokio::select! {
-            _ = disconnected.cancelled() => {},
-            _ = forced.cancelled() => {},
+    }));
+    // Drive cancellation independently of the TUI, whose input or run may be
+    // blocked in a native callback waiting for a reply from the terminal.
+    let stop = AbortOnDropHandle::new(tokio::spawn({
+        let terminal = terminal.clone();
+        let harness = harness.clone();
+        let dialogs = context.ui_dialog.clone();
+        let action_host = context.action_host.clone();
+        async move {
+            tokio::select! {
+                _ = terminal.shared.disconnected.cancelled() => {},
+                _ = terminal.shared.closing.cancelled() => {},
+            }
+            dialogs.detach();
+            action_host.begin_auxiliary_shutdown();
+            loop {
+                let _ = harness.abort().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
-        loop {
-            let _ = harness.abort().await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    };
+    }));
     let display = Arc::new(rpi_tui::display_context::DisplayContext::new(
         terminal.image_capabilities(),
     ));
-    let run = rpi_tui::display_context::scope(Some(display), run(terminal.clone()));
-    tokio::pin!(run);
-    let code = tokio::select! { code = &mut run => code, _ = stop => unreachable!() };
+    let code = rpi_tui::display_context::scope(Some(display), run(terminal.clone())).await;
+    stop.abort();
+    let _ = stop.await;
     terminal.flush();
     reader.abort();
+    let _ = reader.await;
+    // Keep the session slot through retirement, and acknowledge completion only
+    // after the session writer has been released.
+    let retired = super::retire_local_session(harness, context).await;
     if !disconnected.is_cancelled() {
+        let exit_code = if retired.is_err() {
+            crate::app::EXIT_RUNTIME
+        } else if terminal.shared.forced.get() == Some(&true) {
+            130
+        } else {
+            code
+        };
         let _ = terminal
             .shared
             .output
-            .send(Output::Finished(if forced.is_cancelled() {
-                130
-            } else {
-                code
-            }))
+            .send(Output::Finished(exit_code))
             .await;
     } else {
         writer.abort();
     }
-    match writer.await {
+    let written = match writer.await {
         Ok(result) => result,
         Err(error) if error.is_cancelled() => Ok(()),
         Err(error) => Err(error.to_string()),
-    }
+    };
+    retired.and(written)
 }
 
 struct ClientTerminal {

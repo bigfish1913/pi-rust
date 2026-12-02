@@ -93,10 +93,18 @@ impl InteractiveTerminal {
             Self::Process => emergency_exit(tui),
             #[cfg(unix)]
             Self::Host(terminal) => {
-                terminal.force_close();
+                terminal.request_close(true);
                 let _ = _tx.send(TuiMessage::Exit);
             }
         }
+    }
+
+    pub(super) fn request_exit(&self, tx: &mpsc::UnboundedSender<TuiMessage>) {
+        #[cfg(unix)]
+        if let Self::Host(terminal) = self {
+            terminal.request_close(false);
+        }
+        let _ = tx.send(TuiMessage::Exit);
     }
 
     pub(super) fn is_closing(&self) -> bool {
@@ -104,6 +112,14 @@ impl InteractiveTerminal {
             Self::Process => false,
             #[cfg(unix)]
             Self::Host(terminal) => terminal.is_closing(),
+        }
+    }
+
+    pub(super) fn is_interrupted(&self) -> bool {
+        match self {
+            Self::Process => false,
+            #[cfg(unix)]
+            Self::Host(terminal) => terminal.is_interrupted(),
         }
     }
 
