@@ -121,9 +121,6 @@ jobs:
         run: |
           set -euo pipefail
           : "${RPI_RUSTFS_ENDPOINT:?RustFS credentials are required for mirror recovery}"
-          export AWS_CONFIG_FILE="$RUNNER_TEMP/rpi-mirror-aws-config"
-          aws configure set default.s3.preferred_transfer_client classic
-          aws configure set default.s3.multipart_threshold 64MB
           python3 -u scripts/mirror-release-to-rustfs.py --directory "$RUNNER_TEMP/rpi-mirror" --tag "$TAG"
 
   build:
