@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -51,24 +52,23 @@ def config(environ=None):
 
 
 def files(directory: Path, manifest: str):
-    selected = [directory / manifest]
-    selected += sorted(directory.glob("rpi-*.tar.gz"))
+    manifest_path = directory / manifest
+    if not manifest_path.is_file():
+        raise ValueError(f"missing release manifest: {manifest_path}")
+    selected = sorted(directory.glob("rpi-*.tar.gz"))
     selected += sorted(directory.glob("rpi-*.zip"))
     selected += sorted(directory.glob("rpi-*.tar.gz.sha256"))
     selected += sorted(directory.glob("rpi-*.zip.sha256"))
-    selected = [path for path in selected if path.is_file()]
-    if not (directory / manifest).is_file():
-        raise ValueError(f"missing release manifest: {directory / manifest}")
+    selected = [path for path in selected if path.is_file() and path != manifest_path]
     if not any(path.name.endswith((".tar.gz", ".zip")) for path in selected):
         raise ValueError("no release archives found")
-    if any(path.name != Path(path.name).name for path in selected):
-        raise ValueError("release asset name contains a path")
-    return selected
+    return [*selected, manifest_path]
 
 
 def head_command(aws, cfg, key):
     return [aws, "s3api", "head-object", "--bucket", cfg["RPI_RUSTFS_BUCKET"],
-            "--key", key, "--endpoint-url", cfg["RPI_RUSTFS_ENDPOINT"], "--no-cli-pager"]
+            "--key", key, "--endpoint-url", cfg["RPI_RUSTFS_ENDPOINT"],
+            "--output", "json", "--no-cli-pager"]
 
 
 def copy_command(aws, cfg, key, path):
@@ -88,9 +88,46 @@ def copy_command(aws, cfg, key, path):
             "--metadata", f"sha256={digest(path)}"]
 
 
-def missing(result):
-    text = ((result.stdout or "") + "\n" + (result.stderr or "")).lower()
-    return "nosuchkey" in text or "status code: 404" in text or "(404)" in text
+def head_error_code(result):
+    text = result.stderr or result.stdout or ""
+    service_error = re.search(r"An error occurred \(([A-Za-z0-9_-]+)\)", text)
+    if service_error:
+        return service_error.group(1)
+    if re.search(r"\bstatus code:\s*404\b", text, re.IGNORECASE):
+        return "404"
+    return "unknown"
+
+
+def mirror_file(aws, cfg, env, key, path, *, allow_upload):
+    existing = subprocess.run(head_command(aws, cfg, key), env=env,
+                              capture_output=True, text=True)
+    if existing.returncode == 0:
+        try:
+            metadata = json.loads(existing.stdout)
+        except json.JSONDecodeError as error:
+            raise RuntimeError("HeadObject returned invalid JSON") from error
+        if not isinstance(metadata, dict):
+            raise RuntimeError("HeadObject returned invalid object metadata")
+        custom_metadata = metadata.get("Metadata") or {}
+        if not isinstance(custom_metadata, dict):
+            raise RuntimeError("HeadObject returned invalid custom metadata")
+        if metadata.get("ContentLength") != path.stat().st_size:
+            raise RuntimeError("existing immutable object has a different size")
+        remote = custom_metadata.get("sha256")
+        if remote and remote != digest(path):
+            raise RuntimeError("existing immutable object has a different hash")
+        print(f"Preserving existing immutable object: {key}")
+        return
+
+    code = head_error_code(existing)
+    if code.lower() not in {"404", "nosuchkey", "notfound"}:
+        raise RuntimeError(f"HeadObject returned {code} (AWS CLI exit {existing.returncode})")
+    if not allow_upload:
+        print(f"Leaving manifest unpublished until all release assets are mirrored: {key}")
+        return
+    uploaded = subprocess.run(copy_command(aws, cfg, key, path), env=env)
+    if uploaded.returncode:
+        raise RuntimeError(f"upload failed (AWS CLI exit {uploaded.returncode})")
 
 
 def mirror(args):
@@ -102,6 +139,7 @@ def mirror(args):
     if not aws:
         raise RuntimeError("AWS CLI is required when RustFS mirror settings are configured")
     root = Path(args.directory).resolve()
+    manifest = root / args.manifest
     selected = files(root, args.manifest)
     env = os.environ.copy()
     env.update({"AWS_ACCESS_KEY_ID": cfg["RPI_RUSTFS_ACCESS_KEY"],
@@ -112,25 +150,17 @@ def mirror(args):
         print(f"Mirroring {len(selected)} rpi release files below {base}/rpi/releases/{args.tag}/")
     else:
         print(f"Mirroring {len(selected)} rpi release files to configured RustFS")
+    failures = 0
     for path in selected:
         key = f"rpi/releases/{args.tag}/{path.name}"
-        existing = subprocess.run(head_command(aws, cfg, key), env=env,
-                                  capture_output=True, text=True)
-        if existing.returncode == 0:
-            try:
-                metadata = json.loads(existing.stdout)
-            except json.JSONDecodeError as error:
-                raise RuntimeError(f"cannot verify existing immutable object: {key}") from error
-            if metadata.get("ContentLength") != path.stat().st_size:
-                raise RuntimeError(f"existing immutable object has a different size: {key}")
-            remote = (metadata.get("Metadata") or {}).get("sha256")
-            if remote and remote != digest(path):
-                raise RuntimeError(f"existing immutable object has a different hash: {key}")
-            print(f"Preserving existing immutable object: {key}")
-            continue
-        if not missing(existing):
-            raise RuntimeError(f"cannot inspect RustFS object before upload: {key}")
-        subprocess.run(copy_command(aws, cfg, key, path), env=env, check=True)
+        try:
+            mirror_file(aws, cfg, env, key, path,
+                        allow_upload=path != manifest or failures == 0)
+        except (OSError, RuntimeError) as error:
+            print(f"error: {key}: {error}", file=sys.stderr)
+            failures += 1
+    if failures:
+        raise RuntimeError(f"RustFS mirror failed for {failures} of {len(selected)} objects")
     return 0
 
 
@@ -142,7 +172,7 @@ def main():
     args = parser.parse_args()
     try:
         return mirror(args)
-    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, RuntimeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
 

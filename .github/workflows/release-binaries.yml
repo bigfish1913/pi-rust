@@ -45,8 +45,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to build and attach binaries to (e.g. v0.3.0)"
+        description: "Existing release tag (e.g. v0.3.0)"
         required: true
+      mirror_only:
+        description: Retry the RustFS mirror using the published GitHub Release assets
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -65,8 +69,62 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
+  mirror-existing:
+    name: Mirror existing GitHub Release to RustFS
+    if: github.repository == 'bigfish1913/pi-rust' && github.event_name == 'workflow_dispatch' && inputs.mirror_only == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download and verify published release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          dist="$RUNNER_TEMP/rpi-mirror"
+          mkdir "$dist"
+          gh release view "$TAG" --json isDraft,isPrerelease,assets | jq -er --arg tag "$TAG" '
+            select(.isDraft == false and .isPrerelease == false)
+            | [.assets[] | select(.name == "rpi-release.json" or
+                (.name | startswith("rpi-" + $tag + "-") and test("^[A-Za-z0-9_.-]+\\.(tar\\.gz|zip)(\\.sha256)?$")))]
+            | map(.name) as $names
+            | [$names[] | select(test("\\.(tar\\.gz|zip)$"))] as $archives
+            | select(($archives | length) == 6 and
+                ($names | sort) == (["rpi-release.json"] + $archives +
+                  ($archives | map(. + ".sha256")) | sort))
+            | .[] | select(.digest | type == "string" and test("^sha256:[0-9a-f]{64}$"))
+            | "\(.digest | ltrimstr("sha256:"))  \(.name)"' > "$dist/SHA256SUMS"
+          test "$(wc -l < "$dist/SHA256SUMS")" -eq 13
+          patterns=()
+          while read -r _ asset; do
+            patterns+=(--pattern "$asset")
+          done < "$dist/SHA256SUMS"
+          gh release download "$TAG" "${patterns[@]}" --dir "$dist"
+          cd "$dist"
+          sha256sum --strict --check SHA256SUMS
+
+      - name: Check and sync all release assets
+        env:
+          TAG: ${{ inputs.tag }}
+          RPI_RUSTFS_ENDPOINT: ${{ secrets.RPI_RUSTFS_ENDPOINT }}
+          RPI_RUSTFS_BUCKET: ${{ secrets.RPI_RUSTFS_BUCKET }}
+          RPI_RUSTFS_ACCESS_KEY: ${{ secrets.RPI_RUSTFS_ACCESS_KEY }}
+          RPI_RUSTFS_SECRET_KEY: ${{ secrets.RPI_RUSTFS_SECRET_KEY }}
+          RPI_CDN_BASE_URL: ${{ secrets.RPI_CDN_BASE_URL }}
+        run: |
+          set -euo pipefail
+          : "${RPI_RUSTFS_ENDPOINT:?RustFS credentials are required for mirror recovery}"
+          python3 -u scripts/mirror-release-to-rustfs.py --directory "$RUNNER_TEMP/rpi-mirror" --tag "$TAG"
+
   build:
-    if: github.repository == 'bigfish1913/pi-rust'
+    if: github.repository == 'bigfish1913/pi-rust' && inputs.mirror_only != true
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
