@@ -1,19 +1,28 @@
-"""Offline publisher tests: mixed builds or corrupt assets must never be ready."""
+"""Offline tests for release assembly and mirroring."""
+import argparse
+import contextlib
 import importlib.util
 import io
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
-import sys
 
 sys.dont_write_bytecode = True
 
 spec = importlib.util.spec_from_file_location("prebuilt", Path(__file__).with_name("prebuilt-release.py"))
 prebuilt = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(prebuilt)
+
+mirror_spec = importlib.util.spec_from_file_location(
+    "rustfs_mirror", Path(__file__).with_name("mirror-release-to-rustfs.py"))
+rustfs_mirror = importlib.util.module_from_spec(mirror_spec)
+mirror_spec.loader.exec_module(rustfs_mirror)
 
 
 class ReleaseManifestTests(unittest.TestCase):
@@ -69,6 +78,99 @@ class ReleaseManifestTests(unittest.TestCase):
         next(self.root.glob("*.zip")).write_bytes(b"corrupt")
         with self.assertRaises((ValueError, zipfile.BadZipFile)):
             prebuilt.assemble(self.root, "v1.2.3", "a" * 40)
+
+
+class RustfsMirrorTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.manifest = "rpi-release.json"
+        self.assets = set()
+        for target in prebuilt.TARGETS:
+            extension = ".zip" if "windows" in target else ".tar.gz"
+            archive = f"rpi-v1.2.3-{target}{extension}"
+            self.assets.update((archive, archive + ".sha256"))
+        for name in self.assets | {self.manifest}:
+            (self.root / name).write_text(name)
+
+        self.heads = []
+        self.uploads = []
+        self.objects = {}
+        self.head_errors = {}
+        self.upload_errors = set()
+        settings = {
+            "RPI_RUSTFS_ENDPOINT": "https://storage.example",
+            "RPI_RUSTFS_BUCKET": "test-bucket",
+            "RPI_RUSTFS_ACCESS_KEY": "test-access-key",
+            "RPI_RUSTFS_SECRET_KEY": "test-secret-key",
+            "RPI_CDN_BASE_URL": "",
+        }
+        self.enterContext(mock.patch.object(rustfs_mirror, "config", return_value=settings))
+        self.enterContext(mock.patch.object(rustfs_mirror.shutil, "which", return_value="aws"))
+        self.enterContext(mock.patch.object(rustfs_mirror.subprocess, "run", side_effect=self.aws))
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+
+    def aws(self, command, **kwargs):
+        if command[1:3] == ["s3api", "head-object"]:
+            name = Path(command[command.index("--key") + 1]).name
+            self.heads.append(name)
+            if name in self.objects and name not in self.head_errors:
+                return subprocess.CompletedProcess(command, 0, json.dumps(self.objects[name]), "")
+            code = self.head_errors.get(name, "404")
+            return subprocess.CompletedProcess(
+                command, 254, "", f"An error occurred ({code}) when calling the HeadObject operation")
+        self.assertEqual(command[1:3], ["s3", "cp"])
+        path = Path(command[3])
+        self.uploads.append(path.name)
+        if path.name in self.upload_errors:
+            return subprocess.CompletedProcess(command, 1)
+        self.objects[path.name] = {
+            "ContentLength": path.stat().st_size,
+            "Metadata": {"sha256": rustfs_mirror.digest(path)},
+        }
+        return subprocess.CompletedProcess(command, 0)
+
+    def mirror(self):
+        return rustfs_mirror.mirror(argparse.Namespace(
+            directory=self.root, manifest=self.manifest, tag="v1.2.3"))
+
+    def test_checks_all_objects_and_uploads_the_manifest_last(self):
+        expected = self.assets | {self.manifest}
+        self.assertEqual(self.mirror(), 0)
+        self.assertCountEqual(self.heads, expected)
+        self.assertCountEqual(self.uploads, expected)
+        self.assertEqual(self.uploads[-1], self.manifest)
+
+        self.heads.clear()
+        self.uploads.clear()
+        self.assertEqual(self.mirror(), 0)
+        self.assertCountEqual(self.heads, expected)
+        self.assertEqual(self.uploads, [])
+
+        missing_archive = next(name for name in sorted(self.assets) if name.endswith(".tar.gz"))
+        del self.objects[missing_archive]
+        self.heads.clear()
+        self.assertEqual(self.mirror(), 0)
+        self.assertCountEqual(self.heads, expected)
+        self.assertEqual(self.uploads, [missing_archive])
+
+    def test_checks_other_objects_after_failures_and_keeps_manifest_unpublished(self):
+        failed_head, failed_upload, wrong_hash, *others = sorted(self.assets)
+        self.head_errors[failed_head] = "403"
+        self.upload_errors.add(failed_upload)
+        self.objects[wrong_hash] = {
+            "ContentLength": (self.root / wrong_hash).stat().st_size,
+            "Metadata": {"sha256": "0" * 64},
+        }
+        with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
+            with self.assertRaisesRegex(RuntimeError, "failed for 3 of 13 objects"):
+                self.mirror()
+        self.assertIn(f"{failed_head}: HeadObject returned 403", diagnostics.getvalue())
+        self.assertIn(f"{failed_upload}: upload failed", diagnostics.getvalue())
+        self.assertIn(f"{wrong_hash}: existing immutable object has a different hash", diagnostics.getvalue())
+        self.assertCountEqual(self.heads, self.assets | {self.manifest})
+        self.assertCountEqual(self.uploads, [failed_upload, *others])
 
 
 if __name__ == "__main__":
