@@ -11,6 +11,19 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
+## [0.36.0](https://github.com/bigfish1913/pi-rust/compare/v0.35.0...v0.36.0) - 2026-12-02
+
+### Added
+
+- *(tui)* add OSC 52 clipboard fallback for SSH and headless sessions ([#512](https://github.com/bigfish1913/pi-rust/pull/512))
+- *(cli)* accept skills as an alias for skill ([#518](https://github.com/bigfish1913/pi-rust/pull/518))
+- *(tui)* add editor panel slots and footer controls ([#517](https://github.com/bigfish1913/pi-rust/pull/517))
+
+### Fixed
+
+- honor shellPath and make Windows bash discovery WSL-safe ([#515](https://github.com/bigfish1913/pi-rust/pull/515))
+- *(cli)* give archive downloads their own timeout budget ([#516](https://github.com/bigfish1913/pi-rust/pull/516))
+
 ## [0.35.0](https://github.com/bigfish1913/pi-rust/compare/v0.34.0...v0.35.0) - 2026-12-01
 
 ### Added
