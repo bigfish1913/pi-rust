@@ -256,7 +256,7 @@ async fn selected_root_survives_build_runtime_actions_and_both_reload_host_paths
             harness.session().get_name().await.unwrap().as_deref(),
             Some("original")
         );
-        // Exercise reload's fallback constructor as well as bridge reuse.
+        // Rebuilding the bridge also works without a previously published bridge.
         context.action_bridge.lock().unwrap().take();
         assert!(
             !reload_extension_resources(&harness, &context)

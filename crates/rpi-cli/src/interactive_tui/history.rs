@@ -85,10 +85,20 @@ impl HistoryUi {
         }
     }
     pub(super) fn invalidate(&self) {
-        if let Some(worker) = self.worker.lock().unwrap().take() {
+        self.abort_worker();
+    }
+    pub(super) async fn shutdown(&self) {
+        if let Some(worker) = self.abort_worker() {
+            let _ = worker.await;
+        }
+    }
+    fn abort_worker(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let worker = self.worker.lock().unwrap().take();
+        if let Some(worker) = &worker {
             worker.abort();
         }
         self.resident.lock().unwrap().generation += 1;
+        worker
     }
     pub(super) fn reset(&self) {
         self.invalidate();

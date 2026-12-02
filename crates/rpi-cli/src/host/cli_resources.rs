@@ -76,7 +76,7 @@ impl CliPluginResources {
         })
     }
     #[cfg(unix)]
-    pub(crate) async fn close_for_local_rpc(&self) -> Result<(), String> {
+    pub(crate) async fn close_for_local_host(&self) -> Result<(), String> {
         self.close_plugins_and_leases()
             .await
             .map_err(|error| error.to_string())

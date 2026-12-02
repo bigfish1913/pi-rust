@@ -100,7 +100,14 @@ impl Fixture {
             StackEntry::new(main_scroll.clone()).basis(0).grow(1),
             StackEntry::new(editor.clone()).shrink(0),
         ]));
-        let ui = SideQuestionUi::new(main, editor, false, true, editor_panels());
+        let ui = SideQuestionUi::new(
+            main,
+            editor,
+            false,
+            true,
+            editor_panels(),
+            settlement::SessionWriteTasks::default(),
+        );
         let mut fixture = Self {
             ui,
             tui,
@@ -117,7 +124,6 @@ impl Fixture {
         self.ui.sync_host(
             &self.tui,
             Some(self.host.clone()),
-            tokio::runtime::Handle::current(),
             self.parent.session().storage().metadata().id.clone(),
             self.keys.clone(),
             allowed,
@@ -395,7 +401,14 @@ async fn regular_mode_uses_a_height_bounded_full_screen_and_restores_main_draft(
     let mut f = Fixture::new(false).await;
     let main = f.ui.main.clone();
     let editor = f.ui.main_editor.clone();
-    f.ui = SideQuestionUi::new(main, editor, true, true, editor_panels());
+    f.ui = SideQuestionUi::new(
+        main,
+        editor,
+        true,
+        true,
+        editor_panels(),
+        f.ui.tasks.clone(),
+    );
     f.sync(true);
     let view = f.ui.view().unwrap();
     view.update(&snapshot(&format!(
@@ -406,6 +419,21 @@ async fn regular_mode_uses_a_height_bounded_full_screen_and_restores_main_draft(
     assert!(rows.len() <= 24);
     assert!(strip_ansi(&rows.join("\n")).contains("LAST-REGULAR-LINE"));
     assert!(!strip_ansi(&rows.join("\n")).contains("main draft must survive"));
+
+    f.tui.set_main_screen_mode(true);
+    f.tui.set_layout_root(Some(f.ui.root()));
+    let (rendered, result) = std::sync::mpsc::channel();
+    let tui = f.tui.clone();
+    let renderer = std::thread::spawn(move || {
+        tui.start_readerless();
+        tui.stop(Default::default());
+        rendered.send(()).unwrap();
+    });
+    result
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("regular terminal must render and stop with an active side question");
+    renderer.join().unwrap();
+
     view.scroll.scroll_to_start();
     assert!(!strip_ansi(&f.ui.root().render(120).join("\n")).contains("LAST-REGULAR-LINE"));
     f.host

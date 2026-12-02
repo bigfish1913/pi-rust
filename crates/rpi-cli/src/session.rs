@@ -1783,7 +1783,7 @@ pub async fn build_prepared(
         plugin_cleanup,
         plugin_resources,
         host_plugin_images,
-        ephemeral_sessions_only: args.mini,
+        action_host,
         extension_session: extension_session_cell,
         durable_binding,
         action_bridge: action_bridge_cell,
@@ -2081,8 +2081,8 @@ pub struct ReloadContext {
     pub(crate) plugin_cleanup: Arc<crate::host::cli_cleanup::PluginCleanupLedger>,
     pub(crate) plugin_resources: Arc<crate::host::cli_resources::CliPluginResources>,
     host_plugin_images: Option<HostPluginImages>,
-    /// Keep Mini's storage policy across extension reloads.
-    ephemeral_sessions_only: bool,
+    /// Session-long action host and owner of native auxiliary tasks across reloads.
+    pub(crate) action_host: Arc<crate::extensions_actions::HarnessActionHost>,
     /// One neutral router for all built-ins, including those reconstructed on reload.
     pub file_io: Arc<rpi_tools::file_io::FileIORouter>,
     /// The shell environment currently bound to the built-in tools.
@@ -2406,46 +2406,11 @@ where
     let mut warnings = false;
 
     // ---- 1. Build a fresh ActionBridge + ExtensionSession ----
-    // The fresh bridge carries the SAME `HarnessActionHost` (the host's harness
-    // cell already points at this harness; the host impl is reusable across
-    // reloads — only the bridge's staleness flag + reload callback differ). We
-    // re-use the host by reading it off the OLD bridge (it's the same
-    // `Arc<dyn RuntimeActionHost>`).
     let old_bridge = ctx.action_bridge.lock().unwrap().clone();
-    let host: Arc<dyn rpi_extensions::RuntimeActionHost> = match &old_bridge {
-        Some(b) => b.clone_host(),
-        None => {
-            // No prior bridge (no extensions ever loaded). Build a fresh host so
-            // a reload that newly discovers plugins can still drive actions.
-            let (action_host, _cell) = crate::extensions_actions::HarnessActionHost::new_empty(
-                ctx.catalog
-                    .read()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone(),
-                ctx.cwd.clone(),
-                ctx.runtime.clone(),
-                ctx.args.unknown_flags.clone(),
-                ctx.tool_context.clone(),
-            );
-            crate::extensions_actions::HarnessActionHost::set_harness(
-                &_cell,
-                Arc::new(harness.clone()),
-            );
-            Arc::new(
-                action_host
-                    .with_session_dir(ctx.session_dir())
-                    .with_ephemeral_sessions_only(ctx.ephemeral_sessions_only)
-                    .with_process_identity(ctx.host_plugin_images.is_none())
-                    .with_native_durable(ctx.args.native_durable),
-            )
-        }
-    };
-
     let reload_cb = rpi_extensions::reload_callback_from_mailbox(ctx.mailbox.clone());
-    let publish_host = Arc::clone(&host);
     let fresh_bridge = rpi_extensions::ActionBridge::with_reload_and_ui(
         ctx.runtime.clone(),
-        host,
+        ctx.action_host.clone(),
         reload_cb,
         ctx.ui_dialog.clone(),
         ctx.ext_status.clone(),
@@ -2619,13 +2584,9 @@ where
     // The session was swapped atomically above; expose its matching bridge.
     *ctx.action_bridge.lock().unwrap() = Some(Arc::clone(&fresh_bridge));
     // Republish the registry so `ListCommands` reflects the commands the reload
-    // just discovered — without this a remote UI keeps serving the startup set
-    // until the host process restarts. Via the trait method because all we hold
-    // here is `Arc<dyn RuntimeActionHost>`.
-    // Publish even when the reload found nothing: a nonempty -> empty reload
-    // returns `ExtensionSession::none()`, and skipping it would leave the old
-    // snapshot advertised.
-    publish_host.publish_registry_opt(extension_session.snapshot_arc());
+    // just discovered, including an empty registry when plugins were removed.
+    ctx.action_host
+        .publish_registry_impl(extension_session.snapshot_arc());
 
     // ---- 3. resources_discover ("reload") over the fresh snapshot ----
     let discovered = extension_session
@@ -2876,9 +2837,7 @@ where
             .write()
             .unwrap_or_else(|error| error.into_inner()) = resolved.providers.clone();
         let catalog = crate::provider::authenticated_catalog(resolved);
-        fresh_bridge
-            .clone_host()
-            .replace_model_catalog(catalog.clone());
+        ctx.action_host.set_catalog(catalog.clone());
         *ctx.catalog
             .write()
             .unwrap_or_else(|error| error.into_inner()) = catalog;
