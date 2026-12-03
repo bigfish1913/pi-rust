@@ -69,13 +69,20 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
-  mirror-existing:
-    name: Mirror existing GitHub Release to RustFS
-    if: github.repository == 'bigfish1913/pi-rust' && github.event_name == 'workflow_dispatch' && inputs.mirror_only == true
+  mirror:
+    name: Mirror GitHub Release to RustFS
+    needs: release
+    if: >-
+      !cancelled() && github.repository == 'bigfish1913/pi-rust' &&
+      (needs.release.result == 'success' ||
+        (github.event_name == 'workflow_dispatch' && inputs.mirror_only == true))
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    continue-on-error: ${{ inputs.mirror_only != true }}
     permissions:
       contents: read
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -84,14 +91,18 @@ jobs:
       - name: Download and verify published release assets
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
+          PREVIEW: ${{ inputs.preview == true }}
         run: |
           set -euo pipefail
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$PREVIEW" == true ]]; then
+            [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9]+$ ]]
+          else
+            [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          fi
           dist="$RUNNER_TEMP/rpi-mirror"
           mkdir "$dist"
-          gh release view "$TAG" --json isDraft,isPrerelease,assets | jq -er --arg tag "$TAG" '
-            select(.isDraft == false and .isPrerelease == false)
+          gh release view "$TAG" --json isDraft,isPrerelease,assets | jq -er --arg tag "$TAG" --argjson preview "$PREVIEW" '
+            select(.isDraft == false and .isPrerelease == $preview)
             | [.assets[] | select(.name == "rpi-release.json" or
                 (.name | startswith("rpi-" + $tag + "-") and test("^[A-Za-z0-9_.-]+\\.(tar\\.gz|zip)(\\.sha256)?$")))]
             | map(.name) as $names
@@ -112,7 +123,7 @@ jobs:
 
       - name: Check and sync all release assets
         env:
-          TAG: ${{ inputs.tag }}
+          MIRROR_ONLY: ${{ inputs.mirror_only == true }}
           RPI_RUSTFS_ENDPOINT: ${{ secrets.RPI_RUSTFS_ENDPOINT }}
           RPI_RUSTFS_BUCKET: ${{ secrets.RPI_RUSTFS_BUCKET }}
           RPI_RUSTFS_ACCESS_KEY: ${{ secrets.RPI_RUSTFS_ACCESS_KEY }}
@@ -120,8 +131,17 @@ jobs:
           RPI_CDN_BASE_URL: ${{ secrets.RPI_CDN_BASE_URL }}
         run: |
           set -euo pipefail
-          : "${RPI_RUSTFS_ENDPOINT:?RustFS credentials are required for mirror recovery}"
-          python3 -u scripts/mirror-release-to-rustfs.py --directory "$RUNNER_TEMP/rpi-mirror" --tag "$TAG"
+          if [[ "$MIRROR_ONLY" == true ]]; then
+            : "${RPI_RUSTFS_ENDPOINT:?RustFS credentials are required for mirror recovery}"
+          fi
+          timeout --kill-after=10s 15m python3 -u scripts/mirror-release-to-rustfs.py \
+            --directory "$RUNNER_TEMP/rpi-mirror" --tag "$TAG"
+
+      - name: Report RustFS mirror failure
+        if: failure() && inputs.mirror_only != true
+        run: |
+          echo "::warning::RustFS/CDN mirror failed; the GitHub Release remains canonical."
+          echo "- WARNING: RustFS/CDN mirror failed; GitHub Release remains canonical." >> "$GITHUB_STEP_SUMMARY"
 
   build:
     if: github.repository == 'bigfish1913/pi-rust' && inputs.mirror_only != true
@@ -383,27 +403,7 @@ jobs:
           # Upload last: a manifest means all six verified archives are ready.
           gh release upload "${TAG}" rpi-release.json --clobber
 
-      - name: Optionally mirror immutable release files to RustFS
-        id: rustfs_mirror
-        continue-on-error: true
-        env:
-          TAG: ${{ inputs.tag || github.ref_name }}
-          RPI_RUSTFS_ENDPOINT: ${{ secrets.RPI_RUSTFS_ENDPOINT }}
-          RPI_RUSTFS_BUCKET: ${{ secrets.RPI_RUSTFS_BUCKET }}
-          RPI_RUSTFS_ACCESS_KEY: ${{ secrets.RPI_RUSTFS_ACCESS_KEY }}
-          RPI_RUSTFS_SECRET_KEY: ${{ secrets.RPI_RUSTFS_SECRET_KEY }}
-          RPI_CDN_BASE_URL: ${{ secrets.RPI_CDN_BASE_URL }}
-        run: |
-          cp rpi-release.json dist/rpi-release.json
-          python scripts/mirror-release-to-rustfs.py \
-            --directory dist --manifest rpi-release.json --tag "$TAG"
-
-      - name: Report RustFS mirror failure
-        if: steps.rustfs_mirror.outcome == 'failure'
-        run: |
-          echo "::warning::RustFS/CDN mirror failed; the GitHub Release remains canonical."
-          echo "- WARNING: RustFS/CDN mirror failed; GitHub Release remains canonical." >> "$GITHUB_STEP_SUMMARY"
-
+  # Installation channels and the optional mirror depend on the GitHub Release.
   npm:
     if: inputs.preview != true
     needs: release
