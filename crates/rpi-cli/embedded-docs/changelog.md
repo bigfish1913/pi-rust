@@ -11,6 +11,17 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
+## [0.36.1](https://github.com/bigfish1913/pi-rust/compare/v0.36.0...v0.36.1) - 2026-12-03
+
+### Added
+
+- *(rpc)* support session-scoped prompt append for tool clients ([#522](https://github.com/bigfish1913/pi-rust/pull/522))
+
+### Fixed
+
+- *(ci)* recover scheduled releases and stabilize CLI update checks ([#525](https://github.com/bigfish1913/pi-rust/pull/525))
+- *(host)* retire terminal sessions on exit and disconnect ([#519](https://github.com/bigfish1913/pi-rust/pull/519))
+
 ## [0.36.0](https://github.com/bigfish1913/pi-rust/compare/v0.35.0...v0.36.0) - 2026-12-02
 
 ### Added
