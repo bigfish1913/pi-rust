@@ -495,6 +495,25 @@ fn run_limits_require_integers_within_their_ranges() {
     }
 }
 
+#[test]
+fn input_limit_preserves_the_default_and_allows_long_utf8_tasks_with_wrapper() {
+    let default = input_byte_limit(Err(std::env::VarError::NotPresent)).unwrap();
+    assert_eq!(default, 24_000);
+    assert_eq!(input_byte_limit(Ok("1".into())), Ok(default));
+    let limit = input_byte_limit(Ok(" 64000 ".into())).unwrap();
+    assert_eq!(limit, 64_512);
+    let input = format!("{}{}x", "w".repeat(512), "界".repeat(21_333));
+    let args = json!({"input":input});
+    assert_eq!(run_input(&args, limit).unwrap(), input);
+    assert!(run_input(&args, default).is_err());
+    assert!(run_input(&json!({"input":format!("{input}x")}), limit).is_err());
+    assert!(run_input(&json!({"input":"  \n"}), limit).is_err());
+    assert!(input_byte_limit(Ok("1048576".into())).is_ok());
+    for invalid in ["", "0", "-1", "1.5", "1048577"] {
+        assert!(input_byte_limit(Ok(invalid.into())).is_err());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn independent_run_uses_the_input_and_generic_handle() {
     const INPUT: &str = "Read the independent run input verbatim";
@@ -510,7 +529,6 @@ async fn independent_run_uses_the_input_and_generic_handle() {
     for invalid in [
         json!({"input":INPUT,"timeoutSeconds":10}),
         json!({"input":INPUT,"maxTurns":1}),
-        json!({"input":"x".repeat(24_001),"maxTurns":1,"timeoutSeconds":10}),
         json!({"input":INPUT,"maxTurns":1,"timeoutSeconds":10,"tools":["not_registered"]}),
     ] {
         assert!(manager.start_run(&parent, 7, &invalid, None).await.is_err());

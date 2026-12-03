@@ -12,7 +12,10 @@
 {"op":"dispose","runId":"opaque-id"}
 ```
 
-- `input` 为提交给独立会话的文本，限 1–24,000 UTF-8 bytes。调用方负责组装内容。
+- `input` 为调用方组装的独立会话输入，默认最多 24,000 UTF-8 字节，且必须包含非空白正文。
+  启动宿主前可设置 `RPI_SUBAGENT_MAX_TASK_BYTES`（1–1,048,576 的十进制整数）。
+  宿主取 24,000 和配置值加 512 字节两者中的较大值，给 `delegate_task` 生成的引导语预留空间。
+  例如 `RPI_SUBAGENT_MAX_TASK_BYTES=64000 rpi` 允许 64,000 字节的委派正文和最多 512 字节的引导语。
 - `maxTurns`（0–32）和 `timeoutSeconds`（10–1800）必填。`maxTurns: 0` 关闭回合上限，
   `turnLimited` 返回 `false`，超时、取消和输出限制仍生效。可选的 `tools` 只能缩小
   父会话的活动工具集合，省略时继承该集合。`[]` 表示无工具。
