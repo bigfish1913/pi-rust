@@ -274,3 +274,132 @@ async fn mutation_preview_has_a_combined_output_byte_limit() {
         assert!(patch_bytes.is_none());
     }
 }
+
+fn assert_patch_reproduces_write(original: &str, patched: &str, patch: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, original).unwrap();
+    let mut child = Command::new("git")
+        .args(["apply", "--whitespace=nowarn", "-p0", "-"])
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(patch.as_bytes())
+        .unwrap();
+    let outcome = child.wait_with_output().unwrap();
+    assert!(
+        outcome.status.success(),
+        "git apply rejected preview: {}; patch: {patch:?}",
+        String::from_utf8_lossy(&outcome.stderr)
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), patched.as_bytes());
+}
+
+#[tokio::test]
+async fn edit_patch_preserves_actual_bom_and_crlf_bytes() {
+    let (env, ctx) = fresh_context();
+    let original = "\u{feff}alpha\r\nbeta\r\n";
+    env.seed_file("/tmp/work/note.txt", original.as_bytes().to_vec())
+        .await;
+    let tool = rpi_tools::create_edit_tool(&ctx);
+    let result = tool
+        .execute(
+            "edit-crlf",
+            json!({"path":"note.txt","edits":[{"oldText":"beta","newText":"BETA"}]}),
+            CancellationToken::new(),
+            Arc::new(|_| ()),
+        )
+        .await
+        .unwrap();
+    let written = env.read_text_file("note.txt", None).await.unwrap();
+    assert_eq!(written, "\u{feff}alpha\r\nBETA\r\n");
+    assert_eq!(
+        result.details["line_changes"],
+        json!({"added":1,"removed":1})
+    );
+    assert_patch_reproduces_write(
+        original,
+        &written,
+        result.details["patch"].as_str().unwrap(),
+    );
+}
+
+#[tokio::test]
+async fn write_patch_reproduces_mixed_and_bare_cr_bytes() {
+    let (env, ctx) = fresh_context();
+    let original = "alpha\rbeta\nkeep\r";
+    env.seed_file("/tmp/work/note.txt", original.as_bytes().to_vec())
+        .await;
+    let tool = create_write_tool(&ctx);
+    let replacement = "alpha\rBETA\nkeep\rgamma\r";
+    let result = run_write(tool.clone(), "note.txt", replacement).await;
+    let written = env.read_text_file("note.txt", None).await.unwrap();
+    assert_eq!(written, replacement);
+    assert_eq!(
+        result.details["line_changes"],
+        json!({"added":2,"removed":1})
+    );
+    assert_patch_reproduces_write(
+        original,
+        &written,
+        result.details["patch"].as_str().unwrap(),
+    );
+
+    let appended = format!("{written}delta\r");
+    let result = run_write(tool, "note.txt", &appended).await;
+    let actual = env.read_text_file("note.txt", None).await.unwrap();
+    assert_eq!(actual, appended);
+    assert_eq!(
+        result.details["line_changes"],
+        json!({"added":1,"removed":0})
+    );
+    assert_patch_reproduces_write(&written, &actual, result.details["patch"].as_str().unwrap());
+}
+
+#[test]
+fn identical_write_reports_zero_without_waiting_for_preview_workers() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (env, ctx) = fresh_context();
+        let content = "x\n".repeat(300_000);
+        env.seed_file("/tmp/work/note.txt", content.as_bytes().to_vec())
+            .await;
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let occupied = tokio::task::spawn_blocking(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        entered_rx.await.unwrap();
+
+        let write = run_write(create_write_tool(&ctx), "note.txt", &content);
+        tokio::pin!(write);
+        let result = futures::poll!(&mut write);
+        release_tx.send(()).unwrap();
+        occupied.await.unwrap();
+        let std::task::Poll::Ready(result) = result else {
+            panic!("an identical write waited for the diff worker");
+        };
+        assert_eq!(
+            result.details["line_changes"],
+            json!({"added":0,"removed":0})
+        );
+        assert_eq!(result.details["diff"], "");
+        assert_eq!(result.details["patch"], "");
+    });
+}
