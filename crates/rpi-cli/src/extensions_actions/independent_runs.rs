@@ -21,6 +21,34 @@ use observations::{Observations, ObservedChild};
 const MAX_JOBS: usize = 16;
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 const MAX_EVENTS: usize = 8192;
+const DEFAULT_INPUT_BYTES: usize = 24_000;
+const MAX_TASK_BYTES_ENV: &str = "RPI_SUBAGENT_MAX_TASK_BYTES";
+const MAX_CONFIGURED_TASK_BYTES: usize = 1024 * 1024;
+// Allow the delegating extension to wrap a full-size task with its instructions.
+const INPUT_WRAPPER_BYTES: usize = 512;
+
+fn input_byte_limit(setting: Result<String, std::env::VarError>) -> Result<usize, String> {
+    match setting {
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_INPUT_BYTES),
+        Err(_) => Err(format!("{MAX_TASK_BYTES_ENV} must be valid UTF-8")),
+        Ok(value) => value
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|value| (1..=MAX_CONFIGURED_TASK_BYTES).contains(value))
+            .map(|task_bytes| DEFAULT_INPUT_BYTES.max(task_bytes + INPUT_WRAPPER_BYTES))
+            .ok_or_else(|| {
+                format!("{MAX_TASK_BYTES_ENV} must be an integer between 1 and {MAX_CONFIGURED_TASK_BYTES}")
+            }),
+    }
+}
+
+fn run_input(args: &Value, max_bytes: usize) -> Result<&str, String> {
+    args.get("input")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty() && text.len() <= max_bytes)
+        .ok_or_else(|| format!("run input must contain 1-{max_bytes} UTF-8 bytes"))
+}
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -286,11 +314,8 @@ impl IndependentRuns {
         args: &Value,
         tool_call_id: Option<String>,
     ) -> Result<Value, String> {
-        let input = args
-            .get("input")
-            .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty() && text.len() <= 24_000)
-            .ok_or("run input must contain 1-24000 bytes")?;
+        let max_bytes = input_byte_limit(std::env::var(MAX_TASK_BYTES_ENV))?;
+        let input = run_input(args, max_bytes)?;
         self.start(
             parent,
             owner,
