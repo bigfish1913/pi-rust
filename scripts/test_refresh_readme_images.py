@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline regressions for the daily README image refresh and support layout."""
+"""Offline regressions for the README image refresh and support layout."""
 
 from datetime import datetime, timezone
 import importlib.util
@@ -351,7 +351,8 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertNotIn("contents: write", text)
         self.assertNotIn("pull-requests: write", text)
         self.assertEqual(text.count("persist-credentials: false"), 2)
-        self.assertIn("github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'", text)
+        self.assertIn("github.event_name == 'workflow_dispatch'", text)
+        self.assertNotIn("\n  schedule:", text)
         self.assertNotIn("[skip ci]", text)
         self.assertNotIn("HEAD:main", text)
         self.assertIn("scripts/prepare-readme-image-pr.py", text)
