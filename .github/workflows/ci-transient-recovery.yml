@@ -39,7 +39,7 @@ jobs:
         run: |
           set -euo pipefail
           jobs="$(gh api --paginate --slurp \
-            "repos/${REPOSITORY}/actions/runs/${RUN_ID}/jobs?per_page=100" | jq 'add')"
+            "repos/${REPOSITORY}/actions/runs/${RUN_ID}/jobs?per_page=100" | jq '[.[] | .jobs[]]')"
 
           # The aggregate gate is expected to be failure when a dependency was
           # cancelled, and downstream release jobs are expected to be skipped.

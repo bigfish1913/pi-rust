@@ -1,6 +1,9 @@
 """Offline checks for the trusted CI cancellation recovery workflow."""
+import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -30,6 +33,16 @@ class CiTransientRecoveryTests(unittest.TestCase):
             "github.event.workflow_run.event == 'workflow_dispatch'",
         ):
             self.assertIn(expression, self.workflow)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is required to run the workflow filter")
+    def test_extracts_jobs_from_each_rest_api_page(self):
+        first = {"name": "Platform startup", "conclusion": "cancelled"}
+        second = {"name": "Cargo test", "conclusion": "success"}
+        pages = [{"total_count": 2, "jobs": [job]} for job in (first, second)]
+        expression = re.search(r"\| jq '([^']+)'\)\"", self.workflow).group(1)
+        result = subprocess.run(["jq", expression], input=json.dumps(pages),
+                                text=True, capture_output=True, check=True)
+        self.assertEqual(json.loads(result.stdout), [first, second])
 
     def test_only_cancellation_only_validation_failures_retry_the_whole_run(self):
         validation_families = (
