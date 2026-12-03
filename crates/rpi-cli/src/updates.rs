@@ -402,7 +402,16 @@ fn merge_and_write_cache(
     cache
 }
 
-fn try_lock_update_cache(path: &Path) -> Option<File> {
+struct UpdateCacheLock(File);
+
+impl Drop for UpdateCacheLock {
+    fn drop(&mut self) {
+        // A concurrent fork can briefly retain the descriptor until exec.
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+fn try_lock_update_cache(path: &Path) -> Option<UpdateCacheLock> {
     std::fs::create_dir_all(path.parent()?).ok()?;
     // A sibling lock stays valid when atomic_write replaces the cache file.
     // A busy cache can be read immediately and this refresh can skip writing.
@@ -414,7 +423,7 @@ fn try_lock_update_cache(path: &Path) -> Option<File> {
         .open(path.with_extension("lock"))
         .ok()?;
     fs2::FileExt::try_lock_exclusive(&file).ok()?;
-    Some(file)
+    Some(UpdateCacheLock(file))
 }
 
 fn last_successful_update_check(cache: &UpdateCache) -> i64 {
@@ -2108,15 +2117,31 @@ fn run_bounded_process_blocking(
                 .build()
                 .map_err(|error| format!("probe runtime failed: {error}"))?;
             runtime.block_on(async move {
-                let child = tokio::process::Command::new(&program)
+                let mut command = tokio::process::Command::new(&program);
+                command
                     .args(&args)
                     .current_dir(&cwd)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped())
-                    .kill_on_drop(true)
-                    .spawn()
-                    .map_err(|error| format!("spawn failed: {error}"))?;
+                    .kill_on_drop(true);
+                #[cfg(unix)]
+                let child = {
+                    let mut result = command.spawn();
+                    // A concurrent fork can inherit the copy's writable file descriptor
+                    // briefly, even after the copying thread has closed it.
+                    for _ in 0..5 {
+                        if !matches!(&result, Err(error) if error.raw_os_error() == Some(nix::errno::Errno::ETXTBSY as i32)) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        result = command.spawn();
+                    }
+                    result
+                };
+                #[cfg(not(unix))]
+                let child = command.spawn();
+                let child = child.map_err(|error| format!("spawn failed: {error}"))?;
                 let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
                     Ok(result) => result.map_err(|error| format!("wait failed: {error}"))?,
                     // Dropping the future drops the child, which `kill_on_drop`
