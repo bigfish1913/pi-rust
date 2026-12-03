@@ -131,6 +131,13 @@ class AptWorkflowTests(unittest.TestCase):
 
 
 class ChannelWorkflowTests(unittest.TestCase):
+    def test_channel_publication_depends_on_github_release_without_the_mirror(self):
+        text = RELEASE.read_text(encoding="utf-8")
+        for name in ("mirror", "npm", "channels"):
+            self.assertRegex(job(text, name), r"(?m)^    needs: release$")
+        self.assertNotIn("RustFS", job(text, "release"))
+        self.assertIn("continue-on-error: ${{ inputs.mirror_only != true }}", job(text, "mirror"))
+
     def drift_workflow(self):
         return (ROOT / ".github/workflows/release-drift.yml").read_text(encoding="utf-8")
 
