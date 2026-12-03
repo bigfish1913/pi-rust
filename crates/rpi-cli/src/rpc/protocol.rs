@@ -287,6 +287,8 @@ impl<'de> serde::Deserialize<'de> for PromptPayload {
     }
 }
 
+pub(crate) const MAX_CLIENT_PROMPT_BYTES: usize = 8192;
+
 pub const SUPPORTED_EVENTS: &[&str] = &[
     "extension_ui_request",
     "session_entry_committed",
@@ -387,6 +389,7 @@ pub fn ready(mode: crate::args::RpcMessageUpdates) -> Value {
         "supportedEvents": SUPPORTED_EVENTS,
         "promptContent": super::prompt_content::prompt_capabilities(),
         "fileIO": super::file_io::capabilities(),
+        "externalTools": {"maxAppendSystemPromptBytes": MAX_CLIENT_PROMPT_BYTES},
         "durable": crate::native_durable::capabilities(false),
         "toolProgramChildren": {
             "version": 1,

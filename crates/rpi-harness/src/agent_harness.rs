@@ -792,6 +792,7 @@ struct HarnessInner {
     driving: DrivingMode,
     tool_execution: HarnessToolExecution,
     system_prompt: Option<String>,
+    client_prompt_append: Option<String>,
     /// Provider registry; the harness resolves by `model.provider`.
     models: Vec<Arc<dyn AiProvider>>,
     /// Optional caller-supplied converter; if `None` the harness-level
@@ -1264,6 +1265,7 @@ impl AgentHarness {
             driving: options.drive,
             tool_execution: options.tool_execution,
             system_prompt: options.system_prompt,
+            client_prompt_append: None,
             models: options.models,
             to_provider_messages: options.to_provider_messages,
             entry_projectors: options.entry_projectors,
@@ -2877,6 +2879,26 @@ impl AgentHarness {
         tools: Vec<HarnessTool>,
         active_names: Option<Vec<String>>,
     ) -> HarnessResult<()> {
+        self.replace_tools(tools, active_names, None)
+    }
+
+    /// Replace the connection's tools and prompt contribution atomically. The
+    /// contribution remains separate from the composed host prompt and history.
+    pub fn set_client_tools(
+        &self,
+        tools: Vec<HarnessTool>,
+        active_names: Vec<String>,
+        prompt_append: Option<String>,
+    ) -> HarnessResult<()> {
+        self.replace_tools(tools, Some(active_names), Some(prompt_append))
+    }
+
+    fn replace_tools(
+        &self,
+        tools: Vec<HarnessTool>,
+        active_names: Option<Vec<String>>,
+        client_prompt: Option<Option<String>>,
+    ) -> HarnessResult<()> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err(HarnessError::closed());
@@ -2890,6 +2912,9 @@ impl AgentHarness {
             .unwrap_or_else(|| tools.iter().map(|t| t.tool.schema().name.clone()).collect());
         inner.tools = tools;
         inner.active_tool_names = active;
+        if let Some(append) = client_prompt {
+            inner.client_prompt_append = append;
+        }
         Ok(())
     }
 
@@ -4330,6 +4355,7 @@ impl AgentHarness {
             },
             tools: inner.tools.clone(),
             system_prompt: inner.system_prompt.clone(),
+            client_prompt_append: inner.client_prompt_append.clone(),
             resources: inner.resources.clone(),
             stream_options: inner.stream_options.clone(),
             retry: inner.retry.clone(),
@@ -4360,11 +4386,9 @@ impl AgentHarness {
             .collect()
     }
 
-    /// Compose the system prompt: base prompt + skills listing. The base prompt
-    /// the CLI hands the harness already carries the `append` + `context`
-    /// sections (folded in by `session.rs` via `compose_system_prompt` before
-    /// `AgentHarness::create`), so here the harness only appends the
-    /// `<available_skills>` listing — the one section it owns itself.
+    /// Compose the provider prompt from the host's base prompt, this session's
+    /// client contribution, and the skills listing. The host base already
+    /// includes startup append and project context sections.
     ///
     /// **Read-tool gate** (pi `skills.ts:335-336`): the skills listing is
     /// injected only when the `read` tool is in `active_tool_names`. The model
@@ -4374,6 +4398,7 @@ impl AgentHarness {
     /// `format_skills_for_system_prompt`.
     fn compose_prompt(
         base: Option<&str>,
+        client_prompt_append: Option<&str>,
         resources: &AgentHarnessResources,
         active_tool_names: &[String],
     ) -> String {
@@ -4383,7 +4408,7 @@ impl AgentHarness {
         } else {
             &[]
         };
-        compose_system_prompt(base, skills, None, None)
+        compose_system_prompt(base, skills, None, client_prompt_append)
     }
 
     /// Reserve an entry id. Exposed so a settle observer can name an entry in a
@@ -5207,6 +5232,7 @@ impl AgentHarness {
         };
         let system_prompt = Self::compose_prompt(
             snap.system_prompt.as_deref(),
+            snap.client_prompt_append.as_deref(),
             &snap.resources,
             &snap.active_tool_names,
         );
@@ -6024,6 +6050,9 @@ struct ConfigSnapshot {
     active_tool_names: Vec<String>,
     tools: Vec<HarnessTool>,
     system_prompt: Option<String>,
+    // Child harnesses inherit the host prompt, while only this session's
+    // provider requests include its RPC client's contribution.
+    client_prompt_append: Option<String>,
     resources: AgentHarnessResources,
     stream_options: AgentHarnessStreamOptions,
     retry: RetryPolicy,

@@ -40,7 +40,7 @@ async fn external_configuration_is_atomic_and_preserves_native_active_selection(
             .unwrap();
         output.wait_for(|m| m["id"] == id).await
     }
-    let configured = command(&mut client, &output, 1, serde_json::json!({"type":"configure_external_tools","tools":[external_definition("remote_lookup")]})).await;
+    let configured = command(&mut client, &output, 1, serde_json::json!({"type":"configure_external_tools","tools":[external_definition("remote_lookup")],"appendSystemPrompt":"Presentation instructions."})).await;
     assert_eq!(configured["success"], true);
     assert!(harness
         .get_tools()
@@ -48,6 +48,30 @@ async fn external_configuration_is_atomic_and_preserves_native_active_selection(
         .unwrap()
         .iter()
         .any(|t| t.tool.schema().name == "remote_lookup"));
+    for (index, invalid) in [
+        serde_json::Value::Null,
+        serde_json::json!(" "),
+        serde_json::json!("界".repeat(2800)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = command(
+            &mut client,
+            &output,
+            4 + index as u64,
+            serde_json::json!({"type":"configure_external_tools","tools":[],"appendSystemPrompt":invalid}),
+        )
+        .await;
+        assert_eq!(response["success"], false, "{response}");
+        assert!(harness
+            .lane("main")
+            .get_active_tools()
+            .await
+            .unwrap()
+            .iter()
+            .any(|name| name == "remote_lookup"));
+    }
     for (i, bad) in ["write", "permissions", "plugin_native"].iter().enumerate() {
         let response = command(&mut client, &output, 10 + i as u64, serde_json::json!({"type":"configure_external_tools","tools":[external_definition(bad)]})).await;
         assert_eq!(response["success"], false, "{response}");

@@ -327,3 +327,86 @@ fn side_reference_is_utf8_bounded_and_excludes_non_text_blocks() {
     assert!(!reference.contains("old-secret-marker"));
     assert!(reference.contains("[user]"));
 }
+
+#[tokio::test]
+async fn rpc_client_prompt_only_reaches_its_session_and_can_be_cleared() {
+    #[derive(Default)]
+    struct PromptCapture(std::sync::Mutex<Vec<String>>);
+
+    impl rpi_ai::ProviderHooks for PromptCapture {
+        fn transform_context(
+            &self,
+            _: &Model,
+            context: &rpi_ai::Context,
+        ) -> Option<rpi_ai::ContextPatch> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(context.system_prompt.clone().unwrap());
+            None
+        }
+    }
+
+    let script = FauxScript::new()
+        .with_text("root reply")
+        .with_text("delegated reply")
+        .with_text("side reply")
+        .with_text("cleared reply");
+    let (root, _, _) = parent(script).await;
+    let capture = Arc::new(PromptCapture::default());
+    root.set_provider_hooks(Some(capture.clone()))
+        .await
+        .unwrap();
+
+    let tools = root.get_tools().await.unwrap();
+    let active_tools = vec!["read".into()];
+    let client_prompt = "Use Web-only controls.";
+    root.set_client_tools(
+        tools.clone(),
+        active_tools.clone(),
+        Some(client_prompt.into()),
+    )
+    .unwrap();
+    root.prompt_text("root request", vec![]).await.unwrap();
+
+    let delegated = root
+        .create_independent_run(
+            session("delegated"),
+            emitter(),
+            1,
+            Some(active_tools.clone()),
+        )
+        .await
+        .unwrap();
+    delegated
+        .harness
+        .prompt_text("delegated request", vec![])
+        .await
+        .unwrap();
+    let (side, _) = root
+        .create_side_question(session("side"), emitter())
+        .await
+        .unwrap();
+    side.harness
+        .prompt_text("side request", vec![])
+        .await
+        .unwrap();
+
+    root.set_client_tools(tools, active_tools, None).unwrap();
+    root.prompt_text("root request after clearing", vec![])
+        .await
+        .unwrap();
+
+    let prompts = capture.0.lock().unwrap();
+    assert_eq!(prompts.len(), 4);
+    assert_eq!(
+        prompts[0],
+        format!("project instructions\n\n{client_prompt}")
+    );
+    assert_eq!(prompts[1], "project instructions");
+    assert!(
+        prompts[2].starts_with("project instructions\n\nYou answer an independent side question.")
+    );
+    assert!(!prompts[2].contains(client_prompt));
+    assert_eq!(prompts[3], "project instructions");
+}
