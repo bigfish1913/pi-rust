@@ -7,12 +7,12 @@
 //! `restore_line_endings` → `generate_diff_string` + `generate_unified_patch`.
 
 use std::borrow::Cow;
-use std::fmt::{self, Write};
+use std::fmt;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use similar::{udiff::unified_diff, Algorithm, DiffTag, TextDiff};
+use similar::{DiffTag, TextDiff};
 use tokio_util::sync::CancellationToken;
 
 use crate::env::check_cancel_file;
@@ -46,6 +46,15 @@ pub(super) async fn mutation_diff_details(
         return diff_skipped("content_too_large");
     }
 
+    if old == new {
+        return json!({
+            "diff": "",
+            "patch": "",
+            "first_changed_line": null,
+            "line_changes": { "added": 0, "removed": 0 },
+        });
+    }
+
     let worker_cancel = cancel.clone();
     let mut worker = tokio::task::spawn_blocking(move || {
         render_mutation_preview(&path, &old, &new, &worker_cancel)
@@ -71,8 +80,9 @@ fn render_mutation_preview(path: &str, old: &str, new: &str, cancel: &Cancellati
         return diff_skipped("cancelled");
     }
     let started = Instant::now();
+    let deadline = started + DIFF_TIME_BUDGET;
     let parts = TextDiff::configure()
-        .timeout(DIFF_TIME_BUDGET)
+        .deadline(deadline)
         .diff_lines(old, new);
     if started.elapsed() > DIFF_TIME_BUDGET {
         return diff_skipped("timeout");
@@ -97,9 +107,7 @@ fn render_mutation_preview(path: &str, old: &str, new: &str, cancel: &Cancellati
     let result = (|| -> Result<_, fmt::Error> {
         write_display_diff(&mut output, &parts, 4)?;
         let display = std::mem::take(&mut output.text);
-        let mut patch = parts.unified_diff();
-        patch.context_radius(4).header(path, path);
-        write!(output, "{patch}")?;
+        write_unified_patch(&mut output, path, old, new, &parts, Some(deadline))?;
         Ok((display, std::mem::take(&mut output.text)))
     })();
     match result {
@@ -324,7 +332,13 @@ pub fn apply_edits_to_normalized_content(
     edits: &[ReplaceEdit],
     path: &str,
 ) -> Result<ApplyResult, FileError> {
-    apply_edits_with_cancel(normalized_content, edits, path, None)
+    let (new_content, used_fuzzy_match) =
+        apply_edits_with_cancel(normalized_content, edits, path, None)?;
+    Ok(ApplyResult {
+        base_content: normalized_content.to_owned(),
+        new_content,
+        used_fuzzy_match,
+    })
 }
 
 pub(super) fn apply_edits_with_cancel(
@@ -332,7 +346,7 @@ pub(super) fn apply_edits_with_cancel(
     edits: &[ReplaceEdit],
     path: &str,
     cancel: Option<&CancellationToken>,
-) -> Result<ApplyResult, FileError> {
+) -> Result<(String, bool), FileError> {
     let total = edits.len();
     let mut normalized_edits = Vec::with_capacity(total);
     for (i, edit) in edits.iter().enumerate() {
@@ -470,11 +484,7 @@ pub(super) fn apply_edits_with_cancel(
         );
     }
 
-    Ok(ApplyResult {
-        base_content: normalized_content.to_owned(),
-        new_content,
-        used_fuzzy_match,
-    })
+    Ok((new_content, used_fuzzy_match))
 }
 
 /// Append a span with its sorted, disjoint replacements in one pass.
@@ -724,20 +734,13 @@ fn write_diff_rows(
     Ok(())
 }
 
-/// A unified-diff patch with 4 lines of context, file headers only (no
-/// timestamps). Mirrors `generateUnifiedPatch` (via the `similar` crate, which
-/// is the Rust equivalent of the npm `diff` package).
+/// A unified-diff patch with four lines of context and file headers.
 pub fn generate_unified_patch(path: &str, old_content: &str, new_content: &str) -> String {
-    // `similar::udiff::unified_diff(alg, old, new, context_radius, header)`
-    // where `header: Option<(&str,&str)>` carries the (old_label, new_label)
-    // file headers (`--- ` / `+++ `). No timestamps, matching the TS port.
-    unified_diff(
-        Algorithm::Myers,
-        old_content,
-        new_content,
-        4,
-        Some((path, path)),
-    )
+    let parts = TextDiff::from_lines(old_content, new_content);
+    let mut patch = String::new();
+    write_unified_patch(&mut patch, path, old_content, new_content, &parts, None)
+        .expect("writing to a String cannot fail");
+    patch
 }
 
 /// Budgeted unified patch: `None` when the diff exceeds `budget`.
@@ -748,15 +751,73 @@ pub fn generate_unified_patch_budgeted(
     budget: Duration,
 ) -> Option<String> {
     let started = Instant::now();
-    let parts = TextDiff::configure()
-        .timeout(budget)
-        .diff_lines(old_content, new_content);
+    let deadline = started.checked_add(budget);
+    let mut config = TextDiff::configure();
+    if let Some(deadline) = deadline {
+        config.deadline(deadline);
+    }
+    let parts = config.diff_lines(old_content, new_content);
     if started.elapsed() > budget {
         return None;
     }
-    let mut diff = parts.unified_diff();
-    diff.context_radius(4).header(path, path);
-    Some(diff.to_string())
+    let mut patch = String::new();
+    write_unified_patch(&mut patch, path, old_content, new_content, &parts, deadline)
+        .expect("writing to a String cannot fail");
+    (started.elapsed() <= budget).then_some(patch)
+}
+
+fn write_unified_patch<'a>(
+    out: &mut impl fmt::Write,
+    path: &str,
+    old: &str,
+    new: &str,
+    logical: &TextDiff<'a, 'a, '_, str>,
+    deadline: Option<Instant>,
+) -> fmt::Result {
+    if !logical
+        .old_slices()
+        .iter()
+        .chain(logical.new_slices())
+        .any(|line| line.ends_with('\r'))
+    {
+        return write_patch_hunks(out, path, logical);
+    }
+
+    // A bare CR delimits a display row but remains part of the physical
+    // LF-delimited line in a unified patch. Preserve those bytes and mark
+    // a missing final LF explicitly.
+    let old_lines: Vec<_> = old.split_inclusive('\n').collect();
+    let new_lines: Vec<_> = new.split_inclusive('\n').collect();
+    let mut config = TextDiff::configure();
+    if let Some(deadline) = deadline {
+        config.deadline(deadline);
+    }
+    let physical = config.diff_slices(&old_lines, &new_lines);
+    write_patch_hunks(out, path, &physical)
+}
+
+fn write_patch_hunks<'a>(
+    out: &mut impl fmt::Write,
+    path: &str,
+    parts: &TextDiff<'a, 'a, '_, str>,
+) -> fmt::Result {
+    let mut patch = parts.unified_diff();
+    patch.context_radius(4);
+    let mut hunks = patch.iter_hunks().peekable();
+    if hunks.peek().is_some() {
+        writeln!(out, "--- {path}\n+++ {path}")?;
+    }
+    for hunk in hunks {
+        writeln!(out, "{}", hunk.header())?;
+        for change in hunk.iter_changes() {
+            let line = change.value();
+            write!(out, "{}{line}", change.tag())?;
+            if !line.ends_with('\n') {
+                writeln!(out, "\n\\ No newline at end of file")?;
+            }
+        }
+    }
+    Ok(())
 }
 
 // --- error-message builders (mirror the TS single-vs-multi variants) ---
@@ -830,6 +891,7 @@ fn no_change_error(path: &str, total: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write;
 
     #[test]
     fn normalize_to_lf_collapses_crlf_and_cr() {

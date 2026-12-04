@@ -31,8 +31,8 @@ use crate::file_io::{
 use crate::file_mutation_queue::MutatingEnv;
 use crate::path_utils::resolve_tool_path;
 use crate::tools::edit_diff::{
-    apply_edits_with_cancel, detect_line_ending, mutation_diff_details, normalize_to_lf,
-    restore_line_endings, strip_bom, ApplyResult, ReplaceEdit,
+    apply_edits_with_cancel, detect_line_ending, diff_skipped, mutation_diff_details,
+    normalize_to_lf, restore_line_endings, strip_bom, ReplaceEdit, MAX_DIFF_INPUT_BYTES,
 };
 use crate::tools::tool_context::ExecutionToolContext;
 
@@ -165,7 +165,7 @@ impl AgentTool for EditTool {
         let env = self.env.clone();
         let env_ref = env.clone();
         let abs_for_closure = abs_str.clone();
-        let apply_result: Result<ApplyResult, FileError> = with_tool_mutation_queue(
+        let preview = with_tool_mutation_queue(
             if client_selected {
                 self.file_io.as_deref()
             } else {
@@ -174,7 +174,7 @@ impl AgentTool for EditTool {
             &*env_ref,
             &abs_str,
             &signal,
-            move |cancel: &CancellationToken| -> BoxFuture<'_, Result<ApplyResult, FileError>> {
+            move |cancel: &CancellationToken| -> BoxFuture<'_, Result<Option<(String, String)>, FileError>> {
                 let abs_str = abs_for_closure;
                 async move {
                     check_abort(cancel)?;
@@ -197,9 +197,12 @@ impl AgentTool for EditTool {
                         }
                         env.as_env().read_text_file(&abs_str, Some(cancel)).await?
                     };
-                    let (apply, final_content) =
+                    let (original, final_content) =
                         prepare_replacement(read, edits, path, cancel).await?;
                     check_abort(cancel)?;
+                    let preview = (original.len().saturating_add(final_content.len())
+                        <= MAX_DIFF_INPUT_BYTES)
+                        .then(|| (original, final_content.clone()));
                     if let Some(client) = &client {
                         client
                             .write_text(&abs_str, final_content, cancel)
@@ -210,18 +213,22 @@ impl AgentTool for EditTool {
                             .write_file(&abs_str, FileContent::Text(final_content), Some(cancel))
                             .await?;
                     }
-                    Ok(apply)
+                    Ok(preview)
                 }
                 .boxed()
             },
         )
         .await;
 
-        let apply = apply_result.map_err(file_err_to_agent)?;
+        let preview = preview.map_err(file_err_to_agent)?;
         let message = format!("Successfully replaced {edits_count} block(s) in {path_for_msg}.");
-        let mut details =
-            mutation_diff_details(path_for_msg, apply.base_content, apply.new_content, &signal)
-                .await;
+        let mut details = if signal.is_cancelled() {
+            diff_skipped("cancelled")
+        } else if let Some((original, written)) = preview {
+            mutation_diff_details(path_for_msg, original, written, &signal).await
+        } else {
+            diff_skipped("content_too_large")
+        };
         if let Some(details) = details.as_object_mut() {
             if details
                 .get("first_changed_line")
@@ -246,7 +253,7 @@ async fn prepare_replacement(
     edits: Vec<ReplaceEdit>,
     path: String,
     cancel: &CancellationToken,
-) -> Result<(ApplyResult, String), FileError> {
+) -> Result<(String, String), FileError> {
     check_cancel_file(Some(cancel), Some(&path))?;
     let worker_cancel = cancel.clone();
     let worker_path = path.clone();
@@ -255,13 +262,13 @@ async fn prepare_replacement(
         let bom_res = strip_bom(&read);
         let ending = detect_line_ending(bom_res.text);
         let normalized = normalize_to_lf(bom_res.text);
-        let apply =
+        let (new_content, _) =
             apply_edits_with_cancel(&normalized, &edits, &worker_path, Some(&worker_cancel))?;
-        let mut final_content = restore_line_endings(&apply.new_content, ending);
+        let mut final_content = restore_line_endings(&new_content, ending);
         if !bom_res.bom.is_empty() {
             final_content.insert_str(0, bom_res.bom);
         }
-        Ok((apply, final_content))
+        Ok((read, final_content))
     });
     tokio::select! {
         biased;
