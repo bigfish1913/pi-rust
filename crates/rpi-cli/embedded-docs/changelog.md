@@ -11,6 +11,17 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
+## [0.36.2](https://github.com/bigfish1913/pi-rust/compare/v0.36.1...v0.36.2) - 2026-12-04
+
+### Fixed
+
+- *(install)* recover from transient download failures ([#531](https://github.com/bigfish1913/pi-rust/pull/531))
+- *(tools)* keep mutation patches faithful to written bytes ([#530](https://github.com/bigfish1913/pi-rust/pull/530))
+
+### Other
+
+- Make independent subagent input limit configurable ([#528](https://github.com/bigfish1913/pi-rust/pull/528))
+
 ## [0.36.1](https://github.com/bigfish1913/pi-rust/compare/v0.36.0...v0.36.1) - 2026-12-03
 
 ### Added
