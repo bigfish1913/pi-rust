@@ -185,12 +185,7 @@ pub(crate) async fn repository_tags(
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
     })
     .await
-    .map_err(|error| {
-        format!(
-            "GitHub tag lookup for {repo}/{name}: {}",
-            crate::install_http::transport_error(error)
-        )
-    })?;
+    .map_err(|error| format!("GitHub tag lookup for {repo}/{name}: {error}"))?;
     if !response.status().is_success() {
         return Err(format!("GitHub tag lookup returned {}", response.status()));
     }
@@ -390,25 +385,12 @@ fn available_version(
 }
 
 pub(crate) async fn body_limited(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     limit: u64,
 ) -> Result<Vec<u8>, String> {
-    if response.content_length().is_some_and(|n| n > limit) {
-        return Err("download exceeds size limit".into());
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        format!(
-            "download failed: {}",
-            crate::install_http::transport_error(error)
-        )
-    })? {
-        if bytes.len() as u64 + chunk.len() as u64 > limit {
-            return Err("download exceeds size limit".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    crate::install_http::read_limited_body(response, limit)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 async fn resolve_package(
@@ -472,12 +454,7 @@ async fn registry_package(
     let url = format!("{api}/{name}");
     let response = crate::install_http::send(|| client.get(&url))
         .await
-        .map_err(|error| {
-            format!(
-                "crates.io lookup for {name}: {}",
-                crate::install_http::transport_error(error)
-            )
-        })?;
+        .map_err(|error| format!("crates.io lookup for {name}: {error}"))?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
@@ -713,8 +690,7 @@ async fn request_manifest(
         .await
         .map_err(|error| {
             format!(
-                "prebuilt manifest at {url}: {}; retry later or use --build to build with Cargo",
-                crate::install_http::transport_error(error)
+                "prebuilt manifest at {url}: {error}; retry later or use --build to build with Cargo"
             )
         })
 }

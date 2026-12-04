@@ -1,34 +1,117 @@
 use reqwest::{RequestBuilder, Response, StatusCode};
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
-// These requests are read-only. Preserve the final HTTP response so callers
-// can distinguish a missing release from a failed lookup.
-pub(crate) async fn send(request: impl Fn() -> RequestBuilder) -> Result<Response, reqwest::Error> {
-    for backoff in [Duration::from_millis(250), Duration::from_millis(500)] {
-        let result = request().send().await;
-        let delay = match &result {
-            Err(error) if error.is_timeout() || error.is_connect() || error.is_request() => backoff,
-            Ok(response) if retryable_status(response.status()) => {
-                if let Some(value) = response.headers().get(reqwest::header::RETRY_AFTER) {
-                    let Some(seconds) = value.to_str().ok().and_then(|value| value.parse().ok())
-                    else {
-                        return result;
-                    };
-                    // A long rate limit needs a later retry by the caller.
-                    if seconds > 3 {
-                        return result;
-                    }
-                    backoff.max(Duration::from_secs(seconds))
-                } else {
-                    backoff
-                }
+#[derive(Debug)]
+pub(crate) enum TransferError {
+    Request(reqwest::Error),
+    Status(StatusCode),
+    Body(reqwest::Error),
+    SizeLimit,
+    Deadline,
+}
+
+impl fmt::Display for TransferError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Request(error) => format_transport_error(f, error),
+            Self::Status(status) => write!(f, "HTTP {status}"),
+            Self::Body(error) => {
+                f.write_str("download failed: ")?;
+                format_transport_error(f, error)
             }
-            _ => return result,
-        };
-        drop(result);
-        tokio::time::sleep(delay).await;
+            Self::SizeLimit => f.write_str("download exceeds size limit"),
+            Self::Deadline => f.write_str("download timed out"),
+        }
     }
-    request().send().await
+}
+
+// Preserve the final HTTP response so lookups can distinguish a missing release.
+pub(crate) async fn send(request: impl Fn() -> RequestBuilder) -> Result<Response, TransferError> {
+    transfer(request, async |response| Ok(response)).await
+}
+
+pub(crate) async fn download(
+    request: impl Fn() -> RequestBuilder,
+    limit: u64,
+    budget: Duration,
+) -> Result<Vec<u8>, TransferError> {
+    let download = transfer(
+        || request().timeout(budget),
+        async |response| {
+            if !response.status().is_success() {
+                return Err(TransferError::Status(response.status()));
+            }
+            read_limited_body(response, limit).await
+        },
+    );
+    tokio::time::timeout(budget, download)
+        .await
+        .map_err(|_| TransferError::Deadline)?
+}
+
+pub(crate) async fn read_limited_body(
+    mut response: Response,
+    limit: u64,
+) -> Result<Vec<u8>, TransferError> {
+    if response.content_length().is_some_and(|n| n > limit) {
+        return Err(TransferError::SizeLimit);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| TransferError::Body(error.without_url()))?
+    {
+        if bytes.len() as u64 + chunk.len() as u64 > limit {
+            return Err(TransferError::SizeLimit);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+async fn transfer<T>(
+    request: impl Fn() -> RequestBuilder,
+    receive: impl AsyncFn(Response) -> Result<T, TransferError>,
+) -> Result<T, TransferError> {
+    let mut backoffs = [Duration::from_millis(250), Duration::from_millis(500)].into_iter();
+    loop {
+        let backoff = backoffs.next();
+        let result = match request().send().await {
+            Ok(response) => {
+                if let Some(delay) = backoff.and_then(|delay| status_backoff(&response, delay)) {
+                    drop(response);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                receive(response).await
+            }
+            Err(error) => Err(TransferError::Request(error.without_url())),
+        };
+        let retry = match &result {
+            Err(TransferError::Request(error)) => {
+                error.is_timeout() || error.is_connect() || error.is_request()
+            }
+            Err(TransferError::Body(_)) => true,
+            _ => false,
+        };
+        match backoff {
+            Some(delay) if retry => tokio::time::sleep(delay).await,
+            _ => return result,
+        }
+    }
+}
+
+fn status_backoff(response: &Response, backoff: Duration) -> Option<Duration> {
+    if !retryable_status(response.status()) {
+        return None;
+    }
+    let Some(value) = response.headers().get(reqwest::header::RETRY_AFTER) else {
+        return Some(backoff);
+    };
+    let seconds = value.to_str().ok()?.parse().ok()?;
+    // A long rate limit needs a later retry by the caller.
+    (seconds <= 3).then(|| backoff.max(Duration::from_secs(seconds)))
 }
 
 fn retryable_status(status: StatusCode) -> bool {
@@ -43,7 +126,7 @@ fn retryable_status(status: StatusCode) -> bool {
     )
 }
 
-pub(crate) fn transport_error(error: reqwest::Error) -> String {
+fn format_transport_error(f: &mut fmt::Formatter<'_>, error: &reqwest::Error) -> fmt::Result {
     let kind = if error.is_timeout() {
         "request timed out"
     } else if error.is_connect() {
@@ -53,8 +136,8 @@ pub(crate) fn transport_error(error: reqwest::Error) -> String {
     } else {
         "request failed"
     };
-    // Errors after a redirect may contain a signed release-asset URL.
-    format!("{kind} ({})", error.without_url())
+    // Transfer errors have already had any signed redirect URL removed.
+    write!(f, "{kind} ({error})")
 }
 
 #[cfg(test)]

@@ -1,12 +1,12 @@
 #!/bin/sh
 # Install the prebuilt `rpi` binary from GitHub Releases.
 #
-#   curl -fsSL https://raw.githubusercontent.com/bigfish1913/pi-rust/main/scripts/install.sh | sh
+#   curl -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/bigfish1913/pi-rust/main/scripts/install.sh | sh
 #
 # Options (pass after `sh -s --`):
 #   --version <v>     Install a specific version, e.g. --version 0.3.0 (default: latest)
 #   --dir <path>      Install into <path> instead of ~/.local/bin or /usr/local/bin
-#   --cdn <url>       Download the archive and checksum from a trusted HTTPS release mirror
+#   --cdn <url>       Download from a trusted HTTPS release mirror (requires curl)
 #   --dry-run         Print what would be downloaded, then exit
 #
 # If you would rather build from source, use `cargo install rpi-cli`.
@@ -45,7 +45,7 @@ done
 if [ -n "${CDN}" ]; then
   case "${CDN}" in
     *[[:space:]]*|*\?*|*\#*|*@*) die "--cdn requires an HTTPS URL without credentials, query or fragment" ;;
-    https://[^/]*) ;;
+    https://[!/]*) ;;
     *) die "--cdn requires an HTTPS URL" ;;
   esac
   while [ "${CDN%/}" != "${CDN}" ]; do
@@ -104,8 +104,14 @@ target="${arch_part}-${os_part}"
 
 if command -v curl >/dev/null 2>&1; then
   downloader=curl
+elif [ -n "${CDN}" ]; then
+  # wget cannot enforce HTTPS across all mirror redirects on supported systems.
+  die "--cdn requires curl for HTTPS-only redirects"
 elif command -v wget >/dev/null 2>&1; then
   downloader=wget
+  case "$(wget --help 2>&1 || true)" in
+    *BusyBox*) downloader=busybox-wget ;;
+  esac
 else
   die "neither curl nor wget is available"
 fi
@@ -119,14 +125,21 @@ fetch_file() {
   attempt=1
   while :; do
     code=0
-    if [ "$downloader" = curl ]; then
-      http_status="$(curl -fsSL --connect-timeout 15 --max-time "$3" \
-        -w '%{http_code}' -o "$2" "$1" 2>"${tmp}/request.log")" || code=$?
-    else
-      wget -t 1 -T 30 -S -O "$2" "$1" \
-        2>"${tmp}/request.log" || code=$?
-      http_status="$(awk '$1 ~ /^HTTP\// { status = $2 } END { print status }' "${tmp}/request.log")"
-    fi
+    case "$downloader" in
+      curl)
+        http_status="$(curl -fsSL --proto '=https' --proto-redir '=https' \
+          --connect-timeout 15 --max-time "$3" -w '%{http_code}' -o "$2" "$1" \
+          2>"${tmp}/request.log")" || code=$?
+        ;;
+      wget|busybox-wget)
+        if [ "$downloader" = wget ]; then
+          LC_ALL=C wget -t 1 -T 30 -S -O "$2" "$1" 2>"${tmp}/request.log" || code=$?
+        else
+          LC_ALL=C wget -T 30 -S -O "$2" "$1" 2>"${tmp}/request.log" || code=$?
+        fi
+        http_status="$(awk '$1 ~ /^HTTP\// { status = $2 } END { print status }' "${tmp}/request.log")"
+        ;;
+    esac
     case "$code:$http_status" in
       0:2??) return 0 ;;
       *:404)
@@ -139,7 +152,7 @@ fetch_file() {
       408|429|500|502|503|504) retry=1 ;;
       ''|000|2??|3??)
         case "$downloader:$code" in
-          curl:5|curl:6|curl:7|curl:18|curl:28|curl:35|curl:52|curl:55|curl:56|wget:4) retry=1 ;;
+          curl:5|curl:6|curl:7|curl:18|curl:28|curl:35|curl:52|curl:55|curl:56|wget:4|busybox-wget:1) retry=1 ;;
         esac ;;
     esac
     if [ "$retry" -eq 0 ] || [ "$attempt" -eq 3 ]; then

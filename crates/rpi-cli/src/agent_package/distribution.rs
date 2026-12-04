@@ -4,17 +4,19 @@ use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use reqwest::{Client, Response, StatusCode, Url};
+use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::{identifier, Commands, Manifest};
+use crate::install_http::{self, TransferError};
 use crate::prebuilt_extensions::{
     best_tag_version, body_limited, host_target, repository_tags, tag_published,
 };
 
 const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -144,7 +146,7 @@ fn parse_release_request<'a>(args: &[&'a str], usage: &str) -> Result<ReleaseReq
 
 fn release_client() -> Result<Client, String> {
     Client::builder()
-        .timeout(Duration::from_secs(45))
+        .timeout(RELEASE_TIMEOUT)
         .user_agent(concat!("rpi/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 || check_url(attempt.url()).is_err() {
@@ -243,14 +245,9 @@ async fn read_release(
     if url.query().is_some() || url.fragment().is_some() {
         return Err("package manifest URL must not contain a query or fragment".into());
     }
-    let response = crate::install_http::send(|| client.get(url.clone()))
+    let response = install_http::send(|| client.get(url.clone()))
         .await
-        .map_err(|error| {
-            format!(
-                "Agent package manifest at {url}: {}",
-                crate::install_http::transport_error(error)
-            )
-        })?
+        .map_err(|error| format!("Agent package manifest at {url}: {error}"))?
         .error_for_status()
         .map_err(|error| format!("Agent package manifest at {url}: {}", error.without_url()))?;
     let archive_base = archive_base(&url, response.url()).clone();
@@ -347,32 +344,33 @@ async fn fetch_archive(
     release_asset: Url,
     archive: &Archive,
 ) -> Result<Vec<u8>, String> {
-    let first = match download(client, asset.clone()).await {
-        Ok(response) => verified_archive_body(response, archive).await,
-        Err(error)
-            if matches!(
-                error.status(),
-                Some(
-                    StatusCode::BAD_REQUEST
-                        | StatusCode::UNAUTHORIZED
-                        | StatusCode::FORBIDDEN
-                        | StatusCode::NOT_FOUND
-                        | StatusCode::GONE
-                )
-            ) =>
-        {
-            Err(error.to_string())
-        }
+    let download = |url: Url| {
+        install_http::download(
+            move || client.get(url.clone()),
+            archive.bytes,
+            RELEASE_TIMEOUT,
+        )
+    };
+    let first = match download(asset.clone()).await {
+        Ok(bytes) => verify_archive(bytes, archive),
+        Err(error @ (TransferError::Body(_) | TransferError::SizeLimit)) => Err(error.to_string()),
+        Err(
+            error @ TransferError::Status(
+                StatusCode::BAD_REQUEST
+                | StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::NOT_FOUND
+                | StatusCode::GONE,
+            ),
+        ) => Err(error.to_string()),
         Err(error) => return Err(error.to_string()),
     };
     match first {
         Err(error) if asset != release_asset => {
             // The manifest can redirect to an opaque object endpoint. Its
             // apparent sibling may be absent or even serve an HTML page.
-            match download(client, release_asset).await {
-                Ok(response) => verified_archive_body(response, archive)
-                    .await
-                    .map_err(|_| error),
+            match download(release_asset).await {
+                Ok(bytes) => verify_archive(bytes, archive).map_err(|_| error),
                 Err(_) => Err(error),
             }
         }
@@ -380,8 +378,7 @@ async fn fetch_archive(
     }
 }
 
-async fn verified_archive_body(response: Response, archive: &Archive) -> Result<Vec<u8>, String> {
-    let bytes = body_limited(response, archive.bytes).await?;
+fn verify_archive(bytes: Vec<u8>, archive: &Archive) -> Result<Vec<u8>, String> {
     if bytes.len() as u64 != archive.bytes
         || format!("{:x}", Sha256::digest(&bytes)) != archive.sha256
     {
@@ -413,10 +410,6 @@ fn check_url(url: &Url) -> Result<(), String> {
         return Err("package downloads require HTTPS or loopback HTTP without credentials".into());
     }
     Ok(())
-}
-
-async fn download(client: &Client, url: Url) -> Result<Response, reqwest::Error> {
-    client.get(url).send().await?.error_for_status()
 }
 
 #[cfg(test)]
