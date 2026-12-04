@@ -180,21 +180,20 @@ async fn download_one(
     expected_hash: &str,
     label: &str,
 ) -> Result<Vec<u8>, String> {
-    let response = client
-        .get(url)
-        // Per-request override: the shared install client caps every request at
-        // 15s (fine for manifests), but a multi-megabyte archive on a slow link
-        // legitimately takes longer — the cut-off surfaced as reqwest's
-        // "error decoding response body" mid-body. The size limit + sha256
-        // below remain the real integrity guards.
-        .timeout(std::time::Duration::from_secs(300))
-        .send()
-        .await
-        .map_err(|error| format!("{label} request failed: {error}"))?;
+    // Multi-megabyte archives need a longer budget than metadata requests.
+    let request = || client.get(url).timeout(std::time::Duration::from_secs(300));
+    let response = crate::install_http::send(request).await.map_err(|error| {
+        format!(
+            "{label} at {url}: {}",
+            crate::install_http::transport_error(error)
+        )
+    })?;
     if !response.status().is_success() {
-        return Err(format!("{label} request returned {}", response.status()));
+        return Err(format!("{label} at {url} returned {}", response.status()));
     }
-    let bytes = body_limited(response, limit).await?;
+    let bytes = body_limited(response, limit)
+        .await
+        .map_err(|error| format!("{label} at {url}: {error}"))?;
     if bytes.len() as u64 != limit {
         return Err(format!(
             "{label} size {} does not match expected size {limit}",

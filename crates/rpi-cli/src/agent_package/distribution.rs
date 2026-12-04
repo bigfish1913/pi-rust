@@ -243,9 +243,16 @@ async fn read_release(
     if url.query().is_some() || url.fragment().is_some() {
         return Err("package manifest URL must not contain a query or fragment".into());
     }
-    let response = download(client, url.clone())
+    let response = crate::install_http::send(|| client.get(url.clone()))
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            format!(
+                "Agent package manifest at {url}: {}",
+                crate::install_http::transport_error(error)
+            )
+        })?
+        .error_for_status()
+        .map_err(|error| format!("Agent package manifest at {url}: {}", error.without_url()))?;
     let archive_base = archive_base(&url, response.url()).clone();
     let manifest = body_limited(response, 64 * 1024).await?;
     let release: Release = serde_json::from_slice(&manifest).map_err(|e| e.to_string())?;

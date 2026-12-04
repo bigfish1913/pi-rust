@@ -67,10 +67,22 @@ rpi 最初是 Mario Zechner 的 [Pi TypeScript SDK](https://github.com/earendil-
 **预编译二进制**（无需 Rust 工具链）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/bigfish1913/pi-rust/main/scripts/install.sh | sh
+(
+  script=$(mktemp) || exit 1
+  trap 'rm -f "$script"' EXIT
+  curl -fsSL --retry 2 --retry-max-time 30 --connect-timeout 10 --max-time 30 \
+    https://raw.githubusercontent.com/bigfish1913/pi-rust/main/scripts/install.sh -o "$script" ||
+  curl -fsSL --retry 2 --retry-max-time 30 --connect-timeout 10 --max-time 30 -H 'Accept: application/vnd.github.raw+json' \
+    'https://api.github.com/repos/bigfish1913/pi-rust/contents/scripts/install.sh?ref=main' -o "$script" || exit 1
+  sh "$script"
+)
 ```
 
+如果查询最新版本失败，可传入 `--version VERSION` 跳过查询。
+
 脚本会验证发布的 SHA-256 校验值，再安装到 `/usr/local/bin` 或 `~/.local/bin`。可通过 `--dry-run` 预览安装操作。
+
+如果 GitHub Release 附件无法下载，可向脚本传入 `--cdn https://mirror.example`，从可信镜像的 `rpi/releases/vVERSION/` 路径下载归档和校验文件。
 
 在 **Windows (x64)** 上使用 PowerShell 5.1 或更高版本运行以下命令。
 

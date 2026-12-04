@@ -50,6 +50,7 @@ pub mod extras;
 pub mod fs_watch;
 pub mod host;
 pub mod install;
+mod install_http;
 pub mod interactive_tui;
 pub mod key_trace;
 #[cfg(unix)]
