@@ -74,11 +74,25 @@ project layout.
 **Prebuilt binary** (no Rust toolchain needed):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/bigfish1913/pi-rust/main/scripts/install.sh | sh
+(
+  script=$(mktemp) || exit 1
+  trap 'rm -f "$script"' EXIT
+  curl -fsSL --proto '=https' --proto-redir '=https' \
+    --retry 2 --retry-max-time 30 --connect-timeout 10 --max-time 30 \
+    https://raw.githubusercontent.com/bigfish1913/pi-rust/main/scripts/install.sh -o "$script" ||
+  curl -fsSL --proto '=https' --proto-redir '=https' \
+    --retry 2 --retry-max-time 30 --connect-timeout 10 --max-time 30 -H 'Accept: application/vnd.github.raw+json' \
+    'https://api.github.com/repos/bigfish1913/pi-rust/contents/scripts/install.sh?ref=main' -o "$script" || exit 1
+  sh "$script"
+)
 ```
+
+If the latest-release lookup fails, pass `--version VERSION` to skip it.
 
 Verifies the published SHA-256 checksum and installs to `/usr/local/bin` or
 `~/.local/bin`. Preview first with `--dry-run`.
+
+With curl installed, pass `--cdn https://mirror.example` to the script to use a trusted release mirror. The mirror must serve the archive and checksum under `rpi/releases/vVERSION/` over HTTPS, including any redirects.
 
 On **Windows (x64)**, run in PowerShell 5.1 or later:
 

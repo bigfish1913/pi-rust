@@ -1,11 +1,12 @@
 #!/bin/sh
 # Install the prebuilt `rpi` binary from GitHub Releases.
 #
-#   curl -fsSL https://raw.githubusercontent.com/bigfish1913/pi-rust/main/scripts/install.sh | sh
+#   curl -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/bigfish1913/pi-rust/main/scripts/install.sh | sh
 #
-# Options (pass after `sh -s --`, or export as env vars):
+# Options (pass after `sh -s --`):
 #   --version <v>     Install a specific version, e.g. --version 0.3.0 (default: latest)
 #   --dir <path>      Install into <path> instead of ~/.local/bin or /usr/local/bin
+#   --cdn <url>       Download from a trusted HTTPS release mirror (requires curl)
 #   --dry-run         Print what would be downloaded, then exit
 #
 # If you would rather build from source, use `cargo install rpi-cli`.
@@ -16,6 +17,7 @@ REPO="bigfish1913/pi-rust"
 BIN="rpi"
 VERSION=""
 INSTALL_DIR=""
+CDN=""
 DRY_RUN=0
 
 log() { printf '%s\n' "$*" >&2; }
@@ -27,6 +29,10 @@ while [ $# -gt 0 ]; do
     --version=*) VERSION="${1#*=}"; shift ;;
     --dir) INSTALL_DIR="${2:-}"; shift 2 ;;
     --dir=*) INSTALL_DIR="${1#*=}"; shift ;;
+    --cdn)
+      [ -n "${2:-}" ] || die "--cdn requires a URL"
+      CDN="$2"; shift 2 ;;
+    --cdn=*) CDN="${1#*=}"; [ -n "${CDN}" ] || die "--cdn requires a URL"; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help)
       sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
@@ -35,6 +41,17 @@ while [ $# -gt 0 ]; do
     *) die "unknown argument: $1" ;;
   esac
 done
+
+if [ -n "${CDN}" ]; then
+  case "${CDN}" in
+    *[[:space:]]*|*\?*|*\#*|*@*) die "--cdn requires an HTTPS URL without credentials, query or fragment" ;;
+    https://[!/]*) ;;
+    *) die "--cdn requires an HTTPS URL" ;;
+  esac
+  while [ "${CDN%/}" != "${CDN}" ]; do
+    CDN="${CDN%/}"
+  done
+fi
 
 # --- platform detection ------------------------------------------------------
 
@@ -86,24 +103,76 @@ target="${arch_part}-${os_part}"
 # --- downloader --------------------------------------------------------------
 
 if command -v curl >/dev/null 2>&1; then
-  fetch() { curl -fsSL "$1"; }
-  download() { curl -fsSL -o "$2" "$1"; }
-  download_optional() { curl -fsSL -o "$2" "$1" 2>/dev/null || return 1; }
+  downloader=curl
+elif [ -n "${CDN}" ]; then
+  # wget cannot enforce HTTPS across all mirror redirects on supported systems.
+  die "--cdn requires curl for HTTPS-only redirects"
 elif command -v wget >/dev/null 2>&1; then
-  fetch() { wget -qO- "$1"; }
-  download() { wget -qO "$2" "$1"; }
-  download_optional() { wget -qO "$2" "$1" 2>/dev/null || return 1; }
+  downloader=wget
+  case "$(wget --help 2>&1 || true)" in
+    *BusyBox*) downloader=busybox-wget ;;
+  esac
 else
   die "neither curl nor wget is available"
 fi
 
+tmp="$(mktemp -d)"
+trap 'rm -rf "${tmp}"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+fetch_file() {
+  attempt=1
+  while :; do
+    code=0
+    case "$downloader" in
+      curl)
+        http_status="$(curl -fsSL --proto '=https' --proto-redir '=https' \
+          --connect-timeout 15 --max-time "$3" -w '%{http_code}' -o "$2" "$1" \
+          2>"${tmp}/request.log")" || code=$?
+        ;;
+      wget|busybox-wget)
+        if [ "$downloader" = wget ]; then
+          LC_ALL=C wget -t 1 -T 30 -S -O "$2" "$1" 2>"${tmp}/request.log" || code=$?
+        else
+          LC_ALL=C wget -T 30 -S -O "$2" "$1" 2>"${tmp}/request.log" || code=$?
+        fi
+        http_status="$(awk '$1 ~ /^HTTP\// { status = $2 } END { print status }' "${tmp}/request.log")"
+        ;;
+    esac
+    case "$code:$http_status" in
+      0:2??) return 0 ;;
+      *:404)
+        log "${downloader} failed for $1 (HTTP 404)"
+        return 4 ;;
+    esac
+
+    retry=0
+    case "$http_status" in
+      408|429|500|502|503|504) retry=1 ;;
+      ''|000|2??|3??)
+        case "$downloader:$code" in
+          curl:5|curl:6|curl:7|curl:18|curl:28|curl:35|curl:52|curl:55|curl:56|wget:4|busybox-wget:1) retry=1 ;;
+        esac ;;
+    esac
+    if [ "$retry" -eq 0 ] || [ "$attempt" -eq 3 ]; then
+      log "${downloader} failed for $1 (HTTP ${http_status:-unavailable}, exit ${code})"
+      return 1
+    fi
+    sleep "$attempt"
+    attempt=$((attempt + 1))
+  done
+}
+
 # --- resolve version ---------------------------------------------------------
 
 if [ -z "${VERSION}" ]; then
-  VERSION="$(fetch "https://api.github.com/repos/${REPO}/releases/latest" \
-    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\([^"]*\)".*/\1/p' \
-    | head -n 1)"
-  [ -n "${VERSION}" ] || die "could not determine the latest release version; pass --version"
+  latest_url="https://api.github.com/repos/${REPO}/releases/latest"
+  if ! fetch_file "${latest_url}" "${tmp}/latest.json" 30; then
+    die "could not query ${latest_url}. Pass --version to skip the lookup."
+  fi
+  VERSION="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\([^"]*\)".*/\1/p' "${tmp}/latest.json" | head -n 1)"
+  [ -n "${VERSION}" ] || die "could not determine the latest release version from ${latest_url}; pass --version"
 fi
 VERSION="${VERSION#v}"
 
@@ -113,7 +182,11 @@ else
   asset="${BIN}-v${VERSION}-${target}.tar.gz"
 fi
 
-url="https://github.com/${REPO}/releases/download/v${VERSION}/${asset}"
+if [ -n "${CDN}" ]; then
+  url="${CDN}/rpi/releases/v${VERSION}/${asset}"
+else
+  url="https://github.com/${REPO}/releases/download/v${VERSION}/${asset}"
+fi
 
 if [ "${DRY_RUN}" -eq 1 ]; then
   log "platform: ${target}"
@@ -124,24 +197,28 @@ fi
 
 # --- extract -----------------------------------------------------------------
 
-tmp="$(mktemp -d)"
-trap 'rm -rf "${tmp}"' EXIT INT TERM
-
 log "Downloading ${asset}"
-download "${url}" "${tmp}/${asset}" \
-  || die "download failed: ${url}
-Check that v${VERSION} has binaries attached: https://github.com/${REPO}/releases"
+fetch_file "${url}" "${tmp}/${asset}" 300 || die "could not download ${url}"
 
 case "${asset}" in
   *.zip) command -v unzip >/dev/null 2>&1 || die "unzip is required to install on Windows" ;;
   *) if ! command -v tar >/dev/null 2>&1; then die "tar is required"; fi ;;
 esac
 
-if ! download_optional "${url}.sha256" "${tmp}/${asset}.sha256"; then
+if fetch_file "${url}.sha256" "${tmp}/${asset}.sha256" 30; then
+  expected="$(awk -v asset="${asset}" '$2 == asset || $2 == "*" asset { print $1; exit }' "${tmp}/${asset}.sha256")"
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum <"${tmp}/${asset}")" || die "could not compute archive checksum"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 <"${tmp}/${asset}")" || die "could not compute archive checksum"
+  else
+    die "sha256sum or shasum is required to verify the archive"
+  fi
+  [ "${expected}" = "${actual%% *}" ] || die "checksum verification failed for ${asset}"
+elif [ "$?" -eq 4 ] && [ -z "${CDN}" ]; then
   log "note: no checksum published for ${asset}; skipping verification"
-fi
-if [ -f "${tmp}/${asset}.sha256" ] && command -v sha256sum >/dev/null 2>&1; then
-  ( cd "${tmp}" && sha256sum -c "${asset}.sha256" ) || die "checksum verification failed"
+else
+  die "could not download the checksum at ${url}.sha256"
 fi
 
 if [ "${os_part}" = "pc-windows-msvc" ]; then

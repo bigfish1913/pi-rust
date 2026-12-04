@@ -1,7 +1,7 @@
-use crate::prebuilt_extensions::{body_limited, check_hash};
+use crate::prebuilt_extensions::check_hash;
 use percent_encoding::percent_decode_str;
 use reqwest::Url;
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 const CDN_ENV: &str = "RPI_CDN_BASE_URL";
 const CLI_REPOSITORY: &str = "https://github.com/bigfish1913/pi-rust";
@@ -180,21 +180,10 @@ async fn download_one(
     expected_hash: &str,
     label: &str,
 ) -> Result<Vec<u8>, String> {
-    let response = client
-        .get(url)
-        // Per-request override: the shared install client caps every request at
-        // 15s (fine for manifests), but a multi-megabyte archive on a slow link
-        // legitimately takes longer — the cut-off surfaced as reqwest's
-        // "error decoding response body" mid-body. The size limit + sha256
-        // below remain the real integrity guards.
-        .timeout(std::time::Duration::from_secs(300))
-        .send()
+    // Multi-megabyte archives need a longer budget than metadata requests.
+    let bytes = crate::install_http::download(|| client.get(url), limit, Duration::from_secs(300))
         .await
-        .map_err(|error| format!("{label} request failed: {error}"))?;
-    if !response.status().is_success() {
-        return Err(format!("{label} request returned {}", response.status()));
-    }
-    let bytes = body_limited(response, limit).await?;
+        .map_err(|error| format!("{label} at {url}: {error}"))?;
     if bytes.len() as u64 != limit {
         return Err(format!(
             "{label} size {} does not match expected size {limit}",
@@ -347,6 +336,55 @@ mod tests {
         .unwrap();
         assert_eq!(result, good);
         server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn retries_an_interrupted_archive_from_the_same_source() {
+        use crate::prebuilt_extensions::hash;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let archive = b"complete archive";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/cdn", listener.local_addr().unwrap());
+        let server = async {
+            for body in [&archive[..4], &archive[..]] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("GET /cdn "));
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    archive.len()
+                );
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.write_all(body).await.unwrap();
+            }
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cdn = [Url::parse(&url).unwrap()];
+        let expected = hash(archive);
+        let download = download_with_fallback(
+            &client,
+            &cdn,
+            "http://127.0.0.1:0/unused",
+            archive.len() as u64,
+            &expected,
+            "archive",
+        );
+        let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, download)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), archive);
     }
 
     #[test]

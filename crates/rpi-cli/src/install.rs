@@ -316,9 +316,15 @@ fn detect_kind<E, P>(
         (Ok(None), Ok(Some(package))) => Ok(Detected::Package(package)),
         (Ok(Some(_)), Ok(Some(_))) => Err(format!("`{name}` matches both a Rust extension and an Agent package; {choose}")),
         (Ok(None), Ok(None)) => Err(format!("no matching Rust extension or Agent package release found for `{name}`")),
-        (Err(extension), Err(package)) => Err(format!("could not identify `{name}`: extension lookup failed: {extension}; Agent package lookup failed: {package}; {choose}")),
-        (Err(error), _) => Err(format!("could not identify `{name}`: extension lookup failed: {error}; {choose}")),
-        (_, Err(error)) => Err(format!("could not identify `{name}`: Agent package lookup failed: {error}; {choose}")),
+        (Err(extension), Err(package)) => Err(format!("could not check releases for `{name}`: extension lookup failed: {extension}; Agent package lookup failed: {package}")),
+        (Err(error), Ok(package)) => {
+            let hint = if package.is_some() { "; use --kind package to install the matching Agent package" } else { "" };
+            Err(format!("could not check releases for `{name}`: extension lookup failed: {error}{hint}"))
+        }
+        (Ok(extension), Err(error)) => {
+            let hint = if extension.is_some() { "; use --kind extension to install the matching Rust extension" } else { "" };
+            Err(format!("could not check releases for `{name}`: Agent package lookup failed: {error}{hint}"))
+        }
     }
 }
 
@@ -2525,6 +2531,10 @@ mod tests {
         assert!(detect_kind("demo", Ok(None::<i32>), Ok(None::<i32>))
             .unwrap_err()
             .contains("no matching"));
+        let error =
+            detect_kind::<i32, i32>("demo", Err("connection failed".into()), Ok(None)).unwrap_err();
+        assert!(error.contains("extension lookup failed: connection failed"));
+        assert!(!error.contains("--kind"));
         assert!(detect_kind(
             "demo",
             Ok(Some(1)),

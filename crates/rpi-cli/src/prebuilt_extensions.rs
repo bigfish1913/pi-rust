@@ -178,14 +178,14 @@ pub(crate) async fn repository_tags(
     let repo = repository
         .strip_prefix("https://github.com/")
         .ok_or("invalid GitHub repository")?;
-    let response = client
-        .get(format!(
-            "{api}/repos/{repo}/git/matching-refs/tags/{name}-v"
-        ))
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| format!("GitHub tag lookup failed: {e}"))?;
+    let url = format!("{api}/repos/{repo}/git/matching-refs/tags/{name}-v");
+    let response = crate::install_http::send(|| {
+        client
+            .get(&url)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+    })
+    .await
+    .map_err(|error| format!("GitHub tag lookup for {repo}/{name}: {error}"))?;
     if !response.status().is_success() {
         return Err(format!("GitHub tag lookup returned {}", response.status()));
     }
@@ -385,24 +385,12 @@ fn available_version(
 }
 
 pub(crate) async fn body_limited(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     limit: u64,
 ) -> Result<Vec<u8>, String> {
-    if response.content_length().is_some_and(|n| n > limit) {
-        return Err("download exceeds size limit".into());
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+    crate::install_http::read_limited_body(response, limit)
         .await
-        .map_err(|e| format!("download failed: {e}"))?
-    {
-        if bytes.len() as u64 + chunk.len() as u64 > limit {
-            return Err("download exceeds size limit".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+        .map_err(|error| error.to_string())
 }
 
 async fn resolve_package(
@@ -463,11 +451,10 @@ async fn registry_package(
     api: &str,
     name: &str,
 ) -> Result<Option<RegistryPackage>, String> {
-    let response = client
-        .get(format!("{api}/{name}"))
-        .send()
+    let url = format!("{api}/{name}");
+    let response = crate::install_http::send(|| client.get(&url))
         .await
-        .map_err(|e| format!("crates.io lookup failed: {e}"))?;
+        .map_err(|error| format!("crates.io lookup for {name}: {error}"))?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
@@ -699,11 +686,13 @@ async fn request_manifest(
         &package.version,
         "rpi-extension.json",
     )?;
-    client
-        .get(url)
-        .send()
+    crate::install_http::send(|| client.get(&url))
         .await
-        .map_err(|e| format!("prebuilt manifest request failed: {e}"))
+        .map_err(|error| {
+            format!(
+                "prebuilt manifest at {url}: {error}; retry later or use --build to build with Cargo"
+            )
+        })
 }
 
 async fn read_manifest_response(
@@ -715,7 +704,10 @@ async fn read_manifest_response(
     }
     if !response.status().is_success() {
         return Err(format!(
-            "prebuilt manifest request returned {}",
+            "prebuilt manifest for {} {} in {} returned {}; use --build to build with Cargo",
+            package.name,
+            package.version,
+            package.repository,
             response.status()
         ));
     }
@@ -3096,7 +3088,12 @@ mod tests {
             "429 Too Many Requests",
             "503 Service Unavailable",
         ] {
-            let (url, server) = response_with_status(status, Vec::new());
+            let attempts = if status.starts_with("429") || status.starts_with("503") {
+                3
+            } else {
+                1
+            };
+            let (url, server) = sequenced_responses(vec![(status, Vec::new()); attempts]);
             let result = probe_registry_install(&client, &url, "demo", None).await;
             server.join().unwrap();
             if status.starts_with("404") {
