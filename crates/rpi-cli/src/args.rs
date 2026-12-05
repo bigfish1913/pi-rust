@@ -1011,7 +1011,7 @@ pub fn print_help() {
   extension update [name]        Update project and global installed Rust extensions
                                 (see `rpi extension update --help`)
   extension <command>            Manage local extension snapshots (see `rpi extension --help`)
-  skill|skills <command>         Manage local skill snapshots (see `rpi skill --help`)
+  skill|skills <command>         Install published Skills and manage local snapshots (see `rpi skill --help`)
   run package NAME [options]               Start an installed agent package (JSONL RPC)
   package <command>              Manage published agent packages, local snapshots, and project links
                                 (see `rpi package --help`)
