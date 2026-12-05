@@ -61,8 +61,10 @@ Do not use `pull_request_target` to execute contribution code with release secre
 
 Preview publication is manual. A push or merge to `preview` runs validation only; dispatch
 the CI workflow on `preview` with `publish_preview=true` to build and publish the prebuilt
-binaries. It creates a GitHub prerelease with a `vX.Y.Z-preview.N` tag and does **not** run
-release-plz, publish any crate to crates.io, publish to npm, or update
+binaries. It creates a GitHub prerelease with a `vX.Y.Z-preview.N` tag. The default
+base increments the workspace patch version. Set `preview_version` to an explicit
+`X.Y.Z` base to preview a different release series. Preview publication skips
+release-plz, crates.io, npm and
 Homebrew/Scoop/winget channels. The preview binary is available through the explicit
 `rpi update preview` command; normal stable update checks never select a prerelease. A
 preview binary still checks crates.io for the stable line and therefore tells the user to
