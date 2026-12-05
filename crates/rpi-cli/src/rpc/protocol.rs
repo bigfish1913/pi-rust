@@ -15,6 +15,23 @@ pub struct Request {
     pub command: Command,
 }
 
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PromptStreamingBehavior {
+    Steer,
+    FollowUp,
+}
+
+impl PromptStreamingBehavior {
+    pub fn queue(self) -> rpi_harness::session::types::QueueKind {
+        use rpi_harness::session::types::QueueKind;
+        match self {
+            Self::Steer => QueueKind::Steer,
+            Self::FollowUp => QueueKind::FollowUp,
+        }
+    }
+}
+
 /// Payload schema for `Request`. Only deserialization matters: the dispatcher
 /// matches on the raw `type` string, so the parsed fields are never read.
 #[allow(dead_code)]
@@ -24,6 +41,8 @@ pub enum Command {
     Prompt {
         #[serde(flatten)]
         content: PromptPayload,
+        #[serde(rename = "streamingBehavior")]
+        streaming_behavior: Option<PromptStreamingBehavior>,
     },
     Abort,
     StopRun,
@@ -424,6 +443,7 @@ pub fn ready(mode: crate::args::RpcMessageUpdates) -> Value {
             "messageUpdates": mode.as_str(),
             "messageIds": "sessionEntryId-v1",
             "promptResponse": "accepted",
+            "promptStreamingBehavior": "v1",
             "settlementEvent": "agent_settled",
             "executionLifecycle": "correlated-v1",
             "executionLifecycleOptIn": {
@@ -755,7 +775,7 @@ mod tests {
             }))
             .unwrap();
             assert!(
-                matches!(request.command, Command::Prompt { content: PromptPayload::Legacy(message) } if message == "legacy text")
+                matches!(request.command, Command::Prompt { content: PromptPayload::Legacy(message), .. } if message == "legacy text")
             );
         }
     }

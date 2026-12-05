@@ -24,7 +24,7 @@ pub struct ExecutionIdentity {
 /// session's most recently accepted request. Spawned plugin tasks do not inherit it.
 #[derive(Clone)]
 pub struct ExecutionRequest {
-    id: Value,
+    id: Option<Value>,
     last: Arc<Mutex<Option<ExecutionIdentity>>>,
     admission_cancel: Option<CancellationToken>,
 }
@@ -32,7 +32,15 @@ tokio::task_local! { static REQUEST: ExecutionRequest; }
 impl ExecutionRequest {
     pub fn new(id: Value) -> Self {
         Self {
-            id,
+            id: Some(id),
+            last: Default::default(),
+            admission_cancel: None,
+        }
+    }
+    /// Observe and cancel a continuation that has no owning RPC command.
+    pub fn autonomous() -> Self {
+        Self {
+            id: None,
             last: Default::default(),
             admission_cancel: None,
         }
@@ -227,7 +235,7 @@ impl ExecutionLease {
         let request = REQUEST.try_with(Clone::clone).ok();
         let identity = ExecutionIdentity {
             execution_id: uuid::Uuid::new_v4().to_string(),
-            request_id: request.as_ref().map(|r| r.id.clone()),
+            request_id: request.as_ref().and_then(|r| r.id.clone()),
             lane: lane.to_string(),
         };
         if let Some(request) = request {

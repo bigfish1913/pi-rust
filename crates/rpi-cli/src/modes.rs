@@ -816,6 +816,10 @@ where
     // the run is active — otherwise `abort` and `ui_dialog_response` could not
     // be delivered mid-run. Only one prompt may be in flight at a time.
     let run_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Serializes opted-in submission with the final post-run queue check.
+    let submitted_prompts = Arc::new(tokio::sync::Mutex::new(
+        None::<std::collections::HashSet<String>>,
+    ));
     let mut run_task: Option<OwnedRpcRun> = None;
     let mut run_cancel = tokio_util::sync::CancellationToken::new();
     let mut run_stop = tokio_util::sync::CancellationToken::new();
@@ -1199,18 +1203,57 @@ where
                 };
                 let resume = kind == "resume_pending";
                 let compact = kind == "compact";
+                let behavior = (kind == "prompt")
+                    .then(|| msg.get("streamingBehavior"))
+                    .flatten()
+                    .filter(|value| !value.is_null())
+                    .map(|value| {
+                        serde_json::from_value::<rpc_protocol::PromptStreamingBehavior>(
+                            value.clone(),
+                        )
+                    });
+                let behavior = match behavior.transpose() {
+                    Ok(behavior) => behavior,
+                    Err(_) => {
+                        write_line(
+                            &stdout,
+                            &rpc_protocol::response(
+                                Some(id),
+                                &kind,
+                                Err("streamingBehavior must be steer or followUp".into()),
+                            ),
+                        )
+                        .await;
+                        continue;
+                    }
+                };
+                let mut submitted = submitted_prompts.lock().await;
                 if run_active.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    let result = if let ("prompt", Some(behavior), Some(entries)) =
+                        (kind.as_str(), behavior, submitted.as_mut())
+                    {
+                        if run_cancel.is_cancelled() || run_stop.is_cancelled() {
+                            Err("the active run is stopping".into())
+                        } else {
+                            match rpc_validate_prompt(&lane, msg, &run_cancel).await {
+                                Ok(content) => {
+                                    rpc_queue_prompt(&lane, content, behavior, entries).await
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                    } else {
+                        Err("a run is already active".into())
+                    };
+                    drop(submitted);
                     write_line(
                         &stdout,
-                        &rpc_protocol::response(
-                            Some(id.clone()),
-                            &kind,
-                            Err("a run is already active".to_string()),
-                        ),
+                        &rpc_protocol::response(Some(id.clone()), &kind, result.map(Some)),
                     )
                     .await;
                     continue;
                 }
+                drop(submitted);
                 if let Some(task) = run_task.take() {
                     let _ = task.await;
                 }
@@ -1238,6 +1281,7 @@ where
                 let harness_task = harness.clone();
                 let out_task = stdout.clone();
                 let active_task = Arc::clone(&run_active);
+                let submitted_task = Arc::clone(&submitted_prompts);
                 let flush_events = execution_observer.clone();
                 let lifecycle_session = extension_session.clone();
                 let instructions = msg
@@ -1264,8 +1308,31 @@ where
                             rpc_validate_prompt(&lane_task, msg, &cancel_task).await
                         };
                         validation_timing.finish();
-                        let content = match content {
-                            Ok(content) => content,
+                        use rpi_harness::agent_harness::StreamingPromptAdmission;
+                        let mut execution_request =
+                            rpi_harness::execution::ExecutionRequest::new(id.clone())
+                                .with_admission_cancellation(stop_task.clone());
+                        let prepared = async {
+                            let content = content?;
+                            let admission = if let Some(behavior) = behavior {
+                                Some(
+                                    execution_request
+                                        .scope(harness_task.admit_streaming_prompt(
+                                            rpc_prompt_message(content),
+                                            behavior.queue(),
+                                            &cancel_task,
+                                        ))
+                                        .await
+                                        .map_err(|error| error.to_string())?,
+                                )
+                            } else {
+                                return Ok((Some(content), None));
+                            };
+                            Ok((None, admission))
+                        }
+                        .await;
+                        let (content, admission) = match prepared {
+                            Ok(prepared) => prepared,
                             Err(error) => {
                                 active_task.store(false, std::sync::atomic::Ordering::Release);
                                 #[cfg(test)]
@@ -1280,23 +1347,73 @@ where
                                 return;
                             }
                         };
-                        let execution_request =
-                            rpi_harness::execution::ExecutionRequest::new(id.clone())
-                                .with_admission_cancellation(stop_task);
+                        let mut submitted = submitted_task.lock().await;
+                        let mut receipt = serde_json::json!({"accepted": true});
+                        let (native_run, streaming_run) = match admission {
+                            Some(StreamingPromptAdmission::Queued { entry_id, run_id }) => {
+                                let queue =
+                                    behavior.expect("queued prompts specify delivery").queue();
+                                receipt = queued_prompt_receipt(&entry_id, queue);
+                                *submitted = Some(std::collections::HashSet::from([entry_id]));
+                                execution_request =
+                                    rpi_harness::execution::ExecutionRequest::autonomous()
+                                        .with_admission_cancellation(stop_task);
+                                (Some(run_id), None)
+                            }
+                            Some(StreamingPromptAdmission::Started(run)) => {
+                                receipt["disposition"] = "started".into();
+                                *submitted = Some(Default::default());
+                                (None, Some(run))
+                            }
+                            None => {
+                                if !compact {
+                                    *submitted = Some(Default::default());
+                                }
+                                (None, None)
+                            }
+                        };
+                        drop(submitted);
                         let pending_settlement =
                             crate::rpc::execution::PendingSettlement::new(out_task.failure());
                         write_line(
                             &out_task,
-                            &rpc_protocol::response(
-                                Some(id.clone()),
-                                &kind,
-                                Ok(Some(serde_json::json!({"accepted": true}))),
-                            ),
+                            &rpc_protocol::response(Some(id.clone()), &kind, Ok(Some(receipt))),
                         )
                         .await;
                         let outcome_cancel = cancel_task.clone();
                         let execute_timing = RpcPhaseTiming::start(phase_diagnostics, "execute");
-                        let result = if compact {
+                        let mut result = if let Some(run_id) = &native_run {
+                            tokio::select! {
+                                biased;
+                                _ = cancel_task.cancelled() => Err("Operation aborted".into()),
+                                idle = lane_task.wait_for_idle() => match idle {
+                                    Ok(()) => harness_task.get_result(run_id).await
+                                        .map(|result| result.map(prompt_run_json).unwrap_or_default())
+                                        .map_err(|error| error.to_string()),
+                                    Err(error) => Err(error.to_string()),
+                                }
+                            }
+                        } else if let Some(run) = streaming_run {
+                            execution_request
+                                .scope(rpc_run_cancellable(
+                                    &harness_task,
+                                    &lane_task,
+                                    cancel_task,
+                                    &execution_request,
+                                    async {
+                                        run.await
+                                            .map(prompt_run_json)
+                                            .map_err(|error| error.to_string())
+                                    },
+                                ))
+                                .await
+                                .map(|(mut result, reclaimed)| {
+                                    if let Some(reclaimed) = reclaimed {
+                                        result["reclaimed"] = reclaimed_payload(&reclaimed);
+                                    }
+                                    result
+                                })
+                        } else if compact {
                             if let Some(session) = lifecycle_session.as_ref() {
                                 if let Some(reason) =
                                     crate::session::dispatch_session_event_from_cell(
@@ -1357,16 +1474,78 @@ where
                                 .scope(rpc_prompt_cancellable(
                                     &harness_task,
                                     &lane_task,
-                                    content,
+                                    content.expect("an RPC-owned prompt has validated content"),
                                     cancel_task,
                                     &execution_request,
                                 ))
                                 .await
                         };
                         execute_timing.finish();
-                        let flush_timing = RpcPhaseTiming::start(phase_diagnostics, "event_flush");
-                        flush_events.flush().await;
-                        flush_timing.finish();
+                        let (mut submitted, pending_resume) = loop {
+                            let flush_timing =
+                                RpcPhaseTiming::start(phase_diagnostics, "event_flush");
+                            flush_events.flush().await;
+                            flush_timing.finish();
+                            let resume_timing =
+                                RpcPhaseTiming::start(phase_diagnostics, "pending_resume");
+                            let pending_resume = lane_task.has_pending_resume().await;
+                            resume_timing.finish();
+                            let submitted = submitted_task.lock().await;
+                            let can_continue = !outcome_cancel.is_cancelled()
+                                && !execution_request.admission_cancelled()
+                                && !pending_resume
+                                && result
+                                    .as_ref()
+                                    .ok()
+                                    .and_then(|value| value["outcome"].as_str())
+                                    .is_some_and(|outcome| outcome == "completed");
+                            let Some(entries) = submitted
+                                .as_ref()
+                                .filter(|entries| {
+                                    can_continue
+                                        && !entries.is_empty()
+                                        && harness_task.has_queued_prompt(entries)
+                                })
+                                .cloned()
+                            else {
+                                break (submitted, pending_resume);
+                            };
+                            drop(submitted);
+                            let next = execution_request
+                                .scope(rpc_run_cancellable(
+                                    &harness_task,
+                                    &lane_task,
+                                    outcome_cancel.clone(),
+                                    &execution_request,
+                                    async {
+                                        harness_task
+                                            .run_queued_prompt(&entries)
+                                            .await
+                                            .map(|result| result.map(prompt_run_json))
+                                            .map_err(|error| error.to_string())
+                                    },
+                                ))
+                                .await;
+                            match next {
+                                Ok((Some(mut value), reclaimed)) => {
+                                    if let Some(reclaimed) = reclaimed {
+                                        value["reclaimed"] = reclaimed_payload(&reclaimed);
+                                    }
+                                    result = Ok(value);
+                                }
+                                // Queue editing can remove the last entry after the read above.
+                                Ok((None, _)) => {}
+                                Err(error) => result = Err(error),
+                            }
+                        };
+                        if native_run.is_some() {
+                            // The original and any continuation have their own
+                            // autonomous, correlated settlements.
+                            *submitted = None;
+                            active_task.store(false, std::sync::atomic::Ordering::Release);
+                            pending_settlement.complete();
+                            return;
+                        }
                         let (outcome, aborted, error) = match &result {
                             Ok(value) => {
                                 let outcome = value
@@ -1388,12 +1567,6 @@ where
                             }
                             Err(ref error) => ("failed".to_string(), false, Some(error.clone())),
                         };
-                        // Recovery may leave a continuable run behind an abort, so the
-                        // settlement carries what the client needs to offer "continue".
-                        let resume_timing =
-                            RpcPhaseTiming::start(phase_diagnostics, "pending_resume");
-                        let pending_resume = lane_task.has_pending_resume().await;
-                        resume_timing.finish();
                         let summary = result
                             .as_ref()
                             .ok()
@@ -1428,7 +1601,9 @@ where
                         // Tool/dialog owners close their own requests. A global
                         // cancel_all here could cancel an autonomous successor's
                         // question after this operation released its lease.
+                        *submitted = None;
                         active_task.store(false, std::sync::atomic::Ordering::Release);
+                        drop(submitted);
                         #[cfg(test)]
                         if let Some(finished) = &_finished {
                             finished.0.observe_terminal(&active_task);
@@ -1845,6 +2020,43 @@ async fn rpc_validate_prompt(
     Ok(result)
 }
 
+async fn rpc_queue_prompt(
+    lane: &Arc<dyn AgentLane>,
+    content: crate::rpc::prompt_content::ParsedPrompt,
+    behavior: rpc_protocol::PromptStreamingBehavior,
+    submitted: &mut std::collections::HashSet<String>,
+) -> Result<serde_json::Value, String> {
+    use rpc_protocol::PromptStreamingBehavior;
+    let user = rpc_prompt_message(content);
+    let queued = match behavior {
+        PromptStreamingBehavior::Steer => lane.steer(user).await,
+        PromptStreamingBehavior::FollowUp => lane.follow_up(user).await,
+    }
+    .map_err(|error| error.to_string())?;
+    submitted.insert(queued.entry_id.clone());
+    Ok(queued_prompt_receipt(&queued.entry_id, behavior.queue()))
+}
+
+fn rpc_prompt_message(
+    content: crate::rpc::prompt_content::ParsedPrompt,
+) -> rpi_agent::AgentMessage {
+    use crate::rpc::prompt_content::ParsedPrompt;
+    match content {
+        ParsedPrompt::Legacy(text) => UserMessage::new(text, rpc_now_ms()),
+        ParsedPrompt::Blocks(blocks) => {
+            UserMessage::new(rpi_ai::types::UserContent::Blocks(blocks), rpc_now_ms())
+        }
+    }
+    .into()
+}
+
+fn queued_prompt_receipt(
+    entry_id: &str,
+    queue: rpi_harness::session::types::QueueKind,
+) -> serde_json::Value {
+    serde_json::json!({"accepted": true, "disposition": "queued", "entryId": entry_id, "queue": queue.as_str()})
+}
+
 async fn rpc_configure_file_io(
     lane: &Arc<dyn AgentLane>,
     run_active: bool,
@@ -1895,19 +2107,13 @@ async fn rpc_configure_file_io(
 }
 
 /// Stop an unadmitted RPC operation or keep driving an admitted one to settlement.
-async fn rpc_run_cancellable(
+async fn rpc_run_cancellable<T>(
     harness: &AgentHarness,
     lane: &Arc<dyn AgentLane>,
     cancel: tokio_util::sync::CancellationToken,
     execution_request: &rpi_harness::execution::ExecutionRequest,
-    operation: impl std::future::Future<Output = Result<serde_json::Value, String>>,
-) -> Result<
-    (
-        serde_json::Value,
-        Option<rpi_harness::agent_harness::AbortResult>,
-    ),
-    String,
-> {
+    operation: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<(T, Option<rpi_harness::agent_harness::AbortResult>), String> {
     if cancel.is_cancelled() {
         return Err("Operation aborted".into());
     }
@@ -2103,10 +2309,12 @@ async fn rpc_prompt_content(
         }
     }
     .map_err(|e| e.to_string())?;
+    Ok(prompt_run_json(result))
+}
+
+fn prompt_run_json(result: rpi_harness::agent_harness::RunResult) -> serde_json::Value {
     let (outcome, final_text, error) = rpc_outcome_str(&result.outcome);
-    Ok(
-        serde_json::json!({"runId":result.run_id, "outcome": outcome, "finalText": final_text, "error": error}),
-    )
+    serde_json::json!({"runId":result.run_id, "outcome": outcome, "finalText": final_text, "error": error})
 }
 
 pub(crate) async fn rpc_get_state(
@@ -4905,6 +5113,170 @@ mod tests {
             .write_all(b"{\"type\":\"stop\",\"id\":2}\n")
             .await
             .unwrap();
+        assert_eq!(task.await.unwrap(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_streaming_prompt_continues_after_agent_end() {
+        rpc_streaming_prompt_at_end(false, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_stop_preserves_streaming_prompt_queued_at_agent_end() {
+        rpc_streaming_prompt_at_end(true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_streaming_prompt_continues_after_autonomous_agent_end() {
+        rpc_streaming_prompt_at_end(false, true).await;
+    }
+
+    async fn rpc_streaming_prompt_at_end(stop: bool, autonomous: bool) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        #[derive(Default)]
+        struct EndBarrier {
+            seen: AtomicBool,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl rpi_agent::AgentEmitter for EndBarrier {
+            fn emit(
+                &self,
+                event: rpi_agent::AgentEvent,
+            ) -> futures::future::BoxFuture<'static, ()> {
+                if matches!(event, rpi_agent::AgentEvent::AgentEnd { .. })
+                    && !self.seen.swap(true, Ordering::SeqCst)
+                {
+                    self.entered.notify_one();
+                    let release = self.release.clone();
+                    return Box::pin(async move { release.notified().await });
+                }
+                Box::pin(async {})
+            }
+        }
+
+        let provider = rpi_ai::providers::faux::FauxProvider::new(
+            rpi_ai::providers::faux::FauxScript::new()
+                .with_text("first reply")
+                .with_text("second reply"),
+        );
+        let harness = AgentHarness::create(rpi_harness::types::AgentHarnessOptions {
+            model: provider.default_model().clone(),
+            models: vec![provider.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let barrier = Arc::new(EndBarrier::default());
+        harness
+            .set_agent_emitter(Some(barrier.clone()))
+            .await
+            .unwrap();
+        let (mut client, output, task) =
+            start_test_rpc(harness.clone(), rpi_extensions::UiDialogMailbox::new());
+        let first_run = if autonomous {
+            output.wait_for(|frame| frame["type"] == "ready").await;
+            let lane = harness.lane("main");
+            Some(tokio::spawn(async move {
+                lane.prompt_text("autonomous", vec![]).await.unwrap()
+            }))
+        } else {
+            client.write_all(b"{\"type\":\"prompt\",\"id\":\"first\",\"message\":\"first\",\"streamingBehavior\":\"followUp\"}\n").await.unwrap();
+            let reply = output
+                .wait_for(|frame| frame["type"] == "response" && frame["id"] == "first")
+                .await;
+            assert_eq!(reply["data"]["disposition"], "started");
+            None
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            barrier.entered.notified(),
+        )
+        .await
+        .unwrap();
+        client
+            .write_all(
+                br#"{"type":"prompt","id":"late","message":"late","streamingBehavior":"followUp"}
+"#,
+            )
+            .await
+            .unwrap();
+        let reply = output
+            .wait_for(|frame| frame["type"] == "response" && frame["id"] == "late")
+            .await;
+        assert_eq!(reply["data"]["disposition"], "queued");
+        let entry_id = reply["data"]["entryId"].as_str().unwrap();
+        if stop {
+            client
+                .write_all(b"{\"type\":\"stop_run\",\"id\":\"stop\"}\n")
+                .await
+                .unwrap();
+            let stopped = output
+                .wait_for(|frame| frame["type"] == "response" && frame["id"] == "stop")
+                .await;
+            assert_eq!(stopped["data"]["stopped"], true);
+        }
+        barrier.release.notify_one();
+        let settlement = if let Some(first_run) = first_run {
+            let original = first_run.await.unwrap();
+            let continuation = output
+                .wait_for(|frame| {
+                    frame["type"] == "agent_settled" && frame["runId"] != original.run_id
+                })
+                .await;
+            assert!(continuation["requestId"].is_null());
+            continuation
+        } else {
+            let settlement = output
+                .wait_for(|frame| frame["type"] == "agent_settled")
+                .await;
+            assert_eq!(settlement["requestId"], "first");
+            settlement
+        };
+        if !stop {
+            assert_eq!(settlement["outcome"], "completed");
+        }
+        assert_eq!(
+            provider.state().call_count.load(Ordering::SeqCst),
+            if stop { 1 } else { 2 }
+        );
+        let entries = harness
+            .session()
+            .find_entries_on_branch(&Default::default(), &Default::default())
+            .await
+            .unwrap();
+        let late: Vec<_> = entries.iter().filter(|entry| matches!(entry,
+            rpi_harness::session::types::Entry::Message(entry)
+                if matches!(&entry.message, rpi_agent::AgentMessage::User(message) if message.content.as_text() == Some("late"))
+        )).collect();
+        assert_eq!(late.len(), usize::from(!stop));
+        if let Some(entry) = late.first() {
+            assert_eq!(entry.base().id, entry_id);
+        }
+        let reply = rpc_get_queue(
+            &harness.lane("main"),
+            &harness,
+            &serde_json::json!({"includeCompleted":true}),
+        )
+        .await
+        .unwrap();
+        assert!(reply["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["entryId"] == entry_id
+                && item["status"] == if stop { "queued" } else { "consumed" }));
+        assert_eq!(
+            output
+                .messages()
+                .iter()
+                .filter(|frame| frame["type"] == "agent_settled")
+                .count(),
+            if autonomous { 2 } else { 1 }
+        );
+        client.write_all(b"{\"type\":\"stop\"}\n").await.unwrap();
         assert_eq!(task.await.unwrap(), 0);
     }
 

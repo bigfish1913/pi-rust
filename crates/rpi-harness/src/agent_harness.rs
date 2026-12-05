@@ -192,6 +192,12 @@ pub struct QueueResult {
     pub entry_id: String,
 }
 
+/// Admission for a prompt whose caller supports streaming delivery.
+pub enum StreamingPromptAdmission<'a> {
+    Started(BoxFuture<'a, HarnessResult<RunResult>>),
+    Queued { entry_id: String, run_id: String },
+}
+
 /// Outcome of sending a message. Queued entry ids are stable reservations;
 /// their transcript entries become readable when the selected queue is drained.
 #[derive(Debug, Clone)]
@@ -4904,6 +4910,109 @@ impl AgentHarness {
             .await
     }
 
+    /// Prepare a prompt, then choose a durable queue or reserve the run slot
+    /// under the same write gate used by all native execution entry points.
+    pub async fn admit_streaming_prompt(
+        &self,
+        message: AgentMessage,
+        queue: QueueKind,
+        cancel: &CancellationToken,
+    ) -> HarnessResult<StreamingPromptAdmission<'_>> {
+        if !matches!(queue, QueueKind::Steer | QueueKind::FollowUp) {
+            return Err(HarnessError::agent(
+                "Expected a steering or follow-up queue",
+            ));
+        }
+        let message = self.expand_skill_input(message, Some(cancel)).await;
+        let message = normalize_user_images(message).await?;
+        let gate = self.message_writes.clone().lock_owned().await;
+        let run_id = {
+            let inner = self.inner.lock().unwrap();
+            if cancel.is_cancelled()
+                || crate::execution::ExecutionRequest::current_admission_cancelled()
+            {
+                return Err(HarnessError::agent("Operation aborted before admission"));
+            }
+            if let Some(active) = &inner.active_run {
+                if active.lane != self.lane || active.kind != OperationKind::Run {
+                    return Err(HarnessError::lane_busy(
+                        self.lane.clone(),
+                        active.run_id.clone(),
+                        active.kind,
+                        "Cannot submit a prompt while compaction or navigation is in progress",
+                    ));
+                }
+                if active.preserve_injected_queues || active.signal.is_cancelled() {
+                    return Err(HarnessError::agent("The active run is stopping"));
+                }
+                Some(active.run_id.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(run_id) = run_id {
+            let queued = self.enqueue_message_locked(message, queue, gate).await?;
+            return Ok(StreamingPromptAdmission::Queued {
+                entry_id: queued.entry_id,
+                run_id,
+            });
+        }
+        let admission = self.acquire_run_locked(OperationKind::Run)?;
+        let lease = ActiveRunLease {
+            harness: self,
+            run_id: admission.0.clone(),
+        };
+        drop(gate);
+        Ok(StreamingPromptAdmission::Started(Box::pin(async move {
+            let _lease = lease;
+            self.run_core_with_admission(vec![message], false, admission, None)
+                .await
+        })))
+    }
+
+    /// Find the first queue with a pending prompt that can wake a continuation.
+    fn submitted_prompt_queue(
+        &self,
+        submitted: &std::collections::HashSet<String>,
+    ) -> Option<SharedMessageQueue> {
+        let inner = self.inner.lock().unwrap();
+        [&inner.steering_queue, &inner.follow_up_queue]
+            .iter()
+            .find(|queue| {
+                let queue = queue.lock().unwrap();
+                queue.pending.iter().any(|item| {
+                    item.lane == self.lane
+                        && submitted.contains(&item.entry_id)
+                        && !queue.reserved.contains(&item.entry_id)
+                })
+            })
+            .map(|queue| Arc::clone(queue))
+    }
+
+    pub fn has_queued_prompt(&self, submitted: &std::collections::HashSet<String>) -> bool {
+        self.submitted_prompt_queue(submitted).is_some()
+    }
+
+    /// Run a continuation for a prompt that missed the agent loop's last drain.
+    /// Explicit queue items alone never wake a session. When a submitted prompt
+    /// wakes it, drain its queue in the usual order and keep the durable IDs.
+    pub async fn run_queued_prompt(
+        &self,
+        submitted: &std::collections::HashSet<String>,
+    ) -> HarnessResult<Option<RunResult>> {
+        let (admission, reservation) = {
+            let _gate = self.message_writes.lock().await;
+            let Some(queue) = self.submitted_prompt_queue(submitted) else {
+                return Ok(None);
+            };
+            let reservation = QueueReservation::reserve(queue, &self.lane, false);
+            (self.acquire_run_locked(OperationKind::Run)?, reservation)
+        };
+        self.run_with_queue(Vec::new(), false, admission, None, Some(reservation))
+            .await
+            .map(Some)
+    }
+
     async fn run_core_with_admission(
         &self,
         prompts: Vec<AgentMessage>,
@@ -4911,8 +5020,20 @@ impl AgentHarness {
         admission: (String, CancellationToken, Arc<tokio::sync::Notify>),
         resume: Option<PendingResume>,
     ) -> HarnessResult<RunResult> {
+        self.run_with_queue(prompts, from_assistant, admission, resume, None)
+            .await
+    }
+
+    async fn run_with_queue(
+        &self,
+        prompts: Vec<AgentMessage>,
+        from_assistant: bool,
+        admission: (String, CancellationToken, Arc<tokio::sync::Notify>),
+        resume: Option<PendingResume>,
+        reservation: Option<QueueReservation>,
+    ) -> HarnessResult<RunResult> {
         let scope = self.inner.lock().unwrap().execution_scope.clone();
-        let run = self.run_admitted_inner(prompts, from_assistant, admission, resume);
+        let run = self.run_admitted_inner(prompts, from_assistant, admission, resume, reservation);
         match scope {
             Some(scope) => scope.run(run).await,
             None => run.await,
@@ -4925,6 +5046,7 @@ impl AgentHarness {
         from_assistant: bool,
         admission: (String, CancellationToken, Arc<tokio::sync::Notify>),
         resume: Option<PendingResume>,
+        reservation: Option<QueueReservation>,
     ) -> HarnessResult<RunResult> {
         let (run_id, signal, _idle) = admission;
         let _run_lease = ActiveRunLease {
@@ -4940,8 +5062,8 @@ impl AgentHarness {
         // caller's prompt. This matches pi's ordering and keeps them durable
         // through the normal prompt persistence path below.
         // Resuming an interrupted/deferred run is not an explicit next turn.
-        let reservation = if prompts.is_empty() || from_assistant {
-            None
+        let reservation = if reservation.is_some() || prompts.is_empty() || from_assistant {
+            reservation
         } else {
             Some(self.reserve_next_run().await)
         };
