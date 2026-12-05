@@ -263,12 +263,7 @@ async fn run_inner() -> i32 {
         Some("uninstall") => return crate::install::uninstall(&argv[1..]),
         Some("extension") => return crate::packages::run_extension(&argv[1..]),
         Some("resource") => return crate::resource_management::run_legacy(&argv[1..]),
-        Some("skill" | "skills") => {
-            return crate::resource_management::run(
-                crate::resource_management::Kind::Skill,
-                &argv[1..],
-            );
-        }
+        Some("skill" | "skills") => return crate::resource_management::run_skill(&argv[1..]).await,
         Some("package") => return crate::packages::run(&argv[1..]).await,
         // These historical aliases are intentionally rejected instead of
         // falling through to the prompt path.

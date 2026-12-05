@@ -262,6 +262,41 @@ async fn legacy_resource_v1_and_scoped_commands_share_the_same_snapshots() {
 }
 
 #[tokio::test]
+async fn skills_install_uses_the_official_source_only_without_a_local_path() {
+    let cli = Cli::new();
+    let output = cli.run(&["skills", "install", "demo", "--offline"]).await;
+    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(body["kind"], "skill");
+    assert_eq!(body["scope"], "global");
+    assert_eq!(body["error"], "Skill download is disabled in offline mode");
+    assert!(!cli.root.join("agent/skills/demo").exists());
+
+    put(cli.root.join("skill/SKILL.md"), b"local skill");
+    let installed = cli
+        .ok(&[
+            "skills",
+            "install",
+            "demo",
+            "--offline",
+            "--path",
+            "../skill",
+            "--scope",
+            "project",
+            "--version",
+            "local-label",
+        ])
+        .await;
+    let body: Value = serde_json::from_slice(&installed.stdout).unwrap();
+    assert_eq!(body["scope"], "project");
+    assert_eq!(body["data"]["resource"]["version"], "local-label");
+    assert_eq!(
+        std::fs::read(cli.native().join("skills/demo/SKILL.md")).unwrap(),
+        b"local skill"
+    );
+}
+
+#[tokio::test]
 async fn published_update_refuses_missing_and_local_packages_before_downloading() {
     let cli = Cli::new();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

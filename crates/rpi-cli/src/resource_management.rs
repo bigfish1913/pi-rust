@@ -1,4 +1,4 @@
-//! Native local snapshot management. No compilation, dlopen, provider or network.
+//! Native resource snapshots and publication of verified release content.
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1101,8 +1101,12 @@ fn parse(kind: Option<Kind>, args: &[String]) -> Result<Options> {
         }
         i += 1;
     }
+    let published_skill = kind == Some(Kind::Skill) && o.op == "install" && o.source.is_none();
     if o.scope.is_none() {
-        return Err("explicit --scope project|global is required".into());
+        if !published_skill {
+            return Err("explicit --scope project|global is required".into());
+        }
+        o.scope = Some(Scope::Global);
     }
     if matches!(o.op.as_str(), "list" | "recover") {
         if !pos.is_empty() || o.source.is_some() || o.version.is_some() {
@@ -1132,7 +1136,9 @@ fn parse(kind: Option<Kind>, args: &[String]) -> Result<Options> {
         o.kind = Some(kind);
         o.name = pos.pop();
         let mutation = matches!(o.op.as_str(), "install" | "update" | "reinstall");
-        if mutation != o.source.is_some() || (!mutation && o.version.is_some()) {
+        if (mutation && o.source.is_none() && !published_skill)
+            || (!mutation && (o.source.is_some() || o.version.is_some()))
+        {
             return Err("install/update/reinstall require --path; inspect/remove reject it".into());
         }
     } else {
@@ -1377,7 +1383,7 @@ fn mutate(root: &Path, o: &Options, release: Option<&str>) -> Result<Value> {
                 }
                 let error = if same_release_version {
                     "package version is already installed with different release provenance or content"
-                } else if release.is_some() {
+                } else if kind == Kind::Package && release.is_some() {
                     "already installed; use rpi package update NAME --scope global"
                 } else {
                     "already installed; use update or reinstall with --path"
@@ -1599,13 +1605,44 @@ pub(crate) fn print_snapshot_help(kind: Kind) {
         "Local {} snapshots (JSON v1):\n  list --scope project|global\n  inspect|remove NAME --scope project|global\n  install|update|reinstall NAME --path PATH --scope project|global [--version TEXT]",
         kind.command()
     );
-    if kind == Kind::Package {
-        println!("  uninstall NAME --scope project|global  Alias for remove");
+    match kind {
+        Kind::Package => println!("  uninstall NAME --scope project|global  Alias for remove"),
+        Kind::Skill => println!(
+            "\nInstall from pi-rust/rpi-skills (global by default):\n  install NAME [--version VERSION] [--scope project|global]"
+        ),
+        Kind::Extension => {}
     }
 }
 
+fn wants_help(args: &[String]) -> bool {
+    args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "--help" | "-h"))
+}
+
+pub(crate) async fn run_skill(args: &[String]) -> i32 {
+    let args = crate::args::without_offline_flag(args);
+    if wants_help(&args) {
+        return run(Kind::Skill, &args);
+    }
+    let mut options = match parse(Some(Kind::Skill), &args) {
+        Ok(options) => options,
+        Err(error) => return report_failure(None, &error),
+    };
+    let result = async {
+        if options.op != "install" || options.source.is_some() {
+            return execute(&options, None);
+        }
+        let name = options.name.as_deref().ok_or("missing Skill name")?;
+        let release = crate::agent_package::stage_skill(name, options.version.as_deref()).await?;
+        options.source = Some(release.root);
+        options.version = Some(release.version);
+        execute(&options, Some(&release.origin))
+    }
+    .await;
+    report_result(&options, result)
+}
+
 pub(crate) fn run(kind: Kind, args: &[String]) -> i32 {
-    if args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+    if wants_help(args) {
         println!("Usage: rpi {} <command>\n", kind.command());
         print_snapshot_help(kind);
         return 0;
@@ -1614,7 +1651,7 @@ pub(crate) fn run(kind: Kind, args: &[String]) -> i32 {
 }
 
 pub(crate) fn run_legacy(args: &[String]) -> i32 {
-    if args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+    if wants_help(args) {
         println!("rpi resource list|inspect|install|update|reinstall|remove|recover --scope project|global\nMutations: KIND NAME --path PATH [--version TEXT]; remove/inspect: KIND NAME.\nLocal snapshots only; no builds or native registration. JSON v1, 256 KiB bound.");
         return 0;
     }
@@ -1626,29 +1663,36 @@ pub(crate) fn publish_release(args: &[String], url: &str) -> i32 {
 }
 
 fn run_with_release(kind: Option<Kind>, args: &[String], release: Option<&str>) -> i32 {
-    let result: Result<Value> = (|| {
-        let o = parse(kind, args)?;
-        let cwd = std::env::current_dir().map_err(err)?;
-        let root = o
-            .scope
-            .unwrap()
-            .root(&crate::config::AgentHome::process(), &cwd)?;
-        let data = if matches!(o.op.as_str(), "list" | "inspect") {
-            catalog(&root, &o)?
-        } else if o.op == "recover" {
-            let _lease = Lease::acquire(&root, true, true)?;
-            json!({"outcome":if recover(&root)?{"recovered"}else{"unchanged"}})
-        } else {
-            mutate(&root, &o, release)?
-        };
-        Ok(success(&o, data))
-    })();
+    match parse(kind, args) {
+        Ok(options) => report_result(&options, execute(&options, release)),
+        Err(error) => report_failure(None, &error),
+    }
+}
+
+fn execute(o: &Options, release: Option<&str>) -> Result<Value> {
+    let cwd = std::env::current_dir().map_err(err)?;
+    let root = o
+        .scope
+        .unwrap()
+        .root(&crate::config::AgentHome::process(), &cwd)?;
+    let data = if matches!(o.op.as_str(), "list" | "inspect") {
+        catalog(&root, o)?
+    } else if o.op == "recover" {
+        let _lease = Lease::acquire(&root, true, true)?;
+        json!({"outcome":if recover(&root)?{"recovered"}else{"unchanged"}})
+    } else {
+        mutate(&root, o, release)?
+    };
+    Ok(success(o, data))
+}
+
+fn report_result(options: &Options, result: Result<Value>) -> i32 {
     match result.and_then(|v| json_bytes(&v)) {
         Ok(bytes) => {
             println!("{}", String::from_utf8_lossy(&bytes));
             0
         }
-        Err(error) => report_failure(parse(kind, args).ok().as_ref(), &error),
+        Err(error) => report_failure(Some(options), &error),
     }
 }
 
