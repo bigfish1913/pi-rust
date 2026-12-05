@@ -21,6 +21,10 @@ on:
         required: false
         type: boolean
         default: false
+      preview_version:
+        description: 'Optional X.Y.Z base for the preview release'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -841,6 +845,7 @@ jobs:
         id: version
         env:
           GH_TOKEN: ${{ github.token }}
+          PREVIEW_VERSION: ${{ inputs.preview_version }}
         run: |
           set -euo pipefail
           base="$(python3 - <<'PY'
@@ -852,7 +857,12 @@ jobs:
           IFS=. read -r major minor patch <<EOF
           ${base}
           EOF
-          version="${major}.${minor}.$((patch + 1))-preview.${GITHUB_RUN_NUMBER}"
+          preview_base="${PREVIEW_VERSION:-${major}.${minor}.$((patch + 1))}"
+          if [[ ! "${preview_base}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "preview_version must be an X.Y.Z version" >&2
+            exit 1
+          fi
+          version="${preview_base}-preview.${GITHUB_RUN_NUMBER}"
           tag="v${version}"
           if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" >/dev/null 2>&1; then
             existing="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" --jq '.object.sha')"
