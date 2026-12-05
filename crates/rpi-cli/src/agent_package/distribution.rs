@@ -14,6 +14,9 @@ use crate::prebuilt_extensions::{
     best_tag_version, body_limited, host_target, repository_tags, tag_published,
 };
 
+mod skills;
+pub(crate) use skills::stage_skill;
+
 const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -97,12 +100,12 @@ fn publish_staged(operation: &str, staged: Result<StagedRelease, String>) -> i32
     }
 }
 
-struct StagedRelease {
+pub(crate) struct StagedRelease {
     _directory: tempfile::TempDir,
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     name: String,
-    version: String,
-    origin: String,
+    pub(crate) version: String,
+    pub(crate) origin: String,
 }
 
 struct ReleaseRequest<'a> {

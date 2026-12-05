@@ -1,11 +1,26 @@
 # Package and local snapshot management
 
 `rpi package` installs published agent packages and local package snapshots.
-`rpi skill` and `rpi extension` manage standalone local snapshots. Local
+`rpi skill` (also `rpi skills`) installs published Skills and manages local
+snapshots. `rpi extension` manages standalone local extension snapshots. Local
 installation copies existing artifacts or directories without contacting a network,
 running Cargo, registering native code, or changing a running agent. Use
 `rpi package link` or `rpi install` with `--path` or `--build` to compile
 Rust extensions.
+
+## Published Skills
+
+```sh
+rpi skills install rust-borrow-triage
+rpi skills install rust-borrow-triage --version 0.1.4 --scope project
+```
+
+Without `--path`, Skill installation uses the latest stable release of
+[pi-rust/rpi-skills](https://github.com/pi-rust/rpi-skills) and defaults to global
+scope. `--version` selects the Skill collection release. The installer reads its
+`index.json`, verifies the relevant domain archive against its release manifest,
+and installs the requested Skill as a standalone snapshot. Use `--path` and an
+explicit scope to install a local directory containing `SKILL.md`.
 
 ## Published agent packages
 

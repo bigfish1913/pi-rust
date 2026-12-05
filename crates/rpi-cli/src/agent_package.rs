@@ -12,7 +12,7 @@ use crate::resource_selection::{
 };
 
 mod distribution;
-pub(crate) use distribution::{install, install_published, probe_install, update};
+pub(crate) use distribution::{install, install_published, probe_install, stage_skill, update};
 
 const MANIFEST: &str = "rpi-package.json";
 const MAX_COMMANDS: usize = 32;
