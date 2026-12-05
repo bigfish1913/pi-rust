@@ -115,6 +115,16 @@ class ReadinessWorkflowTests(unittest.TestCase):
         self.assertIn("git diff --exit-code -- crates/rpi-cli/embedded-docs", self.ci)
         self.assertIn("run: cargo test --workspace --locked", self.ci)
 
+    def test_manual_merge_dispatch_uses_main_workflow_commit_and_release_validator(self):
+        workflow = (ROOT / ".github/workflows/merge-automation-pr.yml").read_text(encoding="utf-8")
+        dispatch = workflow.split("  workflow_dispatch:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(re.findall(r"^      (\w+):$", dispatch, re.M), ["number", "head"])
+        self.assertIn("github.ref == 'refs/heads/main'", workflow)
+        self.assertIn("environment: automation-merge", workflow)
+        self.assertIn("ref: ${{ inputs.base || github.sha }}", workflow)
+        self.assertIn("PR_KIND: ${{ inputs.kind || 'release' }}", workflow)
+        self.assertIn('scripts/merge-automation-pr.py "$PR_KIND" "$EXPECTED_HEAD"', workflow)
+
     def test_parity_fixture_lock_matches_the_workspace_sdk(self):
         with (ROOT / "Cargo.toml").open("rb") as file:
             version = tomllib.load(file)["workspace"]["package"]["version"]

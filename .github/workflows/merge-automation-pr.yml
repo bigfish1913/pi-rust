@@ -18,6 +18,16 @@ on:
       number:
         type: string
         default: ''
+  workflow_dispatch:
+    inputs:
+      number:
+        description: 'Prepared Release PR number'
+        required: true
+        type: string
+      head:
+        description: 'Full commit SHA of the prepared Release PR'
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -38,7 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.base }}
+          ref: ${{ inputs.base || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -55,7 +65,7 @@ jobs:
       - name: Validate and merge the prepared PR
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
-          PR_KIND: ${{ inputs.kind }}
+          PR_KIND: ${{ inputs.kind || 'release' }}
           EXPECTED_HEAD: ${{ inputs.head }}
           PR_NUMBER: ${{ inputs.number }}
         run: |

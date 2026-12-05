@@ -318,7 +318,16 @@ automated npm publication.
 
 ## Manual release and recovery tools
 
-The existing local entry point remains available:
+With the merge App configured, maintainers can prepare a Release PR for an
+explicit version. Start from current `main` on an upstream `release-plz-*`
+branch. Prepare the workspace version, lockfiles, changelog and README version
+badges, sync the embedded docs, and validate the clean version commit. Open a
+ready PR targeting `main`, then run **Actions → Merge automation PR** on `main`
+with the PR number and its full head SHA. The same scoped Release PR validator
+checks the changes against `main` before merging. The resulting main-branch CI
+run gates publication.
+
+The local publication entry point also remains available:
 
 ```bash
 task publish                 # auto-increments the version (patch)
