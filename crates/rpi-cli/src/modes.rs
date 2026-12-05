@@ -3103,6 +3103,10 @@ pub(crate) fn rpc_project_transcript(
                 let mut value = serde_json::to_value(&entry.message).map_err(|e| e.to_string())?;
                 // Use the session entry ID for stable beforeId cursors.
                 value["entryId"] = serde_json::json!(entry.base.id);
+                // The parent is the branch point a client rewinds to when it
+                // re-edits this message. It is transport metadata, never part
+                // of the native message payload.
+                value["parentId"] = serde_json::json!(entry.base.parent_id);
                 items.push((entry.base.id, value));
             }
             Entry::Compaction(compaction) => items.push((
@@ -3110,6 +3114,7 @@ pub(crate) fn rpc_project_transcript(
                 serde_json::json!({
                     "role": "compaction",
                     "entryId": compaction.base.id,
+                    "parentId": compaction.base.parent_id,
                     "tokensBefore": compaction.tokens_before,
                     "retainedMessages": compaction.retained_tail.len(),
                     "timestamp": compaction.base.timestamp,
@@ -4869,6 +4874,16 @@ mod tests {
             assert_eq!(page["data"]["leafId"], serde_json::json!(pinned));
         }
         let context = output.wait_for(|frame| frame["id"] == 3).await;
+        // The window carries the same branch metadata as `get_messages`: a
+        // client re-editing a prompt rewinds to its parent, so every message
+        // reports one (an anchored window need not contain the branch root).
+        let anchored = context["data"]["messages"].as_array().unwrap();
+        assert!(anchored
+            .iter()
+            .all(|message| message.get("parentId").is_some()));
+        assert!(anchored
+            .iter()
+            .any(|message| message["parentId"].is_string()));
         for (id, cursor, key) in [
             (4, "beforeId", "nextBeforeId"),
             (5, "afterId", "nextAfterId"),
