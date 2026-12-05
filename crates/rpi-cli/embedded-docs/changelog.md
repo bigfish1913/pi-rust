@@ -11,6 +11,21 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
+## [1.0.0](https://github.com/bigfish1913/pi-rust/compare/v0.36.2...v1.0.0) - 2026-12-05
+
+### Added
+
+- Install individual Skills by name from the official `pi-rust/rpi-skills` collection ([#533](https://github.com/bigfish1913/pi-rust/pull/533)).
+- Native RPC `prompt` accepts `streamingBehavior` and reports whether the prompt started or was queued ([#534](https://github.com/bigfish1913/pi-rust/pull/534)).
+
+### Fixed
+
+- Continue RPC and autonomous runs when an accepted prompt arrives after the last queue check. Stopping a run preserves pending prompts ([#534](https://github.com/bigfish1913/pi-rust/pull/534)).
+
+### Other
+
+- Preview publication accepts an explicit version base ([#534](https://github.com/bigfish1913/pi-rust/pull/534)).
+
 ## [0.36.2](https://github.com/bigfish1913/pi-rust/compare/v0.36.1...v0.36.2) - 2026-12-04
 
 ### Fixed
