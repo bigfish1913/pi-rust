@@ -5133,6 +5133,26 @@ mod tests {
                 .unwrap();
                 let resources = harness.get_resources().await.unwrap();
                 let path = |p: PathBuf| p.to_string_lossy().into_owned();
+                // The RPC read is a verbatim projection of the same frozen list:
+                // same paths, same load order, no role inference.
+                let rpc_paths = || async {
+                    let reply = crate::rpc::context_files::context_files(&harness)
+                        .await
+                        .unwrap();
+                    assert_eq!(reply["version"], 1);
+                    reply["files"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .enumerate()
+                        .map(|(index, file)| {
+                            assert_eq!(file["order"], index);
+                            assert_eq!(file.as_object().unwrap().len(), 2);
+                            file["path"].as_str().unwrap().to_string()
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(rpc_paths().await, resources.context_files);
                 assert_eq!(
                     &resources.context_files[..2],
                     &[
@@ -5152,6 +5172,7 @@ mod tests {
                 assert!(!resources
                     .context_files
                     .contains(&path(agent.join("SYSTEM.md"))));
+                assert_eq!(rpc_paths().await, resources.context_files);
                 let prompt = harness.get_system_prompt().await.unwrap().unwrap();
                 assert!(prompt.contains("PROJECT_BASE") && prompt.contains("PROJECT_APPEND"));
                 assert!(!prompt.contains("GLOBAL_BASE") && !prompt.contains("SHADOWED_CLAUDE"));
@@ -5196,7 +5217,15 @@ mod tests {
                 );
                 assert_eq!(
                     harness.get_resources().await.unwrap().context_files,
-                    vec![path(explicit)]
+                    vec![path(explicit.clone())]
+                );
+                // An explicit append file is provenance too, and is the only entry
+                // once project context is opted out.
+                assert_eq!(
+                    crate::rpc::context_files::context_files(&harness)
+                        .await
+                        .unwrap()["files"],
+                    serde_json::json!([{"path": path(explicit), "order": 0}])
                 );
 
                 // The reload must honor the startup opt-out from project context.
@@ -5215,6 +5244,12 @@ mod tests {
                     .unwrap()
                     .context_files
                     .is_empty());
+                assert_eq!(
+                    crate::rpc::context_files::context_files(&harness)
+                        .await
+                        .unwrap(),
+                    serde_json::json!({"version": 1, "files": []})
+                );
                 let prompt = harness.get_system_prompt().await.unwrap().unwrap();
                 assert!(
                     !prompt.contains("SHADOWED_CLAUDE") && !prompt.contains("GLOBAL_INSTRUCTIONS")

@@ -51,6 +51,9 @@ pub enum Command {
     GetResourceState {
         version: Option<u32>,
     },
+    /// Read-only prompt provenance: the files the host actually composed into
+    /// this session's system prompt, in load order. Carries no payload.
+    GetContextFiles,
     /// Native durable v1 shapes; strict validation belongs to its bounded adapter.
     GetDurableState {
         version: u32,
@@ -322,6 +325,7 @@ pub const SUPPORTED_EVENTS: &[&str] = &[
 
 pub const SUPPORTED_COMMANDS: &[&str] = &[
     "get_resource_state",
+    "get_context_files",
     "get_durable_state",
     "durable_mutate",
     "get_durable_request",
@@ -439,6 +443,16 @@ pub fn ready(mode: crate::args::RpcMessageUpdates) -> Value {
             "command": "get_tool_program_branch",
             "identity": "bindingAndLaneGeneration"
         },
+        // Paths only: the composed prompt text and file bodies never leave
+        // the host through this read. `frozen` means the list is the one the
+        // session was built (or last reloaded) with, not a fresh disk scan.
+        "contextFiles": {
+            "version": 1,
+            "command": "get_context_files",
+            "source": "systemPromptProvenance",
+            "state": "frozen",
+            "changes": "reload-required"
+        },
         "semantics": {
             "messageUpdates": mode.as_str(),
             "messageIds": "sessionEntryId-v1",
@@ -481,6 +495,35 @@ mod tests {
     fn advertised_commands_are_unique() {
         let commands: std::collections::HashSet<_> = SUPPORTED_COMMANDS.iter().collect();
         assert_eq!(commands.len(), SUPPORTED_COMMANDS.len());
+    }
+
+    /// The provenance read is advertised as an exact v1 capability whose only
+    /// payload is the command name, and it stays a read.
+    #[test]
+    fn context_files_capability_is_exact_v1_and_payload_free() {
+        let ready = ready(crate::args::RpcMessageUpdates::default());
+        assert_eq!(
+            ready["contextFiles"],
+            json!({
+                "version": 1,
+                "command": "get_context_files",
+                "source": "systemPromptProvenance",
+                "state": "frozen",
+                "changes": "reload-required"
+            })
+        );
+        assert!(SUPPORTED_COMMANDS.contains(&"get_context_files"));
+        let request: Request =
+            serde_json::from_value(json!({"type": "get_context_files", "id": 1})).unwrap();
+        assert!(matches!(request.command, Command::GetContextFiles));
+        assert_eq!(request.id, Some(json!(1)));
+        // Like the other payload-free reads (get_state, get_tool_program_branch),
+        // the variant is a unit: a bare envelope with no id is also valid.
+        let bare: Request = serde_json::from_value(json!({"type": "get_context_files"})).unwrap();
+        assert!(matches!(bare.command, Command::GetContextFiles));
+        assert_eq!(bare.id, None);
+        // The read is listed among supported commands but is never an event.
+        assert!(!SUPPORTED_EVENTS.contains(&"get_context_files"));
     }
 
     #[test]

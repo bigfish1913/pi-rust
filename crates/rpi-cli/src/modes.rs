@@ -1696,6 +1696,7 @@ where
                     crate::resource_selection::get_resource_state(harness).await
                 }
             }
+            "get_context_files" => crate::rpc::context_files::context_files(harness).await,
             "get_state" => Ok(rpc_get_state(&lane, harness).await),
             "list_package_commands" => Ok(package_commands.list()),
             "get_commands" => {
