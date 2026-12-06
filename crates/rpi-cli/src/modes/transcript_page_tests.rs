@@ -481,3 +481,30 @@ async fn context_usage_supported_backend_forwards_main_side_and_invalid_lane() {
     let harness = Fixture::harness(fixture.jsonl.clone()).await;
     assert_eq!(harness.context_usage().await.unwrap(), Some(main));
 }
+
+/// A client re-edits a prompt by rewinding to the entry's parent, so the
+/// transcript projection has to carry that parent. Both the cold JSONL page and
+/// the legacy in-memory branch must agree, and the root entry must report null
+/// rather than omit the field (an absent field means "unknown target").
+#[tokio::test]
+async fn rpc_transcript_projection_reports_each_entry_parent() {
+    let fixture = Fixture::new(3).await;
+    let (jsonl, legacy) = fixture.harnesses().await;
+    let args = json!({"limit": 1000});
+    let optimized = get(&jsonl, &args).await.unwrap();
+    assert_eq!(optimized, get(&legacy, &args).await.unwrap());
+
+    let messages = optimized["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    // message-0 is the branch root; the rest chain through the metadata entries
+    // the fixture intersperses, which is exactly why position is not a parent.
+    assert_eq!(messages[0]["entryId"], "message-0");
+    assert_eq!(messages[0]["parentId"], Value::Null);
+    for message in &messages[1..] {
+        let parent = message["parentId"].as_str().expect("parent id");
+        assert!(!parent.is_empty());
+        assert_ne!(parent, message["entryId"].as_str().unwrap());
+    }
+    // A transport field, not message content: the native payload is untouched.
+    assert!(messages[0].get("role").is_some());
+}

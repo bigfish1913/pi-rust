@@ -30,6 +30,9 @@ pub(crate) async fn window(harness: &AgentHarness, msg: &Value) -> Result<Value,
             _ => return Err("unexpected entry in message window".into()),
         };
         value["entryId"] = json!(entry.id());
+        // Same transport metadata as `get_messages`: the parent identifies the
+        // branch point to rewind to before re-sending an edited prompt.
+        value["parentId"] = json!(entry.parent_id());
         Ok(value)
     }).collect::<Result<Vec<_>, String>>()?;
     Ok(
