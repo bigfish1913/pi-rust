@@ -36,7 +36,7 @@ fn write_preview(id: &str, dir: &Path) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let (entries, has_more) =
         JsonlSessionStorage::read_preview(dir, &cwd, id).map_err(|error| error.to_string())?;
-    let messages = crate::modes::rpc_project_transcript(entries)?
+    let messages = crate::modes::rpc_project_transcript(entries, false)?
         .into_iter()
         .map(|(_, value)| value)
         .collect::<Vec<_>>();

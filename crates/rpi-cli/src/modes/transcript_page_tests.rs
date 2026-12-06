@@ -482,29 +482,45 @@ async fn context_usage_supported_backend_forwards_main_side_and_invalid_lane() {
     assert_eq!(harness.context_usage().await.unwrap(), Some(main));
 }
 
-/// A client re-edits a prompt by rewinding to the entry's parent, so the
-/// transcript projection has to carry that parent. Both the cold JSONL page and
-/// the legacy in-memory branch must agree, and the root entry must report null
-/// rather than omit the field (an absent field means "unknown target").
 #[tokio::test]
-async fn rpc_transcript_projection_reports_each_entry_parent() {
-    let fixture = Fixture::new(3).await;
+async fn rpc_transcript_parent_ids_are_opt_in_and_use_the_actual_parent() {
+    let fixture = Fixture::new(6).await;
     let (jsonl, legacy) = fixture.harnesses().await;
-    let args = json!({"limit": 1000});
-    let optimized = get(&jsonl, &args).await.unwrap();
-    assert_eq!(optimized, get(&legacy, &args).await.unwrap());
-
-    let messages = optimized["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 3);
-    // message-0 is the branch root; the rest chain through the metadata entries
-    // the fixture intersperses, which is exactly why position is not a parent.
-    assert_eq!(messages[0]["entryId"], "message-0");
-    assert_eq!(messages[0]["parentId"], Value::Null);
-    for message in &messages[1..] {
-        let parent = message["parentId"].as_str().expect("parent id");
-        assert!(!parent.is_empty());
-        assert_ne!(parent, message["entryId"].as_str().unwrap());
+    let requested = json!({"limit": 6, "includeParentIds": true});
+    let expected_parents = [
+        Value::Null,
+        json!("metadata-0"),
+        json!("metadata-1"),
+        json!("metadata-2"),
+        json!("metadata-3"),
+        json!("metadata-4"),
+    ];
+    let mut reference = None;
+    for harness in [&jsonl, &legacy] {
+        let page = get(harness, &requested).await.unwrap();
+        if let Some(previous) = &reference {
+            assert_eq!(&page, previous);
+        }
+        let messages = page["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), expected_parents.len());
+        for (message, parent) in messages.iter().zip(&expected_parents) {
+            assert_eq!(message.get("parentId"), Some(parent));
+        }
+        assert_eq!(messages[4]["role"], "compaction");
+        for options in [
+            json!({"limit": 6}),
+            json!({"limit": 6, "includeParentIds": false}),
+        ] {
+            let default = get(harness, &options).await.unwrap();
+            let mut stripped = page.clone();
+            for message in stripped["messages"].as_array_mut().unwrap() {
+                message.as_object_mut().unwrap().remove("parentId");
+            }
+            assert_eq!(default, stripped);
+        }
+        assert!(get(harness, &json!({"includeParentIds": "true"}))
+            .await
+            .is_err());
+        reference = Some(page);
     }
-    // A transport field, not message content: the native payload is untouched.
-    assert!(messages[0].get("role").is_some());
 }

@@ -46,6 +46,19 @@ entries. Membership can still require walking parent metadata from the leaf to
 an old cursor; this is not a claim of constant-time arbitrary-position seeking.
 Bounds are message counts, not a guarantee that one large tool result is small.
 
+## Optional parent entry IDs
+
+When the ready frame advertises `semantics.transcriptParentIds: true`, send
+`"includeParentIds": true` with `get_messages` or `get_message_window` to
+include `parentId` beside each `entryId`. A branch root uses an explicit null.
+Other rows report the actual stored parent, which may be a metadata entry
+missing from the rendered transcript. Use this ID as the rewind target before
+resending an edited message.
+
+Requests that omit the option or set it to false retain the existing message
+shape. The field is transport metadata. It is omitted from the native message
+events and the on-disk session preview.
+
 ## Snapshot and compatibility contract
 
 Omitting `leafId` selects the current branch leaf; supply the returned leaf on

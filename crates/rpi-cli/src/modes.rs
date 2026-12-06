@@ -3009,6 +3009,7 @@ pub(crate) async fn rpc_get_messages(
     use rpi_harness::session::types::{BranchBounds, EntryOrder, EntryQuery};
 
     const DEFAULT_LIMIT: usize = 400;
+    let include_parent_ids = crate::rpc::message_queries::include_parent_ids(msg)?;
     let limit = msg
         .get("limit")
         .and_then(|value| value.as_u64())
@@ -3034,7 +3035,7 @@ pub(crate) async fn rpc_get_messages(
         // The storage pins/counts the branch using metadata and hydrates only
         // this window. Use its snapshot leaf, not a later lane position.
         (
-            rpc_project_transcript(page.entries)?,
+            rpc_project_transcript(page.entries, include_parent_ids)?,
             page.total,
             page.has_more,
             page.leaf_id,
@@ -3051,7 +3052,7 @@ pub(crate) async fn rpc_get_messages(
             )
             .await
             .map_err(|error| error.to_string())?;
-        let mut items = rpc_project_transcript(entries)?;
+        let mut items = rpc_project_transcript(entries, include_parent_ids)?;
         let total = items.len();
         let before_index = match &before_id {
             Some(before) => Some(
@@ -3094,33 +3095,13 @@ pub(crate) async fn rpc_get_messages(
 
 pub(crate) fn rpc_project_transcript(
     entries: Vec<rpi_harness::session::types::Entry>,
+    include_parent_ids: bool,
 ) -> Result<Vec<(String, serde_json::Value)>, String> {
-    use rpi_harness::session::types::Entry;
     let mut items = Vec::new();
     for entry in entries {
-        match entry {
-            Entry::Message(entry) => {
-                let mut value = serde_json::to_value(&entry.message).map_err(|e| e.to_string())?;
-                // Use the session entry ID for stable beforeId cursors.
-                value["entryId"] = serde_json::json!(entry.base.id);
-                // The parent is the branch point a client rewinds to when it
-                // re-edits this message. It is transport metadata, never part
-                // of the native message payload.
-                value["parentId"] = serde_json::json!(entry.base.parent_id);
-                items.push((entry.base.id, value));
-            }
-            Entry::Compaction(compaction) => items.push((
-                compaction.base.id.clone(),
-                serde_json::json!({
-                    "role": "compaction",
-                    "entryId": compaction.base.id,
-                    "parentId": compaction.base.parent_id,
-                    "tokensBefore": compaction.tokens_before,
-                    "retainedMessages": compaction.retained_tail.len(),
-                    "timestamp": compaction.base.timestamp,
-                }),
-            )),
-            _ => {}
+        if let Some(value) = crate::rpc::message_queries::project_entry(&entry, include_parent_ids)?
+        {
+            items.push((entry.id().to_string(), value));
         }
     }
     Ok(items)
@@ -4864,6 +4845,9 @@ mod tests {
         ] {
             let mut request = serde_json::json!({"id":id,"type":command,"limit":4,"leafId":pinned});
             request[cursor] = value;
+            if id == 3 {
+                request["includeParentIds"] = serde_json::json!(true);
+            }
             client
                 .write_all(format!("{request}\n").as_bytes())
                 .await
@@ -4884,6 +4868,7 @@ mod tests {
         assert!(anchored
             .iter()
             .any(|message| message["parentId"].is_string()));
+        assert_eq!(ready["semantics"]["transcriptParentIds"], true);
         for (id, cursor, key) in [
             (4, "beforeId", "nextBeforeId"),
             (5, "afterId", "nextAfterId"),
@@ -4897,7 +4882,9 @@ mod tests {
                 .unwrap();
             let response = output.wait_for(|frame| frame["id"] == id).await;
             assert_eq!(response["success"], true);
-            assert_eq!(response["data"]["messages"].as_array().unwrap().len(), 4);
+            let rows = response["data"]["messages"].as_array().unwrap();
+            assert_eq!(rows.len(), 4);
+            assert!(rows.iter().all(|row| row.get("parentId").is_none()));
         }
         client
             .write_all(b"{\"type\":\"stop\",\"id\":6}\n")

@@ -152,10 +152,7 @@ async fn preview_projects_the_latest_main_window_and_rebuilds_on_restore() {
     assert_eq!(rows[0]["content"], "message-4");
     assert_eq!(
         rows[39],
-        json!({"role": "compaction", "entryId": "compact",
-        // The parent rides along as transport metadata so a client can rewind
-        // to this entry's branch point; it is not message content.
-        "parentId": compaction.base().parent_id, "tokensBefore": 320,
+        json!({"role": "compaction", "entryId": "compact", "tokensBefore": 320,
         "retainedMessages": 1, "timestamp": compaction.base().timestamp})
     );
     drop(storage);
