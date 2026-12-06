@@ -197,7 +197,7 @@ ANTHROPIC_AUTH_TOKEN=token
 --offline               禁用启动时的网络检查
 --export <file>         把 JSONL 会话导出为 HTML
 --tui-mode <mode>       TUI buffer：regular 或 fullscreen
---system-prompt <text>  替换默认系统提示词
+--system-prompt <text|file>  用文本或文件内容替换默认系统提示词
 --append-system-prompt <text>  追加系统提示词（可重复）
 --debug-system-prompt   把解析后的系统提示词各段打印到 stderr
 --verbose               显示启动警告（如被忽略的 flag）

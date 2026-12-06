@@ -1,19 +1,14 @@
 //! Read-only system-prompt provenance for remote clients.
 //!
-//! The host already records every file it composed into the system prompt in
-//! [`AgentHarnessResources::context_files`]: base prompt source, append
-//! sources, then project instruction files, in load order. That list is the
-//! only authoritative answer to "which instruction files are in effect for
-//! this session", so this read returns it verbatim. It deliberately carries no
-//! role classification: the host does not retain one, and inferring it from a
-//! file name would mislabel an explicit `--append-system-prompt <file>`.
+//! The host records paths as it builds the system prompt at startup or reload.
+//! This returns the resulting list in composition order, including base prompt,
+//! append, and instruction files.
 //!
 //! Paths only. The prompt text and file bodies never leave the host here.
 use rpi_harness::agent_harness::AgentHarness;
 use serde_json::{json, Value};
 
-/// Cap on the serialized reply. The list is bounded by the host's own startup
-/// read (a handful of files); a larger payload means a future schema.
+/// Maximum serialized provenance reply size.
 pub(crate) const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 
 pub(crate) async fn context_files(harness: &AgentHarness) -> Result<Value, String> {
