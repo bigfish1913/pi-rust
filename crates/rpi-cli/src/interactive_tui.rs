@@ -1372,7 +1372,7 @@ pub(crate) async fn interactive_tui_with_terminal(
     if let Some(m) = model_catalog.iter().find(|m| m.id == lane_model_id) {
         footer.set_context_window(m.context_window as i64);
     }
-    footer.set_hints("Enter: Send | Shift+Enter: New line | Ctrl+C: Clear/Exit | Esc: Abort | Ctrl+L: Model | Ctrl+P: Cycle | Ctrl+O: Expand/collapse tools | Ctrl+T: Show/hide thinking | /help");
+    footer.set_hints("Enter send · Esc abort · /hotkeys");
     // A restored session may already carry a name (`/name` in an earlier run, or
     // an extension that names sessions). Line 1 reserves a slot for it, so a
     // resume that left it blank showed less than the session actually knew.
