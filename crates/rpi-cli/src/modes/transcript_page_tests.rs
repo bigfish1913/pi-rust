@@ -481,3 +481,46 @@ async fn context_usage_supported_backend_forwards_main_side_and_invalid_lane() {
     let harness = Fixture::harness(fixture.jsonl.clone()).await;
     assert_eq!(harness.context_usage().await.unwrap(), Some(main));
 }
+
+#[tokio::test]
+async fn rpc_transcript_parent_ids_are_opt_in_and_use_the_actual_parent() {
+    let fixture = Fixture::new(6).await;
+    let (jsonl, legacy) = fixture.harnesses().await;
+    let requested = json!({"limit": 6, "includeParentIds": true});
+    let expected_parents = [
+        Value::Null,
+        json!("metadata-0"),
+        json!("metadata-1"),
+        json!("metadata-2"),
+        json!("metadata-3"),
+        json!("metadata-4"),
+    ];
+    let mut reference = None;
+    for harness in [&jsonl, &legacy] {
+        let page = get(harness, &requested).await.unwrap();
+        if let Some(previous) = &reference {
+            assert_eq!(&page, previous);
+        }
+        let messages = page["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), expected_parents.len());
+        for (message, parent) in messages.iter().zip(&expected_parents) {
+            assert_eq!(message.get("parentId"), Some(parent));
+        }
+        assert_eq!(messages[4]["role"], "compaction");
+        for options in [
+            json!({"limit": 6}),
+            json!({"limit": 6, "includeParentIds": false}),
+        ] {
+            let default = get(harness, &options).await.unwrap();
+            let mut stripped = page.clone();
+            for message in stripped["messages"].as_array_mut().unwrap() {
+                message.as_object_mut().unwrap().remove("parentId");
+            }
+            assert_eq!(default, stripped);
+        }
+        assert!(get(harness, &json!({"includeParentIds": "true"}))
+            .await
+            .is_err());
+        reference = Some(page);
+    }
+}

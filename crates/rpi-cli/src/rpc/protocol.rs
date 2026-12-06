@@ -442,6 +442,7 @@ pub fn ready(mode: crate::args::RpcMessageUpdates) -> Value {
         "semantics": {
             "messageUpdates": mode.as_str(),
             "messageIds": "sessionEntryId-v1",
+            "transcriptParentIds": true,
             "promptResponse": "accepted",
             "promptStreamingBehavior": "v1",
             "settlementEvent": "agent_settled",
