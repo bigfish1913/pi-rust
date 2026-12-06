@@ -1104,11 +1104,8 @@ pub async fn build_prepared(
     }
     // ---- System prompt base (precedence: --system-prompt > SYSTEM.md > default) ----
     // Mirrors pi `discoverSystemPromptFile` (`resource-loader.ts:1022-1034`):
-    // an explicit `--system-prompt` flag wins; otherwise a discovered
-    // `<cwd>/.rpi/SYSTEM.md` wins, then
-    // `<agent_dir>/SYSTEM.md`.
-    // (global); otherwise the built-in default. **Project-wins** — the same
-    // direction as skills/prompts precedence.
+    // an explicit `--system-prompt` text or file wins, then the discovered
+    // project or global `SYSTEM.md`, then the built-in default.
     // Whether this model sees its own prior reasoning again decides how the
     // working-state rule is worded (see `default_system_prompt`).
     let prompt_resources = StartupSpan::start(Phase::PromptResources);
@@ -1125,7 +1122,7 @@ pub async fn build_prepared(
     };
     let mut context_paths = Vec::new();
     let base_prompt = match args.system_prompt.as_deref() {
-        Some(explicit) => explicit.to_string(),
+        Some(explicit) => resolve_prompt_input(explicit, &mut context_paths),
         None if project_trusted && resource_selection.is_none() => {
             match home.discover_system_prompt_file(cwd, true) {
                 Some(path) => {
@@ -1145,8 +1142,7 @@ pub async fn build_prepared(
     // string OR a readable file path (mirrors TS `resolvePromptInput`).
     let mut append_texts: Vec<String> = Vec::new();
     for extra in &args.append_system_prompt {
-        let text = read_append_target(extra, &mut context_paths).unwrap_or_else(|| extra.clone());
-        append_texts.push(text);
+        append_texts.push(resolve_prompt_input(extra, &mut context_paths));
     }
     if let Some(selected) = &resource_selection {
         if let Some(package) = selected
@@ -1159,12 +1155,10 @@ pub async fn build_prepared(
                 package.root.display()
             ));
         }
-        append_texts.extend(
-            selected
-                .instructions
-                .iter()
-                .map(|(_, _, text)| text.clone()),
-        );
+        for (path, _, text) in &selected.instructions {
+            append_texts.push(text.clone());
+            context_paths.push(path.to_string_lossy().into_owned());
+        }
     }
     if args.append_system_prompt.is_empty() && resource_selection.is_none() {
         if let Some(path) = project_trusted
@@ -2739,7 +2733,7 @@ where
     };
     let mut context_paths = Vec::new();
     let base_prompt = match effective_args.system_prompt.as_deref() {
-        Some(explicit) => explicit.to_string(),
+        Some(explicit) => resolve_prompt_input(explicit, &mut context_paths),
         None if project_trusted => match ctx.home.discover_system_prompt_file(&ctx.cwd, true) {
             Some(path) => {
                 read_prompt_source(&path, &mut context_paths).unwrap_or_else(default_prompt)
@@ -2750,8 +2744,7 @@ where
     };
     let mut append_texts: Vec<String> = Vec::new();
     for extra in &effective_args.append_system_prompt {
-        let text = read_append_target(extra, &mut context_paths).unwrap_or_else(|| extra.clone());
-        append_texts.push(text);
+        append_texts.push(resolve_prompt_input(extra, &mut context_paths));
     }
     if effective_args.append_system_prompt.is_empty() {
         if let Some(path) = project_trusted
@@ -4820,15 +4813,13 @@ pub(crate) async fn create_jsonl_session_with_id(
     Ok(Session::new(storage_arc, None))
 }
 
-/// Read an `--append-system-prompt` target: if it's a readable file path, return
-/// its contents; otherwise return `None` and let the caller use the literal.
-fn read_append_target(target: &str, sources: &mut Vec<String>) -> Option<String> {
-    let path = Path::new(target);
-    if path.is_file() {
-        read_prompt_source(path, sources)
-    } else {
-        None
+/// Resolve a CLI prompt argument as a readable file or literal text, like Pi.
+fn resolve_prompt_input(input: &str, sources: &mut Vec<String>) -> String {
+    let path = Path::new(input);
+    if !path.is_file() {
+        return input.to_owned();
     }
+    read_prompt_source(path, sources).unwrap_or_else(|| input.to_owned())
 }
 
 /// Record provenance at the successful read, rather than rediscovering files
@@ -4846,7 +4837,11 @@ fn read_prompt_source(path: &Path, sources: &mut Vec<String>) -> Option<String> 
     if !sources.contains(&source) {
         sources.push(source);
     }
-    Some(text)
+    Some(
+        text.strip_prefix('\u{feff}')
+            .map(str::to_owned)
+            .unwrap_or(text),
+    )
 }
 
 #[cfg(test)]
@@ -5133,6 +5128,26 @@ mod tests {
                 .unwrap();
                 let resources = harness.get_resources().await.unwrap();
                 let path = |p: PathBuf| p.to_string_lossy().into_owned();
+                // The RPC read is a verbatim projection of the same frozen list:
+                // same paths, same load order, no role inference.
+                let rpc_paths = || async {
+                    let reply = crate::rpc::context_files::context_files(&harness)
+                        .await
+                        .unwrap();
+                    assert_eq!(reply["version"], 1);
+                    reply["files"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .enumerate()
+                        .map(|(index, file)| {
+                            assert_eq!(file["order"], index);
+                            assert_eq!(file.as_object().unwrap().len(), 2);
+                            file["path"].as_str().unwrap().to_string()
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(rpc_paths().await, resources.context_files);
                 assert_eq!(
                     &resources.context_files[..2],
                     &[
@@ -5152,6 +5167,7 @@ mod tests {
                 assert!(!resources
                     .context_files
                     .contains(&path(agent.join("SYSTEM.md"))));
+                assert_eq!(rpc_paths().await, resources.context_files);
                 let prompt = harness.get_system_prompt().await.unwrap().unwrap();
                 assert!(prompt.contains("PROJECT_BASE") && prompt.contains("PROJECT_APPEND"));
                 assert!(!prompt.contains("GLOBAL_BASE") && !prompt.contains("SHADOWED_CLAUDE"));
@@ -5196,7 +5212,62 @@ mod tests {
                 );
                 assert_eq!(
                     harness.get_resources().await.unwrap().context_files,
-                    vec![path(explicit)]
+                    vec![path(explicit.clone())]
+                );
+                assert_eq!(
+                    crate::rpc::context_files::context_files(&harness)
+                        .await
+                        .unwrap()["files"],
+                    serde_json::json!([{"path": path(explicit.clone()), "order": 0}])
+                );
+                let prompt = harness.get_system_prompt().await.unwrap().unwrap();
+                assert!(prompt.starts_with("EXPLICIT_BASE\n\nEXPLICIT_APPEND"));
+
+                let explicit_base = agent.join("custom-base.md");
+                std::fs::write(&explicit_base, "\u{feff}BASE_FROM_FILE").unwrap();
+                let explicit_args = Args {
+                    system_prompt: Some(path(explicit_base.clone())),
+                    append_system_prompt: vec![path(explicit.clone())],
+                    no_context_files: true,
+                    ..args.clone()
+                };
+                let (explicit_harness, _, explicit_context) = build(
+                    &crate::config::AgentHome::process(),
+                    &resolved,
+                    &explicit_args,
+                    &cwd,
+                    true,
+                )
+                .await
+                .unwrap();
+                let explicit_files = serde_json::json!([
+                    {"path": path(explicit_base.clone()), "order": 0},
+                    {"path": path(explicit), "order": 1},
+                ]);
+                let before = explicit_harness.get_system_prompt().await.unwrap().unwrap();
+                assert_eq!(before, "BASE_FROM_FILE\n\nEXPLICIT_APPEND");
+                assert_eq!(
+                    crate::rpc::context_files::context_files(&explicit_harness)
+                        .await
+                        .unwrap()["files"],
+                    explicit_files,
+                );
+                std::fs::write(explicit_base, "RELOADED_BASE").unwrap();
+                assert_eq!(explicit_harness.get_system_prompt().await.unwrap(), Some(before));
+                assert!(
+                    !reload_extension_resources(&explicit_harness, &explicit_context)
+                        .await
+                        .had_errors
+                );
+                assert_eq!(
+                    explicit_harness.get_system_prompt().await.unwrap().as_deref(),
+                    Some("RELOADED_BASE\n\nEXPLICIT_APPEND"),
+                );
+                assert_eq!(
+                    crate::rpc::context_files::context_files(&explicit_harness)
+                        .await
+                        .unwrap()["files"],
+                    explicit_files,
                 );
 
                 // The reload must honor the startup opt-out from project context.
@@ -5215,9 +5286,51 @@ mod tests {
                     .unwrap()
                     .context_files
                     .is_empty());
+                assert_eq!(
+                    crate::rpc::context_files::context_files(&harness)
+                        .await
+                        .unwrap(),
+                    serde_json::json!({"version": 1, "files": []})
+                );
                 let prompt = harness.get_system_prompt().await.unwrap().unwrap();
                 assert!(
                     !prompt.contains("SHADOWED_CLAUDE") && !prompt.contains("GLOBAL_INSTRUCTIONS")
+                );
+
+                let first = cwd.join("selected-first.md");
+                let second = cwd.join("selected-second.md");
+                let config = cwd.join("resources.json");
+                std::fs::write(&first, "FIRST_SELECTED_INSTRUCTION").unwrap();
+                std::fs::write(&second, "SECOND_SELECTED_INSTRUCTION").unwrap();
+                std::fs::write(
+                    &config,
+                    r#"{"version":1,"instructions":["selected-first.md","selected-second.md"],"tools":{"mode":"none"}}"#,
+                )
+                .unwrap();
+                let exact_args = Args {
+                    mode: crate::args::Mode::Rpc,
+                    resource_config: Some(config),
+                    no_session: true,
+                    trust_override: Some(true),
+                    ..Default::default()
+                };
+                let (exact, _, _) = build(
+                    &crate::config::AgentHome::process(),
+                    &resolved,
+                    &exact_args,
+                    &cwd,
+                    true,
+                )
+                .await
+                .unwrap();
+                let prompt = exact.get_system_prompt().await.unwrap().unwrap();
+                assert!(prompt.ends_with("FIRST_SELECTED_INSTRUCTION\n\nSECOND_SELECTED_INSTRUCTION"));
+                assert_eq!(
+                    crate::rpc::context_files::context_files(&exact).await.unwrap(),
+                    serde_json::json!({"version": 1, "files": [
+                        {"path": path(std::fs::canonicalize(first).unwrap()), "order": 0},
+                        {"path": path(std::fs::canonicalize(second).unwrap()), "order": 1},
+                    ]}),
                 );
             });
     }
@@ -5230,7 +5343,12 @@ mod tests {
         assert!(read_prompt_source(&file, &mut sources).is_none());
         std::fs::write(&file, [0xff, 0xfe]).unwrap();
         assert!(read_prompt_source(&file, &mut sources).is_none());
-        assert!(read_append_target("literal instructions", &mut sources).is_none());
+        let unreadable = file.to_str().unwrap();
+        assert_eq!(resolve_prompt_input(unreadable, &mut sources), unreadable);
+        assert_eq!(
+            resolve_prompt_input("literal instructions", &mut sources),
+            "literal instructions"
+        );
         assert!(sources.is_empty());
         std::fs::write(&file, "loaded instructions").unwrap();
         assert_eq!(

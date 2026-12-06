@@ -932,7 +932,7 @@ pub fn print_help() {
   --resource-session-read <file> Strict bounded nonexecuting saved-session read (standalone)
   --resource-transition <file>   Explicit same-session resource CAS (RPC only; see docs/resource-transition-rpc.md)
   --resource-config <file>       Exact versioned startup resources (RPC only; see docs/resource-selection-rpc.md)
-  --system-prompt <text>         Replace the default system prompt
+  --system-prompt <text|file>    Replace the default system prompt
   --append-system-prompt <text>  Append text to the system prompt (repeatable)
   --thinking <level>             off, minimal, low, medium, high, xhigh, max
   --mode <mode>                  Output mode: text (default), json, or rpc

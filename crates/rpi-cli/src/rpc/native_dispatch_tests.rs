@@ -60,6 +60,76 @@ async fn child_observation_commands_require_an_active_host() {
     stop(&mut client, task).await;
 }
 
+/// Production dispatcher probe for the read-only provenance read: the frozen
+/// `AgentHarnessResources.context_files` list is what the host actually used
+/// to compose the system prompt, so the RPC must return it verbatim and in
+/// load order, with no invented role classification.
+#[tokio::test]
+async fn context_files_rpc_returns_the_frozen_prompt_provenance() {
+    let (harness, _) = rpc_test_harness("unused", 0.0).await;
+    let files = vec![
+        "/home/user/.rpi/SYSTEM.md".to_string(),
+        "/work/proj/.rpi/APPEND_SYSTEM.md".to_string(),
+        "/home/user/.rpi/AGENTS.md".to_string(),
+        "/work/proj/AGENTS.md".to_string(),
+    ];
+    harness
+        .set_resources(rpi_harness::types::AgentHarnessResources {
+            context_files: files.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // `AgentHarness` shares its inner state, so the dispatcher observes the
+    // same frozen provenance this handle mutates below.
+    let (mut client, output, task) =
+        start_test_rpc(harness.clone(), rpi_extensions::UiDialogMailbox::new());
+    let ready = output.wait_for(|frame| frame["type"] == "ready").await;
+    assert!(ready["supportedCommands"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("get_context_files")));
+    assert_eq!(ready["contextFiles"]["command"], "get_context_files");
+    assert_eq!(ready["contextFiles"]["version"], 1);
+
+    send(
+        &mut client,
+        json!({"type":"get_context_files","id":"files"}),
+    )
+    .await;
+    let reply = output.wait_for(|frame| frame["id"] == "files").await;
+    assert_eq!(reply["success"], true, "{reply}");
+    assert_eq!(
+        reply["data"],
+        json!({
+            "version": 1,
+            "files": [
+                {"path": files[0], "order": 0},
+                {"path": files[1], "order": 1},
+                {"path": files[2], "order": 2},
+                {"path": files[3], "order": 3},
+            ]
+        })
+    );
+    // No prompt text leaks through the provenance read.
+    assert!(reply.to_string().find("unused").is_none());
+
+    // An empty provenance (e.g. `--no-context-files` with the default prompt)
+    // is a successful empty list, not an error.
+    harness
+        .set_resources(rpi_harness::types::AgentHarnessResources::default())
+        .await
+        .unwrap();
+    send(
+        &mut client,
+        json!({"type":"get_context_files","id":"empty"}),
+    )
+    .await;
+    let empty = output.wait_for(|frame| frame["id"] == "empty").await;
+    assert_eq!(empty["data"], json!({"version": 1, "files": []}));
+    stop(&mut client, task).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn child_observation_rpc_binds_cursors_and_cancels_only_one_sibling() {
     use rpi_extensions::RuntimeActionHost;
