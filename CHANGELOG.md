@@ -11,6 +11,23 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
+## [1.1.0](https://github.com/bigfish1913/pi-rust/compare/v1.0.0...v1.1.0) - 2026-12-06
+
+### Added
+
+- *(rpc)* expose system-prompt file provenance over RPC ([#541](https://github.com/bigfish1913/pi-rust/pull/541))
+- *(rpc)* report entry parents in transcript projections
+
+### Fixed
+
+- *(tui)* shorten the default footer hints ([#542](https://github.com/bigfish1913/pi-rust/pull/542))
+- *(rpc)* make transcript parent IDs opt-in
+- *(tui)* collapse plan panels to a single status line ([#538](https://github.com/bigfish1913/pi-rust/pull/538))
+
+### Other
+
+- *(preview)* expect the transport parentId on the compaction row
+
 ## [1.0.0](https://github.com/bigfish1913/pi-rust/compare/v0.36.2...v1.0.0) - 2026-12-05
 
 ### Added
