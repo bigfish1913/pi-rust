@@ -276,25 +276,16 @@ impl ToolExecutionComponent {
             } else {
                 "Ready"
             };
-            let mut rows = vec![truncate_to_width(
-                &colors.accent.fg(&bold(&format!(" Plan · {status}"))),
-                width,
-                "…",
-            )];
-            if regular && !expanded {
-                // Mutable panels belong near the editor, not across several
-                // screens of native history. Explicit expansion still shows
-                // the complete plan; fullscreen keeps its existing preview.
-                rows[0] = truncate_to_width(
-                    &colors
-                        .accent
-                        .fg(&bold(&format!(" Plan · {status} · Ctrl+O or /plan show"))),
-                    width,
-                    "…",
-                );
-                rows.push(String::new());
-                return rows;
+            let heading = if expanded {
+                format!(" Plan · {status}")
+            } else {
+                format!(" Plan · {status} · Ctrl+O or /plan show")
+            };
+            let heading = truncate_to_width(&colors.accent.fg(&bold(&heading)), width, "…");
+            if !expanded {
+                return vec![heading, String::new()];
             }
+            let mut rows = vec![heading];
             if plan.trim().is_empty() {
                 let hint = if *active {
                     "Inspect the repository, then complete the plan."
@@ -311,23 +302,8 @@ impl ToolExecutionComponent {
             } else {
                 let content = crate::markdown::Markdown::new(plan.clone(), 0, 0)
                     .render(width.saturating_sub(2).max(1));
-                let shown = if expanded {
-                    content.len()
-                } else {
-                    content.len().min(16)
-                };
-                for line in content.iter().take(shown) {
+                for line in content {
                     rows.push(truncate_to_width(&format!("  {line}"), width, "…"));
-                }
-                if content.len() > shown {
-                    rows.push(truncate_to_width(
-                        &colors.muted.fg(&format!(
-                            "  … {} more lines · Ctrl+O or /plan show",
-                            content.len() - shown
-                        )),
-                        width,
-                        "…",
-                    ));
                 }
             }
             if regular {
@@ -1249,7 +1225,7 @@ mod tools {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn current_regular_panels_are_bounded_but_explicit_expansion_and_fullscreen_keep_details() {
+    fn regular_panels_are_compact_until_expanded() {
         use super::*;
         let todo = ToolExecutionComponent::new("todo", "{}");
         let mut tasks = (0..30)
@@ -1415,7 +1391,7 @@ mod tests {
     }
 
     #[test]
-    fn completed_plan_can_expand_to_the_full_body() {
+    fn fullscreen_plan_collapses_to_status_and_expands_to_full_body() {
         use super::*;
         let panel = ToolExecutionComponent::new("plan_mode_complete", "{}");
         panel.set_result("", false);
@@ -1426,12 +1402,14 @@ mod tests {
                 .join("\n"),
             false,
         );
-        let preview = strip_ansi(&panel.render(60).join("\n"));
-        assert!(preview.contains("more lines"));
-        assert!(!preview.contains("Step 30"));
+        let collapsed = " Plan · Ready · Ctrl+O or /plan show\n";
+        assert_eq!(strip_ansi(&panel.render(60).join("\n")), collapsed);
         panel.set_expanded(true);
         let full = strip_ansi(&panel.render(60).join("\n"));
+        assert!(full.contains("Plan · Ready"));
         assert!(full.contains("Step 30"));
+        panel.set_expanded(false);
+        assert_eq!(strip_ansi(&panel.render(60).join("\n")), collapsed);
     }
     #[test]
     fn task_list_keeps_crlf_rows_distinct() {
