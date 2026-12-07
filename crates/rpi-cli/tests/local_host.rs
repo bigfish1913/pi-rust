@@ -149,7 +149,18 @@ async fn desktop_policy_updates_new_connections_and_reports_capacity() {
         );
         assert!(next.0.fill_buf().await.unwrap().is_empty());
         assert!(original.history().await.contains("success"));
-        assert_eq!(status().await, 1);
+        // The socket can close just before the task releases its capacity permit.
+        timeout(Duration::from_secs(3), async {
+            loop {
+                match status().await {
+                    1 => break,
+                    2 => sleep(Duration::from_millis(20)).await,
+                    count => panic!("unexpected Host session count: {count}"),
+                }
+            }
+        })
+        .await
+        .expect("the idle session still holds its capacity permit");
         daemon.kill().await.unwrap();
     })
     .await
