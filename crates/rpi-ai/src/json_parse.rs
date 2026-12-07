@@ -5,9 +5,8 @@
 //! TS uses `partial-json`'s `parse` for the streaming arm. The Rust port
 //! implements a small incremental parser that accepts truncated-but-otherwise-
 //! valid JSON by closing any open objects/arrays/strings at the cursor. This
-//! matches the contract: `parse_streaming_json(s)` ALWAYS returns a value
-//! (an empty object on total failure), so a `ToolCallEnd` event never carries
-//! unparseable args.
+//! yields an empty object when the input cannot be recovered. Final tool-call
+//! parsing instead checks the original buffer for a complete JSON value.
 //!
 //! `repair_json` is a faithful port of the TS control-character / invalid-
 //! escape repair pass.
@@ -126,56 +125,63 @@ pub fn parse_json_with_repair(json: &str) -> Result<serde_json::Value, serde_jso
     })
 }
 
-/// Parse potentially incomplete JSON during streaming. Always returns a value
-/// (an empty object on total failure). Mirrors TS `parseStreamingJson`.
-///
-/// Strategy (same layers as TS): strict parse → repair+strict → incremental
-/// close-and-parse. The incremental parser closes any open string/object/array
-/// so truncated input still yields a best-effort structure.
+/// Parse potentially incomplete JSON with the original close-and-parse policy.
 pub fn parse_streaming_json(json: Option<&str>) -> serde_json::Value {
-    let Some(s) = json else {
-        return serde_json::Value::Object(serde_json::Map::new());
-    };
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return serde_json::Value::Object(serde_json::Map::new());
-    }
+    parse_partial_json(json, false)
+}
 
-    if let Ok(v) = parse_json_with_repair(trimmed) {
-        return v;
+/// Parse a preview, dropping an unfinished tail member when closing the JSON.
+/// Final tool arguments must be parsed from the original buffer.
+pub fn parse_streaming_json_preview(json: Option<&str>) -> serde_json::Value {
+    parse_partial_json(json, true)
+}
+
+/// Parse a completed tool argument buffer. Some providers omit the buffer for
+/// parameterless calls. Preserve string-escape repair, but require a complete
+/// JSON value for any supplied bytes.
+#[cfg(feature = "providers")]
+pub(crate) fn parse_final_tool_arguments(
+    json: &str,
+) -> Result<serde_json::Value, serde_json::Error> {
+    if json.is_empty() {
+        return Ok(serde_json::Value::Object(serde_json::Map::new()));
     }
-    if let Ok(v) = parse_incremental(trimmed) {
-        return v;
-    }
-    if let Ok(repaired) = parse_json_with_repair(&repair_json(trimmed)) {
-        // `parse_json_with_repair` already tried `repaired` if it differed; this
-        // arm exists to mirror the TS `partialParse(repairJson(partialJson))`
-        // layer. The incremental path below it is the real fallback.
-        let _ = repaired;
-    }
-    if let Ok(v) = parse_incremental(&repair_json(trimmed)) {
-        return v;
+    parse_json_with_repair(json)
+}
+
+fn parse_partial_json(json: Option<&str>, recover_prefix: bool) -> serde_json::Value {
+    if let Some(json) = json.map(str::trim).filter(|json| !json.is_empty()) {
+        if let Ok(value) = serde_json::from_str(json) {
+            return value;
+        }
+        let repaired = repair_json(json);
+        if repaired != json {
+            if let Ok(value) = serde_json::from_str(&repaired) {
+                return value;
+            }
+        }
+        if let Ok(value) = serde_json::from_str(&close_truncated_json(json, recover_prefix)) {
+            return value;
+        }
+        if repaired != json {
+            if let Ok(value) =
+                serde_json::from_str(&close_truncated_json(&repaired, recover_prefix))
+            {
+                return value;
+            }
+        }
     }
     serde_json::Value::Object(serde_json::Map::new())
 }
 
-/// Incremental JSON parser: closes open strings/objects/arrays to coerce a
-/// truncated value into the nearest complete prefix. Returns the parsed value.
-/// Unlike a strict parser, unknown trailing characters after a complete value
-/// are ignored.
-fn parse_incremental(s: &str) -> Result<serde_json::Value, serde_json::Error> {
-    let closed = close_truncated_json(s);
-    serde_json::from_str(&closed)
-}
-
 /// Close any open string/object/array in a truncated JSON document.
-fn close_truncated_json(s: &str) -> String {
+fn close_truncated_json(s: &str, recover_prefix: bool) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(chars.len() + 8);
     let mut stack: Vec<char> = Vec::new(); // '{' or '['
     let mut in_string = false;
     let mut escape = false;
-    let mut last_nonspace: Option<char> = None;
+    let mut last_nonspace = None;
     let mut i = 0;
 
     while i < chars.len() {
@@ -193,21 +199,14 @@ fn close_truncated_json(s: &str) -> String {
             i += 1;
             continue;
         }
+        if !c.is_whitespace() {
+            last_nonspace = Some(c);
+        }
         match c {
-            '"' => {
-                in_string = true;
-                last_nonspace = Some('"');
-            }
-            '{' | '[' => {
-                stack.push(c);
-                last_nonspace = Some(c);
-            }
+            '"' => in_string = true,
+            '{' | '[' => stack.push(c),
             '}' | ']' => {
                 stack.pop();
-                last_nonspace = Some(c);
-            }
-            c if !c.is_whitespace() => {
-                last_nonspace = Some(c);
             }
             _ => {}
         }
@@ -219,8 +218,13 @@ fn close_truncated_json(s: &str) -> String {
         out.push('"');
     }
 
-    // Strip a trailing comma so closing brackets don't yield invalid JSON.
-    if matches!(last_nonspace, Some(',')) {
+    // A cut inside a member (`"key":`, a truncated literal, a bare key, a
+    // trailing comma) makes the closed document invalid and used to throw away
+    // the whole parsed prefix. Drop only the incomplete tail so the complete
+    // members already received survive.
+    if recover_prefix {
+        drop_incomplete_tail(&mut out, stack.last() == Some(&'{'));
+    } else if last_nonspace == Some(',') {
         if let Some(pos) = out.rfind(',') {
             out.remove(pos);
         }
@@ -235,6 +239,97 @@ fn close_truncated_json(s: &str) -> String {
         });
     }
     out
+}
+
+/// Characters that can make up a bare JSON literal or number token.
+fn is_bare_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
+}
+
+/// Byte index of the quote that opens the string ending at the final byte of
+/// `s` (an unescaped closing quote). `None` when the string never opened.
+fn opening_quote(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = bytes.len().checked_sub(1)?;
+    while i > 0 {
+        i -= 1;
+        if bytes[i] != b'"' {
+            continue;
+        }
+        let mut backslashes = 0;
+        let mut j = i;
+        while j > 0 && bytes[j - 1] == b'\\' {
+            backslashes += 1;
+            j -= 1;
+        }
+        if backslashes % 2 == 0 {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Whether `token` is a complete bare JSON value, so it may be kept as-is.
+fn is_complete_token(token: &str) -> bool {
+    match token {
+        "true" | "false" | "null" => true,
+        _ => serde_json::from_str::<serde_json::Value>(token).is_ok_and(|value| value.is_number()),
+    }
+}
+
+/// Remove one incomplete tail member from `out`, repeating until the tail is a
+/// closable boundary. `in_object` is whether the innermost open container is an
+/// object, which is what makes a trailing string a key rather than a value.
+fn drop_incomplete_tail(out: &mut String, in_object: bool) {
+    loop {
+        let end = out.trim_end().len();
+        let trimmed = &out[..end];
+        let Some(last) = trimmed.chars().next_back() else {
+            out.truncate(0);
+            return;
+        };
+        match last {
+            // `...,` — closing the container after a comma is invalid.
+            ',' => out.truncate(end - 1),
+            // `"key":` — the member has no value yet.
+            ':' => {
+                let before = trimmed[..end - 1].trim_end();
+                match before.chars().next_back() {
+                    Some('"') => match opening_quote(before) {
+                        Some(start) => out.truncate(start),
+                        None => out.truncate(before.len()),
+                    },
+                    _ => out.truncate(before.len()),
+                }
+            }
+            // A closed string is either a value (keep) or a key missing its
+            // value (drop) — only inside an object.
+            '"' => {
+                let Some(start) = opening_quote(trimmed) else {
+                    out.truncate(end - 1);
+                    continue;
+                };
+                let before = trimmed[..start].trim_end();
+                if in_object && matches!(before.chars().next_back(), Some('{') | Some(',')) {
+                    out.truncate(start);
+                } else {
+                    return;
+                }
+            }
+            c if is_bare_token_char(c) => {
+                let start = trimmed
+                    .char_indices()
+                    .rev()
+                    .find(|(_, c)| !is_bare_token_char(*c))
+                    .map_or(0, |(i, c)| i + c.len_utf8());
+                if is_complete_token(&trimmed[start..]) {
+                    return;
+                }
+                out.truncate(start);
+            }
+            _ => return,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -292,13 +387,89 @@ mod tests {
 
     #[test]
     fn close_truncated_array() {
-        let closed = close_truncated_json(r#"[1,2,3"#);
+        let closed = close_truncated_json(r#"[1,2,3"#, false);
         assert_eq!(closed, "[1,2,3]");
     }
 
     #[test]
     fn close_truncated_nested_with_trailing_comma() {
-        let closed = close_truncated_json(r#"{"a":{"b":1,"#);
+        let closed = close_truncated_json(r#"{"a":{"b":1,"#, false);
         assert_eq!(closed, r#"{"a":{"b":1}}"#);
+    }
+
+    /// A stream that stops right after `"key":` must keep the members that
+    /// already arrived. Anthropic `input_json_delta` frames split at token
+    /// boundaries, so this cut point is routine; it used to collapse the
+    /// rendered arguments to `{}`.
+    #[test]
+    fn streaming_json_keeps_prefix_when_cut_after_colon() {
+        let partial = r#"{"path":"/x","limit":"#;
+        assert_eq!(parse_streaming_json(Some(partial)), json!({}));
+        assert_eq!(
+            parse_streaming_json_preview(Some(partial)),
+            json!({"path": "/x"})
+        );
+        assert_eq!(
+            parse_streaming_json_preview(Some(r#"{"a":1,"b"#)),
+            json!({"a": 1})
+        );
+    }
+
+    /// A cut inside a literal (`tru`, `-`) drops only that literal, not the
+    /// object prefix.
+    #[test]
+    fn streaming_json_keeps_prefix_when_cut_mid_literal() {
+        assert_eq!(
+            parse_streaming_json_preview(Some(r#"{"path":"/x","recursive":tru"#)),
+            json!({"path": "/x"})
+        );
+        assert_eq!(
+            parse_streaming_json_preview(Some(r#"{"path":"/x","limit":-"#)),
+            json!({"path": "/x"})
+        );
+    }
+
+    /// A complete trailing number/literal is a value, not a partial token.
+    #[test]
+    fn streaming_json_keeps_complete_trailing_values() {
+        assert_eq!(
+            parse_streaming_json_preview(Some(r#"{"limit":12"#)),
+            json!({"limit": 12})
+        );
+        assert_eq!(
+            parse_streaming_json_preview(Some(r#"{"a":1.5,"b":true"#)),
+            json!({"a": 1.5, "b": true})
+        );
+        // Arrays keep a complete value but drop a truncated one.
+        assert_eq!(parse_streaming_json_preview(Some(r#"[1,2"#)), json!([1, 2]));
+        assert_eq!(parse_streaming_json_preview(Some(r#"[1,tru"#)), json!([1]));
+    }
+
+    /// Dropping a trailing comma must look at the tail only: a comma inside a
+    /// string value is data, not a separator.
+    #[test]
+    fn streaming_json_keeps_comma_inside_a_string() {
+        assert_eq!(
+            parse_streaming_json_preview(Some(r#"{"text":"a,b","#)),
+            json!({"text": "a,b"})
+        );
+    }
+
+    /// A truncated key (closed string with nothing after it) is dropped, and a
+    /// complete string value is kept.
+    #[test]
+    fn streaming_json_distinguishes_key_from_value() {
+        assert_eq!(
+            parse_streaming_json_preview(Some(r#"{"a":1,"parti"#)),
+            json!({"a": 1})
+        );
+        assert_eq!(
+            parse_streaming_json_preview(Some(r#"{"a":"value"#)),
+            json!({"a": "value"})
+        );
+        assert_eq!(
+            parse_streaming_json_preview(Some(r#"["a","b""#)),
+            json!(["a", "b"])
+        );
     }
 }
