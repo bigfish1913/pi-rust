@@ -833,8 +833,12 @@ async fn stream_with_deltas(
                 })
                 .await;
             }
-            Content::Image(_) => {
-                // Faux doesn't stream image blocks — mirrors TS (no image arm).
+            Content::Image(image) => {
+                // Faux doesn't stream image blocks, but the block must still
+                // occupy its slot: every later arm indexes `partial.content`
+                // by the scripted block index, and a skipped push would shift
+                // those indices onto the wrong block (or past the end).
+                partial.content.push(Content::Image(image.clone()));
             }
         }
     }
