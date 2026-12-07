@@ -1062,9 +1062,11 @@ impl RecorderShared {
         );
     }
 
-    /// Advance the recorder for one event and return the frame to append, if
-    /// any. Pure bookkeeping — no I/O.
-    fn take_frame(&self, event: &AssistantMessageEvent) -> Option<(usize, AssistantMessageFrame)> {
+    /// Advance the recorder for one event and return the frames to append.
+    fn take_frames(
+        &self,
+        event: &AssistantMessageEvent,
+    ) -> Option<(usize, impl Iterator<Item = AssistantMessageFrame> + use<>)> {
         let mut state = self.state.lock().unwrap();
         let terminal = matches!(
             event,
@@ -1083,8 +1085,8 @@ impl RecorderShared {
         }
         let (index, encoder) = state.current.as_mut()?;
         let index = *index;
-        let frame = match encoder.encode(event) {
-            Ok(frame) => frame,
+        let frames = match encoder.encode_frames(event) {
+            Ok(frames) => Some(frames),
             Err(error) => {
                 tracing::warn!(
                     stream_index = index,
@@ -1097,7 +1099,15 @@ impl RecorderShared {
         if terminal {
             state.current = None;
         }
-        frame.map(|frame| (index, frame))
+        frames.map(|frames| (index, frames))
+    }
+
+    fn take_terminal_frames(
+        &self,
+        message: &AssistantMessage,
+    ) -> Option<(usize, Vec<AssistantMessageFrame>)> {
+        let (index, mut encoder) = self.state.lock().unwrap().current.take()?;
+        Some((index, encoder.trailing_image_frames(message)))
     }
 }
 
@@ -1196,12 +1206,24 @@ impl FrameRecordingEmitter {
             .await
     }
 
-    /// Record one event's frame durably. Failures are logged, never fatal: a
+    /// Record one event's frames durably. Failures are logged, never fatal: a
     /// session that cannot record progress must still run the agent.
     async fn record(shared: &RecorderShared, event: &AssistantMessageEvent) {
-        let Some((index, frame)) = shared.take_frame(event) else {
+        let Some((index, frames)) = shared.take_frames(event) else {
             return;
         };
+        Self::record_frames(shared, index, frames).await;
+    }
+
+    async fn record_frames(
+        shared: &RecorderShared,
+        index: usize,
+        frames: impl IntoIterator<Item = AssistantMessageFrame>,
+    ) {
+        let mut frames = frames.into_iter().peekable();
+        if frames.peek().is_none() {
+            return;
+        }
         if let Some(progress) = &shared.volatile {
             progress
                 .lock()
@@ -1212,21 +1234,23 @@ impl FrameRecordingEmitter {
                 .entry(index)
                 .or_default()
                 .frames
-                .push(frame);
+                .extend(frames);
             return;
         }
-        let value = match serde_json::to_value(&frame) {
-            Ok(value) => value,
-            Err(error) => {
-                tracing::warn!(%error, "could not serialize an assistant frame");
-                return;
+        for frame in frames {
+            let value = match serde_json::to_value(&frame) {
+                Ok(value) => value,
+                Err(error) => {
+                    tracing::warn!(%error, "could not serialize an assistant frame");
+                    return;
+                }
+            };
+            if let Err(error) = shared
+                .append_frame_record(index, AssistantFrameOp::Append, Some(value))
+                .await
+            {
+                tracing::warn!(stream_index = index, %error, "could not append an assistant frame");
             }
-        };
-        if let Err(error) = shared
-            .append_frame_record(index, AssistantFrameOp::Append, Some(value))
-            .await
-        {
-            tracing::warn!(stream_index = index, %error, "could not append an assistant frame");
         }
     }
 }
@@ -1261,10 +1285,12 @@ impl AgentEmitter for FrameRecordingEmitter {
                     FrameRecordingEmitter::record(&shared, assistant_message_event).await;
                 }
                 AgentEvent::MessageEnd {
-                    message: AgentMessage::Assistant(_),
+                    message: AgentMessage::Assistant(assistant),
                     ..
                 } => {
-                    shared.state.lock().unwrap().current = None;
+                    if let Some((index, frames)) = shared.take_terminal_frames(assistant) {
+                        FrameRecordingEmitter::record_frames(&shared, index, frames).await;
+                    }
                 }
                 _ => {}
             }
@@ -1290,6 +1316,7 @@ mod volatile_tests {
     use crate::session::memory::{CounterIdGenerator, FakeClock, InMemorySessionStorage};
     use crate::session::types::{ProvisionedEntry, ProvisionedKind, SessionMetadata};
     use rpi_agent::CollectorEmitter;
+    use rpi_ai::types::ImageContent;
     use rpi_ai::{Api, Content};
 
     fn session(volatile: bool) -> Session {
@@ -1381,6 +1408,62 @@ mod volatile_tests {
                 .is_empty());
         }
     }
+    #[tokio::test]
+    async fn recovery_keeps_images_before_text_and_at_message_end() {
+        let image = |data: &'static str| {
+            Content::Image(ImageContent {
+                kind: Default::default(),
+                data: Arc::from(data),
+                mime_type: "image/png".into(),
+            })
+        };
+        for volatile in [false, true] {
+            let session = session(volatile);
+            let recorder = FrameRecordingEmitter::new(
+                Arc::new(CollectorEmitter::default()),
+                session.clone(),
+                "main",
+                "run",
+            );
+            let mut message = AssistantMessage::empty(Api::Faux, "faux", "m", 42);
+            recorder
+                .emit(AgentEvent::MessageStart {
+                    message_id: None,
+                    message: message.clone().into(),
+                })
+                .await;
+            message
+                .content
+                .extend([image("aGk="), Content::text("started")]);
+            let partial = Arc::new(message.clone());
+            recorder
+                .emit(AgentEvent::MessageUpdate {
+                    message_id: None,
+                    message: Arc::clone(&partial),
+                    assistant_message_event: Box::new(AssistantMessageEvent::TextStart {
+                        content_index: 1,
+                        partial,
+                    }),
+                })
+                .await;
+            recorder.flush().await.unwrap();
+            let recovered = salvage_run_frames(&session, "run").await.unwrap();
+            assert_eq!(recovered[0].content, message.content);
+
+            message.content.push(image("eWVz"));
+            let expected = message.content.clone();
+            recorder
+                .emit(AgentEvent::MessageEnd {
+                    message_id: None,
+                    message: message.into(),
+                })
+                .await;
+            recorder.flush().await.unwrap();
+            let recovered = salvage_run_frames(&session, "run").await.unwrap();
+            assert_eq!(recovered[0].content, expected);
+        }
+    }
+
     #[tokio::test]
     async fn reserved_identity_survives_binding_before_first_frame_in_both_modes() {
         for volatile in [false, true] {

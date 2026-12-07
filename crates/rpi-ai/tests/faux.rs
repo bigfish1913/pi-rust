@@ -3,13 +3,18 @@
 //! sequence + `Done` with args parse; (c) abort-after → `Error`/`Aborted`;
 //! (d) usage estimate populated.
 
+use rpi_ai::frames::{reduce_frames, AssistantMessageFrameEncoder};
 use rpi_ai::model::Model;
 use rpi_ai::provider::{Provider, SimpleStreamOptions};
-use rpi_ai::providers::faux::{FauxProvider, FauxScript, FauxStep};
+use rpi_ai::providers::faux::{
+    faux_assistant_message, faux_text, FauxProvider, FauxScript, FauxStep,
+};
 use rpi_ai::types::{
-    Api, AssistantMessageEvent, Content, Context, Message, StopReason, UserContent, UserMessage,
+    Api, AssistantMessageEvent, Content, Context, ImageContent, Message, StopReason, UserContent,
+    UserMessage,
 };
 use serde_json::json;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -220,4 +225,58 @@ fn faux_model_carryover() {
     let m: &Model = provider.default_model();
     assert!(matches!(m.api, Api::Faux));
     assert_eq!(m.context_window, 128_000);
+}
+
+/// A scripted image block must occupy its content slot without panicking, so
+/// blocks after it stream with their real indices instead of running past the
+/// end of `partial.content` (fork regression: index out of bounds at the text
+/// arm when the script was `[Image, Text]`).
+#[tokio::test]
+async fn image_block_before_text_keeps_indices_and_streams() {
+    let mut message = faux_assistant_message("after image", StopReason::Stop);
+    message.content = vec![
+        Content::Image(ImageContent {
+            kind: Default::default(),
+            data: Arc::from("aGk="),
+            mime_type: "image/png".to_string(),
+        }),
+        faux_text("after image"),
+    ];
+    let script = FauxScript::new();
+    script.set_responses(vec![FauxStep::message(message)]);
+    let provider = FauxProvider::new(script);
+    let model = provider.default_model().clone();
+    let mut stream = provider
+        .stream_simple(&model, &ctx("hi"), &SimpleStreamOptions::default())
+        .await;
+    let events = drain(&mut stream).await;
+
+    assert_eq!(events.first().map(|e| e.type_tag()), Some("start"));
+    assert_eq!(events.last().map(|e| e.type_tag()), Some("done"));
+    let delta: String = events
+        .iter()
+        .filter_map(|event| match event {
+            AssistantMessageEvent::TextDelta {
+                content_index,
+                delta,
+                ..
+            } => {
+                assert_eq!(*content_index, 1, "text block keeps its scripted index");
+                Some(delta.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(delta, "after image");
+
+    let mut encoder = AssistantMessageFrameEncoder::new();
+    let frames: Vec<_> = events
+        .iter()
+        .flat_map(|event| encoder.encode_frames(event).unwrap())
+        .collect();
+    let replayed = reduce_frames(&frames).unwrap().unwrap();
+    let result = stream.result().await.unwrap();
+    assert!(matches!(result.stop_reason, StopReason::Stop));
+    assert!(matches!(result.content.first(), Some(Content::Image(_))));
+    assert_eq!(replayed.content, result.content);
 }
