@@ -41,13 +41,13 @@ use serde_json::Value;
 
 use crate::json_parse::parse_streaming_json;
 use crate::types::{
-    AssistantMessage, AssistantMessageEvent, Content, StopReason, TextContent, ThinkingContent,
-    ToolCall,
+    AssistantMessage, AssistantMessageEvent, Content, ImageContent, StopReason, TextContent,
+    ThinkingContent, ToolCall,
 };
 
-/// One step of a streamed assistant message. Field names match the reference
-/// implementation's JSON so a frame list written by either side is readable by
-/// the other.
+/// One step of a streamed assistant message. Text, thinking, and tool-call
+/// frames follow the reference JSON format. Image frames extend durable replay
+/// to assistant snapshots containing complete image blocks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AssistantMessageFrame {
@@ -55,6 +55,12 @@ pub enum AssistantMessageFrame {
     /// provider, model, usage, timestamp); its content is empty by convention —
     /// blocks arrive through the `*_start` frames below.
     Start { partial: AssistantMessage },
+    /// An image is a complete block and has no delta or end frame.
+    Image {
+        #[serde(rename = "contentIndex")]
+        content_index: usize,
+        content: ImageContent,
+    },
     TextStart {
         #[serde(rename = "contentIndex")]
         content_index: usize,
@@ -133,6 +139,7 @@ impl AssistantMessageFrame {
     pub fn type_tag(&self) -> &'static str {
         match self {
             Self::Start { .. } => "start",
+            Self::Image { .. } => "image",
             Self::TextStart { .. } => "text_start",
             Self::TextDelta { .. } => "text_delta",
             Self::TextEnd { .. } => "text_end",
@@ -244,6 +251,7 @@ fn is_json_prefix(snapshot: &Value, current: &Value) -> bool {
 pub struct AssistantMessageFrameEncoder {
     started: bool,
     terminal: bool,
+    framed_content_len: usize,
     blocks: BTreeMap<usize, EncoderBlockState>,
 }
 
@@ -258,6 +266,7 @@ impl AssistantMessageFrameEncoder {
         Self {
             started: false,
             terminal: false,
+            framed_content_len: 0,
             blocks: BTreeMap::new(),
         }
     }
@@ -267,8 +276,70 @@ impl AssistantMessageFrameEncoder {
         self.started
     }
 
+    /// Encode an event for storage, including image blocks in its snapshot.
+    /// Images have no standalone event. Record them before the next streaming
+    /// block starts, or from the terminal snapshot if they end the message.
+    pub fn encode_frames(
+        &mut self,
+        event: &AssistantMessageEvent,
+    ) -> Result<impl Iterator<Item = AssistantMessageFrame> + use<>, FrameError> {
+        let frame = self.encode(event)?;
+        let images = match event {
+            AssistantMessageEvent::TextStart {
+                content_index,
+                partial,
+            }
+            | AssistantMessageEvent::ThinkingStart {
+                content_index,
+                partial,
+            }
+            | AssistantMessageEvent::ToolCallStart {
+                content_index,
+                partial,
+            } => {
+                let images = self.images_before(&partial.content, *content_index);
+                self.framed_content_len = self.framed_content_len.max(content_index + 1);
+                images
+            }
+            AssistantMessageEvent::Done { message, .. }
+            | AssistantMessageEvent::Error { error: message, .. } => {
+                self.trailing_image_frames(message)
+            }
+            _ => Vec::new(),
+        };
+        Ok(images.into_iter().chain(frame))
+    }
+
+    /// Record images in the available terminal snapshot when the consumer
+    /// receives the settled message separately from the stream events.
+    pub fn trailing_image_frames(
+        &mut self,
+        message: &AssistantMessage,
+    ) -> Vec<AssistantMessageFrame> {
+        if !self.started {
+            return Vec::new();
+        }
+        self.images_before(&message.content, message.content.len())
+    }
+
+    fn images_before(&mut self, content: &[Content], end: usize) -> Vec<AssistantMessageFrame> {
+        let mut frames = Vec::new();
+        for index in self.framed_content_len..end {
+            let Some(Content::Image(image)) = content.get(index) else {
+                break;
+            };
+            frames.push(AssistantMessageFrame::Image {
+                content_index: index,
+                content: image.clone(),
+            });
+            self.framed_content_len = index + 1;
+        }
+        frames
+    }
+
     /// Encode one event. `Ok(None)` means "this event needs no frame" (terminal
-    /// events, and deltas the `*_start` snapshot already covered).
+    /// events, and deltas the `*_start` snapshot already covered). Use
+    /// [`Self::encode_frames`] for storage, which also records image blocks.
     pub fn encode(
         &mut self,
         event: &AssistantMessageEvent,
@@ -677,6 +748,22 @@ pub fn reduce_frames(
 
         match frame {
             AssistantMessageFrame::Start { .. } => unreachable!("handled above"),
+            AssistantMessageFrame::Image {
+                content_index,
+                content,
+            } => {
+                append_block(
+                    message,
+                    &mut states,
+                    *content_index,
+                    Content::Image(content.clone()),
+                    "image",
+                )?;
+                states
+                    .get_mut(content_index)
+                    .expect("image block appended")
+                    .ended = true;
+            }
 
             AssistantMessageFrame::TextStart {
                 content_index,
