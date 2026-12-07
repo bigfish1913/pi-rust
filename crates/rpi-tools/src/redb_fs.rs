@@ -172,7 +172,7 @@ impl RedbFs {
             // the hot cache keep dead pages after the cold import; a plain
             // rewrite shrinks the 40MB+ files). Marker: once per file.
             let oversized = std::fs::metadata(db_path)
-                .map(|meta| meta.len() > 64 * 1024 * 1024)
+                .map(|meta| meta.len() > 24 * 1024 * 1024)
                 .unwrap_or(false);
             if oversized {
                 let compacted = db
