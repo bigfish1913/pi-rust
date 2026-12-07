@@ -297,7 +297,7 @@ impl AgentTool for BashTool {
         }
 
         // Build the terminal output text + details, applying truncation notices.
-        let (output_text, mut details) = build_bash_output(&capture);
+        let (output_text, mut details) = build_shell_output(&capture);
         details.exit_code = capture.exit_code;
 
         // A failed call still returns `isError=true` (unchanged), but carries
@@ -431,8 +431,10 @@ fn emit_update(
 }
 
 /// Build the terminal `(output_text, details)` from a capture, appending the
-/// truncation continuation notice (mirrors the TS block).
-fn build_bash_output(capture: &ShellCaptureResult) -> (String, BashToolDetails) {
+/// truncation continuation notice (mirrors the TS block). Shared with the
+/// PowerShell tool, which must not return a truncated tail as if it were the
+/// whole output.
+pub(crate) fn build_shell_output(capture: &ShellCaptureResult) -> (String, BashToolDetails) {
     let mut output_text = capture.output.clone();
     let details = if capture.truncated {
         let t = &capture.truncation;

@@ -16,7 +16,8 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::env::{FileContent, ShellOverride};
-use crate::shell_output::{execute_shell_with_capture, ShellCaptureOptions};
+use crate::shell_output::{execute_shell_with_capture, ShellCaptureOptions, ShellCaptureResult};
+use crate::tools::bash::build_shell_output;
 use crate::tools::tool_context::ExecutionToolContext;
 
 #[derive(Debug, Clone, JsonSchema, Deserialize)]
@@ -197,30 +198,99 @@ impl AgentTool for PowerShellTool {
                 .remove(&dir.to_string_lossy(), false, true, Some(&signal))
                 .await;
         }
-        let mut output = capture.output;
-        if capture.cancelled {
-            return Err(AgentError::Tool("PowerShell command aborted".into()));
-        }
-        if let Some(error) = capture.execution_error {
-            return Err(AgentError::Tool(error.to_string()));
-        }
-        if let Some(code) = capture.exit_code.filter(|code| *code != 0) {
-            output.push_str(&format!("\n\nPowerShell exited with code {code}"));
-            return Err(AgentError::Tool(output));
-        }
-        if output.trim().is_empty() {
-            output = "(no output)".into();
-        }
-        Ok(AgentToolResult {
-            content: vec![TextContentOrImage::text(output)],
-            ..Default::default()
-        })
+        // Reuse the bash terminal-output construction: a truncated tail must
+        // carry the same continuation notice and structured details instead
+        // of being returned as if it were the whole output.
+        capture_result(&capture)
     }
+}
+
+/// Terminal result for one capture. Split out from `execute` so the
+/// truncation/epilogue paths are testable without a live PowerShell.
+fn capture_result(capture: &ShellCaptureResult) -> Result<AgentToolResult, AgentError> {
+    let (mut output, mut details) = build_shell_output(capture);
+    details.exit_code = capture.exit_code;
+    if capture.cancelled {
+        return Err(AgentError::Tool("PowerShell command aborted".into()));
+    }
+    if let Some(error) = &capture.execution_error {
+        return Err(AgentError::Tool(error.to_string()));
+    }
+    if let Some(code) = capture.exit_code.filter(|code| *code != 0) {
+        output.push_str(&format!("\n\nPowerShell exited with code {code}"));
+        return Err(AgentError::Tool(output));
+    }
+    if output.trim().is_empty() {
+        output = "(no output)".into();
+    }
+    Ok(AgentToolResult {
+        content: vec![TextContentOrImage::text(output)],
+        details: serde_json::to_value(&details).unwrap_or(serde_json::Value::Null),
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A capture whose tail was truncated must still tell the model where the
+    /// rest of the output went (bash does; PowerShell used to drop the notice
+    /// and the details, so the model saw a silent prefix loss).
+    #[test]
+    fn truncated_capture_keeps_notice_and_details() {
+        let big = format!("{}\nlast line\n", "x".repeat(60 * 1024));
+        let truncation =
+            crate::truncate::truncate_tail(&big, crate::truncate::TruncationOptions::default());
+        assert!(truncation.truncated, "fixture must truncate");
+        let capture = ShellCaptureResult {
+            output: truncation.content.clone(),
+            truncation,
+            full_output_path: Some(PathBuf::from("C:/temp/pwsh.log")),
+            last_line_bytes: "last line".len(),
+            exit_code: Some(0),
+            cancelled: false,
+            truncated: true,
+            execution_error: None,
+        };
+        let result = capture_result(&capture).expect("clean exit is a success result");
+        let text = match result.content.first() {
+            Some(TextContentOrImage::Text(text)) => text.text.clone(),
+            other => panic!("expected one text block, got {other:?}"),
+        };
+        assert!(text.contains("[Showing"), "notice missing: {text}");
+        assert!(text.contains("Full output: C:/temp/pwsh.log"));
+        assert_eq!(result.details["full_output_path"], "C:/temp/pwsh.log");
+        assert_eq!(result.details["truncation"]["truncated"], true);
+        assert_eq!(result.details["exit_code"], 0);
+    }
+
+    /// Untruncated captures stay byte-identical and carry no truncation keys.
+    #[test]
+    fn untruncated_capture_is_unchanged() {
+        let truncation = crate::truncate::truncate_tail(
+            "plain output\n",
+            crate::truncate::TruncationOptions::default(),
+        );
+        let capture = ShellCaptureResult {
+            output: truncation.content.clone(),
+            truncation,
+            full_output_path: None,
+            last_line_bytes: 0,
+            exit_code: Some(0),
+            cancelled: false,
+            truncated: false,
+            execution_error: None,
+        };
+        let result = capture_result(&capture).expect("clean exit is a success result");
+        let text = match result.content.first() {
+            Some(TextContentOrImage::Text(text)) => text.text.clone(),
+            other => panic!("expected one text block, got {other:?}"),
+        };
+        assert_eq!(text, "plain output\n");
+        assert!(result.details.get("truncation").is_none());
+        assert!(result.details.get("full_output_path").is_none());
+    }
 
     fn touch(dir: &std::path::Path, name: &str) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();
