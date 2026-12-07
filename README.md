@@ -553,6 +553,12 @@ storage. Other areas use `local-host-v1/area-<name>/sessions` under the agent ho
 unless an explicit Session directory is supplied. A named area can set `maxAgents`
 (default 32, range 1–256) and `idleTimeoutSeconds` (default 0, disabled).
 
+Desktop adapters can set `RPI_LOCAL_HOST_POLICY` to an absolute JSON file containing
+`maxAgents` and `idleTimeoutSeconds`. This selects an isolated Host namespace and preserves
+ordinary native transcript storage. The daemon reads this policy for each newly opened session.
+The adapter can query the current count with `rpi __rpi_local_host_status <area>` without
+starting the Host. RPC clients can pass explicit `--extension` paths.
+
 ## Persistent Shared Host areas on macOS
 
 ```bash

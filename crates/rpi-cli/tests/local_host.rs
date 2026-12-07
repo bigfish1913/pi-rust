@@ -86,6 +86,78 @@ impl Client {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn desktop_policy_updates_new_connections_and_reports_capacity() {
+    timeout(Duration::from_secs(20), async {
+        // A short pathname leaves room for the native Unix socket suffix.
+        let root = tempfile::Builder::new().prefix("wh-").tempdir().unwrap();
+        let agent = root.path().join("agent");
+        let workspace = root.path().join("project");
+        let sessions = root.path().join("sessions");
+        std::fs::create_dir(&agent).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        write_fixture(&agent, provider.local_addr().unwrap());
+        // Global terminal Host preferences are independent of the desktop policy.
+        std::fs::write(agent.join("host.json"), r#"{"defaultTerminal":true}"#).unwrap();
+        let policy = root.path().join("work.json");
+        std::fs::write(
+            &policy,
+            r#"{"enabled":true,"area":"WorkrPi","maxAgents":1,"idleTimeoutSeconds":0}"#,
+        )
+        .unwrap();
+        let mut daemon = Command::new(env!("CARGO_BIN_EXE_rpi"))
+            .args(["__rpi_local_host", "workrpi"])
+            .current_dir(root.path())
+            .env("HOME", root.path())
+            .env("RPI_CODING_AGENT_DIR", &agent)
+            .env("RPI_CODING_AGENT_SESSION_DIR", &sessions)
+            .env("RPI_LOCAL_HOST_POLICY", &policy)
+            .env_remove("RPI_EXTENSIONS_DIR")
+            .env("RPI_OFFLINE", "1")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        use sha2::{Digest, Sha256};
+        let hash = format!(
+            "{:x}",
+            Sha256::digest(policy.as_os_str().as_encoded_bytes())
+        );
+        let socket = agent.join(format!("work-{}/area-workrpi/rpc.sock", &hash[..12]));
+        let (mut original, first) = Client::open(&socket, &workspace).await;
+        let (_, rejection) = Client::handshake(&socket, &workspace).await;
+        assert!(
+            rejection["message"]
+                .as_str()
+                .unwrap()
+                .contains("maxAgents: 1")
+        );
+        let status = || async {
+            let mut observer = Client::connect(&socket).await;
+            observer
+                .send(json!({"version":1,"status":true,"workspace":""}))
+                .await;
+            observer.next().await["current"].as_u64().unwrap()
+        };
+        assert_eq!(status().await, 1);
+        std::fs::write(&policy, r#"{"maxAgents":2,"idleTimeoutSeconds":1}"#).unwrap();
+        let (mut next, second) = Client::open(&socket, &workspace).await;
+        assert_eq!(first["host_pid"], second["host_pid"]);
+        assert_ne!(first["session_id"], second["session_id"]);
+        assert_eq!(status().await, 2);
+        assert_eq!(
+            next.until(|msg| msg["type"] == "host_idle_timeout").await["idleTimeoutSeconds"],
+            1
+        );
+        assert!(next.0.fill_buf().await.unwrap().is_empty());
+        assert!(original.history().await.contains("success"));
+        assert_eq!(status().await, 1);
+        daemon.kill().await.unwrap();
+    })
+    .await
+    .expect("desktop Host policy check timed out");
+}
+
 async fn provider_request(socket: &mut TcpStream) -> String {
     let mut reader = BufReader::new(socket);
     let mut body_size = None;

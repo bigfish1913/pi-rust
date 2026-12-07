@@ -159,6 +159,14 @@ async fn run_inner() -> i32 {
         return crate::local_host::run_daemon_command(&argv[1..]).await;
     }
 
+    #[cfg(unix)]
+    if argv
+        .first()
+        .is_some_and(|arg| arg == crate::local_host::STATUS_COMMAND)
+    {
+        return crate::local_host::run_status_command(&argv[1..]).await;
+    }
+
     // ---- `rpi --connect <addr>` — pure remote client ----
     // Intercepted before any provider / harness / session / extension work so
     // the client holds no local agent resources at all: it only connects to a

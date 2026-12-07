@@ -27,6 +27,8 @@ mod terminal_event;
 pub(crate) use terminal::{HostTerminal, NativeInput};
 
 pub(crate) const DAEMON_COMMAND: &str = "__rpi_local_host";
+pub(crate) const STATUS_COMMAND: &str = "__rpi_local_host_status";
+const POLICY_ENV: &str = "RPI_LOCAL_HOST_POLICY";
 const DEFAULT_AREA: &str = "default";
 const VERSION: u32 = 1;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -120,6 +122,8 @@ impl HostConfig {
 #[serde(deny_unknown_fields)]
 struct OpenSession {
     version: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    status: bool,
     workspace: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mini: Option<Box<MiniRequest>>,
@@ -219,6 +223,9 @@ enum OpenReply {
         session_id: String,
     },
     TerminalOpened,
+    Status {
+        current: usize,
+    },
     MiniFinished {
         exit_code: i32,
         text: Option<String>,
@@ -235,7 +242,7 @@ pub(crate) async fn run(mut args: Args) -> i32 {
         return EXIT_USAGE;
     }
     let home = AgentHome::process();
-    let config = match HostConfig::load(&home) {
+    let config = match host_config(&home) {
         Ok(config) => config,
         Err(message) => return exit_code(Err(message)),
     };
@@ -258,7 +265,7 @@ pub(crate) async fn run_daemon_command(args: &[String]) -> i32 {
         return EXIT_USAGE;
     }
     let home = AgentHome::process();
-    let config = match HostConfig::load(&home) {
+    let config = match host_config(&home) {
         Ok(config) => config,
         Err(message) => return exit_code(Err(message)),
     };
@@ -268,6 +275,112 @@ pub(crate) async fn run_daemon_command(args: &[String]) -> i32 {
             .await
             .map(|()| 0),
     )
+}
+
+fn policy_path() -> Option<PathBuf> {
+    std::env::var_os(POLICY_ENV).map(PathBuf::from)
+}
+
+fn host_config(home: &AgentHome) -> Result<HostConfig, String> {
+    if policy_path().is_some() {
+        Ok(HostConfig::default())
+    } else {
+        HostConfig::load(home)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopPolicy {
+    max_agents: usize,
+    idle_timeout_seconds: u32,
+}
+
+fn desktop_policy(path: &Path) -> Result<DesktopPolicy, String> {
+    if !path.is_absolute() {
+        return Err("desktop Host policy path must be absolute".into());
+    }
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(DesktopPolicy {
+                max_agents: MAX_CONFIGURED_AGENTS,
+                idle_timeout_seconds: 0,
+            });
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    if !file
+        .metadata()
+        .map_err(|error| error.to_string())?
+        .is_file()
+    {
+        return Err("desktop Host policy must be a regular file".into());
+    }
+    let mut data = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(|error| error.to_string())?;
+    let policy: DesktopPolicy =
+        serde_json::from_slice(&data).map_err(|_| "invalid desktop Host policy")?;
+    if data.len() as u64 > MAX_CONFIG_BYTES
+        || !(1..=MAX_CONFIGURED_AGENTS).contains(&policy.max_agents)
+    {
+        return Err("invalid desktop Host capacity".into());
+    }
+    Ok(policy)
+}
+
+pub(crate) async fn run_status_command(args: &[String]) -> i32 {
+    let [area] = args else { return EXIT_USAGE };
+    if !check_area(Some(area)) || policy_path().is_none() {
+        return EXIT_USAGE;
+    }
+    let result = async {
+        let directory = host_directory(&AgentHome::process(), area)?;
+        let current = match UnixStream::connect(directory.join("rpc.sock")).await {
+            Ok(mut stream) => {
+                check_peer(&stream).map_err(|error| error.to_string())?;
+                write_json(
+                    &mut stream,
+                    &OpenSession {
+                        version: VERSION,
+                        status: true,
+                        workspace: PathBuf::new(),
+                        mini: None,
+                        terminal: None,
+                        rpc: None,
+                    },
+                )
+                .await?;
+                let mut stream = BufReader::new(stream);
+                match timeout(WRITE_TIMEOUT, read_json::<OpenReply>(&mut stream))
+                    .await
+                    .map_err(|_| "desktop Host status timed out")??
+                {
+                    Some(OpenReply::Status { current }) => current,
+                    _ => return Err("desktop Host returned an invalid status".into()),
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                0
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        println!("{{\"current\":{current}}}");
+        Ok(0)
+    }
+    .await;
+    exit_code(result)
 }
 
 fn exit_code(result: Result<i32, String>) -> i32 {
@@ -310,7 +423,15 @@ fn current_uid() -> u32 {
 
 fn host_directory(home: &AgentHome, area: &str) -> Result<PathBuf, String> {
     let root = home.root().map_err(|error| error.to_string())?;
-    let base = root.join("local-host-v1");
+    let base = match policy_path() {
+        Some(path) if path.is_absolute() => {
+            use sha2::{Digest, Sha256};
+            let hash = format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()));
+            root.join(format!("work-{}", &hash[..12]))
+        }
+        Some(_) => return Err("desktop Host policy path must be absolute".into()),
+        None => root.join("local-host-v1"),
+    };
     ensure_private_directory(&base)?;
     let directory = if area == DEFAULT_AREA {
         base
@@ -411,9 +532,11 @@ async fn run_daemon(
     profile: Option<&AreaConfig>,
 ) -> Result<(), String> {
     let directory = host_directory(home, area)?;
+    let policy_path = policy_path();
     let args = Args {
         mode: Mode::Rpc,
-        session_dir: (area != DEFAULT_AREA).then(|| directory.join("sessions")),
+        session_dir: (policy_path.is_none() && area != DEFAULT_AREA)
+            .then(|| directory.join("sessions")),
         provider: profile.and_then(|config| config.provider.clone()),
         model: profile.and_then(|config| config.model.clone()),
         tools: profile.and_then(|config| config.tools.clone()),
@@ -453,7 +576,7 @@ async fn run_daemon(
         .filter(|config| config.idle_timeout_seconds != 0)
         .map(|config| Duration::from_secs(u64::from(config.idle_timeout_seconds)));
     let plugin_images = Arc::new(rpi_extensions::SharedPluginImages::default());
-    let capacity = Arc::new(Semaphore::new(max_agents));
+    let capacity = Arc::new(Semaphore::new(MAX_CONFIGURED_AGENTS));
     let rejections = Arc::new(Semaphore::new(MAX_CAPACITY_REJECTIONS));
     loop {
         let (stream, _) = match listener.accept().await {
@@ -474,29 +597,53 @@ async fn run_daemon(
         if check_peer(&stream).is_err() {
             continue;
         }
-        if let Ok(permit) = Arc::clone(&capacity).try_acquire_owned() {
+        let admission = policy_path.as_deref().map(desktop_policy).transpose();
+        let (limit, idle, error) = match admission {
+            Ok(Some(policy)) => (
+                policy.max_agents,
+                (policy.idle_timeout_seconds != 0)
+                    .then(|| Duration::from_secs(u64::from(policy.idle_timeout_seconds))),
+                None,
+            ),
+            Ok(None) => (max_agents, idle_timeout, None),
+            Err(error) => (0, None, Some(error)),
+        };
+        let current = MAX_CONFIGURED_AGENTS - capacity.available_permits();
+        let permit = (current < limit)
+            .then(|| Arc::clone(&capacity).try_acquire_owned().ok())
+            .flatten();
+        if let Some(permit) = permit {
             let home = home.clone();
             let args = args.clone();
             let plugin_images = plugin_images.clone();
+            let capacity = capacity.clone();
             tokio::spawn(async move {
                 let _permit = permit;
                 if let Err(error) =
-                    serve_session(stream, home, args, idle_timeout, plugin_images).await
+                    serve_session(stream, home, args, idle, plugin_images, capacity).await
                 {
                     tracing::debug!(%error, "local Host connection ended");
                 }
             });
         } else if let Ok(permit) = Arc::clone(&rejections).try_acquire_owned() {
-            let message = format!("Host area {area:?} is full (maxAgents: {max_agents})");
+            let message =
+                error.unwrap_or_else(|| format!("Host area {area:?} is full (maxAgents: {limit})"));
+            let capacity = capacity.clone();
             tokio::spawn(async move {
                 let _permit = permit;
                 let (input, mut output) = stream.into_split();
                 let mut input = BufReader::new(input);
-                if matches!(
-                    timeout(WRITE_TIMEOUT, read_json::<OpenSession>(&mut input)).await,
-                    Ok(Ok(Some(_)))
-                ) {
-                    let _ = write_json(&mut output, &OpenReply::Error { message }).await;
+                if let Ok(Ok(Some(request))) =
+                    timeout(WRITE_TIMEOUT, read_json::<OpenSession>(&mut input)).await
+                {
+                    let reply = if request.status && request.version == VERSION {
+                        OpenReply::Status {
+                            current: MAX_CONFIGURED_AGENTS - capacity.available_permits(),
+                        }
+                    } else {
+                        OpenReply::Error { message }
+                    };
+                    let _ = write_json(&mut output, &reply).await;
                 }
             });
         }
@@ -509,6 +656,7 @@ async fn serve_session(
     mut args: Args,
     idle_timeout: Option<Duration>,
     plugin_images: Arc<rpi_extensions::SharedPluginImages>,
+    capacity: Arc<Semaphore>,
 ) -> Result<(), String> {
     let (input, mut output) = stream.into_split();
     let mut input = BufReader::new(input);
@@ -524,6 +672,15 @@ async fn serve_session(
             &mut output,
             &OpenReply::Error {
                 message: "unsupported local Host protocol version".into(),
+            },
+        )
+        .await;
+    }
+    if open.status {
+        return write_json(
+            &mut output,
+            &OpenReply::Status {
+                current: MAX_CONFIGURED_AGENTS - capacity.available_permits() - 1,
             },
         )
         .await;
@@ -808,6 +965,7 @@ async fn run_mini_client(home: &AgentHome, area: &str, mut args: Args) -> Result
         &mut output,
         &OpenSession {
             version: VERSION,
+            status: false,
             workspace,
             mini: Some(Box::new(MiniRequest::new(args, input))),
             terminal: None,
@@ -826,7 +984,7 @@ async fn run_mini_client(home: &AgentHome, area: &str, mut args: Args) -> Result
             Ok(exit_code)
         }
         Some(OpenReply::Error { message }) => Err(message),
-        Some(OpenReply::TerminalOpened | OpenReply::Opened { .. }) => Err("local Host returned a session for a Mini run".into()),
+        Some(OpenReply::TerminalOpened | OpenReply::Opened { .. } | OpenReply::Status { .. }) => Err("local Host returned a session for a Mini run".into()),
         None => Err("local Host closed before returning a Mini result. Check that the area's running Host supports --mini".into()),
     }
 }
@@ -843,6 +1001,7 @@ async fn run_client(home: &AgentHome, area: &str, args: &Args) -> Result<i32, St
         &mut output,
         &OpenSession {
             version: VERSION,
+            status: false,
             workspace,
             mini: None,
             terminal: Some(terminal::TerminalRequest::new(args)),

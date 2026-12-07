@@ -406,6 +406,8 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
                 | "--fork-position"
                 | "--provider"
                 | "--model"
+                | "--extension"
+                | "-e"
                 | "--resource-config"
                 | "--resource-transition"
                 | "--permission-gate"
@@ -938,6 +940,7 @@ pub fn print_help() {
   --mode <mode>                  Output mode: text (default), json, or rpc
   --rpc-message-updates <mode>   RPC updates: compact-deltas (default) or snapshot (legacy)
   --host [area]                  Run in a shared local Host area (Unix), in TUI, RPC, or --mini mode
+  RPI_LOCAL_HOST_POLICY          Private session policy for desktop Host clients (Unix)
   --host[=area] --mini [prompt]   Run a one-shot text prompt in that Host
   --server [--port <n>] [--bind <ip>]
                                  Headless server: serve a remote-connectable agent (no TUI)

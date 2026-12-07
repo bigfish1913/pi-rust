@@ -30,6 +30,8 @@ pub(super) struct Request {
     snapshots: bool,
     permission_gate: bool,
     bypass: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extensions: Vec<PathBuf>,
 }
 
 impl Request {
@@ -51,6 +53,7 @@ impl Request {
             snapshots: args.rpc_message_updates == RpcMessageUpdates::Snapshot,
             permission_gate: args.unknown_flags.remove("permission-gate").is_some(),
             bypass: args.unknown_flags.remove("bypass").is_some(),
+            extensions: args.extension,
         }
     }
 
@@ -80,6 +83,11 @@ impl Request {
         args.resource_transition = self.resource_transition.map(|path| cwd.join(path));
         args.trust_override = self.trust_override;
         args.no_session = self.no_session;
+        args.extension = self
+            .extensions
+            .into_iter()
+            .map(|path| cwd.join(path))
+            .collect();
         args.native_durable = self.native_durable;
         if self.snapshots {
             args.rpc_message_updates = RpcMessageUpdates::Snapshot;
@@ -117,6 +125,7 @@ pub(super) async fn run_client(home: &AgentHome, area: &str, args: Args) -> Resu
         &mut output,
         &OpenSession {
             version: super::VERSION,
+            status: false,
             workspace,
             mini: None,
             terminal: None,
