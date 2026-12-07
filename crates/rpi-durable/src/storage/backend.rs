@@ -66,7 +66,7 @@ pub enum BackendError {
         actual: Option<u64>,
     },
     #[cfg(feature = "sqlite")]
-    Sqlite(rusqlite::Error),
+    Sqlite(rpi_tools::sql::Error),
 }
 
 impl fmt::Display for BackendError {
@@ -103,8 +103,8 @@ impl From<serde_json::Error> for BackendError {
 }
 
 #[cfg(feature = "sqlite")]
-impl From<rusqlite::Error> for BackendError {
-    fn from(error: rusqlite::Error) -> Self {
+impl From<rpi_tools::sql::Error> for BackendError {
+    fn from(error: rpi_tools::sql::Error) -> Self {
         Self::Sqlite(error)
     }
 }

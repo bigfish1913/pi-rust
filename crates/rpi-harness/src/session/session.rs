@@ -222,6 +222,12 @@ struct SessionBinding {
     /// Explicit host-owned durable capability. It is not invoked by the
     /// compatibility append methods until a backend migration opts in.
     durable_writer: Option<Arc<dyn SessionDurableWriter>>,
+    /// Host-owned **mirror** target (local patch, 2026-12-06): when set, every
+    /// normal transcript/record commit is also appended to this journal.
+    /// Unlike `durable_writer` this is invoked by the compatibility append
+    /// path, which is how a host moves session storage to an embedded DB
+    /// (redb/SQLite) while the JSONL write path stays compatible.
+    mirror_writer: Option<Arc<dyn SessionDurableWriter>>,
 }
 
 impl Clone for Session {
@@ -249,6 +255,7 @@ impl Session {
                 volatile_progress: None,
                 entry_commit_publisher: None,
                 durable_writer: None,
+                mirror_writer: None,
             })),
             id_generator: id_generator.unwrap_or_else(|| Arc::new(DefaultIdGenerator::new())),
         }
@@ -346,6 +353,7 @@ impl Session {
             volatile_progress: None,
             entry_commit_publisher: publisher,
             durable_writer: None,
+            mirror_writer: None,
         };
     }
 
@@ -353,6 +361,18 @@ impl Session {
     /// not change the default SessionStorage append path.
     pub fn set_durable_writer(&self, writer: Option<Arc<dyn SessionDurableWriter>>) {
         self.binding.write().unwrap().durable_writer = writer;
+    }
+
+    /// Install or clear the host-owned **mirror** journal. Unlike
+    /// [`Self::set_durable_writer`], the installed writer is appended to by
+    /// the normal transcript/record commit path (see [`Self::mirror_writer`]).
+    pub fn set_mirror_writer(&self, writer: Option<Arc<dyn SessionDurableWriter>>) {
+        self.binding.write().unwrap().mirror_writer = writer;
+    }
+
+    /// Return the installed mirror journal, if any.
+    pub fn mirror_writer(&self) -> Option<Arc<dyn SessionDurableWriter>> {
+        self.binding.read().unwrap().mirror_writer.clone()
     }
 
     /// Return the installed capability without creating one or changing the
@@ -907,6 +927,11 @@ impl Session {
             .batch_entry_was_absent(storage.as_ref(), &entry_id)
             .await;
         let result = storage.append_record_and_entry(record, entry, lane).await;
+        if let Ok((stamped_record, stamped_entry)) = &result {
+            if let Some(mirror) = self.mirror_writer() {
+                mirror.append_record_and_entry(stamped_record, stamped_entry)?;
+            }
+        }
         self.publish_batch_commit(
             storage.as_ref(),
             &entry_id,
@@ -959,6 +984,13 @@ impl Session {
         let result = storage
             .append_record_entry_and_record(before, entry, lane, after)
             .await;
+        if let Ok((before_stamped, entry_stamped, after_stamped)) = &result {
+            if let Some(mirror) = self.mirror_writer() {
+                mirror.append_record(before_stamped)?;
+                mirror.append_entry(entry_stamped)?;
+                mirror.append_record(after_stamped)?;
+            }
+        }
         self.publish_batch_commit(
             storage.as_ref(),
             &entry_id,
@@ -1275,6 +1307,9 @@ impl Session {
         };
         if let Ok(stamped) = &result {
             self.publish_entry_commit(stamped, lane);
+            if let Some(mirror) = self.mirror_writer() {
+                mirror.append_entry(stamped)?;
+            }
         }
         if let Some(started) = started {
             eprintln!(
@@ -1389,6 +1424,11 @@ impl Session {
             Some(expected) => storage.append_record_if_revision(record, expected).await,
             None => storage.append_record(record).await,
         };
+        if let Ok(stamped) = &result {
+            if let Some(mirror) = self.mirror_writer() {
+                mirror.append_record(stamped)?;
+            }
+        }
         if let Some(started) = started {
             eprintln!(
                 "RPI_SESSION_DIAGNOSTICS kind=record record_type={} append_ns={}",

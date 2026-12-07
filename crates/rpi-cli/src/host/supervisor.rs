@@ -429,7 +429,7 @@ async fn settle_owned(session: i32, log: &mut File) {
 /// Observe the exact epoch's committed Stop after worker death. A worker can
 /// die immediately after admitting it, before any in-memory notification.
 fn stop_admitted(directory: &Path, epoch: &str) -> io::Result<bool> {
-    use rusqlite::{Connection, OpenFlags};
+    use rpi_tools::sql::{Connection, OpenFlags};
     let database = directory.canonicalize()?.join("agents.sqlite3");
     let connection = Connection::open_with_flags(
         database,

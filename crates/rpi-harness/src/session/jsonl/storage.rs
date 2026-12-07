@@ -55,6 +55,9 @@ use super::cold_frames::{preview, recovery_batch, ResidentState};
 #[cfg(test)]
 #[path = "storage_compat_tests.rs"]
 mod compatibility_tests;
+#[cfg(all(test, feature = "redb-fs"))]
+#[path = "redb_fs_compat_tests.rs"]
+mod redb_fs_compat_tests;
 #[cfg(all(test, unix))]
 #[path = "exclusive_create_tests.rs"]
 mod exclusive_create_tests;

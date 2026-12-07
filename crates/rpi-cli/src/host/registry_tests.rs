@@ -215,7 +215,7 @@ async fn failed_commit_rolls_back_both_new_and_closing_permits() {
         .register(make_spec(AgentMode::Persistent))
         .await
         .unwrap();
-    let database = rusqlite::Connection::open(path.join("agents.sqlite3")).unwrap();
+    let database = rpi_tools::sql::Connection::open(path.join("agents.sqlite3")).unwrap();
     let reject = || {
         database
             .execute_batch(
@@ -450,7 +450,7 @@ async fn blocking_database_wait_does_not_block_current_thread_runtime() {
     let catalog = HostCatalog::open(path.clone(), HostConfig::default())
         .await
         .unwrap();
-    let database = rusqlite::Connection::open(path.join("agents.sqlite3")).unwrap();
+    let database = rpi_tools::sql::Connection::open(path.join("agents.sqlite3")).unwrap();
     database.execute_batch("BEGIN IMMEDIATE").unwrap();
     let caller = catalog.clone();
     let pending = tokio::spawn(async move { caller.register(make_spec(AgentMode::Mini)).await });
@@ -530,7 +530,7 @@ async fn failed_startup_classification_rolls_back_all_rows_and_epoch() {
     }
     records.sort_by_key(|r| r.spec.id);
     catalog.shutdown().await.unwrap();
-    let database = rusqlite::Connection::open(path.join("agents.sqlite3")).unwrap();
+    let database = rpi_tools::sql::Connection::open(path.join("agents.sqlite3")).unwrap();
     database
         .execute(
             "UPDATE agents SET data='invalid-json' WHERE id=?1",
@@ -552,7 +552,7 @@ async fn failed_startup_classification_rolls_back_all_rows_and_epoch() {
         records[0]
     );
     let epoch: String = database
-        .query_row("SELECT epoch FROM host_meta", [], |row| row.get(0))
+        .query_row("SELECT epoch FROM host_meta", (), |row| row.get(0))
         .unwrap();
     assert_eq!(epoch, old_epoch.to_string());
 }
@@ -564,7 +564,7 @@ async fn unknown_schema_fails_without_retaining_instance_ownership() {
         .await
         .unwrap();
     catalog.shutdown().await.unwrap();
-    let database = rusqlite::Connection::open(path.join("agents.sqlite3")).unwrap();
+    let database = rpi_tools::sql::Connection::open(path.join("agents.sqlite3")).unwrap();
     database.execute_batch("PRAGMA user_version=99").unwrap();
     assert!(matches!(
         HostCatalog::open(path.clone(), HostConfig::default()).await,
@@ -664,7 +664,7 @@ async fn unversioned_foreign_schema_is_not_taken_over() {
         .await
         .unwrap();
     catalog.shutdown().await.unwrap();
-    let database = rusqlite::Connection::open(path.join("agents.sqlite3")).unwrap();
+    let database = rpi_tools::sql::Connection::open(path.join("agents.sqlite3")).unwrap();
     database
         .execute_batch(
             "DROP TABLE agents; DROP TABLE host_meta;
@@ -677,7 +677,7 @@ async fn unversioned_foreign_schema_is_not_taken_over() {
         Err(CatalogError::InvalidRecord(_))
     ));
     let value: String = database
-        .query_row("SELECT value FROM sqlitex_foreign", [], |row| row.get(0))
+        .query_row("SELECT value FROM sqlitex_foreign", (), |row| row.get(0))
         .unwrap();
     assert_eq!(value, "keep");
 }
@@ -693,7 +693,7 @@ async fn indexed_revision_mismatch_is_not_silently_repaired_on_restart() {
         .await
         .unwrap();
     catalog.shutdown().await.unwrap();
-    let database = rusqlite::Connection::open(path.join("agents.sqlite3")).unwrap();
+    let database = rpi_tools::sql::Connection::open(path.join("agents.sqlite3")).unwrap();
     database
         .execute(
             "UPDATE agents SET revision=revision+1 WHERE id=?1",
@@ -705,7 +705,7 @@ async fn indexed_revision_mismatch_is_not_silently_repaired_on_restart() {
         Err(CatalogError::InvalidRecord(_))
     ));
     let revision: u64 = database
-        .query_row("SELECT revision FROM agents", [], |row| row.get(0))
+        .query_row("SELECT revision FROM agents", (), |row| row.get(0))
         .unwrap();
     assert_eq!(revision, record.revision + 1);
 }
@@ -721,14 +721,14 @@ async fn oversized_external_row_is_rejected_by_sqlite_before_json_decoding() {
         .await
         .unwrap();
     catalog.shutdown().await.unwrap();
-    let database = rusqlite::Connection::open(path.join("agents.sqlite3")).unwrap();
+    let database = rpi_tools::sql::Connection::open(path.join("agents.sqlite3")).unwrap();
     database
         .execute_batch("PRAGMA ignore_check_constraints=ON")
         .unwrap();
     database
         .execute(
             "UPDATE agents SET data=?1 WHERE id=?2",
-            rusqlite::params![
+            rpi_tools::sql::params![
                 "x".repeat(super::catalog::MAX_RECORD_BYTES * 4),
                 record.spec.id.to_string()
             ],

@@ -126,7 +126,7 @@ async fn service_stale_guard_does_not_turn_a_closefailed_owner_back_into_live() 
     let client = managed_restore(&service, &fixture, &record, binder(provider, None, None)).await;
     let idle = client.snapshot().await.unwrap();
     let guard = fixture.catalog.guard(&idle.record);
-    let db = rusqlite::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
+    let db = rpi_tools::sql::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
     db.execute_batch("CREATE TRIGGER reject_guarded_closed BEFORE UPDATE ON agents WHEN OLD.resident=1 AND NEW.resident=0 BEGIN SELECT RAISE(ABORT,'injected final Closed failure'); END;").unwrap();
     assert!(matches!(
         service.close_ordinary_guarded(record.spec.id, guard).await,
@@ -183,7 +183,7 @@ async fn guarded_closing_failure_keeps_owner_and_unconditional_shutdown_still_si
         .unwrap();
     permits(&gate.entered, 1).await;
     let running = client.snapshot().await.unwrap();
-    let db = rusqlite::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
+    let db = rpi_tools::sql::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
     db.execute_batch("CREATE TRIGGER reject_guarded_closing BEFORE UPDATE ON agents WHEN json_extract(NEW.data,'$.state')='closing' BEGIN SELECT RAISE(ABORT,'injected Closing failure'); END;").unwrap();
     assert!(matches!(
         service
@@ -329,7 +329,7 @@ async fn guarded_close_never_clears_a_startfailed_fence_without_a_native_owner()
         .record("service-guard-startfailed", &provider, false)
         .await;
     let service = HostService::new(fixture.catalog.clone());
-    let db = rusqlite::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
+    let db = rpi_tools::sql::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
     db.execute_batch("CREATE TRIGGER reject_start_rollback BEFORE UPDATE ON agents WHEN OLD.resident=1 AND NEW.resident=0 BEGIN SELECT RAISE(ABORT,'injected startup rollback failure'); END;").unwrap();
     assert!(matches!(
         service

@@ -16,6 +16,9 @@ categories = ["api-bindings", "asynchronous", "artificial-intelligence"]
 [features]
 # Opt-in only: enables the durable crate's SQLite journal backend for explicit integrations.
 durable-sqlite = ["rpi-durable/sqlite"]
+# 会话日志落 redb 的 FileSystem（会话库模式；见 rpi-tools::redb_fs）
+redb-fs = ["rpi-tools/redb-fs"]
+libsql-fs = ["rpi-tools/libsql-fs"]
 
 [dependencies]
 rpi-telemetry = { workspace = true }

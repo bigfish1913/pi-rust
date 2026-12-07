@@ -7,7 +7,8 @@
 use super::backend::{
     next_frame, next_frames, BackendError, DurableBackend, JournalFrame, JournalMutation,
 };
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use rpi_tools::sql::{Connection, Transaction, TransactionBehavior};
+use rpi_tools::sql_params as params;
 use std::path::Path;
 
 pub struct SqliteBackend {
@@ -50,7 +51,7 @@ impl SqliteBackend {
 
     fn current_sequence_from(connection: &Connection) -> Result<Option<u64>, BackendError> {
         let value: Option<i64> =
-            connection.query_row("SELECT MAX(sequence) FROM durable_journal", [], |row| {
+            connection.query_row("SELECT MAX(sequence) FROM durable_journal", (), |row| {
                 row.get(0)
             })?;
         value
@@ -66,7 +67,7 @@ impl SqliteBackend {
             "SELECT sequence, timestamp, kind, payload
              FROM durable_journal ORDER BY sequence ASC",
         )?;
-        let rows = statement.query_map([], |row| {
+        let rows = statement.query_map((), |row| {
             let sequence: i64 = row.get(0)?;
             let timestamp = row.get(1)?;
             let kind = row.get(2)?;
@@ -224,7 +225,7 @@ mod tests {
             .execute(
                 "INSERT INTO durable_journal(sequence, timestamp, kind, payload)
                  VALUES (3, 3, 'test', '{\"sequence\":3}')",
-                [],
+                (),
             )
             .unwrap();
 

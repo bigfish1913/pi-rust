@@ -296,7 +296,7 @@ async fn administrative_stop_failed_settlement_publishes_uncertain_and_keeps_ret
     )
     .unwrap();
     let request = administrative_request(&grant, &fixture.catalog, LifecycleAction::Stop {});
-    let db = rusqlite::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
+    let db = rpi_tools::sql::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
     db.execute_batch("CREATE TRIGGER reject_administrative_closed BEFORE UPDATE ON agents WHEN NEW.resident=0 BEGIN SELECT RAISE(ABORT,'injected final Closed failure'); END;").unwrap();
     let receipt = coordinator.execute(&grant, request.clone()).await.unwrap();
     assert!(matches!(receipt.status, LifecycleState::Uncertain { .. }));

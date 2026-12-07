@@ -3,8 +3,9 @@
 use super::MAX_TRUSTED_PROFILES;
 use super::{AgentId, CatalogError, CatalogResult};
 #[cfg(unix)]
-use rusqlite::OptionalExtension;
-use rusqlite::{params, Connection};
+use rpi_tools::sql::OptionalExtension;
+use rpi_tools::sql::Connection;
+use rpi_tools::sql_params as params;
 use std::collections::BTreeMap;
 
 pub(super) type BindingVersion = [u8; 32];
@@ -109,9 +110,7 @@ pub(super) fn finish_close(
 
 pub(super) fn recover(connection: &Connection) -> CatalogResult<()> {
     connection.execute(
-        "UPDATE recovery_members SET binding=NULL, close_pending=0 WHERE close_pending=1",
-        [],
-    )?;
+        "UPDATE recovery_members SET binding=NULL, close_pending=0 WHERE close_pending=1", (), )?;
     Ok(())
 }
 

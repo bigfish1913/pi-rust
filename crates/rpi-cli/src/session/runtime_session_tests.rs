@@ -1,11 +1,11 @@
 use super::*;
 
 fn write_selector_fixture(path: &Path, id: &str, cwd: &str) {
-    use rpi_harness::session::jsonl::{codec::encode_header, JsonlV4Header};
+    use rpi_harness::session::jsonl::{JsonlV4Header, codec::encode_header};
 
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let header = JsonlV4Header::new(id.into(), 1, cwd.into(), None, None, None);
-    std::fs::write(path, encode_header(&header)).unwrap();
+    let bytes = encode_header(&header);
+    crate::session::write_session_bytes(path, bytes.as_bytes()).unwrap();
 }
 
 #[tokio::test]
@@ -17,12 +17,18 @@ async fn saved_session_selectors_prefer_exact_matches_and_report_ambiguity() {
     let new = root.join("second/work-prefix-one-extra.jsonl");
     write_selector_fixture(&old, "prefix-one", &cwd);
     write_selector_fixture(&new, "prefix-one-extra", &cwd);
-    std::fs::File::options()
-        .write(true)
-        .open(&old)
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
-        .unwrap();
+    if crate::session::session_store_is_db() {
+        // 库模式没有文件 mtime：重写 new 让它的库内 mtime 最新（期望排序）。
+        let bytes = crate::session::read_session_bytes(&new).unwrap();
+        crate::session::write_session_bytes(&new, &bytes).unwrap();
+    } else {
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+    }
     let listed = list_session_metadata_in_dir(&cwd, &root).await.unwrap();
     assert_eq!(listed[0].id, "prefix-one-extra");
 
@@ -46,15 +52,19 @@ async fn saved_session_selectors_prefer_exact_matches_and_report_ambiguity() {
     let fork_error = resolve_fork_source("prefix-", &cwd, &root)
         .await
         .unwrap_err();
-    assert!(restore_error
-        .to_string()
-        .contains("multiple saved sessions"));
+    assert!(
+        restore_error
+            .to_string()
+            .contains("multiple saved sessions")
+    );
     assert_eq!(restore_error.to_string(), fork_error.to_string());
     for selector in ["directory-only", "absent.jsonl", ""] {
-        assert!(find_session_metadata(selector, &cwd, &root)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            find_session_metadata(selector, &cwd, &root)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     write_selector_fixture(&root.join("second/duplicate.jsonl"), "prefix-one", &cwd);
@@ -71,7 +81,11 @@ async fn saved_session_selectors_prefer_exact_matches_and_report_ambiguity() {
         let error = resolve_restore_target(&selection, &cwd).await.unwrap_err();
         assert!(error.to_string().contains("multiple saved sessions"));
     }
-    let old_file = std::fs::canonicalize(&old).unwrap();
+    let old_file = if crate::session::session_store_is_db() {
+        old.clone()
+    } else {
+        std::fs::canonicalize(&old).unwrap()
+    };
     let selected = find_session_metadata(&old.to_string_lossy(), &cwd, &root)
         .await
         .unwrap()
@@ -90,7 +104,8 @@ async fn saved_session_paths_name_only_the_target_and_skip_unrelated_bad_headers
     write_selector_fixture(&other, "outside", &cwd);
     write_selector_fixture(&root.join("legacy.jsonl"), "legacy", &cwd);
     let corrupt = root.join("project/corrupt.jsonl");
-    std::fs::write(&corrupt, b"\xff\n").unwrap();
+    let corrupt_bytes = b"\xff\n";
+    crate::session::write_session_bytes(&corrupt, corrupt_bytes).unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(root.join("missing-directory"), root.join("dangling")).unwrap();
 
@@ -110,10 +125,12 @@ async fn saved_session_paths_name_only_the_target_and_skip_unrelated_bad_headers
         "sessions/project/corrupt.jsonl",
         "./outside.jsonl",
     ] {
-        assert!(find_session_metadata(selector, &cwd, &root)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            find_session_metadata(selector, &cwd, &root)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
     assert!(
         resolve_fork_source("sessions/project/missing-selected.jsonl", &cwd, &root)
@@ -128,10 +145,12 @@ async fn saved_session_paths_name_only_the_target_and_skip_unrelated_bad_headers
     let external = resolve_fork_source("./outside.jsonl", &cwd, &root)
         .await
         .unwrap();
-    assert_eq!(
-        Path::new(&external.path),
+    let expected = if crate::session::session_store_is_db() {
+        other
+    } else {
         std::fs::canonicalize(other).unwrap()
-    );
+    };
+    assert_eq!(Path::new(&external.path), expected);
 }
 
 struct RestoreConfig(Option<std::ffi::OsString>);
@@ -283,6 +302,15 @@ async fn selected_root_survives_build_runtime_actions_and_both_reload_host_paths
             .unwrap();
         assert_eq!(metadata.len(), 3, "{mode}");
         for meta in metadata {
+            if crate::session::session_store_is_db() {
+                let applied = crate::session::session_locked(std::path::Path::new(&meta.path));
+                if meta.id == fork_id {
+                    assert!(applied, "{mode}: fork copy must hold the lease");
+                } else {
+                    assert!(!applied, "{mode}: other sessions must stay free");
+                }
+                continue;
+            }
             let lock = std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
@@ -328,9 +356,9 @@ async fn importing_a_torn_tail_repairs_only_the_private_copy() {
     let session = create_jsonl_session(&source_root, &cwd).await.unwrap();
     session.set_name(Some("preserved")).await.unwrap();
     let path = list_session_files_sync(&source_root).remove(0);
-    let mut content = std::fs::read(&path).unwrap();
+    let mut content = crate::session::read_session_bytes(&path).unwrap();
     content.extend_from_slice(b"{\"kind\":");
-    std::fs::write(&path, &content).unwrap();
+    crate::session::write_session_bytes(&path, &content).unwrap();
     // Import opens a fresh writer binding for the copied artifact; release the
     // fixture's original storage lease first.
     drop(session);
@@ -340,11 +368,13 @@ async fn importing_a_torn_tail_repairs_only_the_private_copy() {
         imported.get_name().await.unwrap().as_deref(),
         Some("preserved")
     );
-    assert_eq!(std::fs::read(&path).unwrap(), content);
+    assert_eq!(crate::session::read_session_bytes(&path).unwrap(), content);
     let saved = list_session_files_sync(&root).remove(0);
-    assert!(!std::fs::read_to_string(saved)
-        .unwrap()
-        .ends_with("{\"kind\":"));
+    assert!(
+        !String::from_utf8(crate::session::read_session_bytes(&saved).unwrap())
+            .unwrap()
+            .ends_with("{\"kind\":")
+    );
 }
 
 #[tokio::test]
@@ -509,12 +539,14 @@ async fn fork_takes_a_session_file_outside_the_session_directory() {
     std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
     // Move the complete recovery pair, not only the history manifest.
     let original = list_session_files_sync(&source_root).remove(0);
-    std::fs::copy(&original, &copy).unwrap();
-    std::fs::copy(
-        format!("{}.progress.jsonl", original.display()),
-        format!("{}.progress.jsonl", copy.display()),
-    )
-    .unwrap();
+    // 外部副本：按存储模式拷字节（库模式里 original 是库键，不在磁盘上）。
+    let bytes = crate::session::read_session_bytes(&original).unwrap();
+    crate::session::write_session_bytes(&copy, &bytes).unwrap();
+    let progress = std::path::PathBuf::from(format!("{}.progress.jsonl", original.display()));
+    let progress_copy = std::path::PathBuf::from(format!("{}.progress.jsonl", copy.display()));
+    if let Ok(bytes) = crate::session::read_session_bytes(&progress) {
+        crate::session::write_session_bytes(&progress_copy, &bytes).unwrap();
+    }
     let root = temporary.path().join("sessions");
     let forked =
         fork_session_at_launch(&copy.to_string_lossy(), &root, &cwd, None, None, None, None)
@@ -539,7 +571,7 @@ async fn launch_fork_cuts_at_or_before_a_historical_message() {
     }
     let custom = source.append_custom_entry("test", None).await.unwrap();
     let path = list_session_files_sync(&root).remove(0);
-    let original = std::fs::read(&path).unwrap();
+    let original = crate::session::read_session_bytes(&path).unwrap();
     let launch = |entry: &str, position: &str| {
         let args = crate::args::parse_args(&[
             "--fork".into(),
@@ -562,10 +594,12 @@ async fn launch_fork_cuts_at_or_before_a_historical_message() {
     for entry in ["missing", &custom] {
         let args = launch(entry, "at");
         let selection = select_session_in_dir(&args, root.clone());
-        assert!(build_session(&selection, &cwd, None, None, None)
-            .await
-            .is_err());
+        assert!(
+            build_session(&selection, &cwd, None, None, None)
+                .await
+                .is_err()
+        );
     }
     assert_eq!(list_session_files_sync(&root).len(), 3);
-    assert_eq!(std::fs::read(path).unwrap(), original);
+    assert_eq!(crate::session::read_session_bytes(&path).unwrap(), original);
 }

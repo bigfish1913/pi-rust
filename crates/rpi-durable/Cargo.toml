@@ -12,14 +12,14 @@ description = "Native rpi durable domain, runtime and journal storage"
 
 [features]
 default = []
-sqlite = ["dep:rusqlite"]
+sqlite = ["dep:rpi-tools", "rpi-tools/libsql-fs"]
 
 [dependencies]
 fs2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-rusqlite = { workspace = true, optional = true }
+rpi-tools = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

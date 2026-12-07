@@ -84,8 +84,8 @@ impl Fixture {
             profile: self.reference,
         })
     }
-    fn db(&self) -> rusqlite::Connection {
-        rusqlite::Connection::open(self.root.path().join("host/agents.sqlite3")).unwrap()
+    fn db(&self) -> rpi_tools::sql::Connection {
+        rpi_tools::sql::Connection::open(self.root.path().join("host/agents.sqlite3")).unwrap()
     }
 }
 async fn idle(coordinator: &AdministrativeCoordinator) {
@@ -514,7 +514,7 @@ async fn failed_prepare_checkpoint_cannot_execute_or_claim_a_visible_intent() {
     let reader = fixture.db();
     reader.execute_batch("BEGIN").unwrap();
     let _: i64 = reader
-        .query_row("SELECT count(*) FROM lifecycle_requests", [], |row| {
+        .query_row("SELECT count(*) FROM lifecycle_requests", (), |row| {
             row.get(0)
         })
         .unwrap();

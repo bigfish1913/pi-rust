@@ -296,7 +296,7 @@ async fn service_shutdown_preserves_a_failed_close_and_explicit_retry_can_settle
         .await;
     let service = HostService::new(fixture.catalog.clone());
     let client = managed_restore(&service, &fixture, &record, binder(provider, None, None)).await;
-    let db = rusqlite::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
+    let db = rpi_tools::sql::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
     db.execute_batch("CREATE TRIGGER refuse_closed BEFORE UPDATE ON agents WHEN OLD.resident = 1 AND NEW.resident = 0 BEGIN SELECT RAISE(ABORT, 'synthetic close failure'); END;").unwrap();
     assert!(matches!(
         service.shutdown().await,
@@ -359,7 +359,7 @@ async fn service_failed_start_rollback_retains_a_reconciliation_fence() {
         .record("managed-start-rollback-failure", &provider, false)
         .await;
     let service = HostService::new(fixture.catalog.clone());
-    let db = rusqlite::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
+    let db = rpi_tools::sql::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
     db.execute_batch("CREATE TRIGGER refuse_rollback BEFORE UPDATE ON agents WHEN OLD.resident = 1 AND NEW.resident = 0 BEGIN SELECT RAISE(ABORT, 'synthetic rollback failure'); END;").unwrap();
     assert!(matches!(
         service
@@ -424,7 +424,7 @@ async fn service_closing_transition_failure_settles_execution_but_keeps_native_w
         .await
         .unwrap();
     permits(&gate.entered, 1).await;
-    let db = rusqlite::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
+    let db = rpi_tools::sql::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
     db.execute_batch("CREATE TRIGGER refuse_closing BEFORE UPDATE ON agents WHEN NEW.resident = 1 AND NEW.busy = 1 AND NEW.executing = 0 BEGIN SELECT RAISE(ABORT, 'synthetic closing failure'); END;").unwrap();
     assert!(matches!(
         service.close_ordinary(record.spec.id).await,
@@ -1059,7 +1059,7 @@ async fn daemon_failed_shutdown_retains_query_access_owner_and_singleton_until_r
         binder(provider, None, None),
     )
     .await;
-    let db = rusqlite::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
+    let db = rpi_tools::sql::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
     db.execute_batch("CREATE TRIGGER refuse_closed BEFORE UPDATE ON agents WHEN OLD.resident = 1 AND NEW.resident = 0 BEGIN SELECT RAISE(ABORT, 'synthetic close failure'); END;").unwrap();
     assert!(daemon.shutdown().await.is_err());
     assert!(!daemon.service().is_closed());

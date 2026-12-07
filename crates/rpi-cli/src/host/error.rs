@@ -60,7 +60,7 @@ pub enum CatalogError {
     #[error("host registry I/O failed")]
     Io(#[from] std::io::Error),
     #[error("host registry database operation failed")]
-    Database(#[from] rusqlite::Error),
+    Database(#[from] rpi_tools::sql::Error),
     #[error("host registry encoding is invalid")]
     Encoding(#[from] serde_json::Error),
 }

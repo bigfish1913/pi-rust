@@ -144,11 +144,11 @@ async fn guarded_close_losing_the_catalog_revision_cas_does_not_cancel_or_retire
     );
     // Undo ONLY this test's synthetic out-of-band mutation so the held native
     // run can settle normally. This is not a supported operator recovery API.
-    let db = rusqlite::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
+    let db = rpi_tools::sql::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
     assert_eq!(
         db.execute(
             "UPDATE agents SET revision=?2,data=?3 WHERE id=?1",
-            rusqlite::params![
+            rpi_tools::sql::params![
                 record.spec.id.to_string(),
                 running.record.revision as i64,
                 serde_json::to_string(&running.record).unwrap()
@@ -184,7 +184,7 @@ async fn guarded_close_database_admission_failure_is_not_unconditional_shutdown(
     permits(&gate.entered, 1).await;
     let running = client.snapshot().await.unwrap();
     let guard = fixture.catalog.guard(&running.record);
-    let db = rusqlite::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
+    let db = rpi_tools::sql::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
     db.execute_batch("CREATE TRIGGER refuse_guarded_closing BEFORE UPDATE ON agents WHEN json_extract(NEW.data, '$.state') = 'closing' BEGIN SELECT RAISE(ABORT, 'injected Closing failure'); END;").unwrap();
     assert!(matches!(
         owner.close_guarded(guard).await,

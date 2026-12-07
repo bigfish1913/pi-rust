@@ -221,7 +221,7 @@ pub(super) async fn import_session(
     let SessionLane { harness, lane } = session_lane;
     state.history_page.invalidate();
     let src = cwd.join(path);
-    if !src.is_file() {
+    if !src.is_file() && !crate::session::session_file_exists(&src) {
         add_error_message(
             &state.notice_container(),
             &format!("Import source not found: {path}"),

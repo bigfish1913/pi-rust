@@ -111,6 +111,12 @@ fn validate_session_id(id: &str) -> SessionResult<()> {
 /// `/session` picker) can resolve the same per-cwd directory the repo writes
 /// into, instead of duplicating the encoding and drifting from the open path.
 pub fn jsonl_session_directory_name(cwd: &str) -> String {
+    // Windows canonicalize 会给出 `\\?\` 前缀；`?` 在 Windows 文件名里非法，先
+    // 剥掉（否则文件模式建目录报 os error 123）。
+    let cwd = cwd
+        .strip_prefix("\\\\?\\")
+        .or_else(|| cwd.strip_prefix("//?/"))
+        .unwrap_or(cwd);
     let stripped = cwd
         .strip_prefix('/')
         .or_else(|| cwd.strip_prefix('\\'))
@@ -118,7 +124,7 @@ pub fn jsonl_session_directory_name(cwd: &str) -> String {
     let replaced: String = stripped
         .chars()
         .map(|c| match c {
-            '/' | '\\' | ':' => '-',
+            '/' | '\\' | ':' | '?' | '*' | '"' | '<' | '>' | '|' => '-',
             other => other,
         })
         .collect();
@@ -697,6 +703,7 @@ async fn jsonl_session_directories(
         fs.exists(&sessions_root, None).await,
         &format!("Failed to check sessions directory {sessions_root}"),
     )?;
+    eprintln!("[list] root={sessions_root} exists={root_exists}");
     if !root_exists {
         return Ok(Vec::new());
     }
@@ -719,12 +726,36 @@ async fn list_jsonl_session_metadata(
     query: &JsonlSessionListOptions,
     requested_id: Option<&str>,
 ) -> SessionResult<Vec<JsonlSessionMetadata>> {
+    let mut metadata = list_jsonl_session_metadata_in_cwd(repo, query.cwd.as_deref(), requested_id).await?;
+    eprintln!("[list] cwd={:?} first={}", query.cwd, metadata.len());
+    // 项目作用域只扫该 cwd 的编码目录（上游语义）。若那一个目录不存在——
+    // 库模式下会话可能来自别的桶（目录只存在于库里、或 cwd 编码不同）——
+    // 回退到全量扫描再按 header cwd 过滤，保持"只返回该项目"的语义不变。
+    if metadata.is_empty() {
+        if let Some(cwd) = query.cwd.as_deref() {
+            metadata = list_jsonl_session_metadata_in_cwd(repo, None, requested_id)
+                .await?
+                .into_iter()
+                .filter(|meta| meta.cwd == cwd)
+                .collect();
+        }
+    }
+    Ok(metadata)
+}
+
+async fn list_jsonl_session_metadata_in_cwd(
+    repo: &JsonlSessionRepo,
+    cwd: Option<&str>,
+    requested_id: Option<&str>,
+) -> SessionResult<Vec<JsonlSessionMetadata>> {
     let fs = &repo.fs;
     let mut metadata: Vec<JsonlSessionMetadata> = Vec::new();
-    for directory in jsonl_session_directories(repo, query.cwd.as_deref()).await? {
+    let dirs = jsonl_session_directories(repo, cwd).await?;
+    eprintln!("[list] dirs={dirs:?}");
+    for directory in dirs {
         let entries = match fs.list_dir(&directory, None).await {
             Ok(entries) => entries,
-            Err(error) if query.cwd.is_none() => {
+            Err(error) if cwd.is_none() => {
                 tracing::debug!(%directory, %error, "skipping unreadable session directory");
                 continue;
             }

@@ -403,7 +403,7 @@ async fn reserved_stop_publication_failure_retains_catalog_and_never_fakes_a_ter
     let service = HostService::new(fixture.catalog.clone());
     let request = reserved_request(&fixture.catalog, LifecycleAction::Stop {});
     let owned_request = request.clone();
-    let db = rusqlite::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
+    let db = rpi_tools::sql::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
     db.execute_batch("CREATE TRIGGER reject_reserved_stop_result BEFORE UPDATE ON lifecycle_requests WHEN NEW.status='succeeded' BEGIN SELECT RAISE(ABORT,'injected stop publication failure'); END;").unwrap();
     let result = service
         .with_stop_reservation(false, move |reserved| {

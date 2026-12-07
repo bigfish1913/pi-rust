@@ -617,7 +617,7 @@ async fn mini_owner_failed_final_lost_keeps_capacity_and_same_owner_for_close_re
         let record = registered(&fixture, "mini-close-retry").await;
         let service = HostService::new(fixture.catalog.clone());
         let client = start(&service, &record, "http://127.0.0.1:9/v1", MiniLimits::default()).await;
-        let db = rusqlite::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
+        let db = rpi_tools::sql::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
         db.execute_batch("CREATE TRIGGER refuse_mini_lost BEFORE UPDATE ON agents WHEN OLD.resident=1 AND NEW.resident=0 BEGIN SELECT RAISE(ABORT,'injected final Mini Lost failure'); END;").unwrap();
         assert!(matches!(service.shutdown().await, Err(ServiceError::ShutdownIncomplete { owners: 1 })));
         assert!(!service.is_closed());

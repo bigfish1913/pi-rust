@@ -5,7 +5,8 @@
 use super::{
     AgentId, CatalogError, CatalogResult, ControlScopeId, HostEpoch, ProfileRef, RequestId, RunId,
 };
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rpi_tools::sql::{Connection, OptionalExtension, TransactionBehavior};
+use rpi_tools::sql_params as params;
 use serde::{Deserialize, Serialize};
 
 #[cfg(all(test, unix))]
@@ -24,7 +25,7 @@ const MAX_BYTES: usize = 4096;
 /// results cannot grant a fresh execution owner or acknowledge a receipt.
 pub(super) fn checkpoint(connection: &Connection) -> CatalogResult<()> {
     let (busy, logged, synced): (i64, i64, i64) =
-        connection.query_row("PRAGMA wal_checkpoint(FULL)", [], |row| {
+        connection.query_row("PRAGMA wal_checkpoint(FULL)", (), |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
     if busy != 0 || logged < 0 || synced < logged {
@@ -268,7 +269,7 @@ fn decode(row: Stored) -> CatalogResult<LifecycleReceipt> {
     }
     Ok(receipt)
 }
-fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Stored> {
+fn row(row: &rpi_tools::sql::Row<'_>) -> rpi_tools::sql::Result<Stored> {
     Ok((
         row.get(0)?,
         row.get(1)?,
@@ -305,7 +306,7 @@ fn update(connection: &Connection, receipt: &LifecycleReceipt) -> CatalogResult<
 /// advances epoch. Validate every bounded row before committing any changes.
 pub(super) fn recover(connection: &Connection, previous: HostEpoch) -> CatalogResult<()> {
     let count: usize =
-        connection.query_row("SELECT count(*) FROM lifecycle_requests", [], |r| r.get(0))?;
+        connection.query_row("SELECT count(*) FROM lifecycle_requests", (), |r| r.get(0))?;
     if count > MAX_LIFECYCLE_REQUESTS {
         return Err(CatalogError::InvalidRecord("lifecycle capacity exceeded"));
     }
@@ -315,7 +316,7 @@ pub(super) fn recover(connection: &Connection, previous: HostEpoch) -> CatalogRe
             let mut statement = connection.prepare("SELECT scope_id,request_id,epoch,agent_id,status,data FROM lifecycle_requests WHERE (scope_id,request_id) > (?1,?2) ORDER BY scope_id,request_id LIMIT 128")?;
             let rows = statement
                 .query_map(params![cursor.0, cursor.1], row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+                .collect::<rpi_tools::sql::Result<Vec<_>>>()?;
             rows
         };
         if rows.is_empty() {
@@ -362,7 +363,7 @@ pub(super) fn prepare(
         return Err(CatalogError::EpochConflict);
     }
     let count: usize =
-        transaction.query_row("SELECT count(*) FROM lifecycle_requests", [], |r| r.get(0))?;
+        transaction.query_row("SELECT count(*) FROM lifecycle_requests", (), |r| r.get(0))?;
     if count >= MAX_LIFECYCLE_REQUESTS {
         return Err(CatalogError::LifecycleCapacity);
     }

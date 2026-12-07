@@ -423,8 +423,8 @@ async fn a_second_binding_cannot_reuse_or_close_another_agents_dll_custody() {
     service.shutdown().await.unwrap();
 }
 
-fn refuse_idle(fixture: &Fixture) -> rusqlite::Connection {
-    let db = rusqlite::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
+fn refuse_idle(fixture: &Fixture) -> rpi_tools::sql::Connection {
+    let db = rpi_tools::sql::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
     db.execute_batch("CREATE TRIGGER refuse_idle BEFORE UPDATE ON agents WHEN NEW.resident = 1 AND NEW.busy = 0 BEGIN SELECT RAISE(ABORT, 'synthetic Idle failure'); END;").unwrap();
     db
 }

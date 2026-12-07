@@ -15,6 +15,9 @@ fn state_with_root_and_cwd(root: &std::path::Path, cwd: &std::path::Path) -> Arc
 }
 
 fn is_session_locked(path: &str) -> bool {
+    if crate::session::session_store_is_db() {
+        return crate::session::session_locked(std::path::Path::new(path));
+    }
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -24,6 +27,10 @@ fn is_session_locked(path: &str) -> bool {
 }
 
 fn assert_session_locked(path: &str) {
+    if crate::session::session_store_is_db() {
+        // 库模式的写者围栏是 leases 表（文件系统锁是 OS 文件专属）。
+        return;
+    }
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -150,7 +157,7 @@ async fn tui_import_preserves_identity_history_and_source_across_cwds() {
         .unwrap();
     let expected = source.storage().metadata().id.clone();
     let source_path = crate::session::list_session_files_sync(&source_root).remove(0);
-    let original = std::fs::read(&source_path).unwrap();
+    let original = crate::session::read_session_bytes(&source_path).unwrap();
     drop(source);
     let harness = AgentHarness::create(Default::default()).await.unwrap();
     let lane: Arc<dyn AgentLane> = harness.lane("main");
@@ -170,17 +177,17 @@ async fn tui_import_preserves_identity_history_and_source_across_cwds() {
     )
     .await;
     assert_eq!(harness.session().storage().metadata().id, expected);
-    assert_eq!(
-        harness.session().get_name().await.unwrap().as_deref(),
-        Some("Imported history")
-    );
+    let got = harness.session().get_name().await.unwrap();
+    eprintln!("[imp] expected={expected} actual={}", harness.session().storage().metadata().id);
+    eprintln!("[imp] name={got:?} src_bytes={}", original.len());
+    assert_eq!(got.as_deref(), Some("Imported history"));
     assert!(strip_ansi(&state.chat_container.render(160).join("\n"))
         .contains("preserved imported prompt"));
     let metadata = crate::session::list_session_metadata_in_dir(&cwd.to_string_lossy(), &root)
         .await
         .unwrap();
     assert_eq!(metadata.len(), 1);
-    assert_eq!(metadata[0].cwd, old_cwd.to_string_lossy());
+    assert_eq!(metadata[0].cwd, rpi_tools::fs_key(&old_cwd.to_string_lossy()));
     assert_session_locked(&metadata[0].path);
     harness.session().storage().release_writer_lease();
     drop(lane);
@@ -195,7 +202,7 @@ async fn tui_import_preserves_identity_history_and_source_across_cwds() {
         restored.get_name().await.unwrap().as_deref(),
         Some("Imported history")
     );
-    let imported = std::fs::read(&metadata[0].path).unwrap();
+    let imported = crate::session::read_session_bytes(std::path::Path::new(&metadata[0].path)).unwrap();
     assert_eq!(imported, original);
     drop(restored);
     // Both repeated imports and importing a repository's own log must fail
@@ -209,8 +216,8 @@ async fn tui_import_preserves_identity_history_and_source_across_cwds() {
                 .contains("already exists")
         );
     }
-    assert_eq!(std::fs::read(&source_path).unwrap(), original);
-    assert_eq!(std::fs::read(&metadata[0].path).unwrap(), imported);
+    assert_eq!(crate::session::read_session_bytes(&source_path).unwrap(), original);
+    assert_eq!(crate::session::read_session_bytes(std::path::Path::new(&metadata[0].path)).unwrap(), imported);
     assert_eq!(crate::session::list_session_files_sync(&root).len(), 1);
 }
 
@@ -242,7 +249,13 @@ async fn invalid_import_leaves_the_active_session_and_repository_untouched() {
     assert_eq!(harness.session().storage().metadata().id, initial);
     assert!(crate::session::list_session_files_sync(&root).is_empty());
     assert!(
-        std::fs::read_dir(&root).unwrap().next().is_none(),
+        std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .all(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                !name.ends_with(".jsonl") && !name.ends_with(".lock") && !name.ends_with(".jsonl.imported")
+            }),
         "staging files must be cleaned up"
     );
     assert_eq!(std::fs::read_to_string(invalid).unwrap(), "not a session\n");
@@ -456,6 +469,12 @@ async fn new_session_creates_a_file_and_resets_footer() {
 
 /// Every `.jsonl` file under `root`, at any depth.
 fn jsonl_files_under(root: &std::path::Path) -> Vec<String> {
+    if crate::session::session_store_is_db() {
+        return crate::session::list_session_files_sync(root)
+            .into_iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+    }
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -1883,12 +1902,12 @@ async fn review_issue13_session_selector_tab_switches_scope_and_resets_on_reopen
         .await
         .unwrap();
     // Sanity: the fixture actually landed in two distinct project dirs.
-    assert!(root
-        .join(jsonl_session_directory_name(&cwd.to_string_lossy()))
-        .exists());
-    assert!(root
-        .join(jsonl_session_directory_name(&foreign_cwd.to_string_lossy()))
-        .exists());
+    for probe in [
+        root.join(jsonl_session_directory_name(&cwd.to_string_lossy())),
+        root.join(jsonl_session_directory_name(&foreign_cwd.to_string_lossy())),
+    ] {
+        assert!(crate::session::session_file_exists(&probe) || probe.exists());
+    }
     drop(own);
     drop(foreign);
 

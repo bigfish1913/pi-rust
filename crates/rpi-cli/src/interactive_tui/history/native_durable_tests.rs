@@ -236,7 +236,7 @@ async fn jsonl_new_switch_import_and_unadopted_fork_use_the_current_view_only() 
         .await
         .unwrap();
     let source_path = &rows.iter().find(|r| r.id == id).unwrap().path;
-    let bytes = std::fs::read(source_path).unwrap();
+    let bytes = crate::session::read_session_bytes(std::path::Path::new(source_path)).unwrap();
     let mut state = state(true);
     Arc::get_mut(&mut state).unwrap().session_dir = root.clone();
     let lane: Arc<dyn AgentLane> = h.lane("main");
@@ -263,7 +263,7 @@ async fn jsonl_new_switch_import_and_unadopted_fork_use_the_current_view_only() 
     );
     assert_eq!(count(&state), 1);
     assert!(text(&state).contains("queued=1, claimed=0"));
-    assert_eq!(std::fs::read(source_path).unwrap(), bytes);
+    assert_eq!(crate::session::read_session_bytes(std::path::Path::new(source_path)).unwrap(), bytes);
     let snapshot = service(&h).snapshot().await.unwrap();
     assert!(
         !switch_to_session(
@@ -298,7 +298,7 @@ async fn jsonl_new_switch_import_and_unadopted_fork_use_the_current_view_only() 
     assert!(!text(&state).contains("unavailable (invalid_journal)"));
     assert_eq!(service(&h).snapshot().await.unwrap(), before_fork);
     assert_eq!(context.session_id(), plugin_id);
-    assert_eq!(std::fs::read(source_path).unwrap(), bytes);
+    assert_eq!(crate::session::read_session_bytes(std::path::Path::new(source_path)).unwrap(), bytes);
 
     // Import retains the source identity, unlike fork. Both the imported
     // file and this independent external source are synthetic test fixtures.
@@ -324,7 +324,7 @@ async fn jsonl_new_switch_import_and_unadopted_fork_use_the_current_view_only() 
         .await
         .unwrap();
     let import_path = &rows.iter().find(|r| r.id == imported_id).unwrap().path;
-    let import_bytes = std::fs::read(import_path).unwrap();
+    let import_bytes = crate::session::read_session_bytes(std::path::Path::new(import_path)).unwrap();
     import_session(
         SessionLane {
             harness: &h,
@@ -342,8 +342,8 @@ async fn jsonl_new_switch_import_and_unadopted_fork_use_the_current_view_only() 
     assert_eq!(count(&state), 1);
     assert!(text(&state).contains("queued=2, claimed=0"));
     assert!(!text(&state).contains("unavailable"));
-    assert_eq!(std::fs::read(import_path).unwrap(), import_bytes);
-    assert_eq!(std::fs::read(source_path).unwrap(), bytes);
+    assert_eq!(crate::session::read_session_bytes(std::path::Path::new(import_path)).unwrap(), import_bytes);
+    assert_eq!(crate::session::read_session_bytes(std::path::Path::new(source_path)).unwrap(), bytes);
     h.close().await.unwrap();
 }
 

@@ -62,7 +62,6 @@ tracing = "0.1"
 
 # Misc
 uuid = { version = "1", features = ["v4", "v7"] }
-rusqlite = { version = "0.31", features = ["bundled"] }
 base64 = "0.22"
 png = "0.18"
 ciborium = "0.2"

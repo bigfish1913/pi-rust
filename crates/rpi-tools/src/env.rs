@@ -423,6 +423,27 @@ pub trait FileSystem: Send + Sync {
         cancel: Option<&CancellationToken>,
     ) -> Result<Vec<FileInfo>, FileError>;
 
+    /// 递归列出 cwd 下全部**文件**键。用于热层导入/缓存枚举：库后端可能
+    /// 没有目录行，默认按 `list_dir` 递归的实现会漏掉子目录——有能力全表
+    /// 列举的后端应覆盖。
+    async fn list_file_keys_recursive(&self) -> Result<Vec<String>, FileError> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.cwd().to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(infos) = self.list_dir(&dir.to_string_lossy(), None).await else {
+                continue;
+            };
+            for info in infos {
+                if info.kind == FileKind::Directory {
+                    stack.push(info.path);
+                } else {
+                    out.push(info.path.to_string_lossy().to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Whether a directory contains a file or symlink whose name ends with
     /// `suffix`. Does not follow symlinks and does not cache negative results.
     /// Backends may avoid collecting unrelated entries' sizes/timestamps.
@@ -618,11 +639,13 @@ mod capability_tests {
     async fn legacy_capabilities_keep_their_default_behavior() {
         let mut writer = LegacyAppender::default();
         let appender: &mut dyn AppendFile = &mut writer;
-        assert!(appender
-            .append_with_receipt(b"frame\n")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            appender
+                .append_with_receipt(b"frame\n")
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(writer.0, b"frame\n");
         let reader: Arc<dyn ReadFile> = Arc::new(LegacyReader);
         assert_eq!(reader.byte_len().await.unwrap(), None);

@@ -32,6 +32,9 @@ tokio-util = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 fs2 = { workspace = true }
+redb = { version = "2", optional = true }
+parking_lot = "0.12"
+libsql = { version = "0.10", default-features = false, features = ["core"], optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 jsonschema = { workspace = true }
@@ -64,6 +67,10 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
+redb-fs = ["dep:redb"]
+# SQLite/libSQL(Turso) 版会话文件系统
+libsql-fs = ["dep:libsql"]
+hot-fs = ["redb-fs", "libsql-fs"]
 default = []
 webp = ["image/webp"]
 

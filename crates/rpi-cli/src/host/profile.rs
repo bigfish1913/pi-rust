@@ -175,9 +175,11 @@ impl AgentProfileFile {
             Some(ms) => Some(Duration::from_millis(ms)),
             None => None,
         };
-        if self.shell.as_os_str().is_empty() || !self.shell.is_absolute() {
-            return Err(BackendError::Binding("profile shell path must be absolute"));
-        }
+        // 手写 profile 里的 shell 可能只是名字（"/bin/sh"、"bash"）：先在
+        // PATH 上解析成绝对路径，解析不到才是绑定错误。
+        let shell = resolve_shell(&self.shell).ok_or(BackendError::Binding(
+            "profile shell path must be absolute or resolvable on PATH",
+        ))?;
         let instruction_resources = match (self.resources, self.native_hooks) {
             (None, None) => None,
             (Some(selection), hooks) => Some(std::sync::Arc::new(
@@ -220,7 +222,7 @@ impl AgentProfileFile {
             },
             provider_values: self.provider_values,
             tool_environment: self.tool_environment,
-            shell_path: self.shell,
+            shell_path: shell,
             tools: NativeToolPolicy::Preapproved(approved),
             thinking: self.thinking,
             stream_options: AgentHarnessStreamOptions {
@@ -256,6 +258,31 @@ pub fn session_parent(path: &Path) -> BackendResult<PathBuf> {
         ));
     }
     Ok(parent.to_path_buf())
+}
+
+/// 绝对路径原样返回；否则按 PATH 解析（Windows 追加 .exe）。
+fn resolve_shell(shell: &std::path::Path) -> Option<std::path::PathBuf> {
+    if shell.as_os_str().is_empty() {
+        return None;
+    }
+    if shell.is_absolute() {
+        return Some(shell.to_path_buf());
+    }
+    // "/bin/sh" 这种带目录的写法在 Windows 上不是绝对路径：取文件名再查 PATH。
+    let name = shell.file_name()?.to_string_lossy().into_owned();
+    let mut candidates = vec![name.clone()];
+    #[cfg(windows)]
+    candidates.push(format!("{name}.exe"));
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        for candidate in &candidates {
+            let path = dir.join(candidate);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -379,9 +406,9 @@ mod tests {
             ),
             (
                 Box::new(|value: &mut serde_json::Value| {
-                    value["shell"] = json!("sh");
+                    value["shell"] = json!("definitely-missing-shell");
                 }),
-                "shell path must be absolute",
+                "shell path must be absolute or resolvable on PATH",
             ),
             (
                 Box::new(|value: &mut serde_json::Value| {

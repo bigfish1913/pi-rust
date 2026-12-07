@@ -71,7 +71,10 @@ impl Fixture {
             .env("XDG_DATA_HOME", root.join("data"))
             .env("RPI_CODING_AGENT_DIR", root.join("agent"))
             .env("RPI_CODING_AGENT_SESSION_DIR", root.join("sessions"))
-            .env("RPI_EXTENSIONS_DIR", root.join("agent/extensions"));
+            .env("RPI_EXTENSIONS_DIR", root.join("agent/extensions"))
+            // 这组用例逐字节断言 JSONL 持久化语义（fsync/重命名/只读重开），
+            // 固定走 JSONL 存储面；库模式由库侧单测覆盖。
+            .env("MIRACH_SESSION_STORE", "jsonl");
         command
     }
 

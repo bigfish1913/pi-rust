@@ -744,8 +744,8 @@ async fn input_budget_rejects_before_catalog_or_session_write() {
     fixture.catalog.shutdown().await.unwrap();
 }
 
-fn refuse_closed(root: &Path) -> rusqlite::Connection {
-    let db = rusqlite::Connection::open(root.join("host/agents.sqlite3")).unwrap();
+fn refuse_closed(root: &Path) -> rpi_tools::sql::Connection {
+    let db = rpi_tools::sql::Connection::open(root.join("host/agents.sqlite3")).unwrap();
     db.execute_batch("CREATE TRIGGER refuse_closed BEFORE UPDATE ON agents WHEN NEW.resident = 0 BEGIN SELECT RAISE(ABORT, 'synthetic close failure'); END;").unwrap();
     db
 }
@@ -975,7 +975,7 @@ async fn closing_commit_failure_still_cancels_and_settles_but_retains_writer_and
         .await
         .unwrap();
     permits(&gate.entered, 1).await;
-    let db = rusqlite::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
+    let db = rpi_tools::sql::Connection::open(fixture.root.path().join("host/agents.sqlite3")).unwrap();
     db.execute_batch("CREATE TRIGGER refuse_closing BEFORE UPDATE ON agents WHEN NEW.resident = 1 AND NEW.busy = 1 AND NEW.executing = 0 BEGIN SELECT RAISE(ABORT, 'synthetic closing failure'); END;").unwrap();
     assert!(matches!(
         tokio::time::timeout(DEADLINE, owner.close()).await.unwrap(),

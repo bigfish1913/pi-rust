@@ -34,11 +34,11 @@ use std::sync::{Arc, Mutex};
 use rpi_ai::Provider;
 use rpi_harness::agent_harness::AgentHarness;
 use rpi_harness::context_files::{format_project_context, load_project_context_files};
+use rpi_harness::session::Session;
 use rpi_harness::session::jsonl::{JsonlSessionMetadata, PreparedJsonlRestore};
 use rpi_harness::session::memory::{InMemorySessionStorage, SystemClock};
 use rpi_harness::session::session::DefaultIdGenerator;
 use rpi_harness::session::types::{ForkOptions, SessionMetadata};
-use rpi_harness::session::Session;
 use rpi_harness::system_prompt::compose_system_prompt;
 use rpi_harness::types::{
     AgentHarnessOptions, AgentHarnessResources, AgentHarnessStreamOptions, DrivingMode,
@@ -47,8 +47,8 @@ use rpi_harness::types::{
 #[cfg(windows)]
 use rpi_tools::create_powershell_tool;
 use rpi_tools::{
-    create_bash_tool, create_edit_tool, create_read_tool, create_write_tool, ExecutionToolContext,
-    MutationQueueRegistry, OsExecutionEnv,
+    ExecutionToolContext, MutationQueueRegistry, OsExecutionEnv, create_bash_tool,
+    create_edit_tool, create_read_tool, create_write_tool,
 };
 
 use crate::args::Args;
@@ -60,8 +60,8 @@ use crate::resource_dirs::{
 };
 use crate::startup_diagnostics::{Phase, StartupSpan};
 use rpi_extensions::{
-    emit_resources_discover, ExtensionEmitter, ExtensionSession, PluginDiagnostics,
-    PluginToolAdapter, TeeEmitter, ToolPromptMetadata,
+    ExtensionEmitter, ExtensionSession, PluginDiagnostics, PluginToolAdapter, TeeEmitter,
+    ToolPromptMetadata, emit_resources_discover,
 };
 
 // Preserve the existing public modes::rpc signature. This CLI-only attachment
@@ -275,7 +275,9 @@ fn builtin_tool_snippet(name: &str) -> Option<&'static str> {
         "bash" => "Execute Bash commands (Bash/POSIX syntax, also on Windows)",
         "edit" => "Find/replace edits to existing files",
         "write" => "Create or overwrite files",
-        "docs" => "Look up rpi commands, extensions, Pi package compatibility and .rpi configuration instead of guessing",
+        "docs" => {
+            "Look up rpi commands, extensions, Pi package compatibility and .rpi configuration instead of guessing"
+        }
         "powershell" => "Execute PowerShell commands on Windows",
         _ => return None,
     })
@@ -559,15 +561,16 @@ fn preflight_extension_startup_with_restore(
                             JsonlSessionRepo, JsonlSessionRepoOptions,
                         };
                         let dir = selection_dir(&selection);
+                        let fs = session_fs(&dir, cwd)?;
                         let repo = JsonlSessionRepo::with_env_cwd(JsonlSessionRepoOptions {
-                            fs: Arc::new(OsExecutionEnv::with_cwd(cwd.to_path_buf())),
+                            fs,
                             sessions_root: dir.to_string_lossy().into_owned(),
                             clock: Arc::new(SystemClock),
                             ids: Arc::new(DefaultIdGenerator::new()),
                         });
                         let transition = resources.as_ref().is_some_and(|r| r.transition.is_some());
                         let fork = matches!(selection, SessionSelection::Fork { .. });
-                        if transition || fork {
+                        if (transition || fork) && !session_store_is_db() {
                             meta.path = std::fs::canonicalize(&meta.path)
                                 .map_err(|error| BuildError::SessionOpen(format!("resolve {}: {error}", meta.path)))?
                                 .to_string_lossy()
@@ -587,7 +590,7 @@ fn preflight_extension_startup_with_restore(
                         } else {
                             let facts = if transition {
                                 rpi_harness::session::jsonl::JsonlSessionStorage::read_resource_transition_facts(
-                                    Arc::new(OsExecutionEnv::with_cwd(cwd.to_path_buf())), &meta.path,
+                                    session_fs(&session_root_of(&meta.path), cwd)?, &meta.path,
                                     Arc::new(SystemClock), Arc::new(DefaultIdGenerator::new()),
                                 )
                                 .await
@@ -690,7 +693,7 @@ fn prepare_extensions_inner(
                         BuildError::SessionOpen("transition session disappeared".into())
                     })?;
                     let storage = rpi_harness::session::jsonl::JsonlSessionStorage::load_for_resource_transition(
-                        Arc::new(OsExecutionEnv::with_cwd(cwd.to_path_buf())), &meta.path,
+                        session_fs(&session_root_of(&meta.path), cwd)?, &meta.path,
                         Arc::new(SystemClock), Arc::new(DefaultIdGenerator::new()),
                     ).await.map_err(|e| BuildError::SessionOpen(e.to_string()))?;
                     if let Some(restored) = restored {
@@ -1686,7 +1689,7 @@ pub async fn build_prepared(
             }
             let facts =
                 rpi_harness::session::jsonl::JsonlSessionStorage::read_resource_transition_facts(
-                    Arc::new(OsExecutionEnv::with_cwd(cwd.to_path_buf())),
+                    session_fs(&session_root_of(&meta.path), cwd)?,
                     &meta.path,
                     Arc::new(SystemClock),
                     Arc::new(DefaultIdGenerator::new()),
@@ -2518,7 +2521,7 @@ where
                     details: vec![error.to_string()],
                     had_errors: true,
                     project_trusted: None,
-                }
+                };
             }
         }
     } else {
@@ -3676,15 +3679,23 @@ async fn find_session_metadata(
 ) -> Result<Option<JsonlSessionMetadata>, BuildError> {
     if is_session_path(selector) {
         let path = Path::new(cwd).join(selector);
-        let root = std::fs::canonicalize(Path::new(cwd).join(dir)).ok();
-        let is_under_root = root.is_some_and(|root| {
-            // Normal sessions live one project directory down. The TUI All
-            // picker also lists older files stored directly in the root.
-            path.ancestors()
-                .skip(1)
-                .take(2)
-                .any(|ancestor| std::fs::canonicalize(ancestor).is_ok_and(|parent| parent == root))
-        });
+        let is_under_root = if session_store_is_db() {
+            // 库模式的路径是虚拟键：直接按调用方给的会话根（dir）做前缀判定
+            // ——不要过 store_root_for（它按"文件在桶里"的路径形状推根，而
+            // 这里 dir 本身就是根）。
+            let root_text = rpi_tools::fs_key(&dir.to_string_lossy());
+            let path_text = path.to_string_lossy().replace(char::from(92), "/");
+            path_text.starts_with(&format!("{}/", root_text.trim_end_matches('/')))
+        } else {
+            let root = std::fs::canonicalize(Path::new(cwd).join(dir)).ok();
+            root.is_some_and(|root| {
+                // Normal sessions live one project directory down. The TUI All
+                // picker also lists older files stored directly in the root.
+                path.ancestors().skip(1).take(2).any(|ancestor| {
+                    std::fs::canonicalize(ancestor).is_ok_and(|parent| parent == root)
+                })
+            })
+        };
         return Ok(path
             .file_name()
             .and_then(|name| name.to_str())
@@ -3834,11 +3845,202 @@ pub(crate) async fn peek_restored_session_cwd(
         return None;
     }
     Some(RestoredSessionCwd {
-        path: std::fs::canonicalize(meta.path).ok()?,
+        path: if session_store_is_db() {
+            PathBuf::from(rpi_tools::fs_key(&meta.path))
+        } else {
+            std::fs::canonicalize(&meta.path).ok()?
+        },
         id: meta.id,
         adopted: crate::session_cwd::resolve_session_cwd(&recorded),
         recorded,
     })
+}
+
+/// 会话存储选择（2026-12-06）：`MIRACH_SESSION_STORE=db` 时，会话日志落
+/// `<sessions root>/.store.redb`，磁盘上不再产生 `.jsonl`；根下既有 `.jsonl`
+/// 在首次打开该根时一次性导入库并改名 `.jsonl.imported` 留档。读/写/回放仍走
+/// 生产 JSONL storage（只换 FileSystem 实现，replay/reducer/租约逻辑不变）。
+pub fn session_store_is_db() -> bool {
+    // 缺省 = 库（redb / turso）；MIRACH_SESSION_STORE=jsonl|file|off|0|false
+    // 显式回退到 JSONL。宿主 src-tauri/src/session_db.rs 必须是同一判据。
+    match std::env::var("MIRACH_SESSION_STORE") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "jsonl" | "file" | "off" | "0" | "false"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// 库后端：MIRACH_SESSION_BACKEND = redb（缺省）| sqlite（= libSQL/Turso 同构 schema）
+/// | hot（libSQL 冷库 + redb 热会话缓存；冷库是唯一真相）。
+fn session_store_backend() -> &'static str {
+    // redb（缺省）/ sqlite（Turso/libSQL 同构 schema；turso|libsql 是它的别名）
+    // / hot（冷 = sqlite，热 = redb，见 rpi_tools::hot_fs）。
+    match std::env::var("MIRACH_SESSION_BACKEND")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("sqlite") | Some("sqlite3") | Some("turso") | Some("libsql") => "sqlite",
+        Some("redb") => "redb",
+        // 缺省 = hot（冷库 sqlite 是唯一真相，redb 只做热缓存）。
+        _ => "hot",
+    }
+}
+
+/// hot 后端的冷库路径（唯一真相）；其余后端的库文件就是它。
+fn session_store_path(root: &Path) -> PathBuf {
+    root.join(if session_store_backend() == "redb" {
+        ".store.redb"
+    } else {
+        ".store.sqlite"
+    })
+}
+
+/// hot 后端的热缓存文件（可丢；缺失即空缓存）。
+fn session_hot_path(root: &Path) -> PathBuf {
+    root.join(".store.redb")
+}
+
+/// 会话文件路径 = `<root>/<bucket>/<id>.jsonl` → 反推会话根（祖辈两级）。
+fn session_root_of(session_path: &str) -> PathBuf {
+    Path::new(session_path)
+        .ancestors()
+        .nth(2)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn session_fs(root: &Path, cwd: &Path) -> Result<Arc<dyn rpi_tools::FileSystem>, BuildError> {
+    if !session_store_is_db() {
+        return Ok(Arc::new(OsExecutionEnv::with_cwd(cwd.to_path_buf())));
+    }
+    std::fs::create_dir_all(root)
+        .map_err(|e| BuildError::SessionOpen(format!("sessions root {}: {e}", root.display())))?;
+    let db = session_store_path(root);
+    // 同一库文件进程内只能开一次（后端独占锁）→ 按路径缓存句柄
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<dyn rpi_tools::FileSystem>>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = cache
+        .lock()
+        .map_err(|_| BuildError::SessionOpen("session store cache poisoned".into()))?;
+    if let Some(fs) = guard.get(&db) {
+        return Ok(Arc::clone(fs));
+    }
+    let fresh = !db.exists();
+    let fs: Arc<dyn rpi_tools::FileSystem> = if session_store_backend() == "sqlite" {
+        let target = Arc::new(rpi_tools::libsql_fs::TursoFs::open(&db, cwd).map_err(|e| {
+            BuildError::SessionOpen(format!("session store {}: {e}", db.display()))
+        })?);
+        // 从另一后端补缺失（切回 sqlite 也能看到 hot 期建的会话）。
+        let sibling = session_hot_path(root);
+        if sibling.exists() {
+            if let Ok(source) = rpi_tools::redb_fs::RedbFs::open(&sibling, cwd) {
+                let marker = rpi_tools::fs_key(&root.join(".redb-imported").to_string_lossy());
+                if let Err(e) = futures::executor::block_on(
+                    rpi_tools::hot_fs::import_missing_from_hot(&source, target.as_ref(), &marker),
+                ) {
+                    eprintln!("[session] redb → sqlite 补齐失败：{e}");
+                }
+            }
+        }
+        target
+    } else if session_store_backend() == "hot" {
+        let hot_db = session_hot_path(root);
+        let cold = Arc::new(rpi_tools::libsql_fs::TursoFs::open(&db, cwd).map_err(|e| {
+            BuildError::SessionOpen(format!("session store {}: {e}", db.display()))
+        })?);
+        let hot = Arc::new(rpi_tools::redb_fs::RedbFs::open(&hot_db, cwd).map_err(|e| {
+            BuildError::SessionOpen(format!("session cache {}: {e}", hot_db.display()))
+        })?);
+        // 旧 redb 库 / 既有热缓存 → 冷库缺失键单向补齐（marker 幂等）。
+        let marker = rpi_tools::fs_key(&root.join(".redb-imported").to_string_lossy());
+        if let Err(e) = futures::executor::block_on(rpi_tools::hot_fs::import_missing_from_hot(
+            hot.as_ref(),
+            cold.as_ref(),
+            &marker,
+        )) {
+            eprintln!("[session] hot 冷库补齐失败：{e}");
+        }
+        Arc::new(rpi_tools::hot_fs::HotCacheFs::new(hot, cold))
+    } else {
+        let target = Arc::new(rpi_tools::redb_fs::RedbFs::open(&db, cwd).map_err(|e| {
+            BuildError::SessionOpen(format!("session store {}: {e}", db.display()))
+        })?);
+        // 切回 redb：把 hot 期落在 sqlite 的会话补过来（只补缺失）。
+        let sibling = root.join(".store.sqlite");
+        if sibling.exists() {
+            if let Ok(source) = rpi_tools::libsql_fs::TursoFs::open(&sibling, cwd) {
+                let marker = rpi_tools::fs_key(&root.join(".sqlite-imported").to_string_lossy());
+                if let Err(e) = futures::executor::block_on(
+                    rpi_tools::hot_fs::import_missing_from_hot(&source, target.as_ref(), &marker),
+                ) {
+                    eprintln!("[session] sqlite → redb 补齐失败：{e}");
+                }
+            }
+        }
+        target
+    };
+    if fresh {
+        import_jsonl_root(root, fs.as_ref())?;
+    }
+    guard.insert(db, Arc::clone(&fs));
+    Ok(fs)
+}
+
+/// 一次性把根下既有 `.jsonl` 导入库，并把文件改名 `.imported`（留档可回滚）。
+fn write_bytes_sync(
+    fs: &dyn rpi_tools::FileSystem,
+    key: &str,
+    bytes: &[u8],
+) -> Result<(), rpi_tools::FileError> {
+    // dyn 上没有 sync 便捷法：用 block_on 走 async 写（导入阶段无运行时嵌套风险？有 → 用 futures 阻塞）
+    futures::executor::block_on(fs.write_file(
+        key,
+        rpi_tools::env::FileContent::Bytes(bytes.to_vec()),
+        None,
+    ))
+}
+
+fn import_jsonl_root(root: &Path, fs: &dyn rpi_tools::FileSystem) -> Result<(), BuildError> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.ends_with(".jsonl") || name.ends_with(".progress.jsonl") {
+                continue;
+            }
+            // 进度边车是存储的一部分（read_snapshot 要求成对），一并进库
+            for src in [
+                path.clone(),
+                PathBuf::from(format!("{}.progress.jsonl", path.display())),
+            ] {
+                if !src.exists() {
+                    continue;
+                }
+                let bytes = std::fs::read(&src).map_err(|e| {
+                    BuildError::SessionOpen(format!("import {}: {e}", src.display()))
+                })?;
+                let key = src.to_string_lossy().replace('\\', "/");
+                write_bytes_sync(fs, &key, &bytes).map_err(|e| {
+                    BuildError::SessionOpen(format!("import {}: {e}", src.display()))
+                })?;
+                let _ = std::fs::rename(&src, format!("{}.imported", src.display()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `--fork <path|id>`: open the source session, fork it into a new JSONL
@@ -3864,14 +4066,37 @@ async fn fork_session_at_launch(
     };
     std::fs::create_dir_all(&dir)
         .map_err(|e| BuildError::SessionDir(format!("{}: {e}", dir.display())))?;
-    let env = Arc::new(OsExecutionEnv::with_cwd(PathBuf::from(cwd)));
-    let fs: Arc<dyn FileSystem> = env.clone();
+    let fs: Arc<dyn FileSystem> = session_fs(dir, Path::new(cwd))?;
     let repo = JsonlSessionRepo::with_env_cwd(JsonlSessionRepoOptions {
         fs: fs.clone(),
         sessions_root: dir.to_string_lossy().into_owned(),
         clock: Arc::new(SystemClock),
         ids: Arc::new(DefaultIdGenerator::new()),
     });
+    // 库模式：source 可能在**另一个根的库**里，而 repo 只拿得到目标根的 fs ——
+    // 先把 source（含进度边车）按同一键复制进目标库，再 fork。
+    if session_store_is_db() {
+        let source_path = PathBuf::from(&source_meta.path);
+        let bytes = read_session_bytes(&source_path)
+            .map_err(|e| BuildError::SessionDir(format!("fork {}: {e}", source_meta.path)))?;
+        fs.write_file(
+            &source_meta.path,
+            rpi_tools::env::FileContent::Bytes(bytes),
+            None,
+        )
+        .await
+        .map_err(|e| BuildError::SessionDir(format!("fork {}: {e}", source_meta.path)))?;
+        let progress = PathBuf::from(format!("{}.progress.jsonl", source_meta.path));
+        if let Ok(bytes) = read_session_bytes(&progress) {
+            fs.write_file(
+                &progress.to_string_lossy(),
+                rpi_tools::env::FileContent::Bytes(bytes),
+                None,
+            )
+            .await
+            .map_err(|e| BuildError::SessionDir(format!("fork {}: {e}", source_meta.path)))?;
+        }
+    }
     let fork_storage = repo
         .fork_typed_with_value_initializer(
             &source_meta,
@@ -3902,6 +4127,37 @@ async fn fork_session_at_launch(
 pub(crate) fn session_metadata_at(path: &Path) -> Option<JsonlSessionMetadata> {
     use rpi_harness::session::jsonl::codec::{metadata_from_header, parse_header};
     use std::io::BufRead;
+
+    if session_store_is_db() {
+        let raw = path.to_string_lossy().into_owned();
+        let root = store_root_for(&raw);
+        let key = rpi_tools::fs_key(&raw);
+        let modified_at = store_sync(
+            |store| match store {
+                StoreSync::Redb(fs) => fs
+                    .file_meta_sync(&key)
+                    .ok()
+                    .flatten()
+                    .map(|(_, mtime)| mtime),
+                StoreSync::Turso(fs) => fs
+                    .file_meta_sync(&key)
+                    .ok()
+                    .flatten()
+                    .map(|(_, mtime)| mtime),
+            },
+            &root,
+        )?;
+        let head = store_sync(
+            |store| match store {
+                StoreSync::Redb(fs) => fs.read_bytes_prefix_sync(&key, 8 * 1024).ok().flatten(),
+                StoreSync::Turso(fs) => fs.read_bytes_prefix_sync(&key, 8 * 1024).ok().flatten(),
+            },
+            &root,
+        )?;
+        let head = String::from_utf8_lossy(&head);
+        let header = parse_header(head.lines().next().unwrap_or("").trim_end()).ok()?;
+        return Some(metadata_from_header(&header, &raw, modified_at));
+    }
 
     let path = std::fs::canonicalize(path).ok()?;
     let metadata = std::fs::metadata(&path).ok()?;
@@ -4025,8 +4281,7 @@ async fn list_session_metadata_with_id_check(
     };
     use rpi_tools::FileSystem;
 
-    let env = Arc::new(OsExecutionEnv::with_cwd(PathBuf::from(cwd)));
-    let fs: Arc<dyn FileSystem> = env.clone();
+    let fs: Arc<dyn FileSystem> = session_fs(dir, Path::new(cwd))?;
     let repo = JsonlSessionRepo::with_env_cwd(JsonlSessionRepoOptions {
         fs: fs.clone(),
         sessions_root: dir.to_string_lossy().into_owned(),
@@ -4091,6 +4346,10 @@ const SUMMARY_PREVIEW_CHARS: usize = 80;
 pub fn summarize_session_file(path: &Path) -> SessionSummary {
     use std::io::{Read, Seek, SeekFrom};
 
+    if session_store_is_db() {
+        return summarize_session_in_store(path);
+    }
+
     let Ok(mut file) = std::fs::File::open(path) else {
         return SessionSummary::default();
     };
@@ -4142,18 +4401,315 @@ pub fn summarize_session_file(path: &Path) -> SessionSummary {
     {
         let mut tail = Vec::new();
         if file.read_to_end(&mut tail).is_ok() {
-            let tail = String::from_utf8_lossy(&tail);
-            let mut tail_lines = tail.lines();
-            // Drop the possibly-partial first line of the window.
-            tail_lines.next();
-            for line in tail_lines {
-                if let Some(name) = name_from_line(line) {
-                    summary.name = name;
-                }
-            }
+            apply_summary_tail_names(&mut summary, &tail);
         }
     }
     summary
+}
+
+/// 头部窗口 → 摘要（空判定 + 首条 prompt/名字）。窗口不足整文件时丢掉最后一行
+/// （可能是半行）。库模式的摘要读取（前缀字节）也走这里，保证判据只有一份。
+fn summarize_head_window(head: &[u8], head_len: usize, size: u64) -> SessionSummary {
+    let head = String::from_utf8_lossy(head);
+    let mut lines: Vec<&str> = head.lines().collect();
+    let header_len = lines.first().map(|line| line.len()).unwrap_or(0);
+    // A header-only file is exactly the header plus an optional trailing newline.
+    let empty = (size as usize) <= header_len + 1;
+    // When the window stopped short of the file end, its final line is partial:
+    // drop it so a half-read message can never be mistaken for a complete one.
+    if (head_len as u64) < size && !lines.is_empty() {
+        lines.pop();
+    }
+    let mut summary = SessionSummary {
+        name: None,
+        preview: None,
+        empty,
+        bytes: size,
+    };
+    for line in lines {
+        apply_summary_line(line, &mut summary);
+    }
+    summary
+}
+
+/// 尾窗里的 name fact（尾窗首行可能半行，跳过）。
+fn apply_summary_tail_names(summary: &mut SessionSummary, tail: &[u8]) {
+    let tail = String::from_utf8_lossy(tail);
+    let mut tail_lines = tail.lines();
+    // Drop the possibly-partial first line of the window.
+    tail_lines.next();
+    for line in tail_lines {
+        if let Some(name) = name_from_line(line) {
+            summary.name = name;
+        }
+    }
+}
+
+/// 该路径是否属于会话产物（.jsonl / .progress.jsonl）——库模式只接管这些；
+/// 扩展 .so、settings.json 等仍是真实文件。
+fn is_session_store_path(path: &Path) -> bool {
+    path.file_name()
+        .map(|name| name.to_string_lossy().ends_with(".jsonl"))
+        .unwrap_or(false)
+}
+
+/// 导入源读取：库里有就读库，没有读盘（CLI 的 --import 源通常是外部文件）。
+fn read_session_source(path: &Path) -> std::io::Result<Vec<u8>> {
+    if session_store_is_db() && is_session_store_path(path) {
+        match read_session_bytes(path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    std::fs::read(path)
+}
+
+/// 按当前存储模式读会话文件全文（库模式读库）。测试与 CLI 的"外部文件读"
+/// 用这个，避免对虚拟路径做 std::fs。
+pub fn read_session_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    if session_store_is_db() && is_session_store_path(path) {
+        let raw = path.to_string_lossy();
+        let root = store_root_for(&raw);
+        let key = rpi_tools::fs_key(&raw);
+        return match store_sync(
+            |store| match store {
+                StoreSync::Redb(fs) => fs.read_bytes_sync(&key).ok(),
+                StoreSync::Turso(fs) => fs.read_bytes_sync(&key).ok(),
+            },
+            &root,
+        ) {
+            Some(Some(bytes)) => Ok(bytes),
+            Some(None) => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            None => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        };
+    }
+    std::fs::read(path)
+}
+
+/// 按当前存储模式写会话文件全文（库模式写库）。
+pub fn write_session_bytes(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let bytes = bytes.as_ref();
+    if session_store_is_db() && is_session_store_path(path) {
+        let raw = path.to_string_lossy();
+        let root = store_root_for(&raw);
+        let key = rpi_tools::fs_key(&raw);
+        // 逻辑目录补齐（根与父目录之间的层级），否则 list_dir 看不到这条键。
+        let root_text = root.to_string_lossy().replace(char::from(92), "/");
+        let mut cursor = path.parent().map(Path::to_path_buf);
+        let mut dirs = Vec::new();
+        let root_prefix = root_text.trim_end_matches('/');
+        while let Some(dir) = cursor {
+            let dir_text = dir.to_string_lossy().replace(char::from(92), "/");
+            if !dir_text.starts_with(root_prefix) {
+                break;
+            }
+            dirs.push(dir_text);
+            cursor = dir.parent().map(Path::to_path_buf);
+        }
+        dirs.reverse();
+        return store_sync(
+            |store| match store {
+                StoreSync::Redb(fs) => {
+                    for dir in &dirs {
+                        if let Err(e) = fs.create_dir_sync(dir) {
+                            return None;
+                        }
+                    }
+                    match fs.write_bytes_sync(&key, bytes) {
+                        Ok(()) => Some(()),
+                        Err(e) => None,
+                    }
+                }
+                StoreSync::Turso(fs) => {
+                    for dir in &dirs {
+                        fs.create_dir_sync(dir).ok()?;
+                    }
+                    fs.write_bytes_sync(&key, bytes).ok()
+                }
+            },
+            &root,
+        )
+        .map(|_| ())
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound));
+    }
+    std::fs::write(path, bytes)
+}
+
+/// 会话文件/逻辑目录是否存在（按模式）。
+pub fn session_file_exists(path: &Path) -> bool {
+    if session_store_is_db() {
+        let raw = path.to_string_lossy();
+        let root = store_root_for(&raw);
+        let key = rpi_tools::fs_key(&raw);
+        return store_sync(
+            |store| match store {
+                StoreSync::Redb(fs) => Some(
+                    fs.file_meta_sync(&key).ok().flatten().is_some()
+                        || fs.is_dir_sync(&key).ok().unwrap_or(false),
+                ),
+                StoreSync::Turso(fs) => Some(
+                    fs.file_meta_sync(&key).ok().flatten().is_some()
+                        || fs.is_dir_sync(&key).ok().unwrap_or(false),
+                ),
+            },
+            &root,
+        )
+        .unwrap_or(false);
+    }
+    path.exists()
+}
+
+/// 该会话是否被写者租约占用（库模式查租约表；文件模式看 .lock）。
+pub fn session_locked(path: &Path) -> bool {
+    if session_store_is_db() {
+        let raw = path.to_string_lossy();
+        let root = store_root_for(&raw);
+        let key = rpi_tools::fs_key(&raw);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        return store_sync(
+            |store| match store {
+                StoreSync::Redb(fs) => fs.lease_held_sync(&key, now).ok(),
+                StoreSync::Turso(fs) => fs.lease_held_sync(&key, now).ok(),
+            },
+            &root,
+        )
+        .unwrap_or(false);
+    }
+    false
+}
+
+/// 会话路径 → 库根：向上找包含 `.store.redb|.store.sqlite` 的目录（路径可能
+/// 少了桶层），找不到按祖辈两级兜底。
+fn store_root_for(path_text: &str) -> PathBuf {
+    let path = Path::new(path_text);
+    let key = rpi_tools::fs_key(path_text);
+    let normalized = Path::new(&key);
+    if !is_session_store_path(normalized) {
+        // 目录参数（列举时的桶目录）：根 = 父目录。
+        if let Some(parent) = normalized.parent() {
+            return parent.to_path_buf();
+        }
+    }
+    // 文件：最近的名叫 `sessions` 的祖先就是根（引擎/宿主的会话根恒叫这个名字）。
+    if let Some(root) = normalized.ancestors().skip(1).take(4).find(|ancestor| {
+        ancestor
+            .file_name()
+            .map(|n| n == "sessions")
+            .unwrap_or(false)
+    }) {
+        return root.to_path_buf();
+    }
+    // 没有 `sessions` 祖先（测试里的临时根）：取祖辈两级（`<root>/<bucket>/<f>`
+    // 的形状）；根下的遗留文件会多上一层，但读写两侧同规则即一致。
+    if let Some(grand) = normalized.ancestors().nth(2) {
+        // 目录参数（列举时的桶目录）：根 = 父目录。
+        return grand.to_path_buf();
+    }
+    if let Some(parent) = normalized.parent() {
+        return parent.to_path_buf();
+    }
+    // 会话路径的形状是 `<root>/<bucket>/<file>.jsonl`：根 = 祖辈两级。对根下的
+    // 遗留文件（没有桶层）会多上一层——查找侧同用这条规则，两边一致即可。
+    // （不靠"祖先里有库文件"判断：宿主/测试会在上层目录留下无关的库。）
+    session_root_of(&rpi_tools::fs_key(path_text))
+}
+
+/// 库模式下的摘要（文件在库里）：同一窗口尺寸，前缀/尾窗从库读。
+fn summarize_session_in_store(path: &Path) -> SessionSummary {
+    let raw = path.to_string_lossy();
+    let root = store_root_for(&raw);
+    let key = rpi_tools::fs_key(&raw);
+    let Some(size) = store_sync_meta(&root, &key) else {
+        return SessionSummary::default();
+    };
+    if size == 0 {
+        return SessionSummary::default();
+    }
+    let head_len = SUMMARY_HEAD_BYTES.min(size) as usize;
+    let Some(head) = store_sync_prefix(&root, &key, head_len) else {
+        return SessionSummary::default();
+    };
+    let mut summary = summarize_head_window(&head, head.len(), size);
+    if size > SUMMARY_HEAD_BYTES {
+        let offset = size - SUMMARY_TAIL_BYTES.min(size);
+        if let Some(tail) =
+            store_sync_range(&root, &key, offset, SUMMARY_TAIL_BYTES.min(size) as usize)
+        {
+            apply_summary_tail_names(&mut summary, &tail);
+        }
+    }
+    summary
+}
+
+/// 按当前后端（redb / libsql）打开库并同步取元数据；进程内按根缓存句柄。
+fn store_sync_meta(root: &Path, key: &str) -> Option<u64> {
+    store_sync(
+        |store| match store {
+            StoreSync::Redb(fs) => fs.file_meta_sync(key).ok().flatten().map(|(len, _)| len),
+            StoreSync::Turso(fs) => fs.file_meta_sync(key).ok().flatten().map(|(len, _)| len),
+        },
+        root,
+    )
+}
+
+fn store_sync_prefix(root: &Path, key: &str, len: usize) -> Option<Vec<u8>> {
+    store_sync(
+        |store| match store {
+            StoreSync::Redb(fs) => fs.read_bytes_prefix_sync(key, len).ok().flatten(),
+            StoreSync::Turso(fs) => fs.read_bytes_prefix_sync(key, len).ok().flatten(),
+        },
+        root,
+    )
+}
+
+fn store_sync_range(root: &Path, key: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
+    store_sync(
+        |store| match store {
+            StoreSync::Redb(fs) => fs.read_bytes_range_sync(key, offset, len).ok().flatten(),
+            StoreSync::Turso(fs) => fs.read_bytes_range_sync(key, offset, len).ok().flatten(),
+        },
+        root,
+    )
+}
+
+enum StoreSync {
+    Redb(Arc<rpi_tools::redb_fs::RedbFs>),
+    Turso(Arc<rpi_tools::libsql_fs::TursoFs>),
+}
+
+fn store_sync<R>(run: impl FnOnce(&StoreSync) -> Option<R>, root: &Path) -> Option<R> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<StoreSync>>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = cache.lock().ok()?;
+    // 缓存键/库路径统一用归一键：调用方传进来的根可能带反斜杠或正斜杠，
+    // 混用会把同一个库开两次（redb 单写者）。
+    let root_key = PathBuf::from(rpi_tools::fs_key(&root.to_string_lossy()));
+    let store = if let Some(store) = guard.get(&root_key) {
+        Arc::clone(store)
+    } else {
+        let db = session_store_path(&root_key);
+        let opened = if session_store_backend() == "redb" {
+            rpi_tools::redb_fs::RedbFs::open(&db, root)
+                .map(|fs| StoreSync::Redb(Arc::new(fs)))
+                .map_err(|e| e.to_string())
+        } else {
+            // sqlite 与 hot 的读面都在冷库（hot 的同步摘要不做缓存回填）。
+            rpi_tools::libsql_fs::TursoFs::open(&db, root)
+                .map(|fs| StoreSync::Turso(Arc::new(fs)))
+                .map_err(|e| e.to_string())
+        };
+        let store = Arc::new(opened.ok()?);
+        guard.insert(root_key, Arc::clone(&store));
+        store
+    };
+    drop(guard);
+    run(&store)
 }
 
 /// Extract the name from a `{"kind":"fact","fact":"name","name":…}` line.
@@ -4332,6 +4888,9 @@ fn normalize_cwd(cwd: &Path) -> PathBuf {
 }
 
 fn list_entries_sync(dir: &Path, tag_projects: Option<bool>) -> Vec<SessionFileEntry> {
+    if session_store_is_db() {
+        return list_entries_in_store(dir, tag_projects.unwrap_or(false));
+    }
     let tag_projects = tag_projects.unwrap_or(false);
     let mut files: Vec<(SessionFileEntry, std::time::SystemTime)> = Vec::new();
     let mut visit = |path: PathBuf, project: Option<String>| {
@@ -4367,6 +4926,68 @@ fn list_entries_sync(dir: &Path, tag_projects: Option<bool>) -> Vec<SessionFileE
         }
     }
     files.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+    files.into_iter().map(|(entry, _)| entry).collect()
+}
+
+/// 库模式下的条目列举：键即路径，列 `dir` 前缀下的 `.jsonl`（跳过进度边车）。
+fn list_entries_in_store(dir: &Path, tag_projects: bool) -> Vec<SessionFileEntry> {
+    let dir_text = dir.to_string_lossy().replace(char::from(92), "/");
+    let prefix = format!("{}/", dir_text.trim_end_matches('/'));
+    // `dir` 既可能是会话根本身，也可能是根下的某个桶目录：根 = 目录里有库文件
+    // 时取自身，否则取祖辈两级。
+    let store_root = if session_store_path(dir).exists() {
+        dir.to_path_buf()
+    } else {
+        store_root_for(&dir_text)
+    };
+    let keys = store_sync(
+        |store| match store {
+            StoreSync::Redb(fs) => fs.list_file_keys_prefix_sync(&prefix).ok(),
+            StoreSync::Turso(fs) => fs.list_file_keys_prefix_sync(&prefix).ok(),
+        },
+        &store_root,
+    )
+    .unwrap_or_default();
+    let mut files: Vec<(SessionFileEntry, i64)> = Vec::new();
+    for key in keys {
+        if !key.starts_with(&prefix) || !key.ends_with(".jsonl") || key.ends_with(".progress.jsonl")
+        {
+            continue;
+        }
+        let rest = &key[prefix.len()..];
+        let project = if tag_projects {
+            rest.split('/')
+                .next()
+                .filter(|_| rest.contains('/'))
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let modified = store_sync(
+            |store| match store {
+                StoreSync::Redb(fs) => fs
+                    .file_meta_sync(&key)
+                    .ok()
+                    .flatten()
+                    .map(|(_, mtime)| mtime),
+                StoreSync::Turso(fs) => fs
+                    .file_meta_sync(&key)
+                    .ok()
+                    .flatten()
+                    .map(|(_, mtime)| mtime),
+            },
+            &store_root,
+        )
+        .unwrap_or(0);
+        files.push((
+            SessionFileEntry {
+                path: PathBuf::from(key),
+                project,
+            },
+            modified,
+        ));
+    }
+    files.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
     files.into_iter().map(|(entry, _)| entry).collect()
 }
 
@@ -4491,10 +5112,9 @@ pub(crate) async fn fork_session_storage(
     use rpi_harness::session::jsonl::{JsonlSessionRepo, JsonlSessionRepoOptions};
     use rpi_tools::FileSystem;
 
-    let env = Arc::new(OsExecutionEnv::with_cwd(PathBuf::from(cwd)));
-    let fs: Arc<dyn FileSystem> = env.clone();
+    let fs: Arc<dyn FileSystem> = session_fs(dir, Path::new(cwd)).map_err(|e| e.to_string())?;
     let repo = JsonlSessionRepo::with_env_cwd(JsonlSessionRepoOptions {
-        fs,
+        fs: fs.clone(),
         sessions_root: dir.to_string_lossy().into_owned(),
         clock: Arc::new(SystemClock),
         ids: Arc::new(DefaultIdGenerator::new()),
@@ -4570,18 +5190,25 @@ pub(crate) async fn import_session_file(
     let staged = staging.path().join("history.stage");
     let staged_progress = PathBuf::from(format!("{}.progress.jsonl", staged.display()));
     let mut attempts = 0;
+    let mut staged_progress_bytes: Option<Vec<u8>> = None;
     let has_progress = loop {
-        std::fs::copy(source, &staged).map_err(|e| format!("copy import: {e}"))?;
+        let staged_source = read_session_source(source).map_err(|e| format!("copy import: {e}"))?;
+        std::fs::write(&staged, &staged_source).map_err(|e| format!("copy import: {e}"))?;
         let copied_history = std::fs::read(&staged).map_err(|e| e.to_string())?;
-        let has_progress = match std::fs::copy(&source_progress, &staged_progress) {
-            Ok(_) => true,
+        let has_progress = match read_session_source(&source_progress) {
+            Ok(bytes) => {
+                std::fs::write(&staged_progress, &bytes)
+                    .map_err(|e| format!("copy progress import: {e}"))?;
+                staged_progress_bytes = Some(bytes);
+                true
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let _ = std::fs::remove_file(&staged_progress);
                 false
             }
             Err(error) => return Err(format!("copy progress import: {error}")),
         };
-        if copied_history == std::fs::read(source).map_err(|e| e.to_string())? {
+        if copied_history == read_session_source(source).map_err(|e| e.to_string())? {
             break has_progress;
         }
         attempts += 1;
@@ -4592,7 +5219,25 @@ pub(crate) async fn import_session_file(
         }
         tokio::task::yield_now().await;
     };
-    let fs: Arc<dyn FileSystem> = Arc::new(OsExecutionEnv::with_cwd(PathBuf::from(cwd)));
+    let fs: Arc<dyn FileSystem> = session_fs(&dir, Path::new(cwd)).map_err(|e| e.to_string())?;
+    // db 模式：staged 拷贝要同时进库，storage::load 只认库里的键
+    let staged_bytes = std::fs::read(&staged).map_err(|e| e.to_string())?;
+    fs.write_file(
+        &staged.to_string_lossy(),
+        rpi_tools::env::FileContent::Bytes(staged_bytes),
+        None,
+    )
+    .await
+    .map_err(|e| format!("import staged into session store: {e}"))?;
+    if let Some(bytes) = staged_progress_bytes {
+        fs.write_file(
+            &staged_progress.to_string_lossy(),
+            rpi_tools::env::FileContent::Bytes(bytes),
+            None,
+        )
+        .await
+        .map_err(|e| format!("import staged progress into session store: {e}"))?;
+    }
     let validated = JsonlSessionStorage::load(
         fs.clone(),
         &staged.to_string_lossy(),
@@ -4619,15 +5264,22 @@ pub(crate) async fn import_session_file(
     // An imported history-only artifact receives the destination's empty store.
     // Imports of live-format sessions retain their validated companion instead.
     header.progress_format = Some("assistant-progress-v1".into());
-    std::fs::write(
-        &staged,
-        format!(
-            "{}{}",
-            rpi_harness::session::jsonl::codec::encode_header(&header),
-            rest
-        ),
-    )
-    .map_err(|e| e.to_string())?;
+    let rewritten = format!(
+        "{}{}",
+        rpi_harness::session::jsonl::codec::encode_header(&header),
+        rest
+    );
+    std::fs::write(&staged, &rewritten).map_err(|e| e.to_string())?;
+    if session_store_is_db() {
+        // 库模式：重写后的 staged 必须回写库（否则 publish 换的是旧字节）。
+        fs.write_file(
+            &staged.to_string_lossy(),
+            rpi_tools::env::FileContent::Bytes(rewritten.into_bytes()),
+            None,
+        )
+        .await
+        .map_err(|e| format!("import staged rewrite into session store: {e}"))?;
+    }
     if list_session_metadata_in_dir(cwd, &dir)
         .await
         .map_err(|e| e.to_string())?
@@ -4641,7 +5293,7 @@ pub(crate) async fn import_session_file(
         ));
     }
     let repo = JsonlSessionRepo::with_env_cwd(JsonlSessionRepoOptions {
-        fs,
+        fs: fs.clone(),
         sessions_root: dir.to_string_lossy().into_owned(),
         clock: Arc::new(SystemClock),
         ids: Arc::new(DefaultIdGenerator::new()),
@@ -4663,12 +5315,33 @@ pub(crate) async fn import_session_file(
     // process conflict with itself. The JSONL storage lease is the
     // authoritative writer fence for the imported session.
     let destination_progress = format!("{path}.progress.jsonl");
-    let publish = (|| -> std::io::Result<()> {
-        if has_progress {
-            std::fs::rename(&staged_progress, &destination_progress)?;
-        }
-        std::fs::rename(&staged, &path)
-    })();
+    // 库模式：staged/destination 都是库键，重命名走 fs；文件模式走 std::fs。
+    let publish_fs = fs.clone();
+    let publish = if session_store_is_db() {
+        futures::executor::block_on(async {
+            if has_progress {
+                publish_fs
+                    .rename_file(
+                        &staged_progress.to_string_lossy(),
+                        &destination_progress,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+            publish_fs
+                .rename_file(&staged.to_string_lossy(), &path, None)
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))
+        })
+    } else {
+        (|| -> std::io::Result<()> {
+            if has_progress {
+                std::fs::rename(&staged_progress, &destination_progress)?;
+            }
+            std::fs::rename(&staged, &path)
+        })()
+    };
     if let Err(error) = publish {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&destination_progress);
@@ -4713,8 +5386,7 @@ async fn open_session(
     use rpi_tools::FileSystem;
 
     let dir = sessions_root;
-    let env = Arc::new(OsExecutionEnv::with_cwd(PathBuf::from(cwd)));
-    let fs: Arc<dyn FileSystem> = env.clone();
+    let fs: Arc<dyn FileSystem> = session_fs(dir, Path::new(cwd))?;
     let repo = JsonlSessionRepo::with_env_cwd(JsonlSessionRepoOptions {
         fs: fs.clone(),
         sessions_root: dir.to_string_lossy().into_owned(),
@@ -4787,8 +5459,7 @@ pub(crate) async fn create_jsonl_session_with_id(
 
     // A dedicated OS env for session-file I/O, rooted at the cwd so the repo's
     // relative-path resolution matches the tool env.
-    let env = Arc::new(OsExecutionEnv::with_cwd(PathBuf::from(cwd)));
-    let fs: Arc<dyn FileSystem> = env.clone();
+    let fs: Arc<dyn FileSystem> = session_fs(dir, Path::new(cwd)).map_err(|e| e.to_string())?;
 
     let repo = JsonlSessionRepo::with_env_cwd(JsonlSessionRepoOptions {
         fs: fs.clone(),
@@ -5190,12 +5861,16 @@ mod tests {
                         path(agent.join("APPEND_SYSTEM.md")),
                     ]
                 );
-                assert!(resources
-                    .context_files
-                    .contains(&path(cwd.join("CLAUDE.md"))));
-                assert!(!resources
-                    .context_files
-                    .contains(&path(project_config.join("SYSTEM.md"))));
+                assert!(
+                    resources
+                        .context_files
+                        .contains(&path(cwd.join("CLAUDE.md")))
+                );
+                assert!(
+                    !resources
+                        .context_files
+                        .contains(&path(project_config.join("SYSTEM.md")))
+                );
 
                 // Explicit append files are listed; literal text and overridden
                 // discovered base/append files are not invented as file sources.
@@ -5341,7 +6016,7 @@ mod tests {
         let file = dir.path().join("SYSTEM.md");
         let mut sources = Vec::new();
         assert!(read_prompt_source(&file, &mut sources).is_none());
-        std::fs::write(&file, [0xff, 0xfe]).unwrap();
+        crate::session::write_session_bytes(&file, &[0xff, 0xfe]).unwrap();
         assert!(read_prompt_source(&file, &mut sources).is_none());
         let unreadable = file.to_str().unwrap();
         assert_eq!(resolve_prompt_input(unreadable, &mut sources), unreadable);
@@ -5350,7 +6025,7 @@ mod tests {
             "literal instructions"
         );
         assert!(sources.is_empty());
-        std::fs::write(&file, "loaded instructions").unwrap();
+        crate::session::write_session_bytes(&file, b"loaded instructions").unwrap();
         assert_eq!(
             read_prompt_source(&file, &mut sources).as_deref(),
             Some("loaded instructions")
@@ -5551,13 +6226,17 @@ mod tests {
         let hook = extension_tool_result_hook(sessions.clone());
         let output = rpi_agent::AgentToolResult::text("exit 3: secret output");
         // No plugin, and a plugin without a transform: the result is untouched.
-        assert!(invoke_test_result_hook(&hook, &output, true)
-            .await
-            .is_none());
+        assert!(
+            invoke_test_result_hook(&hook, &output, true)
+                .await
+                .is_none()
+        );
         *sessions.lock().unwrap() = test_session(true, false);
-        assert!(invoke_test_result_hook(&hook, &output, true)
-            .await
-            .is_none());
+        assert!(
+            invoke_test_result_hook(&hook, &output, true)
+                .await
+                .is_none()
+        );
 
         // A transform added later (as by /reload) sees success and error results.
         *sessions.lock().unwrap() = test_session(false, true);
@@ -5837,7 +6516,7 @@ mod tests {
     #[test]
     fn summary_marks_a_header_only_session_empty() {
         let path = scratch("empty");
-        std::fs::write(
+        crate::session::write_session_bytes(
             &path,
             "{\"kind\":\"header\",\"version\":4,\"id\":\"abc\",\"createdAt\":1,\"cwd\":\"x\"}\n",
         )
@@ -5845,7 +6524,10 @@ mod tests {
         let summary = summarize_session_file(&path);
         assert!(summary.empty, "a header-only file has nothing to resume");
         assert!(summary.preview.is_none());
-        assert_eq!(summary.bytes, std::fs::metadata(&path).unwrap().len());
+        assert_eq!(
+            summary.bytes,
+            crate::session::read_session_bytes(&path).unwrap().len() as u64
+        );
         std::fs::remove_file(&path).ok();
     }
 
@@ -5859,7 +6541,7 @@ mod tests {
             "{\"kind\":\"entry\",\"lane\":\"main\",\"type\":\"message\",\"id\":\"e1\",\"message\":{\"kind\":\"user\",\"role\":\"user\",\"content\":\"read the rpi -r picker\"}}\n",
             "{\"kind\":\"entry\",\"lane\":\"main\",\"type\":\"message\",\"id\":\"e2\",\"message\":{\"kind\":\"assistant\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"second\"}]}}\n",
         );
-        std::fs::write(&path, body).unwrap();
+        crate::session::write_session_bytes(&path, body.as_bytes()).unwrap();
         let summary = summarize_session_file(&path);
         assert!(!summary.empty);
         assert_eq!(summary.name.as_deref(), Some("fix resume picker"));
@@ -5874,7 +6556,7 @@ mod tests {
             "{\"kind\":\"header\",\"version\":4,\"id\":\"abc\",\"createdAt\":1,\"cwd\":\"x\"}\n",
             "{\"kind\":\"entry\",\"type\":\"message\",\"id\":\"e1\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"line one\\nline two\"}]}}\n",
         );
-        std::fs::write(&path, body).unwrap();
+        crate::session::write_session_bytes(&path, body.as_bytes()).unwrap();
         let summary = summarize_session_file(&path);
         assert_eq!(summary.preview.as_deref(), Some("line one line two"));
         assert_eq!(session_display_label(&summary), "line one line two");
@@ -5898,14 +6580,13 @@ mod tests {
     #[test]
     fn continue_skips_newer_empty_sessions() {
         let empty = scratch("newest-empty");
-        std::fs::write(
+        crate::session::write_session_bytes(
             &empty,
             "{\"kind\":\"header\",\"version\":4,\"id\":\"empty\",\"createdAt\":1,\"cwd\":\"x\"}\n",
         )
         .unwrap();
         let content = scratch("older-content");
-        std::fs::write(
-            &content,
+        crate::session::write_session_bytes(&content,
             concat!(
                 "{\"kind\":\"header\",\"version\":4,\"id\":\"old\",\"createdAt\":1,\"cwd\":\"x\"}\n",
                 "{\"kind\":\"entry\",\"type\":\"message\",\"id\":\"e1\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n",
@@ -5982,13 +6663,15 @@ mod tests {
             .open(tmp.path().join("source.jsonl.lock"))
             .unwrap();
         fs2::FileExt::try_lock_exclusive(&lock).unwrap();
-        assert!(import_session_file(
-            &source,
-            &tmp.path().to_string_lossy(),
-            &tmp.path().join("busy")
-        )
-        .await
-        .is_err());
+        assert!(
+            import_session_file(
+                &source,
+                &tmp.path().to_string_lossy(),
+                &tmp.path().join("busy")
+            )
+            .await
+            .is_err()
+        );
         drop(lock);
         let mut corrupt = String::from_utf8(original.clone()).unwrap();
         corrupt = corrupt.replace(
@@ -5996,22 +6679,26 @@ mod tests {
             "\"session_id\":\"foreign\"",
         );
         assert_ne!(corrupt.as_bytes(), original.as_slice());
-        std::fs::write(&progress, corrupt).unwrap();
-        assert!(import_session_file(
-            &source,
-            &tmp.path().to_string_lossy(),
-            &tmp.path().join("foreign")
-        )
-        .await
-        .is_err());
+        crate::session::write_session_bytes(&progress, corrupt.as_bytes()).unwrap();
+        assert!(
+            import_session_file(
+                &source,
+                &tmp.path().to_string_lossy(),
+                &tmp.path().join("foreign")
+            )
+            .await
+            .is_err()
+        );
         std::fs::remove_file(&progress).unwrap();
-        assert!(import_session_file(
-            &source,
-            &tmp.path().to_string_lossy(),
-            &tmp.path().join("missing")
-        )
-        .await
-        .is_err());
+        assert!(
+            import_session_file(
+                &source,
+                &tmp.path().to_string_lossy(),
+                &tmp.path().join("missing")
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[test]
@@ -6020,9 +6707,9 @@ mod tests {
         let nested = root.join("--proj--");
         std::fs::create_dir_all(&nested).unwrap();
         let file = nested.join("2026-01-01_a.jsonl");
-        std::fs::write(&file, "{}\n").unwrap();
+        crate::session::write_session_bytes(&file, b"{}\n").unwrap();
         let sidecar = nested.join("2026-01-01_a.jsonl.progress.jsonl");
-        std::fs::write(&sidecar, "{}\n").unwrap();
+        crate::session::write_session_bytes(&sidecar, b"{}\n").unwrap();
         let found = list_session_files_sync(&root);
         assert!(found.iter().any(|p| p == &file));
         assert!(!found.contains(&sidecar));
@@ -6045,11 +6732,11 @@ mod tests {
         std::fs::create_dir_all(&foreign).unwrap();
         let own_file = own.join("2026-01-01_own.jsonl");
         let foreign_file = foreign.join("2026-01-02_foreign.jsonl");
-        std::fs::write(&own_file, "{}\n").unwrap();
-        std::fs::write(&foreign_file, "{}\n").unwrap();
+        crate::session::write_session_bytes(&own_file, b"{}\n").unwrap();
+        crate::session::write_session_bytes(&foreign_file, b"{}\n").unwrap();
         // A legacy file directly under the root is not a project subdirectory.
         let legacy = root.join("2026-01-03_legacy.jsonl");
-        std::fs::write(&legacy, "{}\n").unwrap();
+        crate::session::write_session_bytes(&legacy, b"{}\n").unwrap();
 
         let project = list_session_files_in_scope_sync(&cwd, &root, SessionScope::Project);
         assert_eq!(project.len(), 1, "default scope must not flatten projects");
@@ -6059,13 +6746,14 @@ mod tests {
         let all = list_session_files_in_scope_sync(&cwd, &root, SessionScope::All);
         assert_eq!(all.len(), 3);
         let own_project = own.file_name().unwrap().to_str().unwrap();
-        assert!(all
-            .iter()
-            .any(|e| e.path == own_file && e.project.as_deref() == Some(own_project)));
-        assert!(all
-            .iter()
-            .any(|e| e.path == foreign_file
-                && e.project.as_deref() == Some("--some-other-project--")));
+        assert!(
+            all.iter()
+                .any(|e| e.path == own_file && e.project.as_deref() == Some(own_project))
+        );
+        assert!(
+            all.iter().any(|e| e.path == foreign_file
+                && e.project.as_deref() == Some("--some-other-project--"))
+        );
         assert!(all.iter().any(|e| e.path == legacy && e.project.is_none()));
 
         assert_eq!(SessionScope::Project.toggled(), SessionScope::All);
@@ -6085,14 +6773,14 @@ mod tests {
             rpi_harness::session::jsonl::jsonl_session_directory_name(&cwd.to_string_lossy());
         std::fs::create_dir_all(root.join(&name)).unwrap();
         let file = root.join(&name).join("a.jsonl");
-        std::fs::write(&file, "{}\n").unwrap();
+        crate::session::write_session_bytes(&file, b"{}\n").unwrap();
         // A look-alike directory that a naive "last path component" derivation
         // would pick instead. The repo encodes the *full* cwd, so this must not
         // be listed by the Project scope.
         let lookalike = root.join("--project--");
         std::fs::create_dir_all(&lookalike).unwrap();
         let other_file = lookalike.join("b.jsonl");
-        std::fs::write(&other_file, "{}\n").unwrap();
+        crate::session::write_session_bytes(&other_file, b"{}\n").unwrap();
         let found = list_session_files_in_scope_sync(&cwd, &root, SessionScope::Project);
         assert_eq!(
             found,
@@ -6134,7 +6822,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(all.len(), 2);
-        assert!(all.iter().any(|m| m.cwd == foreign_cwd.to_string_lossy()));
+        assert!(
+            all.iter()
+                .any(|m| m.cwd == rpi_tools::fs_key(&foreign_cwd.to_string_lossy()))
+        );
         // `list_session_metadata_in_dir` (the open path) must remain unscoped.
         let open = list_session_metadata_in_dir(&cwd_text, &root)
             .await
@@ -6371,15 +7062,19 @@ mod tests {
 
         let trusted = validate_settings_for_reload(&args, &cwd, true);
         let untrusted = validate_settings_for_reload(&args, &cwd, false);
-        assert!(trusted
-            .unwrap_err()
-            .contains("could not load project settings"));
+        assert!(
+            trusted
+                .unwrap_err()
+                .contains("could not load project settings")
+        );
         assert!(untrusted.is_ok());
 
         std::fs::write(agent.join("settings.json"), "{ malformed").unwrap();
-        assert!(validate_settings_for_reload(&args, &cwd, false)
-            .unwrap_err()
-            .contains("could not load global settings"));
+        assert!(
+            validate_settings_for_reload(&args, &cwd, false)
+                .unwrap_err()
+                .contains("could not load global settings")
+        );
 
         let local_only = Args {
             dev_local_only: true,
@@ -6773,7 +7468,7 @@ mod tests {
             extensions.join("librpi_web_extension-v0.1.63-cccccccccccccccccccccccccccccccc.so");
         let legacy = extensions.join("legacy_custom.so");
         for path in [&active, &stale_same_version, &stale_rpi_web, &legacy] {
-            std::fs::write(path, b"cdylib").unwrap();
+            crate::session::write_session_bytes(path, b"cdylib").unwrap();
         }
         let registry = serde_json::json!([
             {
@@ -6832,7 +7527,7 @@ mod tests {
         let extensions = agent.join("extensions");
         std::fs::create_dir_all(&extensions).unwrap();
         let legacy = extensions.join("legacy_custom.so");
-        std::fs::write(&legacy, b"cdylib").unwrap();
+        crate::session::write_session_bytes(&legacy, b"cdylib").unwrap();
         std::env::set_var(crate::config::CONFIG_DIR_ENV, &agent);
 
         let (dirs, files) =
@@ -7493,15 +8188,19 @@ mod tests {
                 let Err(error) = prepared else {
                     panic!("Host accepted an invalid binding from the final write");
                 };
-                assert!(error
-                    .to_string()
-                    .contains("invalid persisted resource binding"));
+                assert!(
+                    error
+                        .to_string()
+                        .contains("invalid persisted resource binding")
+                );
                 let lease_probe = repo.prepare_restore_by_jsonl_metadata(&meta).await.unwrap();
-                assert!(lease_probe
-                    .reserve_current_writer()
-                    .await
-                    .unwrap()
-                    .is_some());
+                assert!(
+                    lease_probe
+                        .reserve_current_writer()
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
             } else {
                 let selection = SessionSelection::ByExactId {
                     id: meta.id.clone(),
@@ -7592,8 +8291,8 @@ mod tests {
         use rpi_ai::providers::faux::{FauxProvider, FauxScript};
         use rpi_harness::agent_harness::{AgentHarness, AgentLane, HarnessRunOutcome};
         use rpi_harness::session::jsonl::{
-            encode_header, JsonlSessionCreateOptions, JsonlSessionRepo, JsonlSessionRepoOptions,
-            JsonlV4Header,
+            JsonlSessionCreateOptions, JsonlSessionRepo, JsonlSessionRepoOptions, JsonlV4Header,
+            encode_header,
         };
         let tmp = tempfile::tempdir().unwrap();
         let sessions = tmp.path().join("sessions");
@@ -7619,7 +8318,7 @@ mod tests {
         let sidecar = PathBuf::from(format!("{}.progress.jsonl", path.display()));
         std::fs::remove_file(&sidecar).unwrap();
         let header = JsonlV4Header::new("legacycli001".into(), 1, cwd.clone(), None, None, None);
-        std::fs::write(&path, encode_header(&header)).unwrap();
+        crate::session::write_session_bytes(&path, encode_header(&header).as_bytes()).unwrap();
         assert!(!sidecar.exists());
         for attempt in 0..2 {
             let restored = open_session_by_id_in_dir("legacycli001", &cwd, &sessions)
@@ -7666,7 +8365,7 @@ mod tests {
         }
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.lines().next().unwrap().contains("progressFormat"));
-        assert!(sidecar.exists());
+        assert!(crate::session::session_file_exists(&sidecar));
     }
 
     /// `open_session` hands back the recorded directory as data (for the
@@ -7738,13 +8437,23 @@ mod tests {
                 .pop()
                 .unwrap();
         let newer = PathBuf::from(newer.path);
-        std::fs::File::options()
-            .write(true)
-            .open(&newer)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
-            .unwrap();
-        let newer = newer.canonicalize().unwrap();
+        if session_store_is_db() {
+            // 库模式没有文件 mtime：重写内容把库内 mtime 推到最新。
+            let bytes = read_session_bytes(&newer).unwrap();
+            write_session_bytes(&newer, &bytes).unwrap();
+        } else {
+            std::fs::File::options()
+                .write(true)
+                .open(&newer)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
+                .unwrap();
+        }
+        let newer = if session_store_is_db() {
+            newer
+        } else {
+            newer.canonicalize().unwrap()
+        };
         let home = crate::config::AgentHome::from_option(Some(tmp.path().join("agent"))).unwrap();
         let cwd = first_project.to_string_lossy();
         let duplicate = find_session_metadata(&peeked.id, &cwd, &sessions)
@@ -7791,7 +8500,12 @@ mod tests {
             Some(&peeked),
         )
         .unwrap();
-        std::fs::remove_file(&peeked.path).unwrap();
+        if session_store_is_db() {
+            // 库模式没有文件可删：清空内容让 header 解析失败 = 视为缺失。
+            write_session_bytes(&peeked.path, b"").unwrap();
+        } else {
+            std::fs::remove_file(&peeked.path).unwrap();
+        }
         let missing_before_preflight = preflight_extension_startup_with_restore(
             &home,
             &args,
@@ -7808,7 +8522,14 @@ mod tests {
         let remaining = list_session_metadata_in_dir(&cwd, &sessions).await.unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, peeked.id);
-        assert_eq!(Path::new(&remaining[0].path).canonicalize().unwrap(), newer);
+        assert_eq!(
+            if session_store_is_db() {
+                Path::new(&remaining[0].path).to_path_buf()
+            } else {
+                Path::new(&remaining[0].path).canonicalize().unwrap()
+            },
+            newer
+        );
     }
 
     /// Trust must be resolved against the directory it is asked about. A
@@ -7854,3 +8575,7 @@ mod experimental_dialog_continuity_tests;
 #[cfg(test)]
 #[path = "session/experimental_reload_continuity_tests.rs"]
 mod experimental_reload_continuity_tests;
+
+#[cfg(test)]
+#[path = "session/list_debug_tests.rs"]
+mod list_debug_tests;

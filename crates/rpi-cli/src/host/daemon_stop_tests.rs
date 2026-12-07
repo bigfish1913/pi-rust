@@ -248,7 +248,7 @@ async fn ipc_stop_publication_failure_keeps_catalog_and_listener_for_original_in
     )
     .await
     .unwrap();
-    let db = rusqlite::Connection::open(root.path().join("host/agents.sqlite3")).unwrap();
+    let db = rpi_tools::sql::Connection::open(root.path().join("host/agents.sqlite3")).unwrap();
     db.execute_batch("CREATE TRIGGER reject_stop_reply BEFORE UPDATE ON lifecycle_requests WHEN NEW.status='succeeded' BEGIN SELECT RAISE(ABORT,'injected stop publication failure'); END;").unwrap();
     let intent = request(
         &daemon,

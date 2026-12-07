@@ -221,7 +221,7 @@ fn insert_literal_v2_receipt(
     .unwrap();
     fixture.db().execute(
         "INSERT INTO lifecycle_requests (scope_id,request_id,epoch,agent_id,status,data) VALUES (?1,?2,?3,?4,?5,?6)",
-        rusqlite::params![format!("{}", request.scope), format!("{}", request.request_id),
+        rpi_tools::sql::params![format!("{}", request.scope), format!("{}", request.request_id),
             format!("{}", request.epoch), format!("{agent}"), status["state"].as_str().unwrap(), data],
     ).unwrap();
     data
@@ -328,7 +328,7 @@ async fn literal_v2_legacy_and_versioned_profile_rows_recover_without_replay_or_
         .db()
         .query_row(
             "SELECT data FROM lifecycle_requests WHERE scope_id=?1 AND request_id=?2",
-            rusqlite::params![
+            rpi_tools::sql::params![
                 format!("{}", legacy_restore.scope),
                 format!("{}", legacy_restore.request_id)
             ],
@@ -339,7 +339,7 @@ async fn literal_v2_legacy_and_versioned_profile_rows_recover_without_replay_or_
     assert_eq!(
         fixture
             .db()
-            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .query_row("PRAGMA user_version", (), |r| r.get::<_, i64>(0))
             .unwrap(),
         3
     );

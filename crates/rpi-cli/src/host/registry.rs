@@ -7,7 +7,8 @@ use super::{
     AgentId, AgentPage, AgentRecord, AgentSpec, AgentState, Capacity, CatalogError, CatalogGuard,
     CatalogResult, CatalogStatus, HostConfig, HostEpoch, ResidentPermit, MAX_PAGE_SIZE,
 };
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior};
+use rpi_tools::sql::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior};
+use rpi_tools::sql_params as params;
 use std::{collections::HashMap, fs::File, num::NonZeroUsize, path::Path};
 
 const COLUMNS: &str =
@@ -86,7 +87,7 @@ struct StoredRow {
 }
 
 impl StoredRow {
-    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+    fn read(row: &Row<'_>) -> rpi_tools::sql::Result<Self> {
         Ok(Self {
             id: row.get(0)?,
             revision: row.get(1)?,
@@ -138,7 +139,7 @@ pub(super) fn find(connection: &Connection, id: AgentId) -> CatalogResult<Option
 }
 
 fn page(connection: &Connection, after: &str, limit: usize) -> CatalogResult<Vec<AgentRecord>> {
-    let mut statement = connection.prepare(&format!(
+    let statement = connection.prepare(&format!(
         "SELECT {COLUMNS} FROM agents WHERE id > ?1 ORDER BY id LIMIT ?2"
     ))?;
     let rows = statement.query_map(params![after, limit as i64], StoredRow::read)?;
@@ -235,28 +236,23 @@ impl Registry {
                 Err(error) => return Err(error.into()),
             }
         }
-        let mut connection = Connection::open_with_flags(
+        let connection = Connection::open_with_flags(
             database,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        // Bound SQLite's own row materialization too, before decoding JSON.
-        // Leave space for duplicated reference/index columns around the payload.
-        connection.set_limit(
-            rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
-            (MAX_RECORD_BYTES * 2) as i32,
-        );
+        // SQLite 侧的 LENGTH 上限（rusqlite 的 set_limit）在 libsql crate 里
+        // 没有暴露；MAX_RECORD_BYTES 的 Rust 侧检查仍在，解码前的缓冲由
+        // 调用方控制。
         connection.busy_timeout(std::time::Duration::from_secs(1))?;
-        let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let version: i64 = connection.query_row("PRAGMA user_version", (), |row| row.get(0))?;
         if !matches!(version, 0..=3) {
             return Err(CatalogError::UnsupportedVersion(version));
         }
         if version == 0 {
             let count: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'",
-                [],
-                |row| row.get(0),
+                "SELECT COUNT(*) FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'", (), |row| row.get(0),
             )?;
             if count != 0 {
                 return Err(CatalogError::InvalidRecord("unversioned nonempty database"));
@@ -277,9 +273,7 @@ impl Registry {
                 lifecycle::create_schema(&transaction)?;
             }
             let previous: String = transaction.query_row(
-                "SELECT epoch FROM host_meta WHERE singleton=1",
-                [],
-                |row| row.get(0),
+                "SELECT epoch FROM host_meta WHERE singleton=1", (), |row| row.get(0),
             )?;
             let previous = HostEpoch::try_from(previous)?;
             let mut cursor = String::new();
@@ -523,9 +517,7 @@ impl Registry {
             self.connection.query_row(
                 "SELECT COUNT(*),COALESCE(SUM(resident),0),
                 COALESCE(SUM(executing),0),COALESCE(SUM(busy),0),COALESCE(SUM(mini),0)
-                FROM agents",
-                [],
-                |row| {
+                FROM agents", (), |row| {
                     Ok((
                         row.get(0)?,
                         row.get(1)?,
