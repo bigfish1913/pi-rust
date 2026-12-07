@@ -128,7 +128,7 @@ impl MessageAccumulator {
                                     block[target] = Value::String(value.to_owned());
                                 }
                             }
-                            block["arguments"] = rpi_ai::json_parse::parse_streaming_json(
+                            block["arguments"] = rpi_ai::json_parse::parse_streaming_json_preview(
                                 self.tool_json.get(&index).map(String::as_str),
                             );
                         }

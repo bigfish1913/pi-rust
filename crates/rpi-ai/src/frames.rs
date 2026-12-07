@@ -39,7 +39,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::json_parse::parse_streaming_json;
+use crate::json_parse::parse_streaming_json_preview;
 use crate::types::{
     AssistantMessage, AssistantMessageEvent, Content, ImageContent, StopReason, TextContent,
     ThinkingContent, ToolCall,
@@ -218,7 +218,7 @@ fn serialized_arguments(arguments: &Value) -> String {
 }
 
 fn empty_parsed_tool_arguments() -> String {
-    serialized_arguments(&parse_streaming_json(Some("")))
+    serialized_arguments(&parse_streaming_json_preview(Some("")))
 }
 
 /// Whether `snapshot` can be extended into `current` (recursively): every
@@ -509,13 +509,13 @@ impl AssistantMessageFrameEncoder {
                     });
                 }
                 catchup_json.push_str(delta);
-                let arguments_value = parse_streaming_json(Some(catchup_json));
+                let arguments_value = parse_streaming_json_preview(Some(catchup_json));
                 if serialized_arguments(&arguments_value) != *snapshot_arguments {
                     // Legacy grammar calls include the initial input in
                     // `toolcall_start`, but their JSON delta stream still begins
                     // at an empty input. Its parsed arguments can therefore
                     // extend, rather than exactly reproduce, the start snapshot.
-                    let snapshot = parse_streaming_json(Some(snapshot_arguments));
+                    let snapshot = parse_streaming_json_preview(Some(snapshot_arguments));
                     if !is_json_prefix(&snapshot, &arguments_value) {
                         return Ok(None);
                     }
@@ -874,7 +874,7 @@ pub fn reduce_frames(
                 )?;
                 state.json = json.clone();
                 if let Content::ToolCall(call) = block {
-                    call.arguments = parse_streaming_json(Some(json));
+                    call.arguments = parse_streaming_json_preview(Some(json));
                 }
             }
             AssistantMessageFrame::ToolcallDelta {
@@ -930,7 +930,7 @@ pub fn reduce_frames(
             continue;
         }
         if let Some(Content::ToolCall(call)) = message.content.get_mut(*content_index) {
-            call.arguments = parse_streaming_json(Some(&state.json));
+            call.arguments = parse_streaming_json_preview(Some(&state.json));
         } else {
             return Err(frame_err("Unreachable tool-call frame state"));
         }

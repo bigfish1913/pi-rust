@@ -12,19 +12,18 @@
 //!
 //! Tool-call arg parsing invariant (plan §5.15): re-parse partial JSON on every
 //! `input_json_delta` and do the final authoritative parse on
-//! `content_block_stop`. The streaming arm uses [`parse_streaming_json`] so a
+//! `content_block_stop`. The streaming arm uses [`parse_streaming_json_preview`] so a
 //! truncated delta never produces unparseable args — `ToolCallEnd` always
 //! carries a real object.
 
 use crate::error::AiError;
 use crate::event_stream::AssistantMessageEventStreamProducer;
-use crate::providers::anthropic::json_parse::parse_streaming_json;
+use crate::json_parse::{parse_final_tool_arguments, parse_streaming_json_preview};
 use crate::providers::anthropic::sse::{AnthropicEvent, SseEventStream};
 use crate::providers::{DELTA_FLUSH_BYTES, DELTA_FLUSH_INTERVAL};
 use crate::types::{
     AssistantMessage, AssistantMessageEvent, Content, DoneReason, ErrorReason, StopReason,
-    TextContent, TextContentType, ThinkingContent, ThinkingContentType, ToolCall, ToolCallType,
-    Usage, UsageCost,
+    TextContent, TextContentType, ThinkingContent, ThinkingContentType, Usage, UsageCost,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -46,6 +45,7 @@ struct BlockScratch {
     /// For tool-call blocks: the running `partial_json` buffer, appended on
     /// each `input_json_delta`. Empty for text/thinking.
     partial_json: String,
+    tool_ended: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,6 +303,7 @@ impl MapperState {
                     content_index,
                     kind: BlockKind::Text,
                     partial_json: String::new(),
+                    tool_ended: false,
                 });
                 prod.push(AssistantMessageEvent::TextStart {
                     content_index,
@@ -338,6 +339,7 @@ impl MapperState {
                     content_index,
                     kind: BlockKind::Thinking { redacted: false },
                     partial_json: String::new(),
+                    tool_ended: false,
                 });
                 prod.push(AssistantMessageEvent::ThinkingStart {
                     content_index,
@@ -367,6 +369,7 @@ impl MapperState {
                     content_index,
                     kind: BlockKind::Thinking { redacted: true },
                     partial_json: String::new(),
+                    tool_ended: false,
                 });
                 prod.push(AssistantMessageEvent::ThinkingStart {
                     content_index,
@@ -399,6 +402,7 @@ impl MapperState {
                     content_index,
                     kind: BlockKind::ToolCall,
                     partial_json: String::new(),
+                    tool_ended: false,
                 });
                 prod.push(AssistantMessageEvent::ToolCallStart {
                     content_index,
@@ -487,16 +491,22 @@ impl MapperState {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                if partial.is_empty() {
+                    return Ok(());
+                }
                 // A tool-call block is a new channel; flush what is batched so
                 // the consumer never sees tool events before the text that
                 // preceded them.
                 self.flush_pending(prod).await;
                 let scratch = &mut self.blocks[scratch_index];
+                if scratch.tool_ended {
+                    return Ok(());
+                }
                 scratch.partial_json.push_str(&partial);
                 // Re-parse the accumulated partial JSON on every delta so the
                 // partial assistant message renders args live. Mirrors the TS
                 // `block.arguments = parseStreamingJson(block.partialJson)`.
-                let arguments = parse_streaming_json(Some(&scratch.partial_json));
+                let arguments = parse_streaming_json_preview(Some(&scratch.partial_json));
                 if let Some(Content::ToolCall(slot)) = self.output.content.get_mut(content_index) {
                     slot.arguments = arguments;
                 }
@@ -560,32 +570,39 @@ impl MapperState {
                 .await;
             }
             BlockKind::ToolCall => {
-                // Final authoritative parse. Mirrors the TS
-                // `block.arguments = parseStreamingJson(block.partialJson)`.
-                let final_args = parse_streaming_json(Some(&scratch.partial_json));
-                let tool_call = match &self.output.content[content_index] {
-                    Content::ToolCall(tc) => ToolCall {
-                        kind: ToolCallType,
-                        id: tc.id.clone(),
-                        name: tc.name.clone(),
-                        arguments: final_args,
-                        thought_signature: tc.thought_signature.clone(),
-                        namespace: tc.namespace.clone(),
-                        recorded: tc.recorded.clone(),
-                    },
-                    _ => return,
-                };
-                if let Some(Content::ToolCall(slot)) = self.output.content.get_mut(content_index) {
-                    slot.arguments = tool_call.arguments.clone();
-                }
-                prod.push(AssistantMessageEvent::ToolCallEnd {
-                    content_index,
-                    tool_call,
-                    partial: Arc::new(self.output.clone()),
-                })
-                .await;
+                // Defer an invalid buffer to finalization, where the terminal
+                // reason (including a length stop) is known.
+                let _ = self.finish_tool_call(scratch_index, prod).await;
             }
         }
+    }
+
+    async fn finish_tool_call(
+        &mut self,
+        scratch_index: usize,
+        prod: &mut AssistantMessageEventStreamProducer,
+    ) -> Result<(), serde_json::Error> {
+        let scratch = &mut self.blocks[scratch_index];
+        if scratch.tool_ended {
+            return Ok(());
+        }
+        let content_index = scratch.content_index;
+        let Some(Content::ToolCall(call)) = self.output.content.get_mut(content_index) else {
+            return Ok(());
+        };
+        // Some providers send the complete input with the block start alone.
+        if !scratch.partial_json.is_empty() {
+            call.arguments = parse_final_tool_arguments(&scratch.partial_json)?;
+        }
+        let tool_call = call.clone();
+        scratch.tool_ended = true;
+        prod.push(AssistantMessageEvent::ToolCallEnd {
+            content_index,
+            tool_call,
+            partial: Arc::new(self.output.clone()),
+        })
+        .await;
+        Ok(())
     }
 
     async fn apply_message_delta(
@@ -888,6 +905,24 @@ pub async fn finalize_mapper<F>(
             .unwrap_or_else(|| "An unknown error occurred".to_string());
         emit_terminal_error(prod, state, msg, aborted).await;
         return;
+    }
+
+    if state.output.stop_reason != StopReason::Length {
+        for index in 0..state.blocks.len() {
+            if state.blocks[index].kind != BlockKind::ToolCall {
+                continue;
+            }
+            if let Err(error) = state.finish_tool_call(index, prod).await {
+                emit_terminal_error(
+                    prod,
+                    state,
+                    format!("Invalid final tool arguments: {error}"),
+                    false,
+                )
+                .await;
+                return;
+            }
+        }
     }
 
     // Success terminal. Apply the model-aware cost last.
@@ -1672,6 +1707,58 @@ mod tests {
             .copied()
             .collect();
         assert_eq!(deltas.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn truncated_tool_json_is_a_preview_only() {
+        for (block_stop, reason, expected) in [
+            (true, "tool_use", StopReason::Error),
+            (false, "tool_use", StopReason::Error),
+            (true, "max_tokens", StopReason::Length),
+        ] {
+            let mut frames = vec![
+                frame(
+                    "message_start",
+                    &j(&json!({"type":"message_start", "message":{"id":"m"}})),
+                ),
+                frame(
+                    "content_block_start",
+                    &j(&json!({"type":"content_block_start", "index":0,
+                    "content_block":{"type":"tool_use", "id":"call", "name":"echo", "input":{}}})),
+                ),
+                frame(
+                    "content_block_delta",
+                    &j(&json!({"type":"content_block_delta", "index":0,
+                    "delta":{"type":"input_json_delta", "partial_json": r#"{"message":"hello","format":tru"#}})),
+                ),
+            ];
+            if block_stop {
+                frames.push(frame(
+                    "content_block_stop",
+                    &j(&json!({"type":"content_block_stop", "index":0})),
+                ));
+            }
+            frames.extend([
+                frame(
+                    "message_delta",
+                    &j(&json!({"type":"message_delta", "delta":{"stop_reason":reason}})),
+                ),
+                frame("message_stop", &j(&json!({"type":"message_stop"}))),
+            ]);
+            let run = run_fixture(frames).await;
+            assert_eq!(run.result.stop_reason, expected);
+            assert!(!run.tags.contains(&"toolcall_end"));
+            assert!(matches!(&run.result.content[0], Content::ToolCall(call)
+                if call.arguments == json!({"message":"hello"})));
+            if expected == StopReason::Error {
+                assert_eq!(run.tags.last(), Some(&"error"));
+                assert!(run
+                    .result
+                    .error_message
+                    .unwrap()
+                    .contains("Invalid final tool arguments"));
+            }
+        }
     }
 
     // A stream that surfaces an `error` SSE event terminates with an Error
