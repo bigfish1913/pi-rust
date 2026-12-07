@@ -9,14 +9,16 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rpi_agent::agent_tool::AgentTool;
 use rpi_agent::error::AgentError;
-use rpi_agent::types::{AgentToolResult, TextContentOrImage, ToolResultPartial};
+use rpi_agent::types::{AgentToolResult, ToolResultPartial};
 use rpi_ai::types::Tool;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::env::{FileContent, ShellOverride};
-use crate::shell_output::{execute_shell_with_capture, ShellCaptureOptions};
+use crate::error::ExecutionErrorCode;
+use crate::shell_output::{execute_shell_with_capture, ShellCaptureOptions, ShellCaptureResult};
+use crate::tools::bash::{build_shell_output, shell_failure, shell_result, BashFailureKind};
 use crate::tools::tool_context::ExecutionToolContext;
 
 #[derive(Debug, Clone, JsonSchema, Deserialize)]
@@ -197,30 +199,169 @@ impl AgentTool for PowerShellTool {
                 .remove(&dir.to_string_lossy(), false, true, Some(&signal))
                 .await;
         }
-        let mut output = capture.output;
-        if capture.cancelled {
-            return Err(AgentError::Tool("PowerShell command aborted".into()));
-        }
-        if let Some(error) = capture.execution_error {
-            return Err(AgentError::Tool(error.to_string()));
-        }
-        if let Some(code) = capture.exit_code.filter(|code| *code != 0) {
-            output.push_str(&format!("\n\nPowerShell exited with code {code}"));
-            return Err(AgentError::Tool(output));
-        }
+        // Reuse the bash terminal-output construction: a truncated tail must
+        // carry the same continuation notice and structured details instead
+        // of being returned as if it were the whole output.
+        capture_result(&capture)
+    }
+}
+
+/// Terminal result for one capture. Split out from `execute` so the
+/// truncation/epilogue paths are testable without a live PowerShell.
+fn capture_result(capture: &ShellCaptureResult) -> Result<AgentToolResult, AgentError> {
+    let (mut output, details) = build_shell_output(capture);
+    let (status, kind) = if capture.cancelled {
+        (
+            "PowerShell command aborted".into(),
+            BashFailureKind::Cancelled,
+        )
+    } else if let Some(error) = &capture.execution_error {
+        let kind = if error.code == ExecutionErrorCode::Timeout {
+            BashFailureKind::Timeout
+        } else {
+            BashFailureKind::ToolFailed
+        };
+        (error.to_string(), kind)
+    } else if let Some(code) = capture.exit_code.filter(|code| *code != 0) {
+        (
+            format!("PowerShell exited with code {code}"),
+            BashFailureKind::CommandFailed,
+        )
+    } else {
         if output.trim().is_empty() {
             output = "(no output)".into();
         }
-        Ok(AgentToolResult {
-            content: vec![TextContentOrImage::text(output)],
-            ..Default::default()
-        })
+        return Ok(shell_result(output, details));
+    };
+    if !output.trim().is_empty() {
+        output.push_str("\n\n");
+        output.push_str(&status);
+    } else {
+        output = status;
     }
+    Err(shell_failure(output, kind, details))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ExecutionError;
+    use rpi_agent::types::TextContentOrImage;
+
+    fn truncated_capture() -> ShellCaptureResult {
+        let big = format!("{}\nlast line\n", "x".repeat(60 * 1024));
+        let truncation =
+            crate::truncate::truncate_tail(&big, crate::truncate::TruncationOptions::default());
+        assert!(truncation.truncated, "fixture must truncate");
+        ShellCaptureResult {
+            output: truncation.content.clone(),
+            truncation,
+            full_output_path: Some(PathBuf::from("C:/temp/pwsh.log")),
+            last_line_bytes: "last line".len(),
+            exit_code: Some(0),
+            cancelled: false,
+            truncated: true,
+            execution_error: None,
+        }
+    }
+
+    #[test]
+    fn truncated_capture_keeps_notice_and_details() {
+        let result = capture_result(&truncated_capture()).expect("clean exit is a success result");
+        let text = match result.content.first() {
+            Some(TextContentOrImage::Text(text)) => text.text.clone(),
+            other => panic!("expected one text block, got {other:?}"),
+        };
+        assert!(text.contains("[Showing"), "notice missing: {text}");
+        assert!(text.contains("Full output: C:/temp/pwsh.log"));
+        assert_eq!(result.details["full_output_path"], "C:/temp/pwsh.log");
+        assert_eq!(result.details["truncation"]["truncated"], true);
+        assert_eq!(result.details["exit_code"], 0);
+    }
+
+    #[test]
+    fn truncated_failures_keep_output_and_structured_details() {
+        for (exit_code, cancelled, execution_error, kind, status) in [
+            (
+                Some(7),
+                false,
+                None,
+                "command_failed",
+                "PowerShell exited with code 7",
+            ),
+            (None, true, None, "cancelled", "PowerShell command aborted"),
+            (
+                None,
+                false,
+                Some(ExecutionError::timeout(2)),
+                "timeout",
+                "command timed out after 2s",
+            ),
+            (
+                None,
+                false,
+                Some(ExecutionError::new(
+                    ExecutionErrorCode::Unknown,
+                    "shell disconnected",
+                )),
+                "tool_failed",
+                "shell disconnected",
+            ),
+        ] {
+            let capture = ShellCaptureResult {
+                exit_code,
+                cancelled,
+                execution_error,
+                ..truncated_capture()
+            };
+            let Err(AgentError::StructuredTool(result)) = capture_result(&capture) else {
+                panic!("expected structured {kind} error");
+            };
+            let Some(TextContentOrImage::Text(text)) = result.content.first() else {
+                panic!("expected captured text for {kind}");
+            };
+            assert!(text.text.contains("last line"));
+            assert!(text.text.contains("Full output: C:/temp/pwsh.log"));
+            assert!(text.text.ends_with(status));
+            assert_eq!(result.details["truncation"]["truncated"], true);
+            assert_eq!(result.details["full_output_path"], "C:/temp/pwsh.log");
+            assert_eq!(result.details["failure_kind"], kind);
+            assert_eq!(
+                result
+                    .details
+                    .get("exit_code")
+                    .and_then(serde_json::Value::as_i64),
+                exit_code.map(i64::from)
+            );
+        }
+    }
+
+    /// Untruncated captures stay byte-identical and carry no truncation keys.
+    #[test]
+    fn untruncated_capture_is_unchanged() {
+        let truncation = crate::truncate::truncate_tail(
+            "plain output\n",
+            crate::truncate::TruncationOptions::default(),
+        );
+        let capture = ShellCaptureResult {
+            output: truncation.content.clone(),
+            truncation,
+            full_output_path: None,
+            last_line_bytes: 0,
+            exit_code: Some(0),
+            cancelled: false,
+            truncated: false,
+            execution_error: None,
+        };
+        let result = capture_result(&capture).expect("clean exit is a success result");
+        let text = match result.content.first() {
+            Some(TextContentOrImage::Text(text)) => text.text.clone(),
+            other => panic!("expected one text block, got {other:?}"),
+        };
+        assert_eq!(text, "plain output\n");
+        assert!(result.details.get("truncation").is_none());
+        assert!(result.details.get("full_output_path").is_none());
+    }
 
     fn touch(dir: &std::path::Path, name: &str) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();
