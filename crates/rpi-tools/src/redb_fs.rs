@@ -161,13 +161,41 @@ impl RedbFs {
         let db = if let Some(db) = guard.get(&key) {
             Arc::clone(db)
         } else {
-            let db = Arc::new(Database::create(db_path).map_err(|e| {
+            let mut db = Database::create(db_path).map_err(|e| {
                 err(
                     FileErrorCode::Unknown,
                     &db_path.to_string_lossy(),
                     format!("redb fs: open db failed: {e}"),
                 )
-            })?);
+            })?;
+            // One-shot compaction of oversized stores (old full stores reused as
+            // the hot cache keep dead pages after the cold import; a plain
+            // rewrite shrinks the 40MB+ files). Marker: once per file.
+            let oversized = std::fs::metadata(db_path)
+                .map(|meta| meta.len() > 64 * 1024 * 1024)
+                .unwrap_or(false);
+            if oversized {
+                let compacted = db
+                    .begin_read()
+                    .ok()
+                    .and_then(|txn| {
+                        txn.open_table(META)
+                            .ok()
+                            .and_then(|table| table.get("compacted").ok().flatten())
+                    })
+                    .is_some();
+                if !compacted {
+                    if let Err(e) = db.compact() {
+                        eprintln!("[redb] compact failed: {e:?}");
+                    } else if let Ok(txn) = db.begin_write() {
+                        if let Ok(mut table) = txn.open_table(META) {
+                            let _ = table.insert("compacted", "1");
+                        }
+                        let _ = txn.commit();
+                    }
+                }
+            }
+            let db = Arc::new(db);
             guard.insert(key, Arc::clone(&db));
             db
         };
@@ -2863,6 +2891,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn compacts_oversized_store_once() {
+        let root = dir("compact");
+        let p = root.join("big.redb");
+        // Seed through the raw redb API so the file is > 64 MiB before the
+        // first RedbFs::open (the shared registry caches instances per path).
+        {
+            let db = Database::create(&p).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(redb::TableDefinition::<u64, &[u8]>::new("blob"))
+                    .unwrap();
+                table.insert(1, vec![7u8; 70 * 1024 * 1024].as_slice()).unwrap();
+            }
+            txn.commit().unwrap();
+            // Drop the payload again: free pages stay in the file until compaction.
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(redb::TableDefinition::<u64, &[u8]>::new("blob"))
+                    .unwrap();
+                table.remove(1).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let before = std::fs::metadata(&p).unwrap().len();
+        let fs = RedbFs::open(&p, &root).unwrap();
+        let after = std::fs::metadata(&p).unwrap().len();
+        assert!(after < before, "compaction did not shrink: {before} -> {after}");
     }
 
     #[tokio::test]
