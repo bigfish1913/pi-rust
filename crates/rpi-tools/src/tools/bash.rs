@@ -297,8 +297,7 @@ impl AgentTool for BashTool {
         }
 
         // Build the terminal output text + details, applying truncation notices.
-        let (output_text, mut details) = build_bash_output(&capture);
-        details.exit_code = capture.exit_code;
+        let (output_text, details) = build_shell_output(&capture);
 
         // A failed call still returns `isError=true` (unchanged), but carries
         // structured `details` through `AgentError::StructuredTool` so a
@@ -312,26 +311,11 @@ impl AgentTool for BashTool {
                 format!("{output_text}\n\n{status}")
             }
         };
-        // A small helper (not an FnMut closure) so `details` is borrowed only
-        // for the duration of each call and `output_text` can be used normally.
-        fn structured_failure(
-            message: String,
-            kind: BashFailureKind,
-            details: &mut BashToolDetails,
-        ) -> AgentError {
-            details.failure_kind = Some(kind);
-            let details_value = serde_json::to_value(&*details).unwrap_or(serde_json::Value::Null);
-            AgentError::StructuredTool(Box::new(AgentToolResult {
-                content: vec![TextContentOrImage::text(message)],
-                details: details_value,
-                ..Default::default()
-            }))
-        }
         if capture.cancelled {
-            return Err(structured_failure(
+            return Err(shell_failure(
                 append_status("Command aborted".into()),
                 BashFailureKind::Cancelled,
-                &mut details,
+                details,
             ));
         }
         if let Some(ee) = &capture.execution_error {
@@ -342,24 +326,24 @@ impl AgentTool for BashTool {
                     Some(secs) => format!("after {secs}s"),
                     None => "".to_string(),
                 };
-                return Err(structured_failure(
+                return Err(shell_failure(
                     append_status(format!("Command timed out {limit}")),
                     BashFailureKind::Timeout,
-                    &mut details,
+                    details,
                 ));
             }
-            return Err(structured_failure(
+            return Err(shell_failure(
                 ee.to_string(),
                 BashFailureKind::ToolFailed,
-                &mut details,
+                details,
             ));
         }
         if let Some(code) = capture.exit_code {
             if code != 0 {
-                return Err(structured_failure(
+                return Err(shell_failure(
                     append_status(format!("Command exited with code {code}")),
                     BashFailureKind::CommandFailed,
-                    &mut details,
+                    details,
                 ));
             }
         }
@@ -368,12 +352,7 @@ impl AgentTool for BashTool {
         } else {
             output_text
         };
-        let details_value = serde_json::to_value(&details).unwrap_or(serde_json::Value::Null);
-        Ok(AgentToolResult {
-            content: vec![TextContentOrImage::text(text)],
-            details: details_value,
-            ..Default::default()
-        })
+        Ok(shell_result(text, details))
     }
 }
 
@@ -431,8 +410,10 @@ fn emit_update(
 }
 
 /// Build the terminal `(output_text, details)` from a capture, appending the
-/// truncation continuation notice (mirrors the TS block).
-fn build_bash_output(capture: &ShellCaptureResult) -> (String, BashToolDetails) {
+/// truncation continuation notice (mirrors the TS block). Shared with the
+/// PowerShell tool, which must not return a truncated tail as if it were the
+/// whole output.
+pub(crate) fn build_shell_output(capture: &ShellCaptureResult) -> (String, BashToolDetails) {
     let mut output_text = capture.output.clone();
     let details = if capture.truncated {
         let t = &capture.truncation;
@@ -470,18 +451,35 @@ fn build_bash_output(capture: &ShellCaptureResult) -> (String, BashToolDetails) 
         BashToolDetails {
             truncation: Some(capture.truncation.clone()),
             full_output_path: path_str,
-            exit_code: None,
+            exit_code: capture.exit_code,
             failure_kind: None,
         }
     } else {
         BashToolDetails {
             truncation: None,
             full_output_path: None,
-            exit_code: None,
+            exit_code: capture.exit_code,
             failure_kind: None,
         }
     };
     (output_text, details)
+}
+
+pub(crate) fn shell_result(output: String, details: BashToolDetails) -> AgentToolResult {
+    AgentToolResult {
+        content: vec![TextContentOrImage::text(output)],
+        details: serde_json::to_value(details).unwrap_or(serde_json::Value::Null),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn shell_failure(
+    output: String,
+    kind: BashFailureKind,
+    mut details: BashToolDetails,
+) -> AgentError {
+    details.failure_kind = Some(kind);
+    AgentError::StructuredTool(Box::new(shell_result(output, details)))
 }
 
 /// Resolve and validate the effective deadline before preparing a command.
