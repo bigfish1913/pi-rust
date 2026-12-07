@@ -126,12 +126,10 @@ async fn desktop_policy_updates_new_connections_and_reports_capacity() {
         let socket = agent.join(format!("work-{}/area-workrpi/rpc.sock", &hash[..12]));
         let (mut original, first) = Client::open(&socket, &workspace).await;
         let (_, rejection) = Client::handshake(&socket, &workspace).await;
-        assert!(
-            rejection["message"]
-                .as_str()
-                .unwrap()
-                .contains("maxAgents: 1")
-        );
+        assert!(rejection["message"]
+            .as_str()
+            .unwrap()
+            .contains("maxAgents: 1"));
         let status = || async {
             let mut observer = Client::connect(&socket).await;
             observer
