@@ -26,7 +26,7 @@ pub(super) fn create_schema(connection: &Connection) -> CatalogResult<()> {
 
 #[cfg(unix)]
 pub(super) fn read(connection: &Connection, configured: &[AgentId]) -> CatalogResult<Membership> {
-    let mut statement = connection.prepare(
+    let statement = connection.prepare(
         "SELECT agent_id,binding FROM recovery_members WHERE binding IS NOT NULL ORDER BY agent_id LIMIT ?1",
     )?;
     let rows = statement.query_map([MAX_TRUSTED_PROFILES as i64 + 1], |row| {
@@ -45,7 +45,7 @@ pub(super) fn read(connection: &Connection, configured: &[AgentId]) -> CatalogRe
             "recovery membership exceeds profile limit",
         ));
     }
-    let mut removed = connection
+    let removed = connection
         .prepare("SELECT 1 FROM recovery_members WHERE agent_id=?1 AND binding IS NULL")?;
     for id in configured {
         if removed

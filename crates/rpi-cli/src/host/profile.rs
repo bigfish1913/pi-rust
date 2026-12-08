@@ -270,9 +270,10 @@ fn resolve_shell(shell: &std::path::Path) -> Option<std::path::PathBuf> {
     }
     // "/bin/sh" 这种带目录的写法在 Windows 上不是绝对路径：取文件名再查 PATH。
     let name = shell.file_name()?.to_string_lossy().into_owned();
-    let mut candidates = vec![name.clone()];
     #[cfg(windows)]
-    candidates.push(format!("{name}.exe"));
+    let candidates = vec![name.clone(), format!("{name}.exe")];
+    #[cfg(not(windows))]
+    let candidates = vec![name.clone()];
     let paths = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&paths) {
         for candidate in &candidates {

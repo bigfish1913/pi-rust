@@ -540,7 +540,7 @@ async fn legacy_v1_catalog_migrates_in_place_preserving_registered_agents() {
     );
     let version: i64 = fixture
         .db()
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .query_row("PRAGMA user_version", [], |r| r.get(0usize))
         .unwrap();
     assert_eq!(version, 3);
     assert!(
@@ -592,7 +592,7 @@ async fn corrupt_journal_rolls_back_epoch_agent_reclassification_and_partial_rec
     fixture.catalog.shutdown().await.unwrap();
     let db = fixture.db();
     let saved: String = db
-        .query_row("SELECT data FROM lifecycle_requests", [], |r| r.get(0))
+        .query_row("SELECT data FROM lifecycle_requests", [], |r| r.get(0usize))
         .unwrap();
     let mut bad: LifecycleReceipt = serde_json::from_str(&saved).unwrap();
     bad.request.scope = ControlScopeId::new();
@@ -606,11 +606,11 @@ async fn corrupt_journal_rolls_back_epoch_agent_reclassification_and_partial_rec
         Err(CatalogError::InvalidRecord(_))
     ));
     let stored_epoch: String = db
-        .query_row("SELECT epoch FROM host_meta", [], |r| r.get(0))
+        .query_row("SELECT epoch FROM host_meta", [], |r| r.get(0usize))
         .unwrap();
     assert_eq!(stored_epoch, epoch.to_string());
     let stored: String = db
-        .query_row("SELECT data FROM agents", [], |r| r.get(0))
+        .query_row("SELECT data FROM agents", [], |r| r.get(0usize))
         .unwrap();
     assert_eq!(
         serde_json::from_str::<crate::host::AgentRecord>(&stored).unwrap(),
@@ -777,7 +777,9 @@ async fn terminal_visibility_after_failed_checkpoint_is_resynced_without_reexecu
     let reader = fixture.db();
     reader.execute_batch("BEGIN").unwrap();
     let _: i64 = reader
-        .query_row("SELECT count(*) FROM lifecycle_requests", [], |r| r.get(0))
+        .query_row("SELECT count(*) FROM lifecycle_requests", [], |r| {
+            r.get(0usize)
+        })
         .unwrap();
     let status = LifecycleState::Succeeded {
         result: LifecycleResult::NativeSettled {},
@@ -831,7 +833,9 @@ async fn incomplete_checkpoint_withholds_fresh_grant_and_receipts_then_resyncs_w
     let reader = fixture.db();
     reader.execute_batch("BEGIN").unwrap();
     let _: i64 = reader
-        .query_row("SELECT count(*) FROM lifecycle_requests", [], |r| r.get(0))
+        .query_row("SELECT count(*) FROM lifecycle_requests", [], |r| {
+            r.get(0usize)
+        })
         .unwrap();
     assert!(matches!(
         fixture.catalog.prepare_lifecycle(request.clone()).await,
