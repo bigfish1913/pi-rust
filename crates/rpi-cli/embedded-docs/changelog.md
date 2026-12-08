@@ -11,6 +11,14 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
+## [1.0.1](https://github.com/bigfish1913/pi-rust/compare/v1.0.0...v1.0.1) - 2026-12-08
+
+### Fixed
+
+- Keep the parsed prefix when streaming tool-call JSON is cut off mid-member ([#549](https://github.com/bigfish1913/pi-rust/pull/549)).
+- Report truncated PowerShell output ([#548](https://github.com/bigfish1913/pi-rust/pull/548)).
+- Collapse plan panels to a status line and shorten default footer hints ([#538](https://github.com/bigfish1913/pi-rust/pull/538), [#542](https://github.com/bigfish1913/pi-rust/pull/542)).
+
 ## [1.0.0](https://github.com/bigfish1913/pi-rust/compare/v0.36.2...v1.0.0) - 2026-12-05
 
 ### Added
