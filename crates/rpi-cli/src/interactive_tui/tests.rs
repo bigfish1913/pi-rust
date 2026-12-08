@@ -463,6 +463,7 @@ pub(super) fn test_tui_state() -> Arc<TuiState> {
         tool_outputs_expanded: Arc::new(std::sync::Mutex::new(false)),
         show_terminal_progress: true,
         status: std::sync::Mutex::new(RunStatus::Idle),
+        program_status: Default::default(),
         ext_status: rpi_extensions::ExtensionStatusMailbox::new(),
         ext_status_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
         editor_text: rpi_extensions::EditorTextMailbox::new(),
@@ -1886,6 +1887,7 @@ fn test_agent_event_mapping_creates_assistant_and_tool() {
         tool_outputs_expanded: Arc::new(std::sync::Mutex::new(false)),
         show_terminal_progress: true,
         status: std::sync::Mutex::new(RunStatus::Idle),
+        program_status: Default::default(),
         ext_status: rpi_extensions::ExtensionStatusMailbox::new(),
         ext_status_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
         editor_text: rpi_extensions::EditorTextMailbox::new(),
@@ -3550,6 +3552,7 @@ fn test_autocomplete_slash_suggestions_render() {
         tool_outputs_expanded: Arc::new(std::sync::Mutex::new(false)),
         show_terminal_progress: true,
         status: std::sync::Mutex::new(RunStatus::Idle),
+        program_status: Default::default(),
         ext_status: rpi_extensions::ExtensionStatusMailbox::new(),
         ext_status_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
         editor_text: rpi_extensions::EditorTextMailbox::new(),
@@ -3654,6 +3657,7 @@ fn test_select_list_swap_restores_editor() {
         tool_outputs_expanded: Arc::new(std::sync::Mutex::new(false)),
         show_terminal_progress: true,
         status: std::sync::Mutex::new(RunStatus::Idle),
+        program_status: Default::default(),
         ext_status: rpi_extensions::ExtensionStatusMailbox::new(),
         ext_status_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
         editor_text: rpi_extensions::EditorTextMailbox::new(),
@@ -3761,6 +3765,7 @@ fn test_message_history_browse_restores_draft() {
         tool_outputs_expanded: Arc::new(std::sync::Mutex::new(false)),
         show_terminal_progress: true,
         status: std::sync::Mutex::new(RunStatus::Idle),
+        program_status: Default::default(),
         ext_status: rpi_extensions::ExtensionStatusMailbox::new(),
         ext_status_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
         editor_text: rpi_extensions::EditorTextMailbox::new(),
@@ -3871,6 +3876,7 @@ fn test_accept_top_suggestion_replaces_prefix() {
         tool_outputs_expanded: Arc::new(std::sync::Mutex::new(false)),
         show_terminal_progress: true,
         status: std::sync::Mutex::new(RunStatus::Idle),
+        program_status: Default::default(),
         ext_status: rpi_extensions::ExtensionStatusMailbox::new(),
         ext_status_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
         editor_text: rpi_extensions::EditorTextMailbox::new(),
@@ -3967,6 +3973,7 @@ fn autocomplete_test_state(max_visible: usize) -> Arc<TuiState> {
         tool_outputs_expanded: Arc::new(std::sync::Mutex::new(false)),
         show_terminal_progress: true,
         status: std::sync::Mutex::new(RunStatus::Idle),
+        program_status: Default::default(),
         ext_status: rpi_extensions::ExtensionStatusMailbox::new(),
         ext_status_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
         editor_text: rpi_extensions::EditorTextMailbox::new(),
@@ -5883,9 +5890,6 @@ impl rpi_tui::Terminal for StatusTerminal {
         true
     }
     fn set_progress(&self, _active: bool) {}
-    fn set_program_status(&self, status: &ProgramStatus<'_>) {
-        self.write(&status.encode());
-    }
     fn flush(&self) {}
 }
 
@@ -5908,46 +5912,37 @@ fn program_status_state(
 }
 
 #[test]
-fn run_status_reports_osc_7501_program_status() {
+fn program_status_tracks_settlement_and_dialogs() {
     let (state, captured) = program_status_state(true);
-    let written =
-        |captured: &Arc<std::sync::Mutex<String>>| std::mem::take(&mut *captured.lock().unwrap());
-
-    state.set_status(RunStatus::Working);
-    let working = written(&captured);
-    assert!(
-        working.contains("\x1b]7501;state=working") && working.contains("app=rpi"),
-        "a working run reports to the terminal, got: {working:?}"
-    );
-
-    state.set_status(RunStatus::Aborting);
-    assert!(written(&captured).is_empty(), "aborting stays working");
-
+    state.restore_program_status();
+    state.set_program_run(ProgramState::Working);
+    state.set_program_dialog(Some((BlockedKind::Question, "Choose\nDetails")));
+    state.set_program_dialog(None);
+    // AgentEnd can arrive before the harness settles the run.
     state.set_status(RunStatus::Idle);
-    let idle = written(&captured);
-    assert!(
-        idle.contains("\x1b]7501;state=idle") && idle.contains("app=rpi"),
-        "an idle run reports idle, got: {idle:?}"
+    state.set_program_run(ProgramState::Done);
+    state.program_error("failed\nprivate details");
+    state.tui.as_ref().unwrap().stop(Default::default());
+    assert_eq!(
+        captured.lock().unwrap().as_str(),
+        concat!(
+            "\x1b]7501;state=idle:app=rpi\x1b\\",
+            "\x1b]7501;state=working:app=rpi\x1b\\",
+            "\x1b]7501;state=blocked:app=rpi:kind=question:msg=Q2hvb3Nl\x1b\\",
+            "\x1b]7501;state=working:app=rpi\x1b\\",
+            "\x1b]7501;state=done:app=rpi\x1b\\",
+            "\x1b]7501;state=error:app=rpi:msg=ZmFpbGVk\x1b\\",
+            "\x1b]7501;state=clear\x1b\\",
+        )
     );
 }
 
 #[test]
 fn program_status_reports_are_silent_without_terminal_indicators() {
     let (state, captured) = program_status_state(false);
-    let written =
-        |captured: &Arc<std::sync::Mutex<String>>| std::mem::take(&mut *captured.lock().unwrap());
-
-    state.set_status(RunStatus::Working);
-    state.set_status(RunStatus::Idle);
+    state.set_program_run(ProgramState::Working);
+    state.set_program_dialog(Some((BlockedKind::Question, "Choose")));
+    state.set_program_run(ProgramState::Done);
     state.restore_program_status();
-    state.clear_program_status();
-
-    assert!(written(&captured).is_empty());
-}
-
-#[test]
-fn program_status_override_matches_pi_env_contract() {
-    // The override is read at startup; this test only exercises the parser so
-    // it does not mutate process-wide environment state.
-    assert_eq!(super::program_status_override(), None);
+    assert!(captured.lock().unwrap().is_empty());
 }

@@ -191,9 +191,8 @@ pub(super) async fn handle_agent_event(
             tui.request_render(false);
         }
 
-        AgentEvent::AgentEnd { messages: _ } => {
-            // Finalize any still-streaming assistant message. The OSC 7501
-            // report follows the run boundary, so `set_status` reports idle.
+        AgentEvent::AgentEnd { .. } => {
+            // Finalize any still-streaming assistant message.
             state.transcript_view().finalize_assistant();
             state.set_status(RunStatus::Idle);
             // Flush any `!command` results that completed mid-run: the run's

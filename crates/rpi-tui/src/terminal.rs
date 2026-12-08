@@ -13,8 +13,6 @@ use crossterm::{
 };
 use thiserror::Error;
 
-use crate::program_status::ProgramStatus;
-
 /// Mouse tracking prevents native text selection in macOS terminal emulators.
 /// Preserve that platform default; elsewhere the TUI handles selection and scrolling.
 const fn mouse_tracking_enabled_for(is_macos: bool) -> bool {
@@ -195,12 +193,6 @@ pub trait Terminal: Send + Sync {
 
     /// Set progress indicator (terminal progress bar support).
     fn set_progress(&self, active: bool);
-
-    /// Report program status with the Program Status Protocol (OSC 7501).
-    ///
-    /// Defaults to a no-op: a terminal that cannot carry reports (a test double,
-    /// a proxy) should not have to implement it to satisfy the trait.
-    fn set_program_status(&self, _status: &ProgramStatus<'_>) {}
 
     /// Flush output buffer.
     fn flush(&self);
@@ -561,15 +553,6 @@ impl Terminal for ProcessTerminal {
         // state 0 clears it.
         let state = if active { 1 } else { 0 };
         self.write(&format!("\x1b]9;4;{state};0\x07"));
-        self.flush();
-    }
-
-    fn set_program_status(&self, status: &ProgramStatus<'_>) {
-        let report = status.encode();
-        if report.is_empty() {
-            return;
-        }
-        self.write(&report);
         self.flush();
     }
 

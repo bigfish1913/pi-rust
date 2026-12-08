@@ -216,12 +216,7 @@ pub struct TuiAltScreen {
     scheduler_thread: Mutex<Option<JoinHandle<()>>>,
     /// Fullscreen text selection (anchor/focus in content coordinates).
     selection: crate::selection::SelectionState,
-    /// Whether the terminal answered the OSC 7501 capability probe. Sticky for
-    /// the life of the screen: a terminal cannot unlearn the protocol.
-    program_status_supported: AtomicBool,
-    /// Whether the capability probe is still waiting for an answer, so a
-    /// second call cannot queue another one.
-    program_status_probe_pending: AtomicBool,
+    program_status: Mutex<ProgramStatusOutput>,
     /// Clickable per-message thinking regions resolved from the last painted
     /// frame (frame-scoped, like the cursor marker protocol). Empty until the
     /// renderer scans a frame that carries thinking-region markers.
@@ -355,6 +350,15 @@ fn normalize_main_screen_lines(mut lines: Vec<String>) -> Vec<String> {
     lines
 }
 
+#[derive(Default)]
+struct ProgramStatusOutput {
+    probed: bool,
+    supported: bool,
+    suspended: bool,
+    visible: bool,
+    latest: Option<String>,
+}
+
 impl TuiAltScreen {
     /// Create a new alternate screen TUI.
     pub fn new(
@@ -399,8 +403,7 @@ impl TuiAltScreen {
             scheduler: Arc::new(RenderScheduler::new()),
             scheduler_started: AtomicBool::new(false),
             scheduler_thread: Mutex::new(None),
-            program_status_supported: AtomicBool::new(false),
-            program_status_probe_pending: AtomicBool::new(false),
+            program_status: Mutex::default(),
             selection: crate::selection::SelectionState::new(),
             thinking_regions: Mutex::new(Vec::new()),
             kitty_uploads: Mutex::new(crate::terminal_image::KittyUploads::new()),
@@ -798,46 +801,53 @@ impl TuiAltScreen {
         }
     }
 
-    /// Ask the terminal once whether it understands OSC 7501.
-    ///
-    /// A terminal that does not implement the protocol simply never answers;
-    /// the caller's input filter releases the probe's bytes once its reply
-    /// window closes, so a silent terminal blocks nothing.
+    /// Probe the terminal owning this screen once after entering raw mode.
     pub fn probe_program_status(&self) {
-        if self
-            .program_status_probe_pending
-            .swap(true, Ordering::SeqCst)
-        {
-            return;
+        let mut status = self.program_status.lock().unwrap();
+        if !status.probed && !status.supported {
+            status.probed = true;
+            self.write_program_status(crate::program_status::QUERY);
         }
-        let query = crate::program_status::query();
-        if query.is_empty() {
-            self.program_status_probe_pending
-                .store(false, Ordering::SeqCst);
-            return;
+    }
+
+    /// Publish the latest status when the terminal confirms support.
+    pub fn note_program_status_reply(&self) {
+        let mut status = self.program_status.lock().unwrap();
+        status.supported = true;
+        self.flush_program_status(&mut status);
+    }
+
+    /// Store the latest report, including while capability detection is pending.
+    pub fn set_program_status(&self, report: &ProgramStatus<'_>) {
+        let mut status = self.program_status.lock().unwrap();
+        let report = report.encode();
+        if status.latest.as_ref() != Some(&report) {
+            status.latest = Some(report);
+            self.flush_program_status(&mut status);
         }
+    }
+
+    fn flush_program_status(&self, status: &mut ProgramStatusOutput) {
+        if status.supported && !status.suspended {
+            if let Some(report) = &status.latest {
+                self.write_program_status(report);
+                status.visible = true;
+            }
+        }
+    }
+
+    fn write_program_status(&self, report: &str) {
         if let Ok(terminal) = self.terminal.lock() {
-            terminal.write(&query);
+            terminal.write(report);
             terminal.flush();
         }
     }
 
-    /// Record that the terminal answered the capability probe.
-    pub fn note_program_status_reply(&self) {
-        self.program_status_probe_pending
-            .store(false, Ordering::SeqCst);
-        self.program_status_supported.store(true, Ordering::SeqCst);
-    }
-
-    /// Whether the terminal answered the capability probe.
-    pub fn program_status_supported(&self) -> bool {
-        self.program_status_supported.load(Ordering::SeqCst)
-    }
-
-    /// Send one OSC 7501 report through the terminal that owns this screen.
-    pub fn set_program_status(&self, status: &ProgramStatus<'_>) {
-        if let Ok(terminal) = self.terminal.lock() {
-            terminal.set_program_status(status);
+    fn hide_program_status(&self) {
+        let mut status = self.program_status.lock().unwrap();
+        status.suspended = true;
+        if std::mem::take(&mut status.visible) {
+            self.write_program_status(crate::program_status::CLEAR);
         }
     }
 
@@ -1066,6 +1076,7 @@ impl TuiAltScreen {
     /// Unlike the private `stop`, this keeps the render scheduler alive, so the
     /// same TUI can be resumed in place.
     pub fn suspend(&self) {
+        self.hide_program_status();
         self.set_render_suspended(true);
         if let Ok(terminal) = self.terminal.lock() {
             terminal.disable_mouse();
@@ -1095,6 +1106,10 @@ impl TuiAltScreen {
             }
             terminal.flush();
         }
+        let mut status = self.program_status.lock().unwrap();
+        status.suspended = false;
+        self.flush_program_status(&mut status);
+        drop(status);
         self.set_render_suspended(false);
     }
 
@@ -1833,6 +1848,7 @@ impl TUI for TuiAltScreen {
     }
 
     fn stop(&self, options: TuiStopOptions) {
+        self.hide_program_status();
         if let Ok(mut running) = self.running.lock() {
             *running = false;
         }
@@ -2198,41 +2214,31 @@ mod tests {
             true
         }
         fn set_progress(&self, _active: bool) {}
-        fn set_program_status(&self, status: &ProgramStatus<'_>) {
-            self.write(&status.encode());
-        }
         fn flush(&self) {}
     }
 
     #[test]
-    fn program_status_probe_is_written_once_and_reports_reach_the_terminal() {
+    fn program_status_waits_for_reply_and_clears_on_stop() {
         let terminal = ResizableTerminal::new(40, 8);
         let output = terminal.output();
         let tui = TuiAltScreen::new(Box::new(terminal), false, None);
-
-        // A duplicate probe would be harmless on screen but would start a
-        // second reply the input filter has to swallow, so only one is written.
+        let status = ProgramStatus {
+            state: crate::program_status::ProgramState::Working,
+            app: Some("rpi"),
+            message: None,
+        };
         tui.probe_program_status();
         tui.probe_program_status();
-        assert_eq!(
-            output.lock().unwrap().matches("\x1b]7501;?\x1b\\").count(),
-            1,
-            "the capability probe must be sent once"
-        );
-        assert!(!tui.program_status_supported());
-
+        tui.set_program_status(&status);
+        assert_eq!(*output.lock().unwrap(), crate::program_status::QUERY);
         tui.note_program_status_reply();
-        assert!(tui.program_status_supported());
-
-        output.lock().unwrap().clear();
-        tui.set_program_status(&ProgramStatus::working().with_app("rpi"));
-        assert!(
-            output
-                .lock()
-                .unwrap()
-                .contains("\x1b]7501;state=working:app=rpi"),
-            "reports must reach the terminal that owns the screen"
-        );
+        tui.set_program_status(&status);
+        assert_eq!(output.lock().unwrap().matches(&status.encode()).count(), 1);
+        tui.stop(Default::default());
+        assert!(output
+            .lock()
+            .unwrap()
+            .contains(crate::program_status::CLEAR));
     }
 
     #[test]
@@ -2894,9 +2900,6 @@ mod tests {
             true
         }
         fn set_progress(&self, _active: bool) {}
-        fn set_program_status(&self, status: &ProgramStatus<'_>) {
-            self.write(&status.encode());
-        }
         fn flush(&self) {}
     }
 

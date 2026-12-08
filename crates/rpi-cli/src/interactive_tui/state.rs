@@ -193,6 +193,7 @@ pub(super) struct TuiState {
     pub(super) show_terminal_progress: bool,
     /// Run status for the status indicator + interrupt routing.
     pub(super) status: std::sync::Mutex<RunStatus>,
+    pub(super) program_status: std::sync::Mutex<InteractiveProgramStatus>,
     /// Extension status registry (`SetStatus` runtime action). The render tick
     /// repaints the footer only when `ext_status_revision` moved.
     pub(super) ext_status: rpi_extensions::ExtensionStatusMailbox,
@@ -1479,6 +1480,14 @@ pub(super) fn navigate_history(state: &Arc<TuiState>, editor: &Arc<Editor>, dire
     }
 }
 
+#[derive(Default)]
+pub(super) struct InteractiveProgramStatus {
+    run: ProgramState,
+    message: Option<String>,
+    compacting: bool,
+    dialog: Option<(BlockedKind, String)>,
+}
+
 impl TuiState {
     /// Current active theme spec (the persisted form: preset name or file
     /// path / registry name).
@@ -1719,7 +1728,6 @@ impl TuiState {
                 // footer focused on the model and shortcuts instead of
                 // repeating a second `Working…` at the bottom of the TUI.
                 self.footer.set_status("");
-                self.report_program_status(ProgramStatus::working());
                 // Reflect the in-flight turn in the terminal window/tab title
                 // (OSC 2). No-op when `tui` is absent (unit tests).
                 if let Some(tui) = &self.tui {
@@ -1747,7 +1755,6 @@ impl TuiState {
             }
             RunStatus::Idle => {
                 self.footer.set_status("");
-                self.report_program_status(ProgramStatus::idle());
                 if let Some(tui) = &self.tui {
                     tui.set_title(&crate::brand::window_title(""));
                 }
@@ -1758,45 +1765,59 @@ impl TuiState {
         }
     }
 
-    /// Emit an OSC 7501 report when terminal indicators are enabled.
-    ///
-    /// The report is always tagged with rpi's app id and record id so a
-    /// terminal that tracks several programs updates the right record, and a
-    /// report that already named a title keeps it.
-    pub(super) fn report_program_status(&self, status: ProgramStatus<'_>) {
+    pub(super) fn restore_program_status(&self) {
+        self.report_program_status(&self.program_status.lock().unwrap());
+    }
+
+    pub(super) fn set_program_run(&self, run: ProgramState) {
+        self.update_program_run(run, None);
+    }
+
+    pub(super) fn program_error(&self, error: &str) {
+        let error = error.lines().next().unwrap_or_default().trim();
+        let message = if error.is_empty() { "Error" } else { error };
+        self.update_program_run(ProgramState::Error, Some(message.to_owned()));
+    }
+
+    fn update_program_run(&self, run: ProgramState, message: Option<String>) {
+        let mut status = self.program_status.lock().unwrap();
+        status.run = run;
+        status.message = message;
+        self.report_program_status(&status);
+    }
+
+    pub(super) fn set_program_compacting(&self, active: bool) {
+        let mut status = self.program_status.lock().unwrap();
+        status.compacting = active;
+        self.report_program_status(&status);
+    }
+
+    pub(super) fn set_program_dialog(&self, dialog: Option<(BlockedKind, &str)>) {
+        let mut status = self.program_status.lock().unwrap();
+        status.dialog =
+            dialog.map(|(kind, title)| (kind, title.lines().next().unwrap_or_default().to_owned()));
+        self.report_program_status(&status);
+    }
+
+    fn report_program_status(&self, status: &InteractiveProgramStatus) {
         if !self.show_terminal_progress {
             return;
         }
         let Some(tui) = &self.tui else {
             return;
         };
-        if !tui.program_status_supported() {
-            return;
-        }
-        let mut status = status.with_app("rpi").with_id("rpi");
-        if status.title.is_none() {
-            status.title = Some("rpi");
-        }
-        tui.set_program_status(&status);
-    }
-
-    /// Report idle before the process exits so no record is left behind.
-    pub(super) fn clear_program_status(&self) {
-        self.report_program_status(ProgramStatus::idle());
-    }
-
-    /// Restore the current run state after startup or a terminal capability probe.
-    pub(super) fn restore_program_status(&self) {
-        let running = matches!(
-            *self.status.lock().unwrap(),
-            RunStatus::Working | RunStatus::Aborting
-        );
-        let report = if running {
-            ProgramStatus::working()
+        let (state, message) = if let Some((kind, title)) = &status.dialog {
+            (ProgramState::Blocked(*kind), Some(title.as_str()))
+        } else if status.compacting {
+            (ProgramState::Working, Some("Compacting context"))
         } else {
-            ProgramStatus::idle()
+            (status.run, status.message.as_deref())
         };
-        self.report_program_status(report);
+        tui.set_program_status(&ProgramStatus {
+            state,
+            app: Some("rpi"),
+            message,
+        });
     }
 
     /// Push the extension status registry into the footer when it changed.
@@ -2037,6 +2058,10 @@ impl TuiState {
     /// container: the footer's accumulated usage/context badge, the `/copy`
     /// cache, and the tool/bash component maps keyed by `tool_call_id`.
     pub(super) fn reset_session_state(&self) {
+        let mut status = self.program_status.lock().unwrap();
+        *status = InteractiveProgramStatus::default();
+        self.report_program_status(&status);
+        drop(status);
         self.history_page.reset();
         self.footer.reset_session_counters();
         *self.last_assistant_text.lock().unwrap() = String::new();
