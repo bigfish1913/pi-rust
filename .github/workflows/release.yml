@@ -24,7 +24,6 @@ jobs:
       release: ${{ steps.detect.outputs.release }}
       version: ${{ steps.detect.outputs.version }}
       tag: ${{ steps.detect.outputs.tag }}
-      schedule_due: ${{ steps.cadence.outputs.due }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,23 +32,22 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - id: detect
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/release-automation.py detect
       - name: Check the stable release schedule
         id: cadence
-        if: github.event_name == 'schedule' && inputs.prepare == true && steps.detect.outputs.release == 'false'
+        if: github.event_name == 'schedule'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/release-automation.py schedule-due
+      - id: detect
+        if: github.event_name != 'schedule' || steps.cadence.outputs.due == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release-automation.py detect
 
   prepare:
     name: Prepare the next Release PR
     needs: detect
-    if: >-
-      needs.detect.outputs.release == 'false' && inputs.prepare == true &&
-      (github.event_name == 'workflow_dispatch' || needs.detect.outputs.schedule_due == 'true')
+    if: needs.detect.outputs.release == 'false' && inputs.prepare == true
     runs-on: ubuntu-latest
     permissions:
       contents: read
