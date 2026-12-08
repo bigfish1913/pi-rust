@@ -4,10 +4,10 @@ use crate::event_stream::{
     create_assistant_message_event_stream_with_cancellation, AssistantMessageEventStream,
     AssistantMessageEventStreamProducer,
 };
+use crate::json_parse::{parse_final_tool_arguments, parse_streaming_json_preview};
 use crate::model::{Model, StreamingProtocolCompat};
 use crate::provider::{CacheRetention, Provider, SimpleStreamOptions};
 use crate::providers::anthropic::cost::calculate_cost;
-use crate::providers::anthropic::json_parse::parse_streaming_json;
 use crate::providers::anthropic::retry::retry_provider_request;
 use crate::providers::anthropic::sse::SseEventStream;
 use crate::providers::{DELTA_FLUSH_BYTES, DELTA_FLUSH_INTERVAL};
@@ -519,7 +519,7 @@ impl ResponsesStreamState {
                         &arguments,
                     )
                 } else {
-                    parse_streaming_json(Some(&arguments))
+                    parse_streaming_json_preview(Some(&arguments))
                 },
             )),
         }
@@ -695,7 +695,7 @@ impl ResponsesStreamState {
             slot.arguments.clone()
         };
         if let Some(Content::ToolCall(call)) = out.content.get_mut(slot.content_index) {
-            call.arguments = parse_streaming_json(Some(&slot.arguments));
+            call.arguments = parse_streaming_json_preview(Some(&slot.arguments));
             if !slot.name.is_empty() {
                 call.name = slot.name.clone();
             }
@@ -929,18 +929,24 @@ impl ResponsesStreamState {
                 {
                     slot.arguments = arguments.to_string();
                 }
+                let arguments = if slot.custom {
+                    custom_tool_arguments(
+                        slot.custom_input_property.as_deref().unwrap_or("input"),
+                        &slot.arguments,
+                    )
+                } else {
+                    let Ok(arguments) = parse_final_tool_arguments(&slot.arguments) else {
+                        // A terminal snapshot can replace an incomplete item.
+                        // Keep it open until we know the response ended.
+                        return;
+                    };
+                    arguments
+                };
                 let call = ToolCall {
                     kind: ToolCallType,
                     id: compose_tool_call_id(slot.call_id.as_deref(), slot.item_id.as_deref()),
                     name: slot.name.clone(),
-                    arguments: if slot.custom {
-                        custom_tool_arguments(
-                            slot.custom_input_property.as_deref().unwrap_or("input"),
-                            &slot.arguments,
-                        )
-                    } else {
-                        parse_streaming_json(Some(&slot.arguments))
-                    },
+                    arguments,
                     thought_signature: None,
                     namespace: None,
                     recorded: None,
@@ -979,6 +985,36 @@ impl ResponsesStreamState {
             }
             self.finish_item(index, item, out, p).await;
         }
+    }
+
+    async fn finish_response(
+        &mut self,
+        p: &mut AssistantMessageEventStreamProducer,
+        mut out: AssistantMessage,
+        model: &Model,
+        status: Option<&str>,
+        incomplete_reason: Option<&str>,
+    ) {
+        self.finish_open_slots(&mut out, p).await;
+        if !matches!(
+            status,
+            Some("incomplete" | "failed" | "cancelled" | "canceled")
+        ) && self
+            .slots
+            .values()
+            .any(|slot| slot.kind == ResponseSlotKind::ToolCall && !slot.ended)
+        {
+            out.raw_stop_reason = status.map(str::to_owned);
+            emit_error(
+                p,
+                &mut out,
+                "Invalid final tool arguments in OpenAI Responses",
+                false,
+            )
+            .await;
+            return;
+        }
+        finish(p, out, model, status, incomplete_reason).await;
     }
 
     async fn finish_open_slots(
@@ -1291,8 +1327,7 @@ async fn run_stream(
                 // error and reporting only an unexpected EOF later.
                 if ev.data.trim() == "[DONE]" {
                     state.terminal = true;
-                    state.finish_open_slots(&mut out, p).await;
-                    finish(p, out, model, None, None).await;
+                    state.finish_response(p, out, model, None, None).await;
                     return;
                 }
                 if ev.data.trim().is_empty() {
@@ -1465,12 +1500,14 @@ async fn run_stream(
                             if !suffix.is_empty() {
                                 state.append_tool_delta(index, suffix, &mut out, p).await;
                             }
-                        } else if let Some(slot) = state.slots.get_mut(&index) {
+                        } else if let Some(slot) =
+                            state.slots.get_mut(&index).filter(|slot| !slot.ended)
+                        {
                             slot.arguments = arguments.to_string();
                             if let Some(Content::ToolCall(call)) =
                                 out.content.get_mut(slot.content_index)
                             {
-                                call.arguments = parse_streaming_json(Some(arguments));
+                                call.arguments = parse_streaming_json_preview(Some(arguments));
                             }
                         }
                     }
@@ -1549,10 +1586,11 @@ async fn run_stream(
                             state.reconcile_terminal_output(items, &mut out, p).await;
                         }
                         state.terminal = true;
-                        state.finish_open_slots(&mut out, p).await;
                         let status = response_terminal_status(kind, resp, &value);
                         let incomplete_reason = response_incomplete_reason(resp, &value);
-                        finish(p, out, model, status, incomplete_reason).await;
+                        state
+                            .finish_response(p, out, model, status, incomplete_reason)
+                            .await;
                         return;
                     }
                     "response.failed" | "error" => {
@@ -1579,8 +1617,7 @@ async fn run_stream(
                     )
                     .await;
                 } else {
-                    state.finish_open_slots(&mut out, p).await;
-                    finish(p, out, model, None, None).await;
+                    state.finish_response(p, out, model, None, None).await;
                 }
                 return;
             }
@@ -2976,6 +3013,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn truncated_arguments_require_a_complete_terminal_replacement() {
+        let model = model();
+        for (status, replace, expected) in [
+            ("completed", false, StopReason::Error),
+            ("incomplete", false, StopReason::Length),
+            ("completed", true, StopReason::ToolUse),
+        ] {
+            let (mut producer, mut stream) = create_assistant_message_event_stream();
+            let mut state = ResponsesStreamState::default();
+            let mut output = AssistantMessage::empty(Api::OpenaiResponses, "openai", "gpt-test", 1);
+            let item = json!({"type":"function_call", "id":"fc", "call_id":"call", "name":"echo"});
+            state.add_item(0, &item, &mut output, &mut producer).await;
+            state
+                .append_tool_delta(
+                    0,
+                    r#"{"message":"hello","format":tru"#,
+                    &mut output,
+                    &mut producer,
+                )
+                .await;
+            assert!(matches!(&output.content[0], Content::ToolCall(call)
+                if call.arguments == json!({"message":"hello"})));
+            state
+                .finish_item(0, &item, &mut output, &mut producer)
+                .await;
+            if replace {
+                let mut terminal_item = item;
+                terminal_item["arguments"] = json!(r#"{"message":"hello","format":true}"#);
+                state
+                    .reconcile_terminal_output(&[terminal_item], &mut output, &mut producer)
+                    .await;
+            }
+            state
+                .finish_response(&mut producer, output, &model, Some(status), None)
+                .await;
+            drop(producer);
+            let mut ended = Vec::new();
+            while let Some(event) = stream.next().await {
+                if let AssistantMessageEvent::ToolCallEnd { tool_call, .. } = event {
+                    ended.push(tool_call.arguments);
+                }
+            }
+            assert_eq!(stream.result().await.unwrap().stop_reason, expected);
+            if replace {
+                assert_eq!(ended, [json!({"message":"hello", "format":true})]);
+            } else {
+                assert!(ended.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn output_item_done_keeps_streamed_function_arguments_when_wire_value_is_empty() {
         let (mut producer, stream) = create_assistant_message_event_stream();
         let mut output = AssistantMessage::empty(Api::OpenaiResponses, "openai", "gpt-test", 1);
@@ -3972,7 +4061,7 @@ mod tests {
                             "{\"path\":\"prefix\"}"
                         };
                         assert!(matches!(&partial.content[0], Content::ToolCall(call)
-                            if call.arguments == parse_streaming_json(Some(expected))));
+                            if call.arguments == parse_streaming_json_preview(Some(expected))));
                         deltas.push(delta);
                     }
                     AssistantMessageEvent::ToolCallEnd { tool_call, .. } => ends.push(tool_call),

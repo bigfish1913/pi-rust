@@ -14,10 +14,10 @@ use crate::event_stream::{
     create_assistant_message_event_stream_with_cancellation, AssistantMessageEventStream,
     AssistantMessageEventStreamProducer,
 };
+use crate::json_parse::{parse_final_tool_arguments, parse_streaming_json_preview};
 use crate::model::{MaxTokensField, Model, StreamingProtocolCompat};
 use crate::provider::{Provider, SimpleStreamOptions};
 use crate::providers::anthropic::cost::calculate_cost;
-use crate::providers::anthropic::json_parse::parse_streaming_json;
 use crate::providers::anthropic::retry::retry_provider_request;
 use crate::providers::anthropic::sse::SseEventStream;
 use crate::providers::{DELTA_FLUSH_BYTES, DELTA_FLUSH_INTERVAL};
@@ -1024,7 +1024,7 @@ impl StreamState {
         if let Some(Content::ToolCall(call)) = self.output.content.get_mut(tool.content_index) {
             call.id = tool.id.clone();
             call.name = tool.name.clone();
-            call.arguments = parse_streaming_json(Some(&tool.arguments));
+            call.arguments = parse_streaming_json_preview(Some(&tool.arguments));
         }
         if !arguments.is_empty() {
             producer
@@ -1068,27 +1068,6 @@ impl StreamState {
                 })
                 .await;
         }
-        for tool in self.tools.values() {
-            let call = ToolCall {
-                kind: ToolCallType,
-                id: tool.id.clone(),
-                name: tool.name.clone(),
-                arguments: parse_streaming_json(Some(&tool.arguments)),
-                thought_signature: None,
-                namespace: None,
-                recorded: None,
-            };
-            if let Some(slot) = self.output.content.get_mut(tool.content_index) {
-                *slot = Content::ToolCall(call.clone());
-            }
-            producer
-                .push(AssistantMessageEvent::ToolCallEnd {
-                    content_index: tool.content_index,
-                    tool_call: call,
-                    partial: Arc::new(self.output.clone()),
-                })
-                .await;
-        }
         if let Some(message) = self.finish_error.take() {
             self.error(producer, message, false).await;
             return;
@@ -1109,6 +1088,40 @@ impl StreamState {
                 DoneReason::ToolUse
             }
         });
+        for tool in self.tools.values() {
+            let arguments = match parse_final_tool_arguments(&tool.arguments) {
+                Ok(arguments) => arguments,
+                Err(_) if reason == DoneReason::Length => continue,
+                Err(error) => {
+                    self.error(
+                        producer,
+                        format!("Invalid final tool arguments: {error}"),
+                        false,
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let call = ToolCall {
+                kind: ToolCallType,
+                id: tool.id.clone(),
+                name: tool.name.clone(),
+                arguments,
+                thought_signature: None,
+                namespace: None,
+                recorded: None,
+            };
+            if let Some(slot) = self.output.content.get_mut(tool.content_index) {
+                *slot = Content::ToolCall(call.clone());
+            }
+            producer
+                .push(AssistantMessageEvent::ToolCallEnd {
+                    content_index: tool.content_index,
+                    tool_call: call,
+                    partial: Arc::new(self.output.clone()),
+                })
+                .await;
+        }
         self.output.stop_reason = reason.into();
         self.output.usage.cost = calculate_cost(&model.cost, &self.output.usage);
         producer
@@ -1903,6 +1916,32 @@ mod tests {
         assert!(
             matches!(&state.output.content[1], Content::ToolCall(call) if call.name == "read" && call.arguments["path"] == "a")
         );
+    }
+
+    #[tokio::test]
+    async fn truncated_tool_json_cannot_finish_as_a_tool_call() {
+        let model = model();
+        for (reason, expected) in [
+            ("tool_calls", StopReason::Error),
+            ("length", StopReason::Length),
+        ] {
+            let (mut producer, mut stream) = create_assistant_message_event_stream();
+            let mut state = StreamState::new(&model);
+            state.start(&mut producer).await;
+            state.apply_chunk(&mut producer, &json!({
+                "choices": [{"delta":{"tool_calls":[{
+                    "index":0, "id":"call", "function":{"name":"echo", "arguments":r#"{"message":"hello","format":tru"#}
+                }]}, "finish_reason":reason}]
+            })).await;
+            assert!(matches!(&state.output.content[0], Content::ToolCall(call)
+                if call.arguments == json!({"message":"hello"})));
+            state.finish(&mut producer, &model).await;
+            drop(producer);
+            while let Some(event) = stream.next().await {
+                assert!(!matches!(event, AssistantMessageEvent::ToolCallEnd { .. }));
+            }
+            assert_eq!(stream.result().await.unwrap().stop_reason, expected);
+        }
     }
 
     #[test]
