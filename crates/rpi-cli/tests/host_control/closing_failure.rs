@@ -64,7 +64,7 @@ async fn actual_binary_close_failure_retains_owner_and_shutdown_retries_only_on_
     );
     let original = cli_request_file(&fixture, &json!(intent));
     let original_bytes = std::fs::read(&original).unwrap();
-    let db = rusqlite::Connection::open(fixture.directory().join("agents.sqlite3")).unwrap();
+    let db = rpi_tools::sql::Connection::open(fixture.directory().join("agents.sqlite3")).unwrap();
     db.execute_batch("CREATE TRIGGER reject_binary_closed BEFORE UPDATE ON agents WHEN NEW.resident=0 BEGIN SELECT RAISE(ABORT,'injected binary Closed failure'); END;").unwrap();
     let failed = cli_request_result(&fixture, "administrative-close", &original, 3).await;
     assert_eq!(failed["receipt"]["status"]["state"], "uncertain");
