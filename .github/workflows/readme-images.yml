@@ -1,6 +1,9 @@
 name: README image refresh
 
 on:
+  schedule:
+    # 00:17 UTC+8 each day; GitHub may delay scheduled jobs.
+    - cron: '17 16 * * *'
   workflow_dispatch:
   pull_request:
     paths:
@@ -37,7 +40,7 @@ jobs:
     if: >-
       github.repository == 'bigfish1913/pi-rust' &&
       github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch'
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
