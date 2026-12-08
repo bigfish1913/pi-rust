@@ -711,7 +711,7 @@ async fn indexed_revision_mismatch_is_not_silently_repaired_on_restart() {
 }
 
 #[tokio::test]
-async fn oversized_external_row_is_rejected_by_sqlite_before_json_decoding() {
+async fn oversized_external_row_is_rejected_before_json_decoding() {
     let (_root, path) = directory();
     let catalog = HostCatalog::open(path.clone(), HostConfig::default())
         .await
@@ -734,9 +734,11 @@ async fn oversized_external_row_is_rejected_by_sqlite_before_json_decoding() {
             ],
         )
         .unwrap();
+    // libsql 没暴露 set_limit：超限在 JSON 解码前由 Rust 侧 MAX_RECORD_BYTES
+    // 拦下（InvalidRecord），不再是 SQLite LENGTH 的 Database 错误。
     assert!(matches!(
         HostCatalog::open(path, HostConfig::default()).await,
-        Err(CatalogError::Database(_))
+        Err(CatalogError::InvalidRecord(_))
     ));
 }
 
