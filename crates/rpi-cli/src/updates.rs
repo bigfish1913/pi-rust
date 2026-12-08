@@ -2961,6 +2961,7 @@ mod tests {
             source: None,
             prebuilt: None,
             artifacts: Vec::new(),
+            retired_stable_artifacts: None,
         };
         let local = crate::install::InstalledNativePackage {
             name: "local-ext".into(),
@@ -2968,6 +2969,7 @@ mod tests {
             source: Some("local:preview".into()),
             prebuilt: None,
             artifacts: Vec::new(),
+            retired_stable_artifacts: None,
         };
         let cache = super::UpdateCache {
             native_packages: std::collections::BTreeMap::from([
