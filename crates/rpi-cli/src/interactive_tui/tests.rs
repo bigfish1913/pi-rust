@@ -5923,17 +5923,20 @@ fn program_status_tracks_settlement_and_dialogs() {
     state.set_program_run(ProgramState::Done);
     state.program_error("failed\nprivate details");
     state.tui.as_ref().unwrap().stop(Default::default());
-    assert_eq!(
-        captured.lock().unwrap().as_str(),
-        concat!(
-            "\x1b]7501;state=idle:app=rpi\x1b\\",
-            "\x1b]7501;state=working:app=rpi\x1b\\",
-            "\x1b]7501;state=blocked:app=rpi:kind=question:msg=Q2hvb3Nl\x1b\\",
-            "\x1b]7501;state=working:app=rpi\x1b\\",
-            "\x1b]7501;state=done:app=rpi\x1b\\",
-            "\x1b]7501;state=error:app=rpi:msg=ZmFpbGVk\x1b\\",
-            "\x1b]7501;state=clear\x1b\\",
-        )
+    let expected = concat!(
+        "\x1b]7501;state=idle:app=rpi\x1b\\",
+        "\x1b]7501;state=working:app=rpi\x1b\\",
+        "\x1b]7501;state=blocked:app=rpi:kind=question:msg=Q2hvb3Nl\x1b\\",
+        "\x1b]7501;state=working:app=rpi\x1b\\",
+        "\x1b]7501;state=done:app=rpi\x1b\\",
+        "\x1b]7501;state=error:app=rpi:msg=ZmFpbGVk\x1b\\",
+        "\x1b]7501;state=clear\x1b\\",
+    );
+    let output = captured.lock().unwrap();
+    let teardown = output.strip_prefix(expected).expect("OSC status sequence");
+    assert!(
+        !teardown.contains("\x1b]7501;"),
+        "duplicate status after clear"
     );
 }
 
