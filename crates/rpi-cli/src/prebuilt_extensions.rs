@@ -1056,6 +1056,7 @@ fn install_archive_at(
         source: Some(format!("prebuilt:{}", package.repository)),
         prebuilt: Some(provenance),
         artifacts: Vec::new(),
+        retired_stable_artifacts: None,
     };
     crate::install::install_native_package_with_assets_at(
         &agent_dir.join("extensions"),

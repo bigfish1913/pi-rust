@@ -996,6 +996,9 @@ impl StreamState {
                 .await;
         }
 
+        // The id and the function name are whole values, not deltas: some
+        // gateways repeat them on later chunks, so assigning keeps one copy.
+        // `arguments` alone is incremental.
         let tool = self
             .tools
             .get_mut(&wire_index)
@@ -1005,7 +1008,7 @@ impl StreamState {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            tool.id.push_str(id);
+            tool.id = id.to_string();
         }
         if let Some(name) = value
             .get("function")
@@ -1013,7 +1016,7 @@ impl StreamState {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            tool.name.push_str(name);
+            tool.name = name.to_string();
         }
         let arguments = value
             .get("function")
@@ -2072,5 +2075,42 @@ mod tests {
         assert_eq!(result.response_id.as_deref(), Some("accepted-id"));
         assert_eq!(result.usage.input, 42);
         assert_eq!(result.stop_reason, StopReason::Aborted);
+    }
+
+    #[tokio::test]
+    async fn resent_tool_header_keeps_one_id_and_name() {
+        let model = model();
+        let (mut producer, _stream) = create_assistant_message_event_stream();
+        let mut state = StreamState::new(&model);
+        state.start(&mut producer).await;
+        for _ in 0..2 {
+            state
+                .apply_chunk(
+                    &mut producer,
+                    &json!({"choices": [{"delta": {"tool_calls": [{
+                        "index": 0,
+                        "id": "call-1",
+                        "function": {"name": "read", "arguments": ""}
+                    }]}, "finish_reason": null}]}),
+                )
+                .await;
+        }
+        state
+            .apply_chunk(
+                &mut producer,
+                &json!({"choices": [{"delta": {"tool_calls": [{
+                    "index": 0,
+                    "function": {"arguments": "{\"path\":\"a\"}"}
+                }]}, "finish_reason": "tool_calls"}]}),
+            )
+            .await;
+        state.finish(&mut producer, &model).await;
+        let call = match &state.output.content[0] {
+            Content::ToolCall(call) => call,
+            other => panic!("expected tool call, got {other:?}"),
+        };
+        assert_eq!(call.id, "call-1");
+        assert_eq!(call.name, "read");
+        assert_eq!(call.arguments, json!({"path": "a"}));
     }
 }
