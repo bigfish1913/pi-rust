@@ -193,27 +193,6 @@ impl HotCacheFs {
     }
 }
 
-struct CachedReader {
-    bytes: Vec<u8>,
-}
-
-#[async_trait]
-impl ReadFile for CachedReader {
-    async fn read_all(&self) -> Result<Vec<u8>, FileError> {
-        Ok(self.bytes.clone())
-    }
-    async fn read_range(&self, offset: u64, length: usize) -> Result<Vec<u8>, FileError> {
-        let start = offset as usize;
-        self.bytes
-            .get(start..start + length)
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| err(FileErrorCode::Unknown, "", "short range"))
-    }
-    async fn byte_len(&self) -> Result<Option<u64>, FileError> {
-        Ok(Some(self.bytes.len() as u64))
-    }
-}
-
 struct HotAppend {
     fs: HotCacheFs,
     path: String,

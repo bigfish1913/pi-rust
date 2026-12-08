@@ -2938,7 +2938,8 @@ mod tests {
             txn.commit().unwrap();
         }
         let before = std::fs::metadata(&p).unwrap().len();
-        let fs = RedbFs::open(&p, &root).unwrap();
+        // 打开一次触发首启压缩；句柄本身不参与断言，保持在作用域内即可。
+        let _fs = RedbFs::open(&p, &root).unwrap();
         let after = std::fs::metadata(&p).unwrap().len();
         assert!(
             after < before,

@@ -313,7 +313,7 @@ pub(super) fn recover(connection: &Connection, previous: HostEpoch) -> CatalogRe
     let mut cursor = (String::new(), String::new());
     loop {
         let rows = {
-            let mut statement = connection.prepare("SELECT scope_id,request_id,epoch,agent_id,status,data FROM lifecycle_requests WHERE (scope_id,request_id) > (?1,?2) ORDER BY scope_id,request_id LIMIT 128")?;
+            let statement = connection.prepare("SELECT scope_id,request_id,epoch,agent_id,status,data FROM lifecycle_requests WHERE (scope_id,request_id) > (?1,?2) ORDER BY scope_id,request_id LIMIT 128")?;
             let rows = statement
                 .query_map(params![cursor.0, cursor.1], row)?
                 .collect::<rpi_tools::sql::Result<Vec<_>>>()?;

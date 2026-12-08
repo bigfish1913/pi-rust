@@ -4539,13 +4539,13 @@ pub fn write_session_bytes(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Res
             |store| match store {
                 StoreSync::Redb(fs) => {
                     for dir in &dirs {
-                        if let Err(e) = fs.create_dir_sync(dir) {
+                        if fs.create_dir_sync(dir).is_err() {
                             return None;
                         }
                     }
                     match fs.write_bytes_sync(&key, bytes) {
                         Ok(()) => Some(()),
-                        Err(e) => None,
+                        Err(_) => None,
                     }
                 }
                 StoreSync::Turso(fs) => {
@@ -4612,7 +4612,6 @@ pub fn session_locked(path: &Path) -> bool {
 /// 会话路径 → 库根：向上找包含 `.store.redb|.store.sqlite` 的目录（路径可能
 /// 少了桶层），找不到按祖辈两级兜底。
 fn store_root_for(path_text: &str) -> PathBuf {
-    let path = Path::new(path_text);
     let key = rpi_tools::fs_key(path_text);
     let normalized = Path::new(&key);
     if !is_session_store_path(normalized) {
@@ -5547,6 +5546,7 @@ mod goal_outbox_smoke_tests;
 #[cfg(test)]
 mod runtime_session_tests;
 
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -5775,7 +5775,6 @@ mod tests {
             ["legacy"]
         );
     }
-    use crate::args::Args;
 
     #[test]
     fn loaded_context_paths_track_precedence_and_reload() {
