@@ -363,7 +363,6 @@ pub(super) fn accept_top_suggestion(state: &Arc<TuiState>, editor: &Arc<Editor>)
         return false;
     };
     let start = sugg.start.min(text.len());
-    let end = sugg.end.min(text.len());
     if sugg.is_path {
         // Path items now contain the complete display path, like native Pi.
         // Replace the whole path token so recursive candidates such as
@@ -382,6 +381,10 @@ pub(super) fn accept_top_suggestion(state: &Arc<TuiState>, editor: &Arc<Editor>)
         }
         return apply_suggestion(state, editor, token_start, token_end, top, false);
     }
+    // Tab replaces the whole token the caret sits in, like Enter: replacing
+    // only up to the caret left the typed suffix behind (`/cle|ar` +
+    // `/clear` became `/clearar`).
+    let end = command_token_end(&text, cursor).min(text.len());
     apply_suggestion(state, editor, start, end, top, true)
 }
 

@@ -4066,6 +4066,30 @@ fn autocomplete_navigation_reaches_beyond_visible_window() {
 }
 
 #[test]
+fn tab_completion_mid_command_replaces_the_whole_token() {
+    let state = autocomplete_test_state(5);
+    state
+        .autocomplete
+        .set_provider(Arc::new(SlashCommandAutocompleteProvider::new(vec![
+            rpi_tui::SlashCommand {
+                name: "/clear".to_string(),
+                description: "Clear the conversation".to_string(),
+            },
+        ])));
+    let editor = Arc::new(Editor::simple());
+    editor.set_text("/clear");
+    editor.set_cursor(0, 4); // `/cle|ar`
+    refresh_autocomplete(&state, &editor);
+    assert!(accept_top_suggestion(&state, &editor));
+    assert_eq!(
+        editor.get_text(),
+        "/clear",
+        "the typed suffix must be replaced"
+    );
+    assert_eq!(editor_cursor_offset(&editor, &editor.get_text()), 6);
+}
+
+#[test]
 fn autocomplete_navigation_does_not_swallow_plain_draft_arrows() {
     let state = autocomplete_test_state(5);
     let tmp = tempfile::tempdir().unwrap();
