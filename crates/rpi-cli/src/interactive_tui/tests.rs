@@ -463,6 +463,7 @@ pub(super) fn test_tui_state() -> Arc<TuiState> {
         tool_outputs_expanded: Arc::new(std::sync::Mutex::new(false)),
         show_terminal_progress: true,
         status: std::sync::Mutex::new(RunStatus::Idle),
+        program_status: Default::default(),
         ext_status: rpi_extensions::ExtensionStatusMailbox::new(),
         ext_status_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
         editor_text: rpi_extensions::EditorTextMailbox::new(),
@@ -1886,6 +1887,7 @@ fn test_agent_event_mapping_creates_assistant_and_tool() {
         tool_outputs_expanded: Arc::new(std::sync::Mutex::new(false)),
         show_terminal_progress: true,
         status: std::sync::Mutex::new(RunStatus::Idle),
+        program_status: Default::default(),
         ext_status: rpi_extensions::ExtensionStatusMailbox::new(),
         ext_status_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
         editor_text: rpi_extensions::EditorTextMailbox::new(),
@@ -3550,6 +3552,7 @@ fn test_autocomplete_slash_suggestions_render() {
         tool_outputs_expanded: Arc::new(std::sync::Mutex::new(false)),
         show_terminal_progress: true,
         status: std::sync::Mutex::new(RunStatus::Idle),
+        program_status: Default::default(),
         ext_status: rpi_extensions::ExtensionStatusMailbox::new(),
         ext_status_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
         editor_text: rpi_extensions::EditorTextMailbox::new(),
@@ -3654,6 +3657,7 @@ fn test_select_list_swap_restores_editor() {
         tool_outputs_expanded: Arc::new(std::sync::Mutex::new(false)),
         show_terminal_progress: true,
         status: std::sync::Mutex::new(RunStatus::Idle),
+        program_status: Default::default(),
         ext_status: rpi_extensions::ExtensionStatusMailbox::new(),
         ext_status_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
         editor_text: rpi_extensions::EditorTextMailbox::new(),
@@ -3761,6 +3765,7 @@ fn test_message_history_browse_restores_draft() {
         tool_outputs_expanded: Arc::new(std::sync::Mutex::new(false)),
         show_terminal_progress: true,
         status: std::sync::Mutex::new(RunStatus::Idle),
+        program_status: Default::default(),
         ext_status: rpi_extensions::ExtensionStatusMailbox::new(),
         ext_status_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
         editor_text: rpi_extensions::EditorTextMailbox::new(),
@@ -3871,6 +3876,7 @@ fn test_accept_top_suggestion_replaces_prefix() {
         tool_outputs_expanded: Arc::new(std::sync::Mutex::new(false)),
         show_terminal_progress: true,
         status: std::sync::Mutex::new(RunStatus::Idle),
+        program_status: Default::default(),
         ext_status: rpi_extensions::ExtensionStatusMailbox::new(),
         ext_status_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
         editor_text: rpi_extensions::EditorTextMailbox::new(),
@@ -3967,6 +3973,7 @@ fn autocomplete_test_state(max_visible: usize) -> Arc<TuiState> {
         tool_outputs_expanded: Arc::new(std::sync::Mutex::new(false)),
         show_terminal_progress: true,
         status: std::sync::Mutex::new(RunStatus::Idle),
+        program_status: Default::default(),
         ext_status: rpi_extensions::ExtensionStatusMailbox::new(),
         ext_status_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
         editor_text: rpi_extensions::EditorTextMailbox::new(),
@@ -5827,4 +5834,119 @@ fn final_review_pr106_tab_path_completion_must_preserve_the_parent_directory() {
         "an uncompletable segment is not rewritten"
     );
     assert_eq!(editor.get_text(), suffix);
+}
+
+// ===========================================================================
+// OSC 7501 program status
+// ===========================================================================
+
+/// Terminal that records what the TUI writes, so status reports can be read
+/// back exactly as the terminal would receive them.
+struct StatusTerminal {
+    output: Arc<std::sync::Mutex<String>>,
+}
+
+impl StatusTerminal {
+    fn new() -> Self {
+        Self {
+            output: Arc::new(std::sync::Mutex::new(String::new())),
+        }
+    }
+
+    fn output(&self) -> Arc<std::sync::Mutex<String>> {
+        self.output.clone()
+    }
+}
+
+impl rpi_tui::Terminal for StatusTerminal {
+    fn info(&self) -> rpi_tui::TerminalInfo {
+        rpi_tui::TerminalInfo {
+            columns: 80,
+            rows: 24,
+            ..Default::default()
+        }
+    }
+    fn write(&self, data: &str) {
+        self.output.lock().unwrap().push_str(data);
+    }
+    fn hide_cursor(&self) {}
+    fn show_cursor(&self) {}
+    fn move_cursor(&self, _row: usize, _col: usize) {}
+    fn clear_screen(&self) {}
+    fn set_title(&self, _title: &str) {}
+    fn enable_mouse(&self) {}
+    fn disable_mouse(&self) {}
+    fn enter_raw_mode(&self) {}
+    fn exit_raw_mode(&self) {}
+    fn refresh_size(&self) {}
+    fn start(
+        &self,
+        _on_input: Box<dyn Fn(rpi_tui::InputEvent) + Send + Sync>,
+        _on_resize: Box<dyn Fn() + Send + Sync>,
+    ) {
+    }
+    fn stop(&self) {}
+    fn is_tty(&self) -> bool {
+        true
+    }
+    fn set_progress(&self, _active: bool) {}
+    fn flush(&self) {}
+}
+
+/// `TuiState` wired to a recording terminal that already answered the probe,
+/// plus the buffer the terminal writes into.
+fn program_status_state(
+    show_terminal_progress: bool,
+) -> (Arc<TuiState>, Arc<std::sync::Mutex<String>>) {
+    let terminal = StatusTerminal::new();
+    let captured = terminal.output();
+    let tui = Arc::new(TuiAltScreen::new(Box::new(terminal), false, None));
+    tui.note_program_status_reply();
+    let mut state = test_tui_state();
+    {
+        let inner = Arc::get_mut(&mut state).expect("fresh state");
+        inner.tui = Some(tui);
+        inner.show_terminal_progress = show_terminal_progress;
+    }
+    (state, captured)
+}
+
+#[test]
+fn program_status_tracks_settlement_and_dialogs() {
+    let (state, captured) = program_status_state(true);
+    state.footer.set_session_name(Some("Session"));
+    state.restore_program_status();
+    state.set_program_run(ProgramState::Working);
+    state.set_program_dialog(Some((BlockedKind::Question, "Choose\nDetails")));
+    state.set_program_dialog(None);
+    // AgentEnd can arrive before the harness settles the run.
+    state.set_status(RunStatus::Idle);
+    state.set_program_run(ProgramState::Done);
+    state.program_error("failed\nprivate details");
+    state.tui.as_ref().unwrap().stop(Default::default());
+    let expected = concat!(
+        "\x1b]7501;state=idle:app=rpi\x1b\\",
+        "\x1b]7501;state=working:app=rpi:msg=U2Vzc2lvbg==\x1b\\",
+        "\x1b]7501;state=blocked:app=rpi:kind=question:msg=Q2hvb3Nl\x1b\\",
+        "\x1b]7501;state=working:app=rpi:msg=U2Vzc2lvbg==\x1b\\",
+        "\x1b]7501;state=done:app=rpi:msg=U2Vzc2lvbg==\x1b\\",
+        "\x1b]7501;state=error:app=rpi:msg=ZmFpbGVk\x1b\\",
+        "\x1b]7501;state=clear\x1b\\",
+    );
+    let output = captured.lock().unwrap();
+    let teardown = output.strip_prefix(expected).expect("OSC status sequence");
+    assert!(
+        !teardown.contains("\x1b]7501;"),
+        "duplicate status after clear"
+    );
+}
+
+#[test]
+fn program_status_reports_are_silent_without_terminal_indicators() {
+    let (state, captured) = program_status_state(false);
+    state.set_program_run(ProgramState::Working);
+    state.set_program_dialog(Some((BlockedKind::Question, "Choose")));
+    state.set_program_run(ProgramState::Done);
+    state.restore_program_status();
+    assert!(captured.lock().unwrap().is_empty());
 }

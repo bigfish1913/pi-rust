@@ -87,6 +87,7 @@ use rpi_agent::{AgentEvent, AgentMessage};
 use rpi_ai::types::{AssistantMessage, Content, UserMessage};
 use rpi_harness::agent_harness::{AgentHarness, AgentLane, HarnessRunOutcome};
 use rpi_harness::session::types::{Entry, EntryOrder, EntryQuery};
+use rpi_tui::program_status::{BlockedKind, ProgramState, ProgramStatus, ReplyFilter};
 use rpi_tui::scroll_view::{OverscrollMode, ScrollbarMode};
 #[cfg(test)]
 use rpi_tui::strip_ansi;
@@ -673,6 +674,18 @@ pub(crate) fn normalize_decoded_event(event: Event) -> Event {
         Event::Key(key) => Event::Key(rpi_tui::terminal::normalize_key_event(key)),
         other => other,
     }
+}
+
+/// OSC 7501 support override. Mirrors pi's `PI_PROGRAM_STATUS`, with an
+/// rpi-prefixed alias taking precedence when both are set.
+fn program_status_override() -> Option<bool> {
+    std::env::var_os("RPI_PROGRAM_STATUS")
+        .or_else(|| std::env::var_os("PI_PROGRAM_STATUS"))
+        .and_then(|value| match value.to_string_lossy().as_ref() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        })
 }
 
 /// Current wall-clock time in milliseconds since the Unix epoch. Used for
@@ -1475,6 +1488,7 @@ pub(crate) async fn interactive_tui_with_terminal(
         tool_outputs_expanded: Arc::new(std::sync::Mutex::new(tool_outputs_expanded)),
         show_terminal_progress,
         status: std::sync::Mutex::new(RunStatus::Idle),
+        program_status: Default::default(),
         ext_status: reload_context.ext_status.clone(),
         ext_status_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
         editor_text: reload_context.editor_text.clone(),
@@ -1555,16 +1569,17 @@ pub(crate) async fn interactive_tui_with_terminal(
                 if event.lane != "main" {
                     return;
                 }
+                state.set_program_compacting(event.active);
                 if event.active {
+                    let message = if event.manual {
+                        "Compacting context… (Esc to cancel)"
+                    } else {
+                        "Auto-compacting… (Esc to cancel)"
+                    };
                     if state.show_terminal_progress {
                         state.editor.set_working(Some(WorkingState {
                             started_at: std::time::Instant::now(),
-                            message: if event.manual {
-                                "Compacting context… (Esc to cancel)"
-                            } else {
-                                "Auto-compacting… (Esc to cancel)"
-                            }
-                            .into(),
+                            message: message.into(),
                         }));
                     }
                 } else {
@@ -2057,6 +2072,37 @@ pub(crate) async fn interactive_tui_with_terminal(
         // key's Release but never lose a meaningful event it read). Restored
         // at the top of the next loop iteration.
         let mut pending_event: Option<Event> = None;
+        // Probe only once raw mode and its input reader are ready.
+        let mut program_status_filter = ReplyFilter::default();
+        if state_for_key.show_terminal_progress {
+            match program_status_override() {
+                Some(true) => tui_for_key.note_program_status_reply(),
+                Some(false) => {}
+                None => {
+                    program_status_filter = ReplyFilter::armed(std::time::Instant::now());
+                    tui_for_key.probe_program_status();
+                }
+            }
+            state_for_key.restore_program_status();
+        }
+        let mut read_input = |wait| -> std::io::Result<Option<TerminalInput>> {
+            let now = std::time::Instant::now();
+            if let Some(event) = program_status_filter.pop_ready(now) {
+                return Ok(Some(TerminalInput::Event(event)));
+            }
+            match terminal_for_key.read(wait)? {
+                Some(TerminalInput::Event(event)) => {
+                    let now = std::time::Instant::now();
+                    if program_status_filter.feed(event, now) {
+                        tui_for_key.note_program_status_reply();
+                    }
+                    Ok(program_status_filter
+                        .pop_ready(now)
+                        .map(TerminalInput::Event))
+                }
+                other => Ok(other),
+            }
+        };
         let mut windows_paste_run = WindowsPasteRun::default();
         if crate::key_trace::enabled() {
             crate::key_trace::note(&format!(
@@ -2111,7 +2157,7 @@ pub(crate) async fn interactive_tui_with_terminal(
                     None
                 }
                 .unwrap_or(std::time::Duration::from_millis(50));
-                match terminal_for_key.read(idle) {
+                match read_input(idle) {
                     Ok(Some(TerminalInput::Event(event))) => {
                         if !matches!(
                             event,
@@ -3240,12 +3286,9 @@ pub(crate) async fn interactive_tui_with_terminal(
                         // newline evidence. Releases are not queued text.
                         let (more_queued, stashed) =
                             probe_paste_input(pending_event.take(), || {
-                                if crossterm::event::poll(std::time::Duration::ZERO)
-                                    .unwrap_or(false)
-                                {
-                                    crossterm::event::read().ok().map(normalize_decoded_event)
-                                } else {
-                                    None
+                                match read_input(std::time::Duration::ZERO).ok().flatten() {
+                                    Some(TerminalInput::Event(event)) => Some(event),
+                                    _ => None,
                                 }
                             });
                         pending_event = stashed;
@@ -3262,10 +3305,9 @@ pub(crate) async fn interactive_tui_with_terminal(
                     )
                 {
                     let (more_queued, stashed) = probe_paste_input(pending_event.take(), || {
-                        if crossterm::event::poll(PASTE_PROBE).unwrap_or(false) {
-                            crossterm::event::read().ok().map(normalize_decoded_event)
-                        } else {
-                            None
+                        match read_input(PASTE_PROBE).ok().flatten() {
+                            Some(TerminalInput::Event(event)) => Some(event),
+                            _ => None,
                         }
                     });
                     pending_event = stashed;
@@ -3699,6 +3741,7 @@ pub(crate) async fn interactive_tui_with_terminal(
                         // in production ever wrote it — the slot was always empty
                         // and `/name` looked like a no-op on screen.
                         state.footer.set_session_name(Some(&name));
+                        state.restore_program_status();
                         add_note_message(
                             &state.notice_container(),
                             &format!("Session renamed to \"{name}\"."),
