@@ -42,11 +42,18 @@ async fn session_history_roundtrips_in_redb_and_never_touches_disk() {
     let clock = Arc::new(FakeClock::new());
     let ids = Arc::new(CounterIdGenerator::new());
     let header = JsonlV4Header::new("redb-compat".into(), 1, "/work".into(), None, None, None);
-    let storage = JsonlSessionStorage::create(fs.clone(), &path, header, clock.clone(), ids.clone())
+    let storage =
+        JsonlSessionStorage::create(fs.clone(), &path, header, clock.clone(), ids.clone())
+            .await
+            .unwrap();
+    storage
+        .append_entry(message("e1", "hello db"), "main")
         .await
         .unwrap();
-    storage.append_entry(message("e1", "hello db"), "main").await.unwrap();
-    storage.append_entry(message("e2", "still db"), "main").await.unwrap();
+    storage
+        .append_entry(message("e2", "still db"), "main")
+        .await
+        .unwrap();
     assert_eq!(storage.get_stats().await.unwrap().message_count, 2);
     // 关键：真实文件不存在，内容全在 redb 里
     assert!(
@@ -57,7 +64,9 @@ async fn session_history_roundtrips_in_redb_and_never_touches_disk() {
     drop(storage);
 
     // 重新从同一 redb 载入：条目完整（replay 走生产 JSONL 解码）
-    let reopened = JsonlSessionStorage::load(fs, &path, clock, ids).await.unwrap();
+    let reopened = JsonlSessionStorage::load(fs, &path, clock, ids)
+        .await
+        .unwrap();
     assert_eq!(reopened.get_stats().await.unwrap().message_count, 2);
     assert!(reopened.get_entry("e1").await.unwrap().is_some());
     assert!(reopened.get_entry("e2").await.unwrap().is_some());
@@ -76,14 +85,23 @@ async fn session_history_roundtrips_in_sqlite_and_never_touches_disk() {
     let clock = Arc::new(FakeClock::new());
     let ids = Arc::new(CounterIdGenerator::new());
     let header = JsonlV4Header::new("sqlite-compat".into(), 1, "/work".into(), None, None, None);
-    let storage = JsonlSessionStorage::create(fs.clone(), &path, header, clock.clone(), ids.clone())
+    let storage =
+        JsonlSessionStorage::create(fs.clone(), &path, header, clock.clone(), ids.clone())
+            .await
+            .unwrap();
+    storage
+        .append_entry(message("e1", "hello sql"), "main")
         .await
         .unwrap();
-    storage.append_entry(message("e1", "hello sql"), "main").await.unwrap();
     assert_eq!(storage.get_stats().await.unwrap().message_count, 1);
-    assert!(!std::path::Path::new(&path).exists(), "jsonl file must not exist on disk");
+    assert!(
+        !std::path::Path::new(&path).exists(),
+        "jsonl file must not exist on disk"
+    );
     drop(storage);
-    let reopened = JsonlSessionStorage::load(fs, &path, clock, ids).await.unwrap();
+    let reopened = JsonlSessionStorage::load(fs, &path, clock, ids)
+        .await
+        .unwrap();
     assert_eq!(reopened.get_stats().await.unwrap().message_count, 1);
     assert!(reopened.get_entry("e1").await.unwrap().is_some());
     let _ = std::fs::remove_dir_all(&root);
@@ -101,14 +119,23 @@ async fn session_history_roundtrips_in_libsql_and_never_touches_disk() {
     let clock = Arc::new(FakeClock::new());
     let ids = Arc::new(CounterIdGenerator::new());
     let header = JsonlV4Header::new("libsql-compat".into(), 1, "/work".into(), None, None, None);
-    let storage = JsonlSessionStorage::create(fs.clone(), &path, header, clock.clone(), ids.clone())
+    let storage =
+        JsonlSessionStorage::create(fs.clone(), &path, header, clock.clone(), ids.clone())
+            .await
+            .unwrap();
+    storage
+        .append_entry(message("e1", "hello turso"), "main")
         .await
         .unwrap();
-    storage.append_entry(message("e1", "hello turso"), "main").await.unwrap();
     assert_eq!(storage.get_stats().await.unwrap().message_count, 1);
-    assert!(!std::path::Path::new(&path).exists(), "jsonl file must not exist on disk");
+    assert!(
+        !std::path::Path::new(&path).exists(),
+        "jsonl file must not exist on disk"
+    );
     drop(storage);
-    let reopened = JsonlSessionStorage::load(fs, &path, clock, ids).await.unwrap();
+    let reopened = JsonlSessionStorage::load(fs, &path, clock, ids)
+        .await
+        .unwrap();
     assert_eq!(reopened.get_stats().await.unwrap().message_count, 1);
     assert!(reopened.get_entry("e1").await.unwrap().is_some());
     let _ = std::fs::remove_dir_all(&root);

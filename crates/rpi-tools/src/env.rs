@@ -209,6 +209,41 @@ pub trait ReadFile: Send + Sync {
     }
 }
 
+/// Lightweight [ReadFile]: keeps the filesystem + key and reads ranges on
+/// demand through [FileSystem::read_range]. Backends with row storage return
+/// this from `open_read_file` so opening a large session no longer
+/// materializes the payload.
+pub struct RangeReader {
+    fs: Arc<dyn FileSystem>,
+    path: String,
+    len: u64,
+}
+
+impl RangeReader {
+    pub fn new(fs: Arc<dyn FileSystem>, path: impl Into<String>, len: u64) -> Self {
+        Self {
+            fs,
+            path: path.into(),
+            len,
+        }
+    }
+}
+
+#[async_trait]
+impl ReadFile for RangeReader {
+    async fn read_all(&self) -> Result<Vec<u8>, FileError> {
+        self.fs.read_binary_file(&self.path, None).await
+    }
+
+    async fn read_range(&self, offset: u64, length: usize) -> Result<Vec<u8>, FileError> {
+        self.fs.read_range(&self.path, offset, length, None).await
+    }
+
+    async fn byte_len(&self) -> Result<Option<u64>, FileError> {
+        Ok(Some(self.len))
+    }
+}
+
 /// Mirrors TS `FileSystem`. All methods async, never panic.
 /// Backends should check cancellation at entry and during long operations.
 #[async_trait]
@@ -274,6 +309,21 @@ pub trait FileSystem: Send + Sync {
         path: &str,
         cancel: Option<&CancellationToken>,
     ) -> Result<Vec<u8>, FileError>;
+
+    /// Range read under the same API as [Self::read_binary_file]; backends with
+    /// row/range storage override this instead of materializing the whole file.
+    async fn read_range(
+        &self,
+        path: &str,
+        offset: u64,
+        length: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<u8>, FileError> {
+        let bytes = self.read_binary_file(path, cancel).await?;
+        let start = (offset as usize).min(bytes.len());
+        let end = start.saturating_add(length).min(bytes.len());
+        Ok(bytes[start..end].to_vec())
+    }
 
     /// Creates parent directories (recursive) automatically. Mirrors TS
     /// `writeFile`.
@@ -639,13 +689,11 @@ mod capability_tests {
     async fn legacy_capabilities_keep_their_default_behavior() {
         let mut writer = LegacyAppender::default();
         let appender: &mut dyn AppendFile = &mut writer;
-        assert!(
-            appender
-                .append_with_receipt(b"frame\n")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(appender
+            .append_with_receipt(b"frame\n")
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(writer.0, b"frame\n");
         let reader: Arc<dyn ReadFile> = Arc::new(LegacyReader);
         assert_eq!(reader.byte_len().await.unwrap(), None);

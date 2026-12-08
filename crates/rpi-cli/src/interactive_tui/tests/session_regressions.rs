@@ -178,7 +178,10 @@ async fn tui_import_preserves_identity_history_and_source_across_cwds() {
     .await;
     assert_eq!(harness.session().storage().metadata().id, expected);
     let got = harness.session().get_name().await.unwrap();
-    eprintln!("[imp] expected={expected} actual={}", harness.session().storage().metadata().id);
+    eprintln!(
+        "[imp] expected={expected} actual={}",
+        harness.session().storage().metadata().id
+    );
     eprintln!("[imp] name={got:?} src_bytes={}", original.len());
     assert_eq!(got.as_deref(), Some("Imported history"));
     assert!(strip_ansi(&state.chat_container.render(160).join("\n"))
@@ -187,7 +190,10 @@ async fn tui_import_preserves_identity_history_and_source_across_cwds() {
         .await
         .unwrap();
     assert_eq!(metadata.len(), 1);
-    assert_eq!(metadata[0].cwd, rpi_tools::fs_key(&old_cwd.to_string_lossy()));
+    assert_eq!(
+        rpi_tools::fs_key(&metadata[0].cwd),
+        rpi_tools::fs_key(&old_cwd.to_string_lossy())
+    );
     assert_session_locked(&metadata[0].path);
     harness.session().storage().release_writer_lease();
     drop(lane);
@@ -202,7 +208,8 @@ async fn tui_import_preserves_identity_history_and_source_across_cwds() {
         restored.get_name().await.unwrap().as_deref(),
         Some("Imported history")
     );
-    let imported = crate::session::read_session_bytes(std::path::Path::new(&metadata[0].path)).unwrap();
+    let imported =
+        crate::session::read_session_bytes(std::path::Path::new(&metadata[0].path)).unwrap();
     assert_eq!(imported, original);
     drop(restored);
     // Both repeated imports and importing a repository's own log must fail
@@ -216,8 +223,14 @@ async fn tui_import_preserves_identity_history_and_source_across_cwds() {
                 .contains("already exists")
         );
     }
-    assert_eq!(crate::session::read_session_bytes(&source_path).unwrap(), original);
-    assert_eq!(crate::session::read_session_bytes(std::path::Path::new(&metadata[0].path)).unwrap(), imported);
+    assert_eq!(
+        crate::session::read_session_bytes(&source_path).unwrap(),
+        original
+    );
+    assert_eq!(
+        crate::session::read_session_bytes(std::path::Path::new(&metadata[0].path)).unwrap(),
+        imported
+    );
     assert_eq!(crate::session::list_session_files_sync(&root).len(), 1);
 }
 
@@ -249,13 +262,12 @@ async fn invalid_import_leaves_the_active_session_and_repository_untouched() {
     assert_eq!(harness.session().storage().metadata().id, initial);
     assert!(crate::session::list_session_files_sync(&root).is_empty());
     assert!(
-        std::fs::read_dir(&root)
-            .unwrap()
-            .flatten()
-            .all(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                !name.ends_with(".jsonl") && !name.ends_with(".lock") && !name.ends_with(".jsonl.imported")
-            }),
+        std::fs::read_dir(&root).unwrap().flatten().all(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            !name.ends_with(".jsonl")
+                && !name.ends_with(".lock")
+                && !name.ends_with(".jsonl.imported")
+        }),
         "staging files must be cleaned up"
     );
     assert_eq!(std::fs::read_to_string(invalid).unwrap(), "not a session\n");

@@ -279,7 +279,10 @@ async fn actual_tui_new_and_switch_restore_same_epoch_jsonl_notice_without_rewri
         .await
         .unwrap()
         .is_none());
-    assert_eq!(crate::session::read_session_bytes(std::path::Path::new(path)).unwrap(), bytes);
+    assert_eq!(
+        crate::session::read_session_bytes(std::path::Path::new(path)).unwrap(),
+        bytes
+    );
     assert_eq!(h.experimental_durable_epoch().as_deref(), Some(EPOCH));
     h.close().await.unwrap();
 }
@@ -350,7 +353,10 @@ async fn actual_tui_switch_refuses_other_epoch_and_v1_without_replacing_scope_or
         assert_eq!(count(&s), 1);
         assert!(text(&s).contains("queued=1, claimed=0"));
         assert!(!text(&s).contains("unavailable (invalid_journal)"));
-        assert_eq!(crate::session::read_session_bytes(std::path::Path::new(path)).unwrap(), bytes);
+        assert_eq!(
+            crate::session::read_session_bytes(std::path::Path::new(path)).unwrap(),
+            bytes
+        );
     }
     h.close().await.unwrap();
 }

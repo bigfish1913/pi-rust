@@ -68,7 +68,11 @@ impl std::fmt::Display for Error {
             Error::InvalidColumn(name) => write!(f, "Invalid column: {name}"),
             Error::InvalidType(message) => write!(f, "Invalid column type: {message}"),
             Error::SqliteFailure(_, message) => {
-                write!(f, "{}", message.clone().unwrap_or_else(|| "SQLite failure".into()))
+                write!(
+                    f,
+                    "{}",
+                    message.clone().unwrap_or_else(|| "SQLite failure".into())
+                )
             }
         }
     }
@@ -79,10 +83,18 @@ impl std::error::Error for Error {}
 impl From<libsql::Error> for Error {
     fn from(error: libsql::Error) -> Self {
         match error {
-            libsql::Error::SqliteFailure(code, message) => {
-                Error::SqliteFailure(SqlError { code: sqlite_error_code(code) }, Some(message))
-            }
-            other => Error::SqliteFailure(SqlError { code: ErrorCode::Other }, Some(other.to_string())),
+            libsql::Error::SqliteFailure(code, message) => Error::SqliteFailure(
+                SqlError {
+                    code: sqlite_error_code(code),
+                },
+                Some(message),
+            ),
+            other => Error::SqliteFailure(
+                SqlError {
+                    code: ErrorCode::Other,
+                },
+                Some(other.to_string()),
+            ),
         }
     }
 }
@@ -400,7 +412,10 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         let values = self.rows.next()?;
-        let row = Row { columns: &self.columns, values: &values };
+        let row = Row {
+            columns: &self.columns,
+            values: &values,
+        };
         Some((self.map)(&row))
     }
 }
@@ -441,18 +456,33 @@ impl Connection {
     }
 
     pub fn open_with_flags(path: impl AsRef<Path>, flags: OpenFlags) -> Result<Self> {
-        Self::open_internal(path.as_ref(), flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY))
+        Self::open_internal(
+            path.as_ref(),
+            flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY),
+        )
     }
 
     pub fn open_in_memory() -> Result<Self> {
-        let database = block(libsql::Builder::new_local(":memory:").build())
-            .map_err(|e| Error::SqliteFailure(SqlError { code: ErrorCode::Other }, Some(format!("open :memory:: {e}"))))?;
+        let database = block(libsql::Builder::new_local(":memory:").build()).map_err(|e| {
+            Error::SqliteFailure(
+                SqlError {
+                    code: ErrorCode::Other,
+                },
+                Some(format!("open :memory:: {e}")),
+            )
+        })?;
         Self::from_database(&database)
     }
 
     fn open_internal(path: &Path, _read_only: bool) -> Result<Self> {
-        let database = block(libsql::Builder::new_local(path).build())
-            .map_err(|e| Error::SqliteFailure(SqlError { code: ErrorCode::Other }, Some(format!("open {}: {e}", path.display()))))?;
+        let database = block(libsql::Builder::new_local(path).build()).map_err(|e| {
+            Error::SqliteFailure(
+                SqlError {
+                    code: ErrorCode::Other,
+                },
+                Some(format!("open {}: {e}", path.display())),
+            )
+        })?;
         Self::from_database(&database)
     }
 
@@ -525,12 +555,19 @@ impl Connection {
                     None => break,
                 }
             }
-            Ok(Rows { columns, values: values.into_iter(), current: None })
+            Ok(Rows {
+                columns,
+                values: values.into_iter(),
+                current: None,
+            })
         })
     }
 
     pub fn prepare(&self, sql: &str) -> Result<Statement<'_>> {
-        Ok(Statement { connection: self, sql: sql.to_string() })
+        Ok(Statement {
+            connection: self,
+            sql: sql.to_string(),
+        })
     }
 
     pub fn transaction(&self) -> Result<Transaction<'_>> {
@@ -542,7 +579,10 @@ impl Connection {
         self.transaction()
     }
 
-    pub fn transaction_with_behavior(&self, behavior: TransactionBehavior) -> Result<Transaction<'_>> {
+    pub fn transaction_with_behavior(
+        &self,
+        behavior: TransactionBehavior,
+    ) -> Result<Transaction<'_>> {
         let guard = self.inner.lock();
         let begin = match behavior {
             TransactionBehavior::Deferred => "BEGIN DEFERRED",
@@ -550,7 +590,11 @@ impl Connection {
             TransactionBehavior::Exclusive => "BEGIN EXCLUSIVE",
         };
         block(guard.execute_batch(begin))?;
-        Ok(Transaction { connection: self, guard, done: false })
+        Ok(Transaction {
+            connection: self,
+            guard,
+            done: false,
+        })
     }
 
     pub fn busy_timeout(&self, timeout: Duration) -> Result<()> {
@@ -572,7 +616,9 @@ impl Connection {
 impl Rows {
     fn next_row(&mut self) -> Result<Option<Row<'_>>> {
         self.current = self.values.next();
-        let Self { columns, current, .. } = self;
+        let Self {
+            columns, current, ..
+        } = self;
         Ok(current.as_ref().map(|values| Row { columns, values }))
     }
 
@@ -663,9 +709,7 @@ mod tests {
     fn db() -> Connection {
         let connection = Connection::open_in_memory().unwrap();
         connection
-            .execute_batch(
-                "CREATE TABLE t(id TEXT PRIMARY KEY, n INTEGER NOT NULL, data BLOB);",
-            )
+            .execute_batch("CREATE TABLE t(id TEXT PRIMARY KEY, n INTEGER NOT NULL, data BLOB);")
             .unwrap();
         connection
     }
@@ -675,7 +719,10 @@ mod tests {
         let connection = db();
         assert_eq!(
             connection
-                .execute("INSERT INTO t VALUES (?1,?2,?3)", sql_params!["a", 1_i64, [7_u8; 4]])
+                .execute(
+                    "INSERT INTO t VALUES (?1,?2,?3)",
+                    sql_params!["a", 1_i64, [7_u8; 4]]
+                )
                 .unwrap(),
             1
         );
@@ -685,15 +732,22 @@ mod tests {
         assert_eq!(n, 1);
         assert!(matches!(
             connection
-                .query_row("SELECT n FROM t WHERE id = ?1", ["missing"], |row| row.get::<_, i64>(0))
+                .query_row("SELECT n FROM t WHERE id = ?1", ["missing"], |row| row
+                    .get::<_, i64>(0))
                 .optional()
                 .unwrap(),
             None
         ));
-        let statement = connection.prepare("SELECT id, n, data FROM t ORDER BY id").unwrap();
+        let statement = connection
+            .prepare("SELECT id, n, data FROM t ORDER BY id")
+            .unwrap();
         let rows = statement
             .query_map((), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, Vec<u8>>(2)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
             })
             .unwrap()
             .collect::<Result<Vec<_>>>()
@@ -705,17 +759,27 @@ mod tests {
     fn transaction_commits_and_rolls_back_on_drop() {
         let connection = db();
         let transaction = connection.transaction().unwrap();
-        transaction.execute("INSERT INTO t VALUES ('c', 1, NULL)", ()).unwrap();
+        transaction
+            .execute("INSERT INTO t VALUES ('c', 1, NULL)", ())
+            .unwrap();
         transaction.commit().unwrap();
-        let count: i64 = connection.query_row("SELECT COUNT(*) FROM t", (), |row| row.get(0)).unwrap();
+        let count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM t", (), |row| row.get(0))
+            .unwrap();
         assert_eq!(count, 1);
 
         {
-            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
-            transaction.execute("INSERT INTO t VALUES ('d', 2, NULL)", ()).unwrap();
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            transaction
+                .execute("INSERT INTO t VALUES ('d', 2, NULL)", ())
+                .unwrap();
             // 未 commit 直接 Drop = 回滚
         }
-        let count: i64 = connection.query_row("SELECT COUNT(*) FROM t", (), |row| row.get(0)).unwrap();
+        let count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM t", (), |row| row.get(0))
+            .unwrap();
         assert_eq!(count, 1);
     }
 
@@ -731,7 +795,9 @@ mod tests {
         insert(&transaction, "via-deref").unwrap();
         transaction.commit().unwrap();
         let n: i64 = connection
-            .query_row("SELECT n FROM t WHERE id = 'via-deref'", (), |row| row.get(0))
+            .query_row("SELECT n FROM t WHERE id = 'via-deref'", (), |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(n, 5);
     }

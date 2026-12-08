@@ -21,8 +21,8 @@
 //! reactor is required.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -1487,6 +1487,18 @@ impl FileSystem for TursoFs {
             .ok_or_else(|| err(FileErrorCode::Unknown, &path, "file not found"))
     }
 
+    async fn read_range(
+        &self,
+        path: &str,
+        offset: u64,
+        length: usize,
+        _cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Vec<u8>, FileError> {
+        let path = crate::fs_key(path);
+        self.read_bytes_range_sync(&path, offset, length)?
+            .ok_or_else(|| err(FileErrorCode::Unknown, &path, "short range"))
+    }
+
     async fn write_file(
         &self,
         path: &str,
@@ -1812,12 +1824,14 @@ impl FileSystem for TursoFs {
         // 入参路径可能来自带反斜杠的根字符串：统一归一成键。
     ) -> Result<Option<Arc<dyn ReadFile>>, FileError> {
         let path = crate::fs_key(path);
-        let bytes = self
-            .read_file_async(&path)
+        // 轻量句柄：只取 size，read_range 再按需读条目页。
+        let len = self
+            .read_meta_async(&path)
             .await?
-            .map(|(b, _)| b)
-            .unwrap_or_default();
-        Ok(Some(Arc::new(TursoReader { bytes })))
+            .map(|(size, _)| size)
+            .unwrap_or(0);
+        let fs: Arc<dyn FileSystem> = Arc::new(self.clone());
+        Ok(Some(Arc::new(crate::env::RangeReader::new(fs, path, len))))
     }
 
     async fn open_append_file(

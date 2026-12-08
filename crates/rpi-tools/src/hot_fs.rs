@@ -369,8 +369,28 @@ impl FileSystem for HotCacheFs {
 
     async fn open_read_file(&self, path: &str) -> Result<Option<Arc<dyn ReadFile>>, FileError> {
         let path = crate::fs_key(path);
-        let bytes = self.cached_read(&path).await?;
-        Ok(Some(Arc::new(CachedReader { bytes })))
+        // 轻量句柄：长度从冷库元数据取。range 读冷库（其条目页本就按需），
+        // read_all 才走缓存整读——打开不再先把整段会话塞进内存。
+        let len = self
+            .cold
+            .file_info(&path, None)
+            .await
+            .map(|info| info.size)
+            .unwrap_or(0);
+        let fs: Arc<dyn FileSystem> = Arc::new(self.clone());
+        Ok(Some(Arc::new(crate::env::RangeReader::new(fs, path, len))))
+    }
+
+    async fn read_range(
+        &self,
+        path: &str,
+        offset: u64,
+        length: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<u8>, FileError> {
+        self.cold
+            .read_range(&crate::fs_key(path), offset, length, cancel)
+            .await
     }
 
     async fn truncate_file(

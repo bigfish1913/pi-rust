@@ -252,7 +252,9 @@ impl Registry {
         }
         if version == 0 {
             let count: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'", (), |row| row.get(0),
+                "SELECT COUNT(*) FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'",
+                (),
+                |row| row.get(0),
             )?;
             if count != 0 {
                 return Err(CatalogError::InvalidRecord("unversioned nonempty database"));
@@ -273,7 +275,9 @@ impl Registry {
                 lifecycle::create_schema(&transaction)?;
             }
             let previous: String = transaction.query_row(
-                "SELECT epoch FROM host_meta WHERE singleton=1", (), |row| row.get(0),
+                "SELECT epoch FROM host_meta WHERE singleton=1",
+                (),
+                |row| row.get(0),
             )?;
             let previous = HostEpoch::try_from(previous)?;
             let mut cursor = String::new();
@@ -517,7 +521,9 @@ impl Registry {
             self.connection.query_row(
                 "SELECT COUNT(*),COALESCE(SUM(resident),0),
                 COALESCE(SUM(executing),0),COALESCE(SUM(busy),0),COALESCE(SUM(mini),0)
-                FROM agents", (), |row| {
+                FROM agents",
+                (),
+                |row| {
                     Ok((
                         row.get(0)?,
                         row.get(1)?,

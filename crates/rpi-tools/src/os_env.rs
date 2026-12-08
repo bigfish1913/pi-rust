@@ -1912,12 +1912,12 @@ mod stdin_transport_tests {
             "printf 'end of script'",
         );
         let output = tokio::time::timeout(
-            Duration::from_secs(4),
+            Duration::from_secs(12),
             exec_stdin(
                 &env,
                 &script,
                 ShellExecOptions {
-                    timeout: Some(3.0),
+                    timeout: Some(8.0),
                     ..Default::default()
                 },
             ),

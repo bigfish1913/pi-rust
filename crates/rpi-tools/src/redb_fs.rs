@@ -26,8 +26,8 @@
 //! - Directories are logical (`dirs` table); no real directories are created.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -1604,6 +1604,18 @@ impl FileSystem for RedbFs {
             .ok_or_else(|| err(FileErrorCode::NotFound, &path, "file not found"))
     }
 
+    async fn read_range(
+        &self,
+        path: &str,
+        offset: u64,
+        length: usize,
+        _cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Vec<u8>, FileError> {
+        let path = crate::fs_key(path);
+        self.read_bytes_range_sync(&path, offset, length)?
+            .ok_or_else(|| err(FileErrorCode::Unknown, &path, "short range"))
+    }
+
     async fn write_file(
         &self,
         path: &str,
@@ -1907,8 +1919,12 @@ impl FileSystem for RedbFs {
 
     async fn open_read_file(&self, path: &str) -> Result<Option<Arc<dyn ReadFile>>, FileError> {
         let path = crate::fs_key(path);
-        let bytes = self.read_file(&path)?.map(|(b, _)| b).unwrap_or_default();
-        Ok(Some(Arc::new(RedbReader { bytes })))
+        let len = self
+            .file_meta_sync(&path)?
+            .map(|(size, _)| size)
+            .unwrap_or(0);
+        let fs: Arc<dyn FileSystem> = Arc::new(self.clone());
+        Ok(Some(Arc::new(crate::env::RangeReader::new(fs, path, len))))
     }
 
     async fn open_append_file(&self, path: &str) -> Result<Option<Box<dyn AppendFile>>, FileError> {
@@ -2903,15 +2919,19 @@ mod tests {
             let db = Database::create(&p).unwrap();
             let txn = db.begin_write().unwrap();
             {
-                let mut table = txn.open_table(redb::TableDefinition::<u64, &[u8]>::new("blob"))
+                let mut table = txn
+                    .open_table(redb::TableDefinition::<u64, &[u8]>::new("blob"))
                     .unwrap();
-                table.insert(1, vec![7u8; 70 * 1024 * 1024].as_slice()).unwrap();
+                table
+                    .insert(1, vec![7u8; 70 * 1024 * 1024].as_slice())
+                    .unwrap();
             }
             txn.commit().unwrap();
             // Drop the payload again: free pages stay in the file until compaction.
             let txn = db.begin_write().unwrap();
             {
-                let mut table = txn.open_table(redb::TableDefinition::<u64, &[u8]>::new("blob"))
+                let mut table = txn
+                    .open_table(redb::TableDefinition::<u64, &[u8]>::new("blob"))
                     .unwrap();
                 table.remove(1).unwrap();
             }
@@ -2920,7 +2940,10 @@ mod tests {
         let before = std::fs::metadata(&p).unwrap().len();
         let fs = RedbFs::open(&p, &root).unwrap();
         let after = std::fs::metadata(&p).unwrap().len();
-        assert!(after < before, "compaction did not shrink: {before} -> {after}");
+        assert!(
+            after < before,
+            "compaction did not shrink: {before} -> {after}"
+        );
     }
 
     #[tokio::test]
@@ -2954,11 +2977,10 @@ mod tests {
         fs.rename_file(&path, &renamed, None).await.unwrap();
         assert!(!fs.exists(&path, None).await.unwrap());
         assert!(fs.exists(&renamed, None).await.unwrap());
-        assert!(
-            fs.has_file_with_suffix(&normalize(&root.join("s/--c--w--")), ".jsonl", None)
-                .await
-                .unwrap()
-        );
+        assert!(fs
+            .has_file_with_suffix(&normalize(&root.join("s/--c--w--")), ".jsonl", None)
+            .await
+            .unwrap());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3221,6 +3243,29 @@ mod tests {
         assert_eq!(row.id.as_deref(), Some("e1"));
         assert_eq!(row.lane.as_deref(), Some("main"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 轻量打开句柄：长会话小范围读取只回该段，byte_len 如实。
+    #[tokio::test]
+    async fn open_read_file_reads_small_ranges() {
+        let root = dir("range-reader");
+        let fs = RedbFs::open(root.join("r.redb"), &root).unwrap();
+        let path = normalize(&root.join("s/long.jsonl"));
+        let body: String = (0..2000)
+            .map(|i| format!("{{\"kind\":\"entry\",\"seq\":{i}}}\n"))
+            .collect();
+        fs.write_file(&path, FileContent::Text(body.clone()), None)
+            .await
+            .unwrap();
+        let reader = fs.open_read_file(&path).await.unwrap().unwrap();
+        assert_eq!(reader.byte_len().await.unwrap(), Some(body.len() as u64));
+        let got = reader.read_range(100, 64).await.unwrap();
+        assert_eq!(got, body.as_bytes()[100..164].to_vec());
+        assert!(reader
+            .read_range(body.len() as u64 + 5, 8)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     /// 旧版本写的整块 BLOB 会话：首次 append 必须无损转行表（升级路径）。

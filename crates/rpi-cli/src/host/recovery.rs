@@ -2,9 +2,9 @@
 #[cfg(unix)]
 use super::MAX_TRUSTED_PROFILES;
 use super::{AgentId, CatalogError, CatalogResult};
+use rpi_tools::sql::Connection;
 #[cfg(unix)]
 use rpi_tools::sql::OptionalExtension;
-use rpi_tools::sql::Connection;
 use rpi_tools::sql_params as params;
 use std::collections::BTreeMap;
 
@@ -110,7 +110,9 @@ pub(super) fn finish_close(
 
 pub(super) fn recover(connection: &Connection) -> CatalogResult<()> {
     connection.execute(
-        "UPDATE recovery_members SET binding=NULL, close_pending=0 WHERE close_pending=1", (), )?;
+        "UPDATE recovery_members SET binding=NULL, close_pending=0 WHERE close_pending=1",
+        (),
+    )?;
     Ok(())
 }
 

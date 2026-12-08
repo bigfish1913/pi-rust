@@ -726,7 +726,8 @@ async fn list_jsonl_session_metadata(
     query: &JsonlSessionListOptions,
     requested_id: Option<&str>,
 ) -> SessionResult<Vec<JsonlSessionMetadata>> {
-    let mut metadata = list_jsonl_session_metadata_in_cwd(repo, query.cwd.as_deref(), requested_id).await?;
+    let mut metadata =
+        list_jsonl_session_metadata_in_cwd(repo, query.cwd.as_deref(), requested_id).await?;
     eprintln!("[list] cwd={:?} first={}", query.cwd, metadata.len());
     // 项目作用域只扫该 cwd 的编码目录（上游语义）。若那一个目录不存在——
     // 库模式下会话可能来自别的桶（目录只存在于库里、或 cwd 编码不同）——
