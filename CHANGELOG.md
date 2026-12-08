@@ -11,6 +11,18 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
+## [2.0.0](https://github.com/bigfish1913/pi-rust/compare/v1.1.0...v2.0.0) - 2026-12-08
+
+### Fixed
+
+- *(ai)* keep the parsed prefix when streaming JSON is cut mid-member ([#549](https://github.com/bigfish1913/pi-rust/pull/549))
+- *(ai)* stop the faux provider from panicking on scripted image blocks ([#547](https://github.com/bigfish1913/pi-rust/pull/547))
+- *(tools)* report truncated PowerShell output instead of a silent tail ([#548](https://github.com/bigfish1913/pi-rust/pull/548))
+
+### Other
+
+- Support a GitHub archive accelerator for native installs ([#553](https://github.com/bigfish1913/pi-rust/pull/553))
+
 ## [1.1.0](https://github.com/bigfish1913/pi-rust/compare/v1.0.0...v1.1.0) - 2026-12-06
 
 ### Added
