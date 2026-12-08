@@ -148,6 +148,7 @@ fn validate_internal_dependencies(
     manifest: &str,
     expected: &str,
 ) -> Result<(), String> {
+    let exact = format!("={expected}");
     for line in manifest.lines() {
         let Some((key, _)) = line.trim().split_once('=') else {
             continue;
@@ -156,8 +157,8 @@ fn validate_internal_dependencies(
         if !INTERNAL_DEPENDENCIES.contains(&dependency) && dependency != "rpi-cli" {
             continue;
         }
-        if line.contains("workspace = true")
-            || inline_table_string(line, "version") == Some(expected)
+        let version = inline_table_string(line, "version");
+        if line.contains("workspace = true") || version == Some(expected) || version == Some(&exact)
         {
             continue;
         }

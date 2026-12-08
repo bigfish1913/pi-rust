@@ -20,7 +20,8 @@ categories = [
 
 [dependencies]
 rpi-telemetry = { workspace = true }
-rpi-ai = { workspace = true, features = ["providers"] }
+# This maintenance release backports a parser that is absent from rpi-ai 1.1.0.
+rpi-ai = { path = "../rpi-ai", version = "=1.0.1", features = ["providers"] }
 rpi-runtime = { workspace = true }
 rpi-agent = { workspace = true }
 rpi-tools = { workspace = true }
