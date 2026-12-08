@@ -118,11 +118,23 @@ impl Fixture {
             status.is_some_and(|s| s.success()),
             "bounded fixture build failed/timed out: {output}"
         );
-        let library = target.join("debug").join(format!(
+        let mut library = target.join("debug").join(format!(
             "{}plugin_stub.{}",
             std::env::consts::DLL_PREFIX,
             std::env::consts::DLL_EXTENSION
         ));
+        // huacnlee/cargo 分支会忽略 `--target-dir` / `CARGO_TARGET_DIR`
+        // （"this cargo always uses ./target"），产物落在工作区 target/。回退
+        // 到那里；下面仍会拷进本 fixture 的 owned 路径，隔离与清理断言不变。
+        if !library.is_file() {
+            let shared = workspace
+                .join("target")
+                .join("debug")
+                .join(library.file_name().unwrap());
+            if shared.is_file() {
+                library = shared;
+            }
+        }
         assert!(
             library.is_file(),
             "isolated fixture build did not produce {}: {output}",

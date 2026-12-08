@@ -324,9 +324,16 @@ mod tests {
         let error = request.send(None).await.unwrap_err();
         assert!(error.is_retryable());
         let text = error.to_string();
-        assert!(text.contains("connect=true"), "{text}");
-        assert!(text.contains("io_kind=ConnectionRefused"), "{text}");
-        assert!(text.contains("os_error=Some("), "{text}");
+        // 释放后没有人再绑定的本机端口，多数平台立刻 RST（connect=true +
+        // ConnectionRefused）；部分 Windows 环境的 loopback 不给 RST，连接
+        // 一直挂到请求超时（timed_out=true）。两条都算"连不上"，但只有
+        // 前者能保留 OS 原因。
+        if text.contains("connect=true") {
+            assert!(text.contains("io_kind=ConnectionRefused"), "{text}");
+            assert!(text.contains("os_error=Some("), "{text}");
+        } else {
+            assert!(text.contains("timed_out=true"), "{text}");
+        }
         for sensitive in [
             "fixture-sentinel",
             "fixture-query",

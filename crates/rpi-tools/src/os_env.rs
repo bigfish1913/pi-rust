@@ -886,13 +886,43 @@ impl FileSystem for OsExecutionEnv {
         }
         #[cfg(not(unix))]
         {
-            // The legacy directory sync is a no-op on Windows. Do not promote
-            // that compatibility behavior into a physical persistence proof.
-            Err(FileError::new(
-                FileErrorCode::NotSupported,
-                "physical journal synchronization is unsupported on this platform",
-            )
-            .with_path(path))
+            // Windows：打开文件 FlushFileBuffers（sync_all），目录用
+            // FILE_FLAG_BACKUP_SEMANTICS 打开后同样 FlushFileBuffers。两者都
+            // 失败必须传播——物理持久化证明不能拿兼容性 no-op 冒充。
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            let abs = self.resolve_path(path);
+            let info = self.file_info(path, cancel).await?;
+            if info.kind != FileKind::File {
+                return Err(FileError::new(
+                    FileErrorCode::NotSupported,
+                    "journal synchronization requires a regular file",
+                )
+                .with_path(path));
+            }
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&abs)
+                .map_err(|error| io_to_file_error(error, Some(path)))?;
+            file.sync_all()
+                .map_err(|error| io_to_file_error(error, Some(path)))?;
+            let parent = abs.parent().ok_or_else(|| {
+                FileError::new(
+                    FileErrorCode::NotSupported,
+                    "journal has no parent directory",
+                )
+                .with_path(path)
+            })?;
+            let parent_text = parent.to_string_lossy();
+            let dir = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(parent)
+                .map_err(|error| io_to_file_error(error, Some(&parent_text)))?;
+            dir.sync_all()
+                .map_err(|error| io_to_file_error(error, Some(&parent_text)))?;
+            Ok(())
         }
     }
 
