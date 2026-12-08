@@ -381,10 +381,22 @@ pub(super) fn accept_top_suggestion(state: &Arc<TuiState>, editor: &Arc<Editor>)
         }
         return apply_suggestion(state, editor, token_start, token_end, top, false);
     }
-    // Tab replaces the whole token the caret sits in, like Enter: replacing
-    // only up to the caret left the typed suffix behind (`/cle|ar` +
-    // `/clear` became `/clearar`).
-    let end = command_token_end(&text, cursor).min(text.len());
+    // Only a slash-command NAME popup may widen its span to the whole
+    // command token: replacing only up to the caret left the typed suffix
+    // behind (`/cle|ar` + `/clear` became `/clearar`). Extension arguments
+    // and plugin drafts supply the exact span they own, so widening theirs
+    // would delete text after the caret that the provider never offered to
+    // replace (`/msg ap|发给他 keep` must keep `发给他`).
+    let command_end = text.find(char::is_whitespace).unwrap_or(text.len());
+    let is_command_name = sugg.start == 0
+        && text.starts_with('/')
+        && cursor <= command_end
+        && top.text.starts_with('/');
+    let end = if is_command_name {
+        command_token_end(&text, cursor).min(text.len())
+    } else {
+        sugg.end.min(text.len())
+    };
     apply_suggestion(state, editor, start, end, top, true)
 }
 
