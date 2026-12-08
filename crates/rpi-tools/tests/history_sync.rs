@@ -82,17 +82,13 @@ async fn strict_sync_honors_entry_cancellation_without_creating_a_file() {
 
 #[cfg(not(unix))]
 #[tokio::test]
-async fn strict_sync_does_not_promote_unsupported_directory_sync() {
+async fn strict_sync_supports_directory_barrier_on_windows() {
+    // Windows 用 FlushFileBuffers + FILE_FLAG_BACKUP_SEMANTICS 目录句柄实现
+    // 物理屏障（`OsExecutionEnv::sync_file_and_parent`），不再是 NotSupported。
     let root = tempfile::tempdir().unwrap();
     let fs = OsExecutionEnv::with_cwd(root.path().to_path_buf());
     fs.write_file("journal", FileContent::Text("retained".into()), None)
         .await
         .unwrap();
-    assert_eq!(
-        fs.sync_file_and_parent("journal", None)
-            .await
-            .unwrap_err()
-            .code,
-        FileErrorCode::NotSupported
-    );
+    fs.sync_file_and_parent("journal", None).await.unwrap();
 }
