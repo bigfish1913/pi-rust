@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Gate CI publishing on a merged, same-repository Release PR, and tag safely."""
 import argparse
+from datetime import date, datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,14 @@ import tomllib
 
 REPOSITORY = "bigfish1913/pi-rust"
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+RELEASE_CADENCE_START = date(2026, 12, 8)
+SHANGHAI_TIMEZONE = timezone(timedelta(hours=8))
+
+
+def scheduled_release_due(created_at):
+    scheduled_day = datetime.fromisoformat(created_at).astimezone(SHANGHAI_TIMEZONE).date()
+    elapsed_days = (scheduled_day - RELEASE_CADENCE_START).days
+    return elapsed_days >= 0 and elapsed_days % 3 == 0
 
 
 def run(*args):
@@ -76,7 +85,7 @@ def output(**values):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("detect", "tag", "draft-release-prs"))
+    parser.add_argument("command", choices=("detect", "tag", "draft-release-prs", "schedule-due"))
     args = parser.parse_args()
     if (os.environ.get("GITHUB_REPOSITORY") != REPOSITORY
             or os.environ.get("GITHUB_REF") != "refs/heads/main"
@@ -87,6 +96,14 @@ def main():
         raise ValueError("checkout must match the tested main commit")
     if args.command == "draft-release-prs":
         draft_release_prs()
+        return
+    if args.command == "schedule-due":
+        if os.environ["GITHUB_EVENT_NAME"] != "schedule":
+            raise ValueError("release cadence applies only to scheduled runs")
+        # The run creation time stays the same across reruns and CI delays.
+        run_id = os.environ["GITHUB_RUN_ID"]
+        created_at = api(f"repos/{REPOSITORY}/actions/runs/{run_id}")["created_at"]
+        output(due=str(scheduled_release_due(created_at)).lower())
         return
     # Use full PR metadata to check its origin, merge state and merge commit.
     prs = api(f"repos/{REPOSITORY}/commits/{commit}/pulls")
