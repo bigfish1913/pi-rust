@@ -1806,10 +1806,14 @@ impl TuiState {
         let Some(tui) = &self.tui else {
             return;
         };
+        let session_name;
         let (state, message) = if let Some((kind, title)) = &status.dialog {
             (ProgramState::Blocked(*kind), Some(title.as_str()))
         } else if status.compacting {
             (ProgramState::Working, Some("Compacting context"))
+        } else if matches!(status.run, ProgramState::Working | ProgramState::Done) {
+            session_name = self.footer.session_name();
+            (status.run, session_name.as_deref())
         } else {
             (status.run, status.message.as_deref())
         };

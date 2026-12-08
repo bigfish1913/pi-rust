@@ -3741,6 +3741,7 @@ pub(crate) async fn interactive_tui_with_terminal(
                         // in production ever wrote it — the slot was always empty
                         // and `/name` looked like a no-op on screen.
                         state.footer.set_session_name(Some(&name));
+                        state.restore_program_status();
                         add_note_message(
                             &state.notice_container(),
                             &format!("Session renamed to \"{name}\"."),
