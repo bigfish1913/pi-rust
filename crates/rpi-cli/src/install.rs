@@ -814,11 +814,18 @@ pub(crate) fn unregistered_global_native_package_artifacts_at(
     let destination = agent_dir.join("extensions");
     let records =
         read_native_package_registry_at(&agent_dir.join(NATIVE_PACKAGES_FILE))?.into_records();
-    let managed = records
-        .iter()
-        .flat_map(|record| record.artifacts.iter())
-        .map(|artifact| native_artifact_identity(artifact))
-        .collect::<HashSet<_>>();
+    let mut managed = HashSet::new();
+    for record in &records {
+        let version_suffix = format!("-v{}", artifact_version_component(&record.version));
+        for artifact in &record.artifacts {
+            managed.insert(native_artifact_identity(artifact));
+            // An upgrade retains the original library on disk while an older
+            // host may still have it loaded. Hide its stable filename too.
+            if let Some(original) = stable_artifact_name(artifact, &version_suffix) {
+                managed.insert(native_artifact_identity(&original));
+            }
+        }
+    }
     let legacy_names = records
         .iter()
         .filter(|record| record.artifacts.is_empty())
@@ -1408,6 +1415,33 @@ pub(crate) fn gc_retired_native_artifacts(agent_dir: &Path) -> RetiredGcOutcome 
     RetiredGcOutcome::Completed
 }
 
+fn stable_artifact_name(artifact: &str, version_suffix: &str) -> Option<String> {
+    if !is_versioned_artifact_name(artifact) {
+        return None;
+    }
+    let path = Path::new(artifact);
+    let (stem_with_version, _) = path.file_stem()?.to_str()?.rsplit_once('-')?;
+    let stem = stem_with_version.strip_suffix(version_suffix)?;
+    let extension = path.extension()?.to_str()?;
+    Some(format!("{stem}.{extension}"))
+}
+
+fn artifact_version_component(version: &str) -> String {
+    if version.is_empty() {
+        return "unknown".to_string();
+    }
+    version
+        .chars()
+        .map(|value| {
+            if value.is_ascii_alphanumeric() || matches!(value, '.' | '-' | '_') {
+                value
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn versioned_artifact_name(
     original: &str,
     version: &str,
@@ -1422,21 +1456,7 @@ pub(crate) fn versioned_artifact_name(
         .extension()
         .and_then(|value| value.to_str())
         .ok_or_else(|| format!("artifact has no dynamic-library extension: {original}"))?;
-    let version = version
-        .chars()
-        .map(|value| {
-            if value.is_ascii_alphanumeric() || matches!(value, '.' | '-' | '_') {
-                value
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
-    let version = if version.is_empty() {
-        "unknown"
-    } else {
-        &version
-    };
+    let version = artifact_version_component(version);
     for _ in 0..8 {
         let name = format!(
             "{stem}-v{version}-{}.{}",
@@ -2729,20 +2749,21 @@ mod tests {
     }
 
     #[test]
-    fn active_global_artifacts_exclude_retired_versioned_files() {
+    fn global_artifact_discovery_excludes_retired_stable_and_versioned_files() {
         let agent = tempfile::tempdir().unwrap();
         let extensions = agent.path().join("extensions");
         std::fs::create_dir_all(&extensions).unwrap();
-        let active = "libdemo-v2.0.0-0123456789abcdef0123456789abcdef.dll";
-        let retired = "libdemo-v1.0.0-abcdef0123456789abcdef0123456789.dll";
+        let active = "libdemo_extension-v2.0.0-vrc.1_meta-0123456789abcdef0123456789abcdef.dll";
+        let retired = "libdemo_extension-v1.0.0-abcdef0123456789abcdef0123456789.dll";
         std::fs::write(extensions.join(active), b"active").unwrap();
         std::fs::write(extensions.join(retired), b"retired").unwrap();
+        std::fs::write(extensions.join("libdemo_extension.dll"), b"retired").unwrap();
         std::fs::write(extensions.join("legacy.dll"), b"legacy").unwrap();
         write_native_packages_at(
             &agent.path().join(NATIVE_PACKAGES_FILE),
             &[InstalledNativePackage {
                 name: "demo".into(),
-                version: "2.0.0".into(),
+                version: "2.0.0-vrc.1+meta".into(),
                 source: None,
                 prebuilt: None,
                 artifacts: vec![active.into()],
