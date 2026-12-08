@@ -22,6 +22,36 @@ automation = load("automation", "release-automation.py")
 channels = load("channels", "verify-channel-release.py")
 
 
+class ReleaseScheduleTests(unittest.TestCase):
+    def test_cadence_uses_shanghai_calendar_days_across_months(self):
+        cases = {
+            "2026-12-07T15:59:59Z": False,
+            "2026-12-07T16:00:00Z": True,
+            "2026-12-08T16:00:00Z": False,
+            "2026-12-09T16:00:00Z": False,
+            "2026-12-10T22:30:00Z": True,
+            "2026-12-31T16:00:00Z": True,
+            "2027-01-01T16:00:00Z": False,
+            "2027-01-03T16:00:00Z": True,
+        }
+        for created_at, due in cases.items():
+            with self.subTest(created_at=created_at):
+                self.assertEqual(automation.scheduled_release_due(created_at), due)
+
+    def test_rerun_checks_original_run_creation_time(self):
+        commit = "a" * 40
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": automation.REPOSITORY,
+                                      "GITHUB_EVENT_NAME": "schedule", "GITHUB_REF": "refs/heads/main",
+                                      "GITHUB_SHA": commit, "GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "2"}), \
+                patch.object(sys, "argv", ["script", "schedule-due"]), \
+                patch.object(automation, "run", return_value=commit), \
+                patch.object(automation, "api", return_value={"created_at": "2026-12-10T16:00:00Z"}) as api, \
+                patch.object(automation, "output") as output:
+            automation.main()
+            api.assert_called_once_with(f"repos/{automation.REPOSITORY}/actions/runs/42")
+            output.assert_called_once_with(due="true")
+
+
 class ReleaseGateTests(unittest.TestCase):
     def setUp(self):
         self.commit = "a" * 40
