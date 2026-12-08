@@ -939,21 +939,37 @@ async fn install_prebuilt(
         None => fetch_manifest(&client, &package).await?,
     };
     let distribution = validate_manifest(&manifest, &package, target)?;
-    let cdn_urls = cdn_base
-        .map(|base| {
-            crate::cdn::archive_urls(base, &package.repository, &manifest.tag, &distribution.url)
-        })
-        .transpose()?
-        .unwrap_or_default();
-    let archive = crate::cdn::download_with_fallback(
-        &client,
-        &cdn_urls,
+    let archive = if let Some(archive) = crate::cdn::download_github_mirror(
         &distribution.url,
         distribution.size,
         &distribution.sha256,
-        "archive",
+        crate::cdn::ARCHIVE_TIMEOUT,
     )
-    .await?;
+    .await
+    {
+        archive
+    } else {
+        let cdn_urls = cdn_base
+            .map(|base| {
+                crate::cdn::archive_urls(
+                    base,
+                    &package.repository,
+                    &manifest.tag,
+                    &distribution.url,
+                )
+            })
+            .transpose()?
+            .unwrap_or_default();
+        crate::cdn::download_with_fallback(
+            &client,
+            &cdn_urls,
+            &distribution.url,
+            distribution.size,
+            &distribution.sha256,
+            "archive",
+        )
+        .await?
+    };
     let agent_dir = crate::config::agent_dir().map_err(|e| e.to_string())?;
     let agent_dir_for_gc = agent_dir.clone();
     let target = target.to_string();
@@ -1040,6 +1056,7 @@ fn install_archive_at(
         source: Some(format!("prebuilt:{}", package.repository)),
         prebuilt: Some(provenance),
         artifacts: Vec::new(),
+        retired_stable_artifacts: None,
     };
     crate::install::install_native_package_with_assets_at(
         &agent_dir.join("extensions"),

@@ -4,6 +4,8 @@ use reqwest::Url;
 use std::{path::Path, time::Duration};
 
 const CDN_ENV: &str = "RPI_CDN_BASE_URL";
+const GITHUB_DOWNLOAD_PREFIX_ENV: &str = "RPI_GITHUB_DOWNLOAD_PREFIX";
+pub(crate) const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(300);
 const CLI_REPOSITORY: &str = "https://github.com/bigfish1913/pi-rust";
 const EXTENSION_REPOSITORY: &str = "https://github.com/pi-rust/rpi-extension";
 /// Extension releases published before the catalog moved to
@@ -173,15 +175,119 @@ pub(crate) fn archive_urls(
     Ok(urls)
 }
 
+fn https_without_credentials(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+fn github_mirror_url(prefix: &str, archive: &str) -> Result<Option<Url>, String> {
+    let Ok(archive) = Url::parse(archive) else {
+        return Ok(None);
+    };
+    if !https_without_credentials(&archive)
+        || archive.host_str() != Some("github.com")
+        || archive.port().is_some()
+        || archive.query().is_some()
+        || archive.fragment().is_some()
+    {
+        return Ok(None);
+    }
+    let segments: Vec<_> = archive.path_segments().into_iter().flatten().collect();
+    if !matches!(segments.as_slice(), [owner, repo, "releases", "download", tag, file]
+        if [owner, repo, tag, file].iter().all(|segment| !segment.is_empty()))
+    {
+        return Ok(None);
+    }
+
+    let prefix = prefix.trim();
+    let invalid = || {
+        format!("{GITHUB_DOWNLOAD_PREFIX_ENV} must be an HTTPS base URL without credentials, query, or fragment")
+    };
+    let (_, rest) = prefix.split_once("://").ok_or_else(invalid)?;
+    let authority = rest.split('/').next().unwrap_or_default();
+    let base = Url::parse(prefix).map_err(|_| invalid())?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || prefix.contains('\\')
+        || prefix
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+        || !https_without_credentials(&base)
+        || base.query().is_some()
+        || base.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    // The proxy expects the entire GitHub URL verbatim as the suffix.
+    Url::parse(&format!(
+        "{}/{archive}",
+        base.as_str().trim_end_matches('/')
+    ))
+    .map(Some)
+    .map_err(|_| invalid())
+}
+
+/// Try the configured GitHub archive mirror before the caller's existing sources.
+pub(crate) async fn download_github_mirror(
+    archive: &str,
+    size: u64,
+    sha256: &str,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let prefix = std::env::var(GITHUB_DOWNLOAD_PREFIX_ENV).ok()?;
+    if prefix.trim().is_empty() {
+        return None;
+    }
+    let result = async {
+        let Some(url) = github_mirror_url(&prefix, archive)? else {
+            return Ok(None);
+        };
+        // Use a separate client so authenticated metadata requests and request
+        // headers can never carry over to the mirror.
+        let client = reqwest::Client::builder()
+            .referer(false)
+            .user_agent(concat!("rpi/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 || !https_without_credentials(attempt.url()) {
+                    attempt.error("invalid GitHub archive mirror redirect")
+                } else {
+                    attempt.follow()
+                }
+            }))
+            .build()
+            .map_err(|error| error.to_string())?;
+        download_one(
+            &client,
+            url.as_str(),
+            size,
+            sha256,
+            "GitHub mirror archive",
+            timeout,
+        )
+        .await
+        .map(Some)
+    }
+    .await;
+    match result {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("warning: GitHub archive mirror failed ({error}); trying the next source");
+            None
+        }
+    }
+}
+
 async fn download_one(
     client: &reqwest::Client,
     url: &str,
     limit: u64,
     expected_hash: &str,
     label: &str,
+    timeout: Duration,
 ) -> Result<Vec<u8>, String> {
-    // Multi-megabyte archives need a longer budget than metadata requests.
-    let bytes = crate::install_http::download(|| client.get(url), limit, Duration::from_secs(300))
+    let bytes = crate::install_http::download(|| client.get(url), limit, timeout)
         .await
         .map_err(|error| format!("{label} at {url}: {error}"))?;
     if bytes.len() as u64 != limit {
@@ -211,6 +317,7 @@ pub(crate) async fn download_with_fallback(
             limit,
             expected_hash,
             "CDN archive",
+            ARCHIVE_TIMEOUT,
         )
         .await
         {
@@ -220,12 +327,75 @@ pub(crate) async fn download_with_fallback(
             }
         }
     }
-    download_one(client, github_url, limit, expected_hash, label).await
+    download_one(
+        client,
+        github_url,
+        limit,
+        expected_hash,
+        label,
+        ARCHIVE_TIMEOUT,
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GITHUB_ARCHIVE: &str =
+        "https://github.com/owner/repo/releases/download/v1%2Bbuild/archive.zip";
+
+    #[test]
+    fn github_mirror_preserves_the_full_release_url() {
+        for (prefix, base) in [
+            ("https://mirror.example.test", "https://mirror.example.test"),
+            (
+                " https://mirror.example.test/gh/// ",
+                "https://mirror.example.test/gh",
+            ),
+        ] {
+            let url = github_mirror_url(prefix, GITHUB_ARCHIVE).unwrap().unwrap();
+            assert_eq!(url.as_str(), format!("{base}/{GITHUB_ARCHIVE}"));
+        }
+    }
+
+    #[test]
+    fn github_mirror_rejects_invalid_prefixes_and_skips_other_urls() {
+        for prefix in [
+            "mirror.example.test",
+            "http://mirror.example.test",
+            "https:/mirror.example.test",
+            "https:///mirror.example.test",
+            "https://user@mirror.example.test",
+            "https://@mirror.example.test",
+            "https://mirror.example.test/?token=test",
+            "https://mirror.example.test/#fragment",
+            "https://mirror.example.test\\other",
+            "https://mirror.example.test/with\tcontrol",
+        ] {
+            assert!(
+                github_mirror_url(prefix, GITHUB_ARCHIVE).is_err(),
+                "{prefix:?}"
+            );
+        }
+        for archive in [
+            "https://github.com.evil.test/owner/repo/releases/download/v1/archive.zip",
+            "https://api.github.com/repos/owner/repo/releases/assets/1",
+            "https://release-assets.githubusercontent.com/id?signature=fixture",
+            "https://github.com/owner/repo/releases/latest/download/archive.zip",
+            "https://github.com/owner/repo/releases/download/v1/",
+            "https://github.com/owner/repo/releases/download/v1/archive.zip?token=test",
+            "https://github.com/owner/repo/releases/download/v1/archive.zip#fragment",
+            "https://user@github.com/owner/repo/releases/download/v1/archive.zip",
+            "https://github.com:8443/owner/repo/releases/download/v1/archive.zip",
+        ] {
+            assert_eq!(
+                github_mirror_url("https://mirror.example.test", archive),
+                Ok(None),
+                "{archive}"
+            );
+        }
+    }
 
     #[test]
     fn validates_and_normalizes_base_and_builds_official_paths() {

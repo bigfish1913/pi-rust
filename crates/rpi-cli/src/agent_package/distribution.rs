@@ -347,6 +347,18 @@ async fn fetch_archive(
     release_asset: Url,
     archive: &Archive,
 ) -> Result<Vec<u8>, String> {
+    // Release metadata may resolve to an opaque object URL. The accelerator
+    // takes the canonical release asset URL, before any manifest redirects.
+    if let Some(bytes) = crate::cdn::download_github_mirror(
+        release_asset.as_str(),
+        archive.bytes,
+        &archive.sha256,
+        RELEASE_TIMEOUT,
+    )
+    .await
+    {
+        return Ok(bytes);
+    }
     let download = |url: Url| {
         install_http::download(
             move || client.get(url.clone()),

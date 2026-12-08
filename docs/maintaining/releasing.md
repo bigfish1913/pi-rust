@@ -1,11 +1,13 @@
 # Releasing rpi
 
-## Normal releases: daily preparation and automatic merge
+## Normal releases every three days
 
 Contributors, including fork contributors, submit code and tests without changing
 versions. Every day at 00:00 Asia/Shanghai (16:00 UTC), the **CI** workflow runs
-against `main`. If `release-plz` finds publishable package changes since the last
-stable release, it creates or updates a draft Release PR. It prepares the version
+against `main`. Every third calendar day, counting from December 8, 2026 in
+Asia/Shanghai, the scheduled run can prepare a stable release. If `release-plz`
+finds publishable package changes since the last stable release, it creates or
+updates a draft Release PR. It prepares the version
 and root changelog, synchronizes the embedded documentation, validates the core
 crates, and marks the PR ready. The shared workspace version and `rpi` version
 group keep the core crates together; examples are excluded.
@@ -15,8 +17,8 @@ The dedicated merge GitHub App squash-merges only the prepared same-repository
 job checks the PR identity and prepared head SHA, verifies the actual changes,
 and checks that the base is still current. The Release PR check covers versions,
 the workspace lock entries, changelog and bundled documentation. If `main`
-advances during preparation, the next scheduled run (or a new dispatch) rebuilds
-the PR from the latest `main`.
+advances during preparation, the next eligible scheduled run or a new dispatch
+rebuilds the PR from the latest `main`.
 
 When `RPI_AUTOMERGE_APP_ID` is set, only these two upstream PR branches defer
 full PR CI. Ordinary and fork PRs run the four required checks under the `main`
@@ -31,8 +33,8 @@ minor series or rewriting it to a patch release. Versions such as `0.9.0` and
 requires a stable version newer than existing release tags, or an identical-commit
 retry. API compatibility findings remain visible in the Release PR.
 
-An ordinary merge runs CI and the next daily run prepares a Release PR. To
-prepare one immediately instead, use **Actions → CI → Run workflow**, select
+An ordinary merge runs CI. To prepare a Release PR outside the three-day
+schedule, use **Actions → CI → Run workflow**, select
 `main`, and leave `prepare_release` enabled. With the App configured, manual
 dispatch uses the same validated merge path. With the App disabled, the resulting
 PR requires a maintainer merge. After the Release PR reaches `main` and its CI
