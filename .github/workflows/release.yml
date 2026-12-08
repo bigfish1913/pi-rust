@@ -17,12 +17,14 @@ jobs:
     if: github.repository == 'bigfish1913/pi-rust' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       pull-requests: write
     outputs:
       release: ${{ steps.detect.outputs.release }}
       version: ${{ steps.detect.outputs.version }}
       tag: ${{ steps.detect.outputs.tag }}
+      schedule_due: ${{ steps.cadence.outputs.due }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,11 +37,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/release-automation.py detect
+      - name: Check the stable release schedule
+        id: cadence
+        if: github.event_name == 'schedule' && inputs.prepare == true && steps.detect.outputs.release == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release-automation.py schedule-due
 
   prepare:
     name: Prepare the next Release PR
     needs: detect
-    if: needs.detect.outputs.release == 'false' && inputs.prepare == true
+    if: >-
+      needs.detect.outputs.release == 'false' && inputs.prepare == true &&
+      (github.event_name == 'workflow_dispatch' || needs.detect.outputs.schedule_due == 'true')
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -7,7 +7,7 @@ on:
     branches: [main, preview]
     types: [opened, synchronize, reopened, ready_for_review]
   schedule:
-    # 00:00 Asia/Shanghai (16:00 UTC on the previous day).
+    # Daily CI at 00:00 Asia/Shanghai. release.yml gates release preparation.
     - cron: '0 16 * * *'
   workflow_dispatch:
     inputs:
@@ -808,12 +808,13 @@ jobs:
     if: github.repository == 'bigfish1913/pi-rust' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     needs: [msrv, check, test, resources, platform-startup, windows-installer, extension-compatibility]
     permissions:
+      actions: read
       contents: write
       pull-requests: write
       id-token: write
     uses: ./.github/workflows/release.yml
     with:
-      # Only a schedule or an explicit prepare dispatch creates a Release PR.
+      # Scheduled preparation also has to pass the three-day cadence check.
       prepare: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.prepare_release == true) }}
     secrets: inherit
 
