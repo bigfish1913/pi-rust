@@ -42,9 +42,30 @@ pub struct InstalledNativePackage {
     /// matching for those records.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<String>,
+    /// Stable filenames still owned after an upgrade. `None` denotes a legacy
+    /// record whose previous filenames were never recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_stable_artifacts: Option<Vec<String>>,
 }
 
 impl InstalledNativePackage {
+    fn artifact_names(&self) -> impl Iterator<Item = String> + '_ {
+        self.artifacts
+            .iter()
+            .cloned()
+            .chain(self.retired_stable_names())
+    }
+
+    fn retired_stable_names(&self) -> Vec<String> {
+        self.retired_stable_artifacts.clone().unwrap_or_else(|| {
+            let version_suffix = format!("-v{}", artifact_version_component(&self.version));
+            self.artifacts
+                .iter()
+                .filter_map(|artifact| stable_artifact_name(artifact, &version_suffix))
+                .collect()
+        })
+    }
+
     /// Prebuilt provenance also uses `source`; only local development builds
     /// should be excluded from registry update discovery and commands.
     ///
@@ -502,6 +523,7 @@ pub fn run(args: &[String]) -> i32 {
             .map(|path| path.to_string_lossy().into_owned()),
         prebuilt: None,
         artifacts: Vec::new(),
+        retired_stable_artifacts: None,
     };
     let installed = match install_native_package_at(
         &destination,
@@ -581,12 +603,28 @@ pub fn uninstall(args: &[String]) -> i32 {
     }
     let had_record = records.iter().any(|record| record.name == name);
     let wanted = normalize_name(&name);
-    let artifact_names: std::collections::HashSet<String> = records
-        .iter()
-        .filter(|record| record.name == name)
-        .flat_map(|record| record.artifacts.iter().cloned())
-        .collect();
-    let use_legacy_name_fallback = artifact_names.is_empty();
+    let mut artifact_names = HashSet::new();
+    let mut claimed_by_others = HashSet::new();
+    let mut other_legacy_names = HashSet::new();
+    let mut use_legacy_name_fallback = true;
+    for record in &records {
+        let names = record.artifact_names();
+        if record.name == name {
+            use_legacy_name_fallback &= record.artifacts.is_empty();
+            for artifact in names {
+                if let Err(error) = checked_registered_artifact_path(&extension_dir, &artifact) {
+                    eprintln!("error: cannot safely uninstall: {error}");
+                    return 1;
+                }
+                artifact_names.insert(native_artifact_identity(&artifact));
+            }
+        } else {
+            claimed_by_others.extend(names.map(|artifact| native_artifact_identity(&artifact)));
+            if record.artifacts.is_empty() {
+                other_legacy_names.insert(normalize_name(&record.name));
+            }
+        }
+    }
     let mut artifact_targets = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&extension_dir) {
         for entry in entries.flatten() {
@@ -595,15 +633,20 @@ pub fn uninstall(args: &[String]) -> i32 {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let is_artifact = artifact_names.contains(&file_name)
+            let identity = native_artifact_identity(&file_name);
+            let normalized_stem = normalized_library_stem(&path);
+            let is_artifact = artifact_names.contains(&identity)
                 || is_versioned_artifact_for_package(&file_name, &wanted)
-                || (use_legacy_name_fallback
-                    && path
-                        .file_stem()
-                        .and_then(|stem| stem.to_str())
-                        .map(|stem| normalize_name(stem.trim_start_matches("lib")) == wanted)
-                        .unwrap_or(false));
-            if is_artifact && is_dynamic_library(&path) {
+                || (use_legacy_name_fallback && normalized_stem.as_deref() == Some(&wanted));
+            if is_artifact
+                && is_dynamic_library(&path)
+                && !claimed_by_others.contains(&identity)
+                && !claimed_by_others.iter().any(|owned| {
+                    owned.eq_ignore_ascii_case(&file_name)
+                        && same_file(&extension_dir.join(owned), &path)
+                })
+                && !normalized_stem.is_some_and(|stem| other_legacy_names.contains(&stem))
+            {
                 artifact_targets.push(path);
             }
         }
@@ -814,18 +857,11 @@ pub(crate) fn unregistered_global_native_package_artifacts_at(
     let destination = agent_dir.join("extensions");
     let records =
         read_native_package_registry_at(&agent_dir.join(NATIVE_PACKAGES_FILE))?.into_records();
-    let mut managed = HashSet::new();
-    for record in &records {
-        let version_suffix = format!("-v{}", artifact_version_component(&record.version));
-        for artifact in &record.artifacts {
-            managed.insert(native_artifact_identity(artifact));
-            // An upgrade retains the original library on disk while an older
-            // host may still have it loaded. Hide its stable filename too.
-            if let Some(original) = stable_artifact_name(artifact, &version_suffix) {
-                managed.insert(native_artifact_identity(&original));
-            }
-        }
-    }
+    let managed = records
+        .iter()
+        .flat_map(InstalledNativePackage::artifact_names)
+        .map(|artifact| native_artifact_identity(&artifact))
+        .collect::<HashSet<_>>();
     let legacy_names = records
         .iter()
         .filter(|record| record.artifacts.is_empty())
@@ -842,11 +878,8 @@ pub(crate) fn unregistered_global_native_package_artifacts_at(
         let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
             continue;
         };
-        let legacy_managed = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .map(|stem| legacy_names.contains(&normalize_name(stem.trim_start_matches("lib"))))
-            .unwrap_or(false);
+        let legacy_managed =
+            normalized_library_stem(&path).is_some_and(|stem| legacy_names.contains(&stem));
         if !is_dynamic_library(&path)
             || managed.contains(&native_artifact_identity(name))
             || is_versioned_artifact_name(name)
@@ -991,6 +1024,28 @@ fn install_native_package_at_with_hook(
         return Err("Cargo produced no installable cdylib artifacts".to_string());
     }
 
+    let mut retired_stable = Vec::new();
+    if let Some(previous) = &previous {
+        retired_stable = previous.retired_stable_names();
+        retired_stable.extend(
+            previous
+                .artifacts
+                .iter()
+                .filter(|name| !is_versioned_artifact_name(name))
+                .cloned(),
+        );
+        if previous.artifacts.is_empty() {
+            let wanted = normalize_name(&previous.name);
+            for entry in std::fs::read_dir(destination).map_err(|error| error.to_string())? {
+                let path = entry.map_err(|error| error.to_string())?.path();
+                if is_dynamic_library(&path)
+                    && normalized_library_stem(&path).as_deref() == Some(&wanted)
+                {
+                    retired_stable.push(artifact_file_name(&path)?);
+                }
+            }
+        }
+    }
     // Upgrades get a fresh, version-bearing filename, so an already loaded
     // DLL/SO/DYLIB is never replaced or unlinked. First installs retain the
     // historical stable name for compatibility; later upgrades switch to the
@@ -1009,20 +1064,34 @@ fn install_native_package_at_with_hook(
         new_artifacts.push((target_name, source));
     }
 
+    let mut other_owners = HashSet::new();
     for other in records
         .iter()
         .filter(|candidate| candidate.name != record.name)
     {
-        for owned in &other.artifacts {
-            checked_registered_artifact_path(destination, owned)?;
-            if new_keys.contains(&native_artifact_identity(owned)) {
+        for owned in other.artifact_names() {
+            checked_registered_artifact_path(destination, &owned)?;
+            let identity = native_artifact_identity(&owned);
+            if new_keys.contains(&identity) {
                 return Err(format!(
                     "artifact `{owned}` is already owned by installed package `{}`",
                     other.name
                 ));
             }
+            other_owners.insert(identity);
         }
     }
+
+    retired_stable.sort();
+    let mut retired_keys = HashSet::new();
+    retired_stable.retain(|name| {
+        let key = native_artifact_identity(name);
+        !other_owners.contains(&key) && retired_keys.insert(key)
+    });
+    for name in &retired_stable {
+        checked_registered_artifact_path(destination, name)?;
+    }
+    record.retired_stable_artifacts = Some(retired_stable);
 
     // Sidecars share the store namespace with every package's artifacts and assets.
     validate_new_assets(&record, assets, &new_artifacts)?;
@@ -1325,6 +1394,11 @@ fn prune_empty_dirs(root: &Path, removed: &[PathBuf]) {
             current = dir.parent();
         }
     }
+}
+
+fn normalized_library_stem(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    Some(normalize_name(stem.trim_start_matches("lib")))
 }
 
 fn is_versioned_artifact_name(name: &str) -> bool {
@@ -2344,6 +2418,7 @@ mod tests {
             source: None,
             prebuilt: None,
             artifacts: vec![format!("{name}.dll")],
+            retired_stable_artifacts: None,
         }
     }
 
@@ -2744,6 +2819,7 @@ mod tests {
                 source: None,
                 prebuilt: None,
                 artifacts: Vec::new(),
+                retired_stable_artifacts: None,
             }])
         );
     }
@@ -2767,6 +2843,7 @@ mod tests {
                 source: None,
                 prebuilt: None,
                 artifacts: vec![active.into()],
+                retired_stable_artifacts: None,
             }],
         )
         .unwrap();
@@ -2779,6 +2856,91 @@ mod tests {
             unregistered_global_native_package_artifacts_at(agent.path()).unwrap(),
             vec![extensions.join("legacy.dll")]
         );
+    }
+
+    #[test]
+    fn upgrades_keep_retired_stable_libraries_owned_until_uninstall() {
+        let agent = TempAgent::new();
+        let root = std::fs::canonicalize(agent.temp.path()).unwrap();
+        let extensions = root.join("extensions");
+        let registry = root.join(NATIVE_PACKAGES_FILE);
+        let build = root.join("build");
+        std::fs::create_dir(&build).unwrap();
+        let original = build.join("libold_extension.dll");
+        let renamed = build.join("libnew_extension.dll");
+        std::fs::write(&original, b"initial").unwrap();
+        std::fs::write(&renamed, b"updated").unwrap();
+        let mut record = native_record("demo");
+        record.version = "1.0.0".into();
+        let first =
+            install_native_package_at(&extensions, &registry, record.clone(), &[original], false)
+                .unwrap();
+        assert_eq!(first, [extensions.join("libold_extension.dll")]);
+        let independent = extensions.join("libnew_extension.dll");
+        std::fs::write(&independent, b"independent").unwrap();
+        for version in ["2.0.0", "3.0.0"] {
+            record.version = version.into();
+            let active = install_native_package_at(
+                &extensions,
+                &registry,
+                record.clone(),
+                std::slice::from_ref(&renamed),
+                false,
+            )
+            .unwrap();
+            assert!(first[0].is_file());
+            assert_eq!(
+                active_global_native_package_artifacts_at(&root).unwrap(),
+                active
+            );
+            assert_eq!(
+                unregistered_global_native_package_artifacts_at(&root).unwrap(),
+                [independent.clone()]
+            );
+        }
+        assert_eq!(uninstall(&args(&["demo"])), 0);
+        assert!(!first[0].exists());
+        assert!(active_global_native_package_artifacts_at(&root)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            unregistered_global_native_package_artifacts_at(&root).unwrap(),
+            [independent.clone()]
+        );
+        assert_eq!(std::fs::read(independent).unwrap(), b"independent");
+    }
+
+    #[test]
+    fn uninstall_handles_legacy_retirement_without_removing_another_packages_library() {
+        let agent = TempAgent::new();
+        let root = std::fs::canonicalize(agent.temp.path()).unwrap();
+        let extensions = root.join("extensions");
+        std::fs::create_dir(&extensions).unwrap();
+        let old = "libold_extension.dll";
+        let shared = "libshared_extension.dll";
+        let versioned_old = "libold_extension-v2.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.dll";
+        let versioned_shared = "libshared_extension-v2.0.0-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.dll";
+        for artifact in [old, shared, versioned_old, versioned_shared] {
+            std::fs::write(extensions.join(artifact), b"library").unwrap();
+        }
+        let mut demo = native_record("demo");
+        demo.version = "2.0.0".into();
+        demo.artifacts = vec![versioned_old.into(), versioned_shared.into()];
+        let mut other = native_record("other");
+        other.artifacts = vec![shared.into()];
+        write_native_packages_at(&agent.metadata_path(), &[demo, other]).unwrap();
+        assert!(unregistered_global_native_package_artifacts_at(&root)
+            .unwrap()
+            .is_empty());
+        assert_eq!(uninstall(&args(&["demo"])), 0);
+        assert!(!extensions.join(old).exists());
+        assert!(!extensions.join(versioned_old).exists());
+        assert!(!extensions.join(versioned_shared).exists());
+        assert_eq!(
+            active_global_native_package_artifacts_at(&root).unwrap(),
+            [extensions.join(shared)]
+        );
+        assert!(extensions.join(shared).is_file());
     }
 
     #[test]
@@ -2828,6 +2990,7 @@ mod tests {
             source: None,
             prebuilt: None,
             artifacts: vec!["old.dll".into(), "same.dll".into()],
+            retired_stable_artifacts: None,
         };
         write_native_packages_at(&metadata_path, &[old]).unwrap();
         std::fs::write(build.join("new.dll"), b"new-only").unwrap();
@@ -2842,6 +3005,7 @@ mod tests {
                 source: None,
                 prebuilt: None,
                 artifacts: Vec::new(),
+                retired_stable_artifacts: None,
             },
             &[build.join("new.dll"), build.join("same.dll")],
             false,
@@ -2894,6 +3058,7 @@ mod tests {
             source: None,
             prebuilt: None,
             artifacts: vec!["old.dll".into(), "same.dll".into()],
+            retired_stable_artifacts: None,
         };
         write_native_packages_at(&metadata_path, &[old]).unwrap();
         let original_registry = std::fs::read(&metadata_path).unwrap();
@@ -2909,6 +3074,7 @@ mod tests {
                 source: None,
                 prebuilt: None,
                 artifacts: Vec::new(),
+                retired_stable_artifacts: None,
             },
             &[build.join("new.dll"), build.join("same.dll")],
             &[],
@@ -2958,6 +3124,7 @@ mod tests {
                 source: None,
                 prebuilt: None,
                 artifacts: vec![active.into()],
+                retired_stable_artifacts: None,
             }],
         )
         .unwrap();
@@ -3087,6 +3254,7 @@ mod tests {
                 source: None,
                 prebuilt: None,
                 artifacts: vec!["recorded.dll".into()],
+                retired_stable_artifacts: None,
             }],
         )
         .unwrap();
@@ -3131,6 +3299,7 @@ mod tests {
                     .collect(),
             }),
             artifacts: Vec::new(),
+            retired_stable_artifacts: None,
         }
     }
 

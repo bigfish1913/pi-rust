@@ -957,6 +957,7 @@ mod tests {
             source: source.map(str::to_owned),
             prebuilt: None,
             artifacts: Vec::new(),
+            retired_stable_artifacts: None,
         }
     }
 
