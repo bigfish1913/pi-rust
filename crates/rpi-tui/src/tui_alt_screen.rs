@@ -20,6 +20,7 @@ use super::overlay::OverlayManager;
 use super::scroll_view::ScrollView;
 use super::tui::{OverlayHandle, OverlayOptions, TuiMode, TuiStopOptions, TUI};
 use crate::ansi::{visible_width, CURSOR_MARKER};
+use crate::program_status::ProgramStatus;
 use crate::terminal::{InputEvent, Terminal, TerminalInfo};
 use crate::terminal_image::{kitty_image_id, with_frame_uploaded_images, CellDimensions};
 use crate::thinking_region::{
@@ -215,6 +216,12 @@ pub struct TuiAltScreen {
     scheduler_thread: Mutex<Option<JoinHandle<()>>>,
     /// Fullscreen text selection (anchor/focus in content coordinates).
     selection: crate::selection::SelectionState,
+    /// Whether the terminal answered the OSC 7501 capability probe. Sticky for
+    /// the life of the screen: a terminal cannot unlearn the protocol.
+    program_status_supported: AtomicBool,
+    /// Whether the capability probe is still waiting for an answer, so a
+    /// second call cannot queue another one.
+    program_status_probe_pending: AtomicBool,
     /// Clickable per-message thinking regions resolved from the last painted
     /// frame (frame-scoped, like the cursor marker protocol). Empty until the
     /// renderer scans a frame that carries thinking-region markers.
@@ -392,6 +399,8 @@ impl TuiAltScreen {
             scheduler: Arc::new(RenderScheduler::new()),
             scheduler_started: AtomicBool::new(false),
             scheduler_thread: Mutex::new(None),
+            program_status_supported: AtomicBool::new(false),
+            program_status_probe_pending: AtomicBool::new(false),
             selection: crate::selection::SelectionState::new(),
             thinking_regions: Mutex::new(Vec::new()),
             kitty_uploads: Mutex::new(crate::terminal_image::KittyUploads::new()),
@@ -786,6 +795,49 @@ impl TuiAltScreen {
         if let Ok(terminal) = self.terminal.lock() {
             terminal.set_title(title);
             terminal.flush();
+        }
+    }
+
+    /// Ask the terminal once whether it understands OSC 7501.
+    ///
+    /// A terminal that does not implement the protocol simply never answers;
+    /// the caller's input filter releases the probe's bytes once its reply
+    /// window closes, so a silent terminal blocks nothing.
+    pub fn probe_program_status(&self) {
+        if self
+            .program_status_probe_pending
+            .swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        let query = crate::program_status::query();
+        if query.is_empty() {
+            self.program_status_probe_pending
+                .store(false, Ordering::SeqCst);
+            return;
+        }
+        if let Ok(terminal) = self.terminal.lock() {
+            terminal.write(&query);
+            terminal.flush();
+        }
+    }
+
+    /// Record that the terminal answered the capability probe.
+    pub fn note_program_status_reply(&self) {
+        self.program_status_probe_pending
+            .store(false, Ordering::SeqCst);
+        self.program_status_supported.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the terminal answered the capability probe.
+    pub fn program_status_supported(&self) -> bool {
+        self.program_status_supported.load(Ordering::SeqCst)
+    }
+
+    /// Send one OSC 7501 report through the terminal that owns this screen.
+    pub fn set_program_status(&self, status: &ProgramStatus<'_>) {
+        if let Ok(terminal) = self.terminal.lock() {
+            terminal.set_program_status(status);
         }
     }
 
@@ -2146,7 +2198,41 @@ mod tests {
             true
         }
         fn set_progress(&self, _active: bool) {}
+        fn set_program_status(&self, status: &ProgramStatus<'_>) {
+            self.write(&status.encode());
+        }
         fn flush(&self) {}
+    }
+
+    #[test]
+    fn program_status_probe_is_written_once_and_reports_reach_the_terminal() {
+        let terminal = ResizableTerminal::new(40, 8);
+        let output = terminal.output();
+        let tui = TuiAltScreen::new(Box::new(terminal), false, None);
+
+        // A duplicate probe would be harmless on screen but would start a
+        // second reply the input filter has to swallow, so only one is written.
+        tui.probe_program_status();
+        tui.probe_program_status();
+        assert_eq!(
+            output.lock().unwrap().matches("\x1b]7501;?\x1b\\").count(),
+            1,
+            "the capability probe must be sent once"
+        );
+        assert!(!tui.program_status_supported());
+
+        tui.note_program_status_reply();
+        assert!(tui.program_status_supported());
+
+        output.lock().unwrap().clear();
+        tui.set_program_status(&ProgramStatus::working().with_app("rpi"));
+        assert!(
+            output
+                .lock()
+                .unwrap()
+                .contains("\x1b]7501;state=working:app=rpi"),
+            "reports must reach the terminal that owns the screen"
+        );
     }
 
     #[test]
@@ -2808,6 +2894,9 @@ mod tests {
             true
         }
         fn set_progress(&self, _active: bool) {}
+        fn set_program_status(&self, status: &ProgramStatus<'_>) {
+            self.write(&status.encode());
+        }
         fn flush(&self) {}
     }
 

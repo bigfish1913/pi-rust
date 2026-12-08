@@ -267,7 +267,8 @@ pub struct TerminalSettings {
     /// `terminal.showImages` — render images inline.
     #[serde(default)]
     pub show_images: Option<bool>,
-    /// `terminal.showTerminalProgress` — OSC 9;4 terminal progress indicator.
+    /// `terminal.showTerminalProgress` — OSC 9;4 progress indicator and the
+    /// OSC 7501 program-status reports that share the same toggle.
     #[serde(default)]
     pub show_terminal_progress: Option<bool>,
     /// `terminal.clearOnShrink` — clear empty rows when content shrinks.

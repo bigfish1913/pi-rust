@@ -1719,6 +1719,7 @@ impl TuiState {
                 // footer focused on the model and shortcuts instead of
                 // repeating a second `Working…` at the bottom of the TUI.
                 self.footer.set_status("");
+                self.report_program_status(ProgramStatus::working());
                 // Reflect the in-flight turn in the terminal window/tab title
                 // (OSC 2). No-op when `tui` is absent (unit tests).
                 if let Some(tui) = &self.tui {
@@ -1746,6 +1747,7 @@ impl TuiState {
             }
             RunStatus::Idle => {
                 self.footer.set_status("");
+                self.report_program_status(ProgramStatus::idle());
                 if let Some(tui) = &self.tui {
                     tui.set_title(&crate::brand::window_title(""));
                 }
@@ -1754,6 +1756,47 @@ impl TuiState {
                 self.editor.set_working(None);
             }
         }
+    }
+
+    /// Emit an OSC 7501 report when terminal indicators are enabled.
+    ///
+    /// The report is always tagged with rpi's app id and record id so a
+    /// terminal that tracks several programs updates the right record, and a
+    /// report that already named a title keeps it.
+    pub(super) fn report_program_status(&self, status: ProgramStatus<'_>) {
+        if !self.show_terminal_progress {
+            return;
+        }
+        let Some(tui) = &self.tui else {
+            return;
+        };
+        if !tui.program_status_supported() {
+            return;
+        }
+        let mut status = status.with_app("rpi").with_id("rpi");
+        if status.title.is_none() {
+            status.title = Some("rpi");
+        }
+        tui.set_program_status(&status);
+    }
+
+    /// Report idle before the process exits so no record is left behind.
+    pub(super) fn clear_program_status(&self) {
+        self.report_program_status(ProgramStatus::idle());
+    }
+
+    /// Restore the current run state after startup or a terminal capability probe.
+    pub(super) fn restore_program_status(&self) {
+        let running = matches!(
+            *self.status.lock().unwrap(),
+            RunStatus::Working | RunStatus::Aborting
+        );
+        let report = if running {
+            ProgramStatus::working()
+        } else {
+            ProgramStatus::idle()
+        };
+        self.report_program_status(report);
     }
 
     /// Push the extension status registry into the footer when it changed.

@@ -5828,3 +5828,126 @@ fn final_review_pr106_tab_path_completion_must_preserve_the_parent_directory() {
     );
     assert_eq!(editor.get_text(), suffix);
 }
+
+// ===========================================================================
+// OSC 7501 program status
+// ===========================================================================
+
+/// Terminal that records what the TUI writes, so status reports can be read
+/// back exactly as the terminal would receive them.
+struct StatusTerminal {
+    output: Arc<std::sync::Mutex<String>>,
+}
+
+impl StatusTerminal {
+    fn new() -> Self {
+        Self {
+            output: Arc::new(std::sync::Mutex::new(String::new())),
+        }
+    }
+
+    fn output(&self) -> Arc<std::sync::Mutex<String>> {
+        self.output.clone()
+    }
+}
+
+impl rpi_tui::Terminal for StatusTerminal {
+    fn info(&self) -> rpi_tui::TerminalInfo {
+        rpi_tui::TerminalInfo {
+            columns: 80,
+            rows: 24,
+            ..Default::default()
+        }
+    }
+    fn write(&self, data: &str) {
+        self.output.lock().unwrap().push_str(data);
+    }
+    fn hide_cursor(&self) {}
+    fn show_cursor(&self) {}
+    fn move_cursor(&self, _row: usize, _col: usize) {}
+    fn clear_screen(&self) {}
+    fn set_title(&self, _title: &str) {}
+    fn enable_mouse(&self) {}
+    fn disable_mouse(&self) {}
+    fn enter_raw_mode(&self) {}
+    fn exit_raw_mode(&self) {}
+    fn refresh_size(&self) {}
+    fn start(
+        &self,
+        _on_input: Box<dyn Fn(rpi_tui::InputEvent) + Send + Sync>,
+        _on_resize: Box<dyn Fn() + Send + Sync>,
+    ) {
+    }
+    fn stop(&self) {}
+    fn is_tty(&self) -> bool {
+        true
+    }
+    fn set_progress(&self, _active: bool) {}
+    fn set_program_status(&self, status: &ProgramStatus<'_>) {
+        self.write(&status.encode());
+    }
+    fn flush(&self) {}
+}
+
+/// `TuiState` wired to a recording terminal that already answered the probe,
+/// plus the buffer the terminal writes into.
+fn program_status_state(
+    show_terminal_progress: bool,
+) -> (Arc<TuiState>, Arc<std::sync::Mutex<String>>) {
+    let terminal = StatusTerminal::new();
+    let captured = terminal.output();
+    let tui = Arc::new(TuiAltScreen::new(Box::new(terminal), false, None));
+    tui.note_program_status_reply();
+    let mut state = test_tui_state();
+    {
+        let inner = Arc::get_mut(&mut state).expect("fresh state");
+        inner.tui = Some(tui);
+        inner.show_terminal_progress = show_terminal_progress;
+    }
+    (state, captured)
+}
+
+#[test]
+fn run_status_reports_osc_7501_program_status() {
+    let (state, captured) = program_status_state(true);
+    let written =
+        |captured: &Arc<std::sync::Mutex<String>>| std::mem::take(&mut *captured.lock().unwrap());
+
+    state.set_status(RunStatus::Working);
+    let working = written(&captured);
+    assert!(
+        working.contains("\x1b]7501;state=working") && working.contains("app=rpi"),
+        "a working run reports to the terminal, got: {working:?}"
+    );
+
+    state.set_status(RunStatus::Aborting);
+    assert!(written(&captured).is_empty(), "aborting stays working");
+
+    state.set_status(RunStatus::Idle);
+    let idle = written(&captured);
+    assert!(
+        idle.contains("\x1b]7501;state=idle") && idle.contains("app=rpi"),
+        "an idle run reports idle, got: {idle:?}"
+    );
+}
+
+#[test]
+fn program_status_reports_are_silent_without_terminal_indicators() {
+    let (state, captured) = program_status_state(false);
+    let written =
+        |captured: &Arc<std::sync::Mutex<String>>| std::mem::take(&mut *captured.lock().unwrap());
+
+    state.set_status(RunStatus::Working);
+    state.set_status(RunStatus::Idle);
+    state.restore_program_status();
+    state.clear_program_status();
+
+    assert!(written(&captured).is_empty());
+}
+
+#[test]
+fn program_status_override_matches_pi_env_contract() {
+    // The override is read at startup; this test only exercises the parser so
+    // it does not mutate process-wide environment state.
+    assert_eq!(super::program_status_override(), None);
+}

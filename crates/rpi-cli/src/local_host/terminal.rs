@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{self, Event};
 use crossterm::terminal::WindowSize;
 use rpi_harness::agent_harness::{AgentHarness, AgentLane};
+use rpi_tui::program_status::ProgramStatus;
 use rpi_tui::terminal_image::{ImageProtocol, TerminalCapabilities};
 use rpi_tui::{InputEvent, ProcessTerminal, Terminal, TerminalInfo};
 use serde::{Deserialize, Serialize};
@@ -312,6 +313,14 @@ impl Terminal for HostTerminal {
     fn set_progress(&self, active: bool) {
         let state = u8::from(active);
         self.write(&format!("\x1b]9;4;{state};0\x07"));
+        self.flush();
+    }
+    fn set_program_status(&self, status: &ProgramStatus<'_>) {
+        let report = status.encode();
+        if report.is_empty() {
+            return;
+        }
+        self.write(&report);
         self.flush();
     }
     fn flush(&self) {

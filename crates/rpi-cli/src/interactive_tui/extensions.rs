@@ -525,6 +525,7 @@ pub(super) fn close_extension_editor(
     editor.set_focused(true);
     tui.set_focus(Some(editor.clone()));
     tui.request_render(false);
+    state.restore_program_status();
 }
 
 /// Sentinel option value that switches a freeform-capable selector into the

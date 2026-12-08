@@ -87,6 +87,7 @@ use rpi_agent::{AgentEvent, AgentMessage};
 use rpi_ai::types::{AssistantMessage, Content, UserMessage};
 use rpi_harness::agent_harness::{AgentHarness, AgentLane, HarnessRunOutcome};
 use rpi_harness::session::types::{Entry, EntryOrder, EntryQuery};
+use rpi_tui::program_status::{ProgramStatus, ReplyFilter, ReplyFilterOutcome};
 use rpi_tui::scroll_view::{OverscrollMode, ScrollbarMode};
 #[cfg(test)]
 use rpi_tui::strip_ansi;
@@ -673,6 +674,18 @@ pub(crate) fn normalize_decoded_event(event: Event) -> Event {
         Event::Key(key) => Event::Key(rpi_tui::terminal::normalize_key_event(key)),
         other => other,
     }
+}
+
+/// OSC 7501 support override. Mirrors pi's `PI_PROGRAM_STATUS`, with an
+/// rpi-prefixed alias taking precedence when both are set.
+fn program_status_override() -> Option<bool> {
+    std::env::var_os("RPI_PROGRAM_STATUS")
+        .or_else(|| std::env::var_os("PI_PROGRAM_STATUS"))
+        .and_then(|value| match value.to_string_lossy().as_ref() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        })
 }
 
 /// Current wall-clock time in milliseconds since the Unix epoch. Used for
@@ -1539,6 +1552,16 @@ pub(crate) async fn interactive_tui_with_terminal(
 
     state.history_page.bind(harness);
     state.history_page.mount_active(&chat_container);
+    // Ask once whether the terminal speaks OSC 7501. The answer arrives as
+    // keystrokes, so the input loop below filters them back out. The override
+    // mirrors pi's PI_PROGRAM_STATUS: `1` reports without probing, `0` stays
+    // silent; RPI_PROGRAM_STATUS wins when both are set.
+    match program_status_override() {
+        Some(true) => tui.note_program_status_reply(),
+        Some(false) => {}
+        None => tui.probe_program_status(),
+    }
+    state.restore_program_status();
     if launch_restores_history(args) {
         history::restore(harness, &state, &chat_container).await;
     } else {
@@ -1556,15 +1579,15 @@ pub(crate) async fn interactive_tui_with_terminal(
                     return;
                 }
                 if event.active {
+                    let message = if event.manual {
+                        "Compacting context… (Esc to cancel)"
+                    } else {
+                        "Auto-compacting… (Esc to cancel)"
+                    };
                     if state.show_terminal_progress {
                         state.editor.set_working(Some(WorkingState {
                             started_at: std::time::Instant::now(),
-                            message: if event.manual {
-                                "Compacting context… (Esc to cancel)"
-                            } else {
-                                "Auto-compacting… (Esc to cancel)"
-                            }
-                            .into(),
+                            message: message.into(),
                         }));
                     }
                 } else {
@@ -2057,6 +2080,9 @@ pub(crate) async fn interactive_tui_with_terminal(
         // key's Release but never lose a meaningful event it read). Restored
         // at the top of the next loop iteration.
         let mut pending_event: Option<Event> = None;
+        // Armed now: the probe was written just before this loop started, so
+        // its answer (if any) is already queued behind the first read.
+        let mut program_status_filter = ReplyFilter::armed(std::time::Instant::now());
         let mut windows_paste_run = WindowsPasteRun::default();
         if crate::key_trace::enabled() {
             crate::key_trace::note(&format!(
@@ -2113,13 +2139,23 @@ pub(crate) async fn interactive_tui_with_terminal(
                 .unwrap_or(std::time::Duration::from_millis(50));
                 match terminal_for_key.read(idle) {
                     Ok(Some(TerminalInput::Event(event))) => {
-                        if !matches!(
-                            event,
-                            Event::Resize(..) | Event::FocusGained | Event::FocusLost
-                        ) {
-                            last_input = std::time::Instant::now();
+                        match program_status_filter.feed(event) {
+                            ReplyFilterOutcome::Event(event) => {
+                                if !matches!(
+                                    event,
+                                    Event::Resize(..) | Event::FocusGained | Event::FocusLost
+                                ) {
+                                    last_input = std::time::Instant::now();
+                                }
+                                event
+                            }
+                            ReplyFilterOutcome::Reply => {
+                                tui_for_key.note_program_status_reply();
+                                state_for_key.restore_program_status();
+                                continue;
+                            }
+                            ReplyFilterOutcome::Hold => continue,
                         }
-                        event
                     }
                     #[cfg(unix)]
                     Ok(Some(TerminalInput::Editor(result))) => {
@@ -2153,6 +2189,11 @@ pub(crate) async fn interactive_tui_with_terminal(
                             let _ = tx_for_key.send(TuiMessage::Exit);
                             break;
                         }
+                        // Hand back anything the reply filter is still holding:
+                        // a lone `Esc` must not wait for the next keypress when
+                        // the terminal never answers the probe.
+                        pending_event =
+                            program_status_filter.flush_stale(std::time::Instant::now());
                         continue;
                     }
                     Err(_) => {
@@ -4097,6 +4138,7 @@ pub(crate) async fn interactive_tui_with_terminal(
     reload_bridge_handle.abort();
     let _ = reload_bridge_handle.await;
     state.history_page.shutdown().await;
+    state.clear_program_status();
     tui.stop(Default::default());
 
     // Modal callbacks can own the state and renderer. Drop every copy of the
