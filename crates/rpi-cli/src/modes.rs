@@ -669,6 +669,7 @@ where
     let external_tools =
         crate::rpc::external_tools::ExternalTools::new(stdout.clone(), Arc::downgrade(&lane));
     let mut external_names = Vec::new();
+    let mut reclaimed = crate::rpc::reclaimed_drafts::ReclaimedDrafts::default();
     let file_io_router = crate::session::file_io_router(harness);
     let mut owner = RpcOwner {
         harness,
@@ -1643,21 +1644,35 @@ where
                     .map(|_| serde_json::json!({"stopped": true}))
                     .map_err(|error| error.to_string())
             }
-            "abort" if run_active.load(std::sync::atomic::Ordering::Acquire) => {
-                // Keep wrapper cancellation for pre-admission aborts, but signal
-                // an admitted harness run before retiring external broker waiters.
-                run_cancel.cancel();
-                let result = lane.abort().await;
-                external_tools.abort();
-                // Hand the reclaimed queue back: the caller is a remote UI with
-                // an editor to restore into. Discarding it would silently swallow
-                // messages the user staged while the run was in flight.
-                abort_result_reply(result)
-            }
             "abort" => {
-                let result = lane.abort().await;
-                external_tools.abort();
-                abort_result_reply(result)
+                let paged = msg["reclaimDrafts"] == true;
+                if paged && reclaimed.available().is_err() {
+                    Err("read and release the previous recalled drafts first".into())
+                } else {
+                    if run_active.load(std::sync::atomic::Ordering::Acquire) {
+                        if paged {
+                            // The RPC reader owns reclamation for paged replies.
+                            // Fence admission first so the run task drives cleanup
+                            // without competing for the queue or writing its images.
+                            run_stop.cancel();
+                        }
+                        run_cancel.cancel();
+                    }
+                    let result = lane.abort().await;
+                    external_tools.abort();
+                    if paged {
+                        match result {
+                            Ok(result) => Ok(serde_json::json!({"aborted":true,
+                                "reclaimedDrafts":reclaimed.store(result.steer.into_iter().chain(result.follow_up))})),
+                            Err(rpi_harness::result::HarnessError::NoActiveRun { .. }) => {
+                                Ok(serde_json::json!({"aborted":true,"reclaimedDrafts":null}))
+                            }
+                            Err(error) => Err(error.to_string()),
+                        }
+                    } else {
+                        abort_result_reply(result)
+                    }
+                }
             }
             "configure_external_tools" => {
                 rpc_configure_external_tools(
@@ -1741,7 +1756,13 @@ where
                     Err("resource reload is unavailable for this RPC session".into())
                 }
             }
-            "get_state" => Ok(rpc_get_state(&lane, harness).await),
+            "get_state" => {
+                let mut state = rpc_get_state(&lane, harness).await;
+                state["queue"]["draftRecovery"] = serde_json::json!(1);
+                Ok(state)
+            }
+            "get_reclaimed_draft" => reclaimed.read(&msg),
+            "release_reclaimed_drafts" => reclaimed.release(&msg),
             "list_package_commands" => Ok(package_commands.list()),
             "get_commands" => {
                 let mut data = rpc_get_commands(oauth_snapshot.as_deref());
@@ -1775,7 +1796,10 @@ where
             "get_queue" => rpc_get_queue(&lane, harness, &msg).await,
             "queue_message" => rpc_queue_message(&lane, &msg).await,
             "cancel_queued" => rpc_cancel_queued(&lane, &msg).await,
-            "clear_queue" => rpc_clear_queue(&lane).await,
+            "clear_queue" => {
+                let recovery = (msg["reclaimDrafts"] == true).then_some(&mut reclaimed);
+                rpc_clear_queue(&lane, recovery).await
+            }
             "navigate" if run_active.load(std::sync::atomic::Ordering::Acquire) => {
                 Err("cannot navigate while a run or prompt validation is active".into())
             }
@@ -2889,11 +2913,26 @@ fn abort_result_reply(
     }
 }
 
-async fn rpc_clear_queue(lane: &Arc<dyn AgentLane>) -> Result<serde_json::Value, String> {
+async fn rpc_clear_queue(
+    lane: &Arc<dyn AgentLane>,
+    recovery: Option<&mut crate::rpc::reclaimed_drafts::ReclaimedDrafts>,
+) -> Result<serde_json::Value, String> {
+    if let Some(batch) = recovery.as_deref() {
+        batch.available()?;
+    }
     let result = lane
         .clear_queue()
         .await
         .map_err(|error| error.to_string())?;
+    if let Some(batch) = recovery {
+        let cleared = result.steering.len() + result.follow_up.len();
+        let messages = result
+            .steering
+            .into_iter()
+            .chain(result.follow_up)
+            .map(rpi_harness::agent_harness::QueuedMessageView::into_message);
+        return Ok(serde_json::json!({"cleared":cleared,"reclaimedDrafts":batch.store(messages)}));
+    }
     Ok(serde_json::json!({
         "cleared": result.steering.len() + result.follow_up.len(),
         // Independent per-queue views; `texts()` would mix the two and

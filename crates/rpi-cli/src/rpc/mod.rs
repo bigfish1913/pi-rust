@@ -9,6 +9,7 @@ pub(crate) mod file_io;
 pub(crate) mod framing;
 pub(crate) mod prompt_content;
 pub(crate) mod protocol;
+pub(crate) mod reclaimed_drafts;
 pub(crate) mod writer;
 
 pub(crate) mod message_queries;

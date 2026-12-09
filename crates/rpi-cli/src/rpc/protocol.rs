@@ -47,6 +47,16 @@ pub enum Command {
     Abort,
     StopRun,
     GetState,
+    GetReclaimedDraft {
+        #[serde(rename = "batchId")]
+        batch_id: Option<String>,
+        index: Option<usize>,
+        offset: Option<usize>,
+    },
+    ReleaseReclaimedDrafts {
+        #[serde(rename = "batchId")]
+        batch_id: String,
+    },
     /// Versioned, bounded exact startup resource observations.
     GetResourceState {
         version: Option<u32>,
@@ -357,6 +367,8 @@ pub const SUPPORTED_COMMANDS: &[&str] = &[
     "queue_message",
     "cancel_queued",
     "clear_queue",
+    "get_reclaimed_draft",
+    "release_reclaimed_drafts",
     "navigate",
     "prompt",
     "resume_pending",
