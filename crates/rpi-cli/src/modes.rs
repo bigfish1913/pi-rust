@@ -4573,14 +4573,16 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let home = crate::config::AgentHome::from_option(Some(directory.path().into())).unwrap();
         let mut registry = rpi_extensions::ExtensionRegistry::new();
-        assert!(registry.register_oauth_provider(rpi_extensions::RegisteredOAuthProvider {
-            plugin: "fixture".into(),
-            manifest_json: serde_json::json!({"id": "oauth-only"}).to_string(),
-            request_fn: unused_oauth,
-            control_fn: None,
-            plugin_free_string: rpi_plugin_sdk::callbacks::free_string,
-            user_data: std::ptr::null_mut(),
-        }));
+        assert!(
+            registry.register_oauth_provider(rpi_extensions::RegisteredOAuthProvider {
+                plugin: "fixture".into(),
+                manifest_json: serde_json::json!({"id": "oauth-only"}).to_string(),
+                request_fn: unused_oauth,
+                control_fn: None,
+                plugin_free_string: rpi_plugin_sdk::callbacks::free_string,
+                user_data: std::ptr::null_mut(),
+            })
+        );
         let snapshot = Some(Arc::new(registry.snapshot()));
         let status = rpc_get_auth_status(&[], snapshot.as_ref(), &home);
         let row = status["providers"]
