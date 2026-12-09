@@ -95,7 +95,7 @@ fn envelope_from_host(
             }
             Some(AgentEventEnvelope::AssistantEnd { blocks })
         }
-        EventTag::TurnEnd => Some(AgentEventEnvelope::TurnSettled),
+        EventTag::TurnEnd | EventTag::TurnEndPayload => Some(AgentEventEnvelope::TurnSettled),
         EventTag::ToolExecutionStart => Some(AgentEventEnvelope::ToolStart {
             id: payload
                 .get("toolCallId")

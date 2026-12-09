@@ -6341,7 +6341,7 @@ fn agent_event_to_plugin(event: &AgentEvent) -> Option<(rpi_plugin_sdk::EventTag
     use rpi_plugin_sdk::EventTag;
     let tag = match event {
         AgentEvent::TurnStart => EventTag::TurnStart,
-        AgentEvent::TurnEnd { .. } => EventTag::TurnEnd,
+        AgentEvent::TurnEnd { .. } => EventTag::TurnEndPayload,
         AgentEvent::MessageStart { .. } => EventTag::MessageStart,
         AgentEvent::MessageUpdate { .. } => EventTag::MessageUpdate,
         AgentEvent::MessageEnd { .. } => EventTag::MessageEnd,
