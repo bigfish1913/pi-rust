@@ -22,6 +22,8 @@ pub mod frontmatter;
 mod image_tool;
 pub mod messages;
 pub mod prompt_templates;
+mod provider_request;
+pub use provider_request::open_provider_stream;
 pub mod result;
 pub mod run_budget;
 pub mod runtime;
