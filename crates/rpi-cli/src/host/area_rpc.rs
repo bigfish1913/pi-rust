@@ -34,6 +34,8 @@ pub(super) const RESPONSE_TOO_LARGE: &str =
     "Host response exceeds frame budget; request a smaller page";
 const COMMANDS: &[&str] = &[
     "get_state",
+    "get_branch_overview",
+    "get_context_files",
     "get_messages",
     "get_message_summaries",
     "get_message_window",

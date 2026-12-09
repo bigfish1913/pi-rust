@@ -1200,6 +1200,8 @@ impl Backend {
         let lane = harness.lane("main");
         match kind {
             "get_state" => Ok(crate::modes::rpc_get_state(&lane, harness).await),
+            "get_branch_overview" => crate::modes::rpc_get_branch_overview(&lane).await,
+            "get_context_files" => crate::rpc::context_files::context_files(harness).await,
             "get_messages" => {
                 let mut query = msg.clone();
                 query["limit"] =

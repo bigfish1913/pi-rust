@@ -163,6 +163,7 @@ pub enum Command {
         data: Option<Value>,
     },
     GetStats,
+    GetBranchOverview,
     GetQueue,
     QueueMessage {
         message: String,
@@ -363,6 +364,7 @@ pub const SUPPORTED_COMMANDS: &[&str] = &[
     "get_session_branch",
     "append_entry",
     "get_stats",
+    "get_branch_overview",
     "get_queue",
     "queue_message",
     "cancel_queued",

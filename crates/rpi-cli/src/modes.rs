@@ -1793,6 +1793,7 @@ where
             "get_session_branch" => rpc_get_session_branch(harness, &msg).await,
             "append_entry" => rpc_append_entry(harness, &msg).await,
             "get_stats" => rpc_get_stats(&lane, harness).await,
+            "get_branch_overview" => rpc_get_branch_overview(&lane).await,
             "get_queue" => rpc_get_queue(&lane, harness, &msg).await,
             "queue_message" => rpc_queue_message(&lane, &msg).await,
             "cancel_queued" => rpc_cancel_queued(&lane, &msg).await,
@@ -2721,6 +2722,17 @@ async fn rpc_append_entry(
         response["scoped"] = serde_json::json!(true);
     }
     Ok(response)
+}
+
+pub(crate) async fn rpc_get_branch_overview(
+    lane: &Arc<dyn AgentLane>,
+) -> Result<serde_json::Value, String> {
+    let overview = lane
+        .session_view()
+        .branch_overview()
+        .await
+        .map_err(|error| error.to_string())?;
+    serde_json::to_value(overview).map_err(|error| error.to_string())
 }
 
 async fn rpc_get_stats(
