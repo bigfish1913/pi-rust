@@ -133,7 +133,7 @@ rpi_plugin_sdk::export_plugin!(|api| {
 
 ### 可选：进程终端驱动
 
-扩展可注册 `tui` CLI 标志并导出 `rpi_plugin_process_terminal_v1`。`rpi --tui`
+扩展可注册 `tui` CLI 标志并导出 `rpi_plugin_process_terminal`。`rpi --tui`
 在本地会话的已加载扩展中选取唯一同时提供注册标志和导出符号的驱动。
 本地交互、`--resume`、`--host`、macOS 的 `--native-host` 和 `--connect`
 可用 `--tui=PATH` 指定库。早期入口的裸 `--tui` 从显式 `--extension` 文件中选取
@@ -143,9 +143,11 @@ rpi_plugin_sdk::export_plugin!(|api| {
 使用对应的原生渲染和会话生命周期。
 
 [`rpi_plugin_sdk::process_terminal`](../../crates/rpi-plugin-sdk/src/process_terminal.rs)
-定义了 v1 的 C 函数表、操作编号和字符串所有权。宿主在最后一次驱动调用以及销毁
-终端句柄之后才允许卸载库。驱动须允许输入线程和渲染线程并发调用，且须在销毁时
-恢复尚处于 raw mode 的终端。此入口保留现有 ABI 版本和 `PluginApi` 布局。
+定义了固定导出签名 `extern "C" fn(version: u32) -> *const c_void`。宿主传入支持的
+ABI 版本，扩展返回该版本的不可变函数表指针，或用空指针表示不支持。当前版本为 1，
+后续版本可定义新的表布局并复用这个入口。宿主在销毁终端句柄且所有驱动调用结束后
+才允许卸载库。驱动须允许输入线程和渲染线程并发调用，且须在销毁时恢复尚处于 raw
+mode 的终端。此入口保留统一插件 ABI 的版本和 `PluginApi` 布局。
 
 ### 可选：Unix Host 共享插件映像
 

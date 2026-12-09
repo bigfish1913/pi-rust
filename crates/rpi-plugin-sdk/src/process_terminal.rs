@@ -1,14 +1,14 @@
-//! Optional process-terminal extension ABI. The host resolves this symbol
-//! only for an explicitly selected, successfully registered extension.
+//! Optional process-terminal extension ABI. The host negotiates a version
+//! with the selected driver after successful registration.
 
 use crate::{FreeStringFn, StbString, StbStringRef};
 use std::ffi::c_void;
 
-pub const SYMBOL: &[u8] = b"rpi_plugin_process_terminal_v1\0";
+pub const SYMBOL: &[u8] = b"rpi_plugin_process_terminal\0";
+pub const ABI_V1: u32 = 1;
 
-/// The export returns this table by value. Version 1 has a fixed layout;
-/// incompatible changes require a new symbol. The host retains the library
-/// until the handle and all in-flight calls have been released.
+/// With `ABI_V1`, the export returns a pointer to this fixed-layout table.
+/// The host retains the library until the handle and in-flight calls are released.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DriverV1 {
@@ -32,7 +32,10 @@ pub struct DriverV1 {
     pub free_string: FreeStringFn,
 }
 
-pub type DriverExportV1 = extern "C" fn() -> DriverV1;
+/// Return an immutable, properly aligned table for `version`, or null when
+/// unsupported. The table lives as long as the library is loaded. Each new
+/// ABI version defines its own table layout using this same entry point.
+pub type DriverExport = extern "C" fn(version: u32) -> *const c_void;
 
 // INFO returns JSON [columns, rows, truecolor, mouse, kitty], with booleans
 // represented as 0 or 1. WINDOW_SIZE returns JSON [columns, rows, px_w, px_h]

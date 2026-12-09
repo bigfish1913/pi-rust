@@ -1,6 +1,10 @@
 use std::{ffi::c_void, io, ptr::NonNull, sync::Arc};
 
-use rpi_plugin_sdk::{callbacks::OwnedString, process_terminal::DriverV1, StbString, StbStringRef};
+use rpi_plugin_sdk::{
+    callbacks::OwnedString,
+    process_terminal::{DriverExport, DriverV1, ABI_V1},
+    StbString, StbStringRef,
+};
 
 use crate::LoadedPlugin;
 
@@ -19,8 +23,21 @@ unsafe impl Sync for ProcessTerminalDriver {}
 
 impl ProcessTerminalDriver {
     /// # Safety
-    /// The callbacks must implement the v1 contract and remain loaded by `plugin`.
-    pub(crate) unsafe fn new(plugin: Arc<LoadedPlugin>, api: DriverV1) -> io::Result<Self> {
+    /// The export must implement the process-terminal contract and remain
+    /// loaded by `plugin`, along with any table and callbacks it returns.
+    pub(crate) unsafe fn new(plugin: Arc<LoadedPlugin>, export: DriverExport) -> io::Result<Self> {
+        // SAFETY: the export supplies a live immutable DriverV1 for ABI_V1 or null.
+        let api = unsafe { export(ABI_V1).cast::<DriverV1>().as_ref() }
+            .copied()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "{} does not support process-terminal ABI version {ABI_V1}",
+                        plugin.path.display()
+                    ),
+                )
+            })?;
         let handle = NonNull::new((api.create)())
             .ok_or_else(|| io::Error::other("the TUI extension could not create a terminal"))?;
         Ok(Self {

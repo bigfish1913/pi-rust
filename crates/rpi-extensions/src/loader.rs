@@ -88,7 +88,7 @@ pub struct LoadedPlugin {
     /// The registry snapshot built from this plugin's registrations. The host
     /// merges snapshots from all loaded plugins into one session registry.
     pub registry: ExtensionRegistry,
-    process_terminal: Option<process_terminal::DriverExportV1>,
+    process_terminal: Option<process_terminal::DriverExport>,
     /// Retains the plugin-scoped action bridge used by its FFI callbacks.
     pub action_bridge: Option<Arc<ActionBridge>>,
     host_api: Option<Arc<HostApi>>,
@@ -234,7 +234,7 @@ pub fn load_one(
 pub fn load_process_terminal(path: &Path) -> std::io::Result<crate::ProcessTerminalDriver> {
     find_process_terminal(&[path.to_path_buf()], None)?.ok_or_else(|| {
         std::io::Error::other(format!(
-            "{} does not export a process-terminal v1 driver",
+            "{} does not export a process-terminal driver",
             path.display()
         ))
     })
@@ -262,8 +262,8 @@ pub fn find_process_terminal(
             continue;
         }
         let library = open_library(&path, &path).map_err(Error::other)?;
-        // SAFETY: this only checks for the versioned symbol in a live library.
-        if unsafe { library.get::<process_terminal::DriverExportV1>(process_terminal::SYMBOL) }
+        // SAFETY: this only checks for the entry point in a live library.
+        if unsafe { library.get::<process_terminal::DriverExport>(process_terminal::SYMBOL) }
             .is_ok()
         {
             if selected.is_some() {
@@ -293,8 +293,8 @@ pub fn find_process_terminal(
             path.display()
         ))
     })?;
-    // SAFETY: the registered v1 export and its callbacks are retained by plugin.
-    unsafe { crate::ProcessTerminalDriver::new(plugin, export()) }.map(Some)
+    // SAFETY: the registered export and its callbacks are retained by plugin.
+    unsafe { crate::ProcessTerminalDriver::new(plugin, export) }.map(Some)
 }
 
 fn load_one_guarded(
@@ -480,11 +480,11 @@ fn register_library(
 
     if registry.has_flag("tui") {
         // Only registrations explicitly offering --tui opt into this ABI.
-        // SAFETY: the versioned symbol names the exact SDK signature.
+        // SAFETY: the symbol names the SDK's stable negotiation entry point.
         loaded.process_terminal = unsafe {
             loaded
                 .library
-                .get::<process_terminal::DriverExportV1>(process_terminal::SYMBOL)
+                .get::<process_terminal::DriverExport>(process_terminal::SYMBOL)
         }
         .ok()
         .map(|symbol| *symbol);
@@ -620,9 +620,9 @@ impl PluginKeepalive {
                 "--tui found multiple process-terminal extensions; load exactly one",
             ));
         }
-        // SAFETY: the table came from the v1 export, and the returned handle
-        // retains that specific plugin through all calls, including destroy.
-        unsafe { crate::ProcessTerminalDriver::new(Arc::clone(plugin), export()) }
+        // SAFETY: the registered export is called with its own plugin retained
+        // through negotiation and all driver calls, including destroy.
+        unsafe { crate::ProcessTerminalDriver::new(Arc::clone(plugin), export) }
     }
 
     /// Observe each owned plugin's final cleanup without retaining its code.
