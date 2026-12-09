@@ -15,8 +15,6 @@
 //!
 //! All three drive the same `AgentHarness` via `AgentLane::prompt_text`.
 
-use std::cmp::Reverse;
-use std::collections::HashSet;
 use std::io::{BufRead, IsTerminal, Write};
 use std::sync::Arc;
 #[cfg(test)]
@@ -30,15 +28,14 @@ use rpi_harness::agent_harness::{
 use rpi_harness::events::{HarnessEvent, RunEndOutcome, WatchHandle, WatchListener};
 use rpi_harness::result::HarnessResult;
 use rpi_harness::session::session::SessionEntryCommit;
-use rpi_harness::session::types::{
-    BranchBounds, Entry, EntryCursor, EntryOrder, EntryQuery, LaneRecord, RecordQuery,
-};
+use rpi_harness::session::types::{EntryOrder, EntryQuery, LaneRecord, RecordQuery};
 
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::args::Args;
 use crate::rpc::protocol as rpc_protocol;
 use crate::rpc::writer::{start_rpc_writer, write_agent_event, write_line, RpcWriter};
+use crate::session_branch::{branch_entry_query, branch_snapshot};
 
 /// Extract the concatenated text content from an assistant message. Mirrors the
 /// TS print-mode loop (`for content of assistantMsg.content if type===text`).
@@ -1708,7 +1705,7 @@ where
                 }
                 Ok(data)
             }
-            "get_messages" => rpc_get_messages(&lane, harness, &msg).await,
+            "get_messages" => crate::rpc::message_queries::messages(&lane, harness, &msg).await,
             "get_tool_program_branch" => {
                 crate::rpc::tool_program_queries::branch(harness, &msg).await
             }
@@ -2476,144 +2473,6 @@ async fn rpc_get_session_branch(
     }))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BranchEntryQuery {
-    pub custom_types: Vec<String>,
-    pub order: EntryOrder,
-    pub limit: Option<usize>,
-    pub after_seq: Option<u64>,
-}
-
-impl BranchEntryQuery {
-    fn entry_queries(&self) -> Vec<EntryQuery> {
-        // A global top-L entry must be within its type's top L under the same
-        // order/cursor. Bound cloned payloads before the global merge as well.
-        let per_query_limit = self.limit;
-        self.custom_types
-            .iter()
-            .map(|custom_type| EntryQuery {
-                entry_type: Some("custom"),
-                custom_type: Some(custom_type.clone()),
-                order: Some(self.order),
-                limit: per_query_limit,
-                cursor: self.after_seq.map(|after_seq| EntryCursor { after_seq }),
-                ..Default::default()
-            })
-            .collect()
-    }
-}
-
-pub(crate) async fn branch_snapshot(
-    harness: &AgentHarness,
-    request: &BranchEntryQuery,
-) -> Result<(Vec<Entry>, String, Option<String>), String> {
-    // Pin both the storage binding and branch tip once. Session handles follow
-    // harness session switches, and resolving the live leaf per type can merge
-    // entries from different branches while a query is in flight.
-    let storage = harness.session().storage();
-    let leaf_id = storage
-        .get_lanes()
-        .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|pointer| pointer.lane == "main")
-        .ok_or_else(|| "Lane not found: main".to_string())?
-        .leaf_id;
-    let session_id = storage.metadata().id;
-    let Some(start) = leaf_id.clone() else {
-        return Ok((Vec::new(), session_id, None));
-    };
-    let bounds = BranchBounds {
-        start: Some(start.clone()),
-        ..Default::default()
-    };
-    let mut entries = Vec::new();
-    for query in request.entry_queries() {
-        entries.extend(
-            storage
-                .find_entries_on_branch(&query, &bounds, &start)
-                .await
-                .map_err(|error| error.to_string())?,
-        );
-    }
-    if request.custom_types.len() > 1 {
-        let mut seen = HashSet::with_capacity(entries.len());
-        entries.retain(|entry| seen.insert(entry.id().to_owned()));
-        match request.order {
-            EntryOrder::OldestFirst => entries.sort_by_key(Entry::seq),
-            EntryOrder::NewestFirst => entries.sort_by_key(|entry| Reverse(entry.seq())),
-        }
-        if let Some(limit) = request.limit {
-            entries.truncate(limit);
-        }
-    }
-    Ok((entries, session_id, leaf_id))
-}
-
-/// Canonical custom-entry query. Reject unknown/legacy arguments even when
-/// valid modern arguments are also present; never fall back to a full scan.
-pub(crate) fn branch_entry_query(msg: &serde_json::Value) -> Result<BranchEntryQuery, String> {
-    let args = msg
-        .as_object()
-        .ok_or("get_session_branch: query must be an object")?;
-    for key in args.keys() {
-        if !matches!(key.as_str(), "customTypes" | "afterSeq" | "limit" | "order") {
-            return Err(format!(
-                "get_session_branch: unknown query argument `{key}`"
-            ));
-        }
-    }
-    let values = args
-        .get("customTypes")
-        .and_then(serde_json::Value::as_array)
-        .filter(|values| !values.is_empty())
-        .ok_or(
-            "get_session_branch: `customTypes` is required and must be a non-empty string array",
-        )?;
-    let mut custom_types = Vec::with_capacity(values.len());
-    for value in values {
-        let custom_type = value
-            .as_str()
-            .filter(|value| !value.trim().is_empty())
-            .ok_or("get_session_branch: every `customTypes` item must be a non-empty string")?;
-        if !custom_types.iter().any(|existing| existing == custom_type) {
-            custom_types.push(custom_type.to_owned());
-        }
-    }
-    let limit = match msg.get("limit") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(value) => {
-            let limit = value
-                .as_u64()
-                .filter(|limit| *limit > 0)
-                .ok_or("get_session_branch: `limit` must be a positive integer")?;
-            Some(usize::try_from(limit).map_err(|_| "get_session_branch: `limit` is too large")?)
-        }
-    };
-    let order = match msg.get("order") {
-        None => EntryOrder::OldestFirst,
-        Some(serde_json::Value::String(value)) if value == "oldestFirst" => EntryOrder::OldestFirst,
-        Some(serde_json::Value::String(value)) if value == "newestFirst" => EntryOrder::NewestFirst,
-        Some(_) => {
-            return Err("get_session_branch: `order` must be oldestFirst or newestFirst".into())
-        }
-    };
-    let after_seq = match msg.get("afterSeq") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(value) => Some(
-            value
-                .as_u64()
-                .ok_or("get_session_branch: `afterSeq` must be a non-negative integer")?,
-        ),
-    };
-    Ok(BranchEntryQuery {
-        custom_types,
-        order,
-        limit,
-        after_seq,
-    })
-}
-
 async fn rpc_append_entry(
     harness: &AgentHarness,
     msg: &serde_json::Value,
@@ -2978,134 +2837,6 @@ async fn rpc_context_usage(lane: &Arc<dyn AgentLane>, harness: &AgentHarness) ->
             || estimate.tokens != estimate.usage_tokens.saturating_add(estimate.trailing_tokens),
         "trailingTokens": estimate.trailing_tokens,
     })
-}
-
-/// The window `get_messages` returns, expressed as a slice range plus whether an
-/// older page still exists. `before` is the index of the `beforeId` entry.
-fn page_window(
-    total: usize,
-    limit: usize,
-    before: Option<usize>,
-) -> (std::ops::Range<usize>, bool) {
-    match before {
-        Some(index) => {
-            let start = index.saturating_sub(limit);
-            (start..index, start > 0)
-        }
-        None => {
-            let skip = total.saturating_sub(limit);
-            (skip..total, skip > 0)
-        }
-    }
-}
-
-/// Read-only snapshot of the current branch, oldest first. Messages are
-/// projected with the same `AgentMessage` encoding the event stream uses, so a
-/// client can render a transcript without understanding session entries.
-pub(crate) async fn rpc_get_messages(
-    lane: &Arc<dyn AgentLane>,
-    harness: &AgentHarness,
-    msg: &serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    use rpi_harness::session::types::{BranchBounds, EntryOrder, EntryQuery};
-
-    const DEFAULT_LIMIT: usize = 400;
-    let include_parent_ids = crate::rpc::message_queries::include_parent_ids(msg)?;
-    let limit = msg
-        .get("limit")
-        .and_then(|value| value.as_u64())
-        .map(|value| value as usize)
-        .unwrap_or(DEFAULT_LIMIT)
-        .max(1);
-    // `beforeId` pages backwards: the returned window ends immediately before
-    // the entry with that id, so a client can walk a long branch one page at a
-    // time instead of always re-reading the tail.
-    let before_id = msg
-        .get("beforeId")
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-    let selected = harness
-        .transcript_page(&rpi_harness::session::types::TranscriptPageQuery {
-            limit,
-            before_id: before_id.clone(),
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-    let (window, total, has_more, leaf_id) = if let Some(page) = selected {
-        // The storage pins/counts the branch using metadata and hydrates only
-        // this window. Use its snapshot leaf, not a later lane position.
-        (
-            rpc_project_transcript(page.entries, include_parent_ids)?,
-            page.total,
-            page.has_more,
-            page.leaf_id,
-        )
-    } else {
-        // Legacy/custom storage keeps the original projection and error rules.
-        let entries = harness
-            .find_entries_on_branch(
-                &EntryQuery {
-                    order: Some(EntryOrder::OldestFirst),
-                    ..Default::default()
-                },
-                &BranchBounds::default(),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut items = rpc_project_transcript(entries, include_parent_ids)?;
-        let total = items.len();
-        let before_index = match &before_id {
-            Some(before) => Some(
-                items
-                    .iter()
-                    .position(|(id, _)| id == before)
-                    .ok_or_else(|| format!("beforeId not found: {before}"))?,
-            ),
-            None => None,
-        };
-        let (range, has_more) = page_window(total, limit, before_index);
-        let window = items.drain(range).collect::<Vec<_>>();
-        (
-            window,
-            total,
-            has_more,
-            lane.get_leaf_id().await.ok().flatten(),
-        )
-    };
-    let first_id = window.first().map(|(id, _)| id.clone());
-    let last_id = window.last().map(|(id, _)| id.clone());
-    let messages = window
-        .into_iter()
-        .map(|(_, value)| value)
-        .collect::<Vec<_>>();
-    let pending_resume = lane.has_pending_resume().await;
-    Ok(serde_json::json!({
-        "messages": messages,
-        "total": total,
-        "truncated": has_more,
-        "limit": limit,
-        "firstId": first_id,
-        "lastId": last_id,
-        "hasMore": has_more,
-        "beforeId": before_id,
-        "leafId": leaf_id,
-        "pendingResume": pending_resume,
-    }))
-}
-
-pub(crate) fn rpc_project_transcript(
-    entries: Vec<rpi_harness::session::types::Entry>,
-    include_parent_ids: bool,
-) -> Result<Vec<(String, serde_json::Value)>, String> {
-    let mut items = Vec::new();
-    for entry in entries {
-        if let Some(value) = crate::rpc::message_queries::project_entry(&entry, include_parent_ids)?
-        {
-            items.push((entry.id().to_string(), value));
-        }
-    }
-    Ok(items)
 }
 
 fn rpc_auth_provider_ids(
@@ -4018,53 +3749,6 @@ mod tests {
     include!("rpc/external_tools_lifecycle_tests.rs");
     include!("rpc/external_tools_abort_outcome_tests.rs");
 
-    #[test]
-    fn session_branch_query_requires_canonical_arguments() {
-        let query = branch_entry_query(&serde_json::json!({
-            "customTypes": ["alpha", "beta", "alpha"], "afterSeq": 42,
-        }))
-        .unwrap();
-        assert_eq!(query.custom_types, ["alpha", "beta"]);
-        assert_eq!(query.order, EntryOrder::OldestFirst);
-        assert_eq!(query.after_seq, Some(42));
-        assert!(query.entry_queries().iter().all(|q| q.limit.is_none()));
-        for invalid in [
-            serde_json::json!({}),
-            serde_json::json!(null),
-            serde_json::json!([]),
-            serde_json::json!({"customTypes": []}),
-            serde_json::json!({"customTypes": "alpha"}),
-            serde_json::json!({"customTypes": [""]}),
-            serde_json::json!({"customTypes": [" \t "]}),
-            serde_json::json!({"customTypes": ["alpha", 1]}),
-            serde_json::json!({"customTypes": ["alpha"], "limit": 0}),
-            serde_json::json!({"customTypes": ["alpha"], "limit": 1.5}),
-            serde_json::json!({"customTypes": ["alpha"], "order": "sideways"}),
-            serde_json::json!({"customTypes": ["alpha"], "order": 1}),
-            serde_json::json!({"customTypes": ["alpha"], "afterSeq": -1}),
-        ] {
-            assert!(branch_entry_query(&invalid).is_err(), "{invalid}");
-        }
-    }
-
-    #[test]
-    fn session_branch_multi_type_limit_is_pushed_to_each_storage_query() {
-        for order in ["oldestFirst", "newestFirst"] {
-            let request = branch_entry_query(&serde_json::json!({
-                "customTypes": ["alpha", "beta", "alpha"],
-                "limit": 2, "order": order, "afterSeq": 42,
-            }))
-            .unwrap();
-            let queries = request.entry_queries();
-            assert_eq!(queries.len(), 2);
-            for query in queries {
-                assert_eq!(query.limit, Some(2));
-                assert_eq!(query.order, Some(request.order));
-                assert_eq!(query.cursor, Some(EntryCursor { after_seq: 42 }));
-            }
-        }
-    }
-
     #[tokio::test]
     async fn resource_selection_binding_is_protected_for_scoped_and_unscoped_public_appends() {
         use rpi_extensions::RuntimeActionHost;
@@ -4227,11 +3911,6 @@ mod tests {
                 rpc_append_entry(&harness, &args).await.unwrap();
             }
         }
-        let request = branch_entry_query(&serde_json::json!({
-            "customTypes": ["alpha", " alpha ", "beta", " beta ", "alpha"],
-        }))
-        .unwrap();
-        assert_eq!(request.custom_types, names);
         let mut input = String::new();
         let mut expected = Vec::new();
         for (index, name) in names.iter().enumerate() {
@@ -6234,33 +5913,6 @@ mod tests {
         assert_eq!(retry["maxRetries"], 10);
         assert_eq!(retry["delayMs"], 8_000);
         assert_eq!(retry["error"], "503 service unavailable");
-    }
-}
-
-#[cfg(test)]
-mod page_window_tests {
-    use super::page_window;
-
-    #[test]
-    fn tail_is_kept_without_before_id() {
-        // 12 items, limit 5 -> keep the last 5, more behind.
-        assert_eq!(page_window(12, 5, None), (7..12, true));
-        // Fewer items than the limit -> everything, nothing behind.
-        assert_eq!(page_window(3, 5, None), (0..3, false));
-    }
-
-    #[test]
-    fn before_id_opens_the_window_immediately_before_it() {
-        // Page back from index 10 with limit 4 -> [6,10), more behind.
-        assert_eq!(page_window(12, 4, Some(10)), (6..10, true));
-        // Same, but reaching the very start -> no more behind.
-        assert_eq!(page_window(12, 10, Some(10)), (0..10, false));
-    }
-
-    #[test]
-    fn limit_larger_than_the_branch_never_underflows() {
-        assert_eq!(page_window(5, 100, Some(2)), (0..2, false));
-        assert_eq!(page_window(5, 100, None), (0..5, false));
     }
 }
 
