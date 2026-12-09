@@ -76,6 +76,7 @@ pub mod events;
 pub mod handles;
 #[cfg(feature = "process")]
 pub mod process;
+pub mod process_terminal;
 #[cfg(feature = "provider")]
 pub mod provider;
 #[cfg(feature = "quickjs-allocator")]

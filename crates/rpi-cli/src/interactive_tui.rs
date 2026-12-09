@@ -2109,7 +2109,7 @@ pub(crate) async fn interactive_tui_with_terminal(
                 "--- rpi TUI key trace start pid={} TERM={} raw_mode={} ---",
                 std::process::id(),
                 std::env::var("TERM").unwrap_or_else(|_| "(unset)".to_string()),
-                crossterm::terminal::is_raw_mode_enabled().unwrap_or(false),
+                terminal_for_key.is_raw_mode(),
             ));
         }
         loop {

@@ -159,6 +159,8 @@ pub struct Args {
     pub host: Option<String>,
     pub mode: Mode,
     pub rpc_message_updates: RpcMessageUpdates,
+    /// `--tui` selects a loaded process-terminal extension.
+    pub tui_extension: bool,
     /// `--tui-mode regular|fullscreen` controls the interactive terminal
     /// buffer. macOS defaults to regular so native selection and terminal
     /// scrollback remain available together; other platforms use fullscreen.
@@ -485,6 +487,12 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
                     }
                 }
             }
+            "--tui" => {
+                if inline.is_some() {
+                    result.errors.push("--tui does not take a value".into());
+                }
+                result.tui_extension = true;
+            }
             "--tui-mode" => {
                 if let Some(v) = take_value(&mut result, "--tui-mode") {
                     host_tui_arg_count += if inline.is_some() { 1 } else { 2 };
@@ -789,6 +797,13 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
         .errors
         .extend(fork_errors.into_iter().map(str::to_owned));
 
+    if result.tui_extension && (result.print || result.mode != Mode::Text || result.host.is_some())
+    {
+        result
+            .errors
+            .push("--tui requires local interactive mode".into());
+    }
+
     if result.host.is_some()
         && !result.mini
         && result.mode != Mode::Rpc
@@ -946,6 +961,7 @@ pub fn print_help() {
                                  (no local provider/tools/session; all agent work is remote)
   --token <token>                Auth token for `--connect` (printed by `--server`; may also
                                  be provided via the RPI_SERVER_TOKEN env var)
+  --tui                         Use a loaded process-terminal extension
   --tui-mode <mode>              TUI buffer: regular or fullscreen (macOS default: regular)
   --tui-footer <mode>            Native TUI footer: full (default), context, hidden, or auto
   --list-models [search]         List available models (with optional fuzzy search)
@@ -1735,6 +1751,24 @@ mod tests {
         let a = parse_args(&s(&["--no-themes"]));
         assert!(a.no_themes);
         assert!(a.ignored.is_empty());
+    }
+
+    #[test]
+    fn tui_extension_is_a_switch_and_requires_interactive_mode() {
+        let parsed = parse_args(&s(&["--tui", "hello", "--tui-mode=fullscreen"]));
+        assert!(parsed.errors.is_empty());
+        assert!(parsed.tui_extension);
+        assert_eq!(parsed.messages, ["hello"]);
+        assert_eq!(parsed.tui_mode, TuiMode::Fullscreen);
+        for args in [
+            &["--tui=fullscreen"][..],
+            &["--tui", "--print"],
+            &["--tui", "--mode=rpc"],
+            &["--tui", "--mode=json"],
+            &["--tui", "--host", "--mini"],
+        ] {
+            assert!(!parse_args(&s(args)).errors.is_empty(), "{args:?}");
+        }
     }
 
     #[test]

@@ -3678,6 +3678,24 @@ pub async fn interactive(
     startup: InteractiveStartup<'_>,
     reload_context: &crate::session::ReloadContext,
 ) -> i32 {
+    use crate::interactive_tui::InteractiveTerminal;
+
+    let terminal = if args.tui_extension {
+        let keepalive = reload_context
+            .extension_session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .keepalive();
+        match keepalive.open_process_terminal() {
+            Ok(driver) => InteractiveTerminal::extension(driver),
+            Err(error) => {
+                eprintln!("error: {error}");
+                return crate::app::EXIT_USAGE;
+            }
+        }
+    } else {
+        InteractiveTerminal::Process
+    };
     Box::pin(interactive_with_terminal(
         harness,
         event_rx,
@@ -3685,7 +3703,7 @@ pub async fn interactive(
         model_catalog,
         startup,
         reload_context,
-        crate::interactive_tui::InteractiveTerminal::Process,
+        terminal,
     ))
     .await
 }

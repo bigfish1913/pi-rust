@@ -15,7 +15,7 @@ use std::sync::Arc;
 use libloading::Library;
 use thiserror::Error;
 
-use rpi_plugin_sdk::{RpiPluginRegisterUnified, RPI_PLUGIN_ABI_VERSION_UNIFIED};
+use rpi_plugin_sdk::{process_terminal, RpiPluginRegisterUnified, RPI_PLUGIN_ABI_VERSION_UNIFIED};
 
 #[cfg(unix)]
 mod shared_images;
@@ -88,6 +88,7 @@ pub struct LoadedPlugin {
     /// The registry snapshot built from this plugin's registrations. The host
     /// merges snapshots from all loaded plugins into one session registry.
     pub registry: ExtensionRegistry,
+    process_terminal: Option<process_terminal::DriverExportV1>,
     /// Retains the plugin-scoped action bridge used by its FFI callbacks.
     pub action_bridge: Option<Arc<ActionBridge>>,
     host_api: Option<Arc<HostApi>>,
@@ -300,6 +301,7 @@ fn register_library(
         path: path.clone(),
         abi_version,
         registry: ExtensionRegistry::new(),
+        process_terminal: None,
         host_api: None,
         diagnostics: diagnostics.clone(),
         host_guard,
@@ -409,6 +411,17 @@ fn register_library(
 
     tracing::debug!(path = %path.display(), abi_version, "loaded native plugin");
 
+    if registry.has_flag("tui") {
+        // Only registrations explicitly offering --tui opt into this ABI.
+        // SAFETY: the versioned symbol names the exact SDK signature.
+        loaded.process_terminal = unsafe {
+            loaded
+                .library
+                .get::<process_terminal::DriverExportV1>(process_terminal::SYMBOL)
+        }
+        .ok()
+        .map(|symbol| *symbol);
+    }
     loaded.registry = registry;
     Ok(loaded)
 }
@@ -507,7 +520,7 @@ pub struct PluginKeepalive {
     /// loaded, or in tests.
     #[allow(dead_code)]
     action_bridge: Option<Arc<ActionBridge>>,
-    plugins: Vec<LoadedPlugin>,
+    plugins: Vec<Arc<LoadedPlugin>>,
 }
 
 impl PluginKeepalive {
@@ -522,12 +535,35 @@ impl PluginKeepalive {
         }
     }
 
+    /// Select the single process-terminal backend from registered extensions.
+    /// Discovery never calls into the plugin until uniqueness is established.
+    pub fn open_process_terminal(&self) -> std::io::Result<crate::ProcessTerminalDriver> {
+        let mut exports = self
+            .plugins
+            .iter()
+            .filter_map(|plugin| plugin.process_terminal.map(|export| (plugin, export)));
+        let (plugin, export) = exports.next().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "--tui requires a loaded process-terminal extension such as rpi-tui-extension",
+            )
+        })?;
+        if exports.next().is_some() {
+            return Err(std::io::Error::other(
+                "--tui found multiple process-terminal extensions; load exactly one",
+            ));
+        }
+        // SAFETY: the table came from the v1 export, and the returned handle
+        // retains that specific plugin through all calls, including destroy.
+        unsafe { crate::ProcessTerminalDriver::new(Arc::clone(plugin), export()) }
+    }
+
     /// Observe each owned plugin's final cleanup without retaining its code.
     /// Legacy raw `libraries` supplied to `new` have no cleanup receipts.
     pub fn cleanup_receipts(&self) -> Vec<PluginCleanupReceipt> {
         self.plugins
             .iter()
-            .map(LoadedPlugin::cleanup_receipt)
+            .map(|plugin| plugin.cleanup_receipt())
             .collect()
     }
 
@@ -875,7 +911,7 @@ fn load_session_mixed_impl(
     let loaded_paths: Vec<PathBuf> = loaded.iter().map(|p| p.path.clone()).collect();
     let session_registry = merge_registries(&mut loaded);
     let mut keepalive = PluginKeepalive::new(Vec::new(), action_bridge.clone());
-    keepalive.plugins = loaded;
+    keepalive.plugins = loaded.into_iter().map(Arc::new).collect();
     let snapshot = Arc::new(session_registry.snapshot());
     let keepalive = Arc::new(keepalive);
     ExtensionSession {
@@ -902,7 +938,7 @@ pub struct PluginLoadCustody {
 impl PluginLoadCustody {
     fn from_plugins(plugins: Vec<LoadedPlugin>) -> Self {
         let mut keepalive = PluginKeepalive::new(Vec::new(), None);
-        keepalive.plugins = plugins;
+        keepalive.plugins = plugins.into_iter().map(Arc::new).collect();
         Self {
             keepalive: Arc::new(keepalive),
         }

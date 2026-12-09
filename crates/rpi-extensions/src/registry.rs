@@ -623,10 +623,14 @@ impl ExtensionRegistry {
         &self.autocomplete
     }
 
+    pub(crate) fn has_flag(&self, name: &str) -> bool {
+        self.flags.iter().any(|flag| flag.name == name)
+    }
+
     /// Register a CLI flag (first-wins by name). Returns `true` when an
     /// earlier extension already declared the same flag.
     pub fn register_flag(&mut self, name: String, description: String) -> bool {
-        if self.flags.iter().any(|flag| flag.name == name) {
+        if self.has_flag(&name) {
             return true;
         }
         self.flags.push(RegisteredFlag { name, description });

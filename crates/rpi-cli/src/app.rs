@@ -166,6 +166,13 @@ async fn run_inner() -> i32 {
     if let Some(addr) = take_flag_value(&argv, "--connect") {
         if argv
             .iter()
+            .any(|arg| arg == "--tui" || arg.starts_with("--tui="))
+        {
+            eprintln!("error: --tui cannot be combined with --connect");
+            return EXIT_USAGE;
+        }
+        if argv
+            .iter()
             .any(|arg| arg == "--host" || arg.starts_with("--host="))
         {
             eprintln!("error: --host cannot be combined with --connect");
@@ -304,6 +311,18 @@ async fn run_inner() -> i32 {
     // ---- Parsed startup stages ----
     if let Some(code) = handle_parse_short_circuits(&parsed) {
         return code;
+    }
+
+    if parsed.tui_extension
+        && (package_name.is_some()
+            || resolve_mode(
+                &parsed,
+                std::io::stdin().is_terminal(),
+                std::io::stdout().is_terminal(),
+            ) != RunMode::Interactive)
+    {
+        eprintln!("error: --tui requires a local interactive terminal");
+        return EXIT_USAGE;
     }
 
     if parsed.host.is_some() {
@@ -619,6 +638,10 @@ async fn run_inner() -> i32 {
         .unwrap_or(false);
     if web_requested && (!web_registered || !stdio_claimed) {
         eprintln!("error: --web requires the rpi-web server extension; it is missing, disabled, or failed to load.\nInstall it with: rpi install rpi-web --github pi-rust/rpi-extension\nThen restart with: rpi --web");
+        return EXIT_USAGE;
+    }
+    if parsed.tui_extension && stdio_claimed {
+        eprintln!("error: --tui cannot be combined with an extension that owns stdio");
         return EXIT_USAGE;
     }
     let stdio_lifecycle = reload_context

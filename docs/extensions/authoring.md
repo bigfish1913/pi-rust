@@ -131,6 +131,18 @@ rpi_plugin_sdk::export_plugin!(|api| {
 `declare` 的 JSON 支持 `priority`（整数，越小越先）和 `platforms`（字符串数组，
 如 `["linux","windows","macos"]`）；宿主在分发事件处理器时跳过不匹配的平台。
 
+### 可选：进程终端驱动
+
+扩展可注册 `tui` CLI 标志并导出 `rpi_plugin_process_terminal_v1`。`rpi --tui`
+在已加载扩展中选取唯一同时提供注册标志和导出符号的驱动。此模式面向本地交互会话，
+使用原生 TUI 的渲染、键位、命令、对话框和会话生命周期。驱动提供同一进程的终端读写、
+尺寸和模式控制。`--tui-mode regular|fullscreen` 继续选择屏幕缓冲区。
+
+[`rpi_plugin_sdk::process_terminal`](../../crates/rpi-plugin-sdk/src/process_terminal.rs)
+定义了 v1 的 C 函数表、操作编号和字符串所有权。宿主在最后一次驱动调用以及销毁
+终端句柄之后才允许卸载库。驱动须允许输入线程和渲染线程并发调用，且须在销毁时
+恢复尚处于 raw mode 的终端。此入口保留现有 ABI 版本和 `PluginApi` 布局。
+
 ### 可选：Unix Host 共享插件映像
 
 支持此功能的 Unix 本地 Host 可在多个会话中复用同一版本的 `cdylib` 映像。插件通过

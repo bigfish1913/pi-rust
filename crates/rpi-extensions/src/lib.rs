@@ -93,6 +93,7 @@ pub use oauth::{
     request_with_cancel as request_oauth_with_cancel, OAuthActionResponse, OAuthExtensionError,
     OAuthProviderInfo, OAuthResponseKind,
 };
+pub use process_terminal::ProcessTerminalDriver;
 pub use prompt_transform::emit_before_agent_start;
 pub use provider::PluggableProvider;
 pub use provider_hooks::{ExtensionProviderContext, ExtensionProviderHooks};
@@ -129,6 +130,7 @@ mod editor_text;
 mod event_log;
 mod loader;
 mod oauth;
+mod process_terminal;
 mod prompt_transform;
 mod provider;
 mod provider_hooks;
