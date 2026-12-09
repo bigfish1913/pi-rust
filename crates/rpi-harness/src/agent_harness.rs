@@ -3982,18 +3982,9 @@ impl AgentHarness {
     /// Build a borrowed asynchronous provider factory. Opening is awaited by
     /// the agent loop, without `block_in_place` or a nested runtime bridge.
     ///
-    /// B4: the closure also captures `provider_hooks`; before each
-    /// `stream_simple` it fires `before_request` and applies the returned
-    /// `SimpleStreamOptionsPatch` to a clone of `opts`, so an extension's
-    /// `before_provider_request`/`before_provider_headers` `on()` handlers can
-    /// patch the LIVE per-call options (not a run-once config-build — that
-    /// would not be equivalent to pi's `beforeRequest`, which fires before
-    /// every provider call). The request boundary is awaited, allowing a Host
-    /// to retain an owned blocking worker without parking this executor.
-    /// `after_response_async` is awaited by the agent loop
-    /// after the stream resolves and before it emits `MessageEnd`, where the
-    /// terminal assistant message is available without consuming the stream
-    /// in this bridge.
+    /// The shared stream opener applies per-request extension patches and
+    /// awaits the request hook. The agent loop awaits `after_response_async`
+    /// after the stream settles and before it emits `MessageEnd`.
     fn build_stream_fn(
         models: Vec<Arc<dyn AiProvider>>,
         provider_hooks: Option<Arc<dyn rpi_ai::ProviderHooks>>,
@@ -4008,26 +3999,16 @@ impl AgentHarness {
             let stream_options = Arc::clone(&stream_options);
             Box::pin(async move {
                 match provider {
-                    Some(p) => {
-                        // Hooks usually observe the context without replacing it.
-                        // Keep history borrowed until a real patch needs a copy.
-                        let mut ctx = std::borrow::Cow::Borrowed(ctx);
-                        // The loop's options omit pinned headers/metadata. Merge
-                        // those first, then apply per-request extension patches.
-                        let mut opts = stream_options.merge_into(opts.clone());
-                        if let Some(hooks) = &provider_hooks {
-                            if let Some(patch) = hooks.transform_context(model, &ctx) {
-                                if patch != rpi_ai::ContextPatch::default() {
-                                    patch.apply(ctx.to_mut());
-                                }
-                            }
-                            if let Some(patch) =
-                                hooks.before_request_async(model, &ctx, &opts).await
-                            {
-                                patch.apply(&mut opts);
-                            }
-                        }
-                        p.stream_simple(model, &ctx, &opts).await
+                    Some(provider) => {
+                        crate::open_provider_stream(
+                            provider.as_ref(),
+                            model,
+                            ctx,
+                            opts,
+                            &stream_options,
+                            provider_hooks.as_deref(),
+                        )
+                        .await
                     }
                     None => {
                         let (mut producer, stream) =
@@ -7984,8 +7965,16 @@ mod provider_hooks_async_tests;
 mod borrowed_context_tests {
     use super::*;
     use std::sync::Mutex;
+    use std::time::Duration;
 
-    struct Probe(Arc<Mutex<(usize, Option<String>)>>);
+    #[derive(Default)]
+    struct ObservedRequest {
+        messages_ptr: usize,
+        system_prompt: Option<String>,
+        timeout: Option<Duration>,
+    }
+
+    struct Probe(Arc<Mutex<ObservedRequest>>);
     #[async_trait::async_trait]
     impl rpi_ai::Provider for Probe {
         fn id(&self) -> &str {
@@ -7998,13 +7987,14 @@ mod borrowed_context_tests {
             &self,
             model: &Model,
             context: &rpi_ai::Context,
-            _: &rpi_ai::SimpleStreamOptions,
+            options: &rpi_ai::SimpleStreamOptions,
         ) -> rpi_ai::AssistantMessageEventStream {
             tokio::task::yield_now().await;
-            *self.0.lock().unwrap() = (
-                context.messages.as_ptr() as usize,
-                context.system_prompt.clone(),
-            );
+            *self.0.lock().unwrap() = ObservedRequest {
+                messages_ptr: context.messages.as_ptr() as usize,
+                system_prompt: context.system_prompt.clone(),
+                timeout: options.timeout,
+            };
             let (mut producer, stream) =
                 rpi_ai::event_stream::create_assistant_message_event_stream();
             producer
@@ -8030,6 +8020,25 @@ mod borrowed_context_tests {
                     system_prompt: Some("patched".into()),
                 }),
             }
+        }
+
+        fn before_request_async<'a>(
+            &'a self,
+            _: &'a Model,
+            context: &'a rpi_ai::Context,
+            options: &'a rpi_ai::SimpleStreamOptions,
+        ) -> rpi_ai::provider::ProviderHookFuture<'a, Option<rpi_ai::SimpleStreamOptionsPatch>>
+        {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                assert_eq!(options.timeout, Some(Duration::from_secs(2)));
+                let expected = if self.0 == 2 { "patched" } else { "original" };
+                assert_eq!(context.system_prompt.as_deref(), Some(expected));
+                (self.0 == 2).then(|| rpi_ai::SimpleStreamOptionsPatch {
+                    timeout: Some(Some(Duration::from_secs(3))),
+                    ..Default::default()
+                })
+            })
         }
     }
     #[tokio::test]
@@ -8058,12 +8067,15 @@ mod borrowed_context_tests {
     #[tokio::test]
     async fn observational_hooks_borrow_history_and_mutating_hooks_are_isolated() {
         for hook in [None, Some(0), Some(1), Some(2)] {
-            let observed = Arc::new(Mutex::new((0, None)));
+            let observed = Arc::new(Mutex::new(ObservedRequest::default()));
             let provider = Arc::new(Probe(Arc::clone(&observed)));
             let stream_fn = AgentHarness::build_stream_fn(
                 vec![provider],
                 hook.map(|kind| Arc::new(Hook(kind)) as Arc<dyn rpi_ai::ProviderHooks>),
-                Default::default(),
+                AgentHarnessStreamOptions {
+                    timeout: Some(Duration::from_secs(2)),
+                    ..Default::default()
+                },
             )
             .unwrap();
             let mut context =
@@ -8072,20 +8084,27 @@ mod borrowed_context_tests {
                 ]);
             context.system_prompt = Some("original".into());
             let model = Model::new("m", "M", rpi_ai::Api::Faux, "probe", "http://localhost");
-            stream_fn(&model, &context, &Default::default())
+            let options = rpi_ai::SimpleStreamOptions {
+                timeout: Some(Duration::from_secs(1)),
+                ..Default::default()
+            };
+            stream_fn(&model, &context, &options)
                 .await
                 .result()
                 .await
                 .unwrap();
-            let (pointer, prompt) = observed.lock().unwrap().clone();
+            let request = observed.lock().unwrap();
             if hook == Some(2) {
-                assert_ne!(pointer, context.messages.as_ptr() as usize);
-                assert_eq!(prompt.as_deref(), Some("patched"));
+                assert_ne!(request.messages_ptr, context.messages.as_ptr() as usize);
+                assert_eq!(request.system_prompt.as_deref(), Some("patched"));
+                assert_eq!(request.timeout, Some(Duration::from_secs(3)));
             } else {
-                assert_eq!(pointer, context.messages.as_ptr() as usize);
-                assert_eq!(prompt.as_deref(), Some("original"));
+                assert_eq!(request.messages_ptr, context.messages.as_ptr() as usize);
+                assert_eq!(request.system_prompt.as_deref(), Some("original"));
+                assert_eq!(request.timeout, Some(Duration::from_secs(2)));
             }
             assert_eq!(context.system_prompt.as_deref(), Some("original"));
+            assert_eq!(options.timeout, Some(Duration::from_secs(1)));
         }
     }
 }
