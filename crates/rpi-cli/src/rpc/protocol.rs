@@ -47,6 +47,10 @@ pub enum Command {
     Abort,
     StopRun,
     GetState,
+    GetHttpIdleTimeout,
+    SetHttpIdleTimeout {
+        millis: u64,
+    },
     ConfigureExtensionUi {
         status: Option<bool>,
         draft: Option<bool>,
@@ -394,6 +398,8 @@ pub const SUPPORTED_COMMANDS: &[&str] = &[
     "get_durable_request",
     "get_durable_runs",
     "get_state",
+    "get_http_idle_timeout",
+    "set_http_idle_timeout",
     "get_changelog",
     "set_session_name",
     "get_commands",

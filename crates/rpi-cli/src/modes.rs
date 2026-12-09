@@ -686,16 +686,21 @@ where
     // Publish generic commit metadata after successful Session appends. The
     // event is intentionally not a durable-state payload: consumers reread
     // the canonical branch and use this only as an invalidation signal.
+    let reset_cache = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (commit_tx, mut commit_rx) = tokio::sync::broadcast::channel::<SessionEntryCommit>(256);
     harness
         .session()
         .set_entry_commit_publisher(Some(commit_tx.clone()));
     let commit_task = {
         let out = stdout.clone();
+        let reset_cache = reset_cache.clone();
         tokio::spawn(async move {
             while let Some(event) =
                 crate::rpc::tool_program_queries::commit_stream_event(commit_rx.recv().await)
             {
+                if event["entryType"] == "compaction" && event["lane"] == "main" {
+                    reset_cache.store(true, std::sync::atomic::Ordering::Release);
+                }
                 write_line(&out, &event).await;
             }
         })
@@ -724,7 +729,9 @@ where
         let out = stdout.clone();
         let stop = pump_stop.clone();
         let ready = events_ready.clone();
+        let reset_cache = reset_cache.clone();
         tokio::spawn(async move {
+            let mut cache = rpi_harness::cache_stats::CacheMissTracker::new();
             tokio::select! {
                 _ = ready.cancelled() => {},
                 _ = stop.cancelled() => return,
@@ -740,7 +747,14 @@ where
                     event = execution_events.recv() => event,
                 };
                 let Some(event) = received else { break };
+                if reset_cache.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    cache.reset();
+                }
+                let miss = crate::rpc::execution::cache_miss(&mut cache, &event);
                 crate::rpc::execution::forward(&out, event, correlated_execution).await;
+                if let Some(miss) = miss {
+                    write_line(&out, &miss).await;
+                }
             }
         })
     };
@@ -875,7 +889,11 @@ where
         ready["supportedCommands"]
             .as_array_mut()
             .expect("ready lists commands")
-            .retain(|command| command != "set_model_defaults");
+            .retain(|command| {
+                command != "set_model_defaults"
+                    && command != "set_http_idle_timeout"
+                    && command != "get_http_idle_timeout"
+            });
     }
     if child_observation_host(extension_session.as_ref()).is_some() {
         use crate::extensions_actions::{
@@ -1799,6 +1817,22 @@ where
                 .as_ref()
                 .ok_or_else(|| "extension UI is unavailable for this session".to_owned())
                 .and_then(|ui| ui.draft(&msg)),
+            "get_http_idle_timeout" | "set_http_idle_timeout" if harness.has_exact_resources() => {
+                Err("HTTP idle timeout is managed by the resource profile owner".into())
+            }
+            "get_http_idle_timeout" => home
+                .settings()
+                .map(|settings| serde_json::json!({"millis":settings.http_idle_timeout_ms()}))
+                .map_err(|error| error.to_string()),
+            "set_http_idle_timeout" => match msg["millis"]
+                .as_u64()
+                .filter(|value| *value <= i64::MAX as u64)
+            {
+                Some(millis) => home
+                    .save_default_fields(&[("httpIdleTimeout", serde_json::json!(millis))])
+                    .map(|()| serde_json::json!({"millis":millis,"requiresRestart":true})),
+                None => Err("an HTTP idle timeout in milliseconds is required".into()),
+            },
             "get_changelog" => crate::changelog::rpc_page(&msg),
             "set_session_name" => rpc_set_session_name(harness, &msg).await,
             "get_reclaimed_draft" => reclaimed.read(&msg),
@@ -1851,7 +1885,16 @@ where
             "navigate" if run_active.load(std::sync::atomic::Ordering::Acquire) => {
                 Err("cannot navigate while a run or prompt validation is active".into())
             }
-            "navigate" => rpc_navigate(&lane, &msg, extension_session.as_ref()).await,
+            "navigate" => {
+                let result = rpc_navigate(&lane, &msg, extension_session.as_ref()).await;
+                if result
+                    .as_ref()
+                    .is_ok_and(|reply| reply["outcome"] == "completed")
+                {
+                    reset_cache.store(true, std::sync::atomic::Ordering::Release);
+                }
+                result
+            }
             "get_available_models" => Ok(rpc_get_available_models(&model_catalog)),
             "get_auth_status" => Ok(rpc_get_auth_status(
                 &model_catalog,
