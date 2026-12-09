@@ -1603,6 +1603,7 @@ pub async fn build_prepared(
         None => AgentHarness::create(options).await,
     }
     .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
+    harness.set_skill_execution_env(env_dyn);
     harness.set_compaction_model_overrides(saved_settings.compaction_model_overrides());
     harness_create.finish();
 
@@ -2842,6 +2843,7 @@ where
     ctx.tool_context
         .set_project_resources_allowed(project_trusted);
     if harness.set_tools(tools, Some(active)).await.is_ok() {
+        harness.set_skill_execution_env(env.clone());
         *ctx.execution_env.lock().unwrap() = env;
     }
 

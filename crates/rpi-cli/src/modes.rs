@@ -1723,6 +1723,7 @@ where
                 }
             }
             "get_context_files" => crate::rpc::context_files::context_files(harness).await,
+            "get_context_inventory" => crate::rpc::context_inventory::page(harness, &msg).await,
             "reload_resources" => {
                 if let Some(context) = &reload {
                     if run_active.load(std::sync::atomic::Ordering::Acquire)

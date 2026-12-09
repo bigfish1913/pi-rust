@@ -36,6 +36,7 @@ const COMMANDS: &[&str] = &[
     "get_state",
     "get_branch_overview",
     "get_context_files",
+    "get_context_inventory",
     "get_messages",
     "get_message_summaries",
     "get_message_window",

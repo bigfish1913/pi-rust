@@ -2,6 +2,7 @@
 
 pub(crate) mod client_requests;
 pub(crate) mod context_files;
+pub(crate) mod context_inventory;
 pub(crate) mod events;
 pub(crate) mod execution;
 pub(crate) mod external_tools;

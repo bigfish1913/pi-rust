@@ -64,6 +64,14 @@ pub enum Command {
     /// Read-only prompt provenance: the files the host actually composed into
     /// this session's system prompt, in load order. Carries no payload.
     GetContextFiles,
+    GetContextInventory {
+        group: String,
+        query: Option<String>,
+        name: Option<String>,
+        revision: Option<String>,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    },
     ReloadResources,
     GetSessionTree {
         limit: Option<usize>,
@@ -343,6 +351,7 @@ pub const SUPPORTED_EVENTS: &[&str] = &[
 pub const SUPPORTED_COMMANDS: &[&str] = &[
     "get_resource_state",
     "get_context_files",
+    "get_context_inventory",
     "get_durable_state",
     "durable_mutate",
     "get_durable_request",

@@ -1202,6 +1202,7 @@ impl Backend {
             "get_state" => Ok(crate::modes::rpc_get_state(&lane, harness).await),
             "get_branch_overview" => crate::modes::rpc_get_branch_overview(&lane).await,
             "get_context_files" => crate::rpc::context_files::context_files(harness).await,
+            "get_context_inventory" => crate::rpc::context_inventory::page(harness, msg).await,
             "get_messages" => {
                 let mut query = msg.clone();
                 query["limit"] =
