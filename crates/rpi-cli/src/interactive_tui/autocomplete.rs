@@ -692,7 +692,7 @@ pub(super) fn resolve_enter_completion(
         let whole = whole_suggestions
             .is_some_and(|whole| whole.items.iter().any(|item| item.text == top.text));
         (token_start, token_end, whole)
-    } else {
+    } else if popup.source == AutocompleteSource::SlashCommand && popup.start == 0 {
         // The replacement must cover the WHOLE command token the caret sits
         // in: the text after the caret that belongs to the same token is part
         // of it, not a separate word. `/cle|ar` is the token `/clear`, so the
@@ -703,8 +703,16 @@ pub(super) fn resolve_enter_completion(
         let whole = state
             .autocomplete
             .get_suggestions(&text, token_end)
-            .is_some_and(|whole| whole.items.iter().any(|item| item.text == top.text));
+            .is_some_and(|whole| {
+                whole.source == AutocompleteSource::SlashCommand
+                    && whole.items.iter().any(|item| item.text == top.text)
+            });
         (start, token_end, whole)
+    } else {
+        // Arguments and plugin drafts own exactly `[start, end)`: widening
+        // past it deletes text after the caret the provider never offered to
+        // replace (`/msg ap|发给他 keep`, `/do|报告 keep` + `/docs/`).
+        (start, popup.end.min(text.len()), true)
     };
     if !completes_whole && !explicit_selection {
         return Some(EnterCompletion {

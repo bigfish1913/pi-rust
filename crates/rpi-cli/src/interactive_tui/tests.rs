@@ -4180,6 +4180,24 @@ fn plugin_draft_tab_keeps_text_after_the_caret_outside_the_provided_span() {
 }
 
 #[test]
+fn plugin_draft_enter_keeps_text_after_the_caret_outside_the_provided_span() {
+    let state = autocomplete_test_state(5);
+    state
+        .autocomplete
+        .set_provider(Arc::new(SlashLookingDraftProvider));
+    let editor = Arc::new(Editor::simple());
+    editor.set_text("/do报告 keep");
+    editor.set_cursor(0, 3); // `/do|报告 keep`
+    let completion = resolve_enter_completion(&state, &editor).expect("a decision");
+    assert!(completion.apply(&state, &editor));
+    assert_eq!(
+        editor.get_text(),
+        "/docs/报告 keep",
+        "Enter must not widen past the provider's span either"
+    );
+}
+
+#[test]
 fn autocomplete_navigation_does_not_swallow_plain_draft_arrows() {
     let state = autocomplete_test_state(5);
     let tmp = tempfile::tempdir().unwrap();

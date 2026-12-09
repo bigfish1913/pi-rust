@@ -162,6 +162,28 @@ fn extension_argument_tab_keeps_text_after_the_caret_outside_the_provided_span()
 }
 
 #[test]
+fn extension_argument_enter_keeps_text_after_the_caret_outside_the_provided_span() {
+    let state = argument_state();
+    wait_for_popup(&state, "/msg ap", 7);
+    let editor = state.editor.clone();
+    editor.set_text("/msg ap发给他 keep");
+    editor.set_cursor(0, 7);
+
+    let completion = resolve_enter_completion(&state, &editor).expect("a decision");
+    assert_eq!(completion.action, EnterCompletionAction::ApplyOnly);
+    assert!(completion.apply(&state, &editor));
+    let text = editor.get_text();
+    assert!(
+        text.starts_with("/msg apmprod@h"),
+        "the argument prefix must be replaced, got {text:?}"
+    );
+    assert!(
+        text.contains("发给他 keep"),
+        "text after the caret was outside the provider's span and must survive, got {text:?}"
+    );
+}
+
+#[test]
 fn extension_argument_enter_on_a_fully_typed_command_runs_the_command_instead_of_picking_a_target()
 {
     let state = argument_state();
