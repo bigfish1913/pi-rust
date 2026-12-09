@@ -6074,21 +6074,6 @@ mod native_durable_admission_tests {
 // Plugin TUI backend (`--tui-backend <name>`)
 // ---------------------------------------------------------------------------
 
-/// Carries a raw pointer across the `spawn_blocking` boundary. The pointer is
-/// only dereferenced by the plugin session on that thread, and the owning
-/// allocation outlives the join.
-struct RawPtr(*mut std::ffi::c_void);
-
-impl RawPtr {
-    fn get(&self) -> *mut std::ffi::c_void {
-        self.0
-    }
-}
-
-// SAFETY: see above — the pointee is allocated before the spawn and freed after
-// the join, and only the spawned task touches it.
-unsafe impl Send for RawPtr {}
-
 /// Host state handed to a plugin TUI backend through every `HostTuiCallbacks`
 /// function's `user_data`. Owned by `run_plugin_tui_backend` for the duration of
 /// the session and dropped after `tui_start` returns.
