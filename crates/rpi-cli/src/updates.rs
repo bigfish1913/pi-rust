@@ -64,6 +64,48 @@ impl UpdateReport {
     pub fn is_empty(&self) -> bool {
         self.notices.is_empty() && self.warnings.is_empty()
     }
+
+    /// The report as `[{"title","body"}]` panels, for a TUI backend that draws
+    /// its own transcript.
+    ///
+    /// The copy matches `interactive_tui::rendering::add_update_notices` exactly
+    /// — same titles, same wording, same order — so a plugin backend shows the
+    /// same cards the native TUI does. Only the text travels: colours and
+    /// borders belong to whichever TUI renders them.
+    pub fn panels_for_tui_backend(&self) -> Vec<serde_json::Value> {
+        let mut panels = Vec::new();
+        for warning in &self.warnings {
+            panels.push(serde_json::json!({
+                "title": "Update Failed",
+                "body": format!(
+                    "{}\nRun {} to retry.",
+                    warning.message, warning.command
+                ),
+                "kind": "error",
+            }));
+        }
+        if let Some(notice) = self.notices.iter().find(|notice| notice.name == "rpi") {
+            panels.push(serde_json::json!({
+                "title": "Update Available",
+                "body": format!(
+                    "New version {} is available. Run {}.",
+                    notice.latest, notice.command
+                ),
+                "kind": "warning",
+            }));
+        }
+        for notice in self.notices.iter().filter(|notice| notice.name != "rpi") {
+            panels.push(serde_json::json!({
+                "title": "Package Update Available",
+                "body": format!(
+                    "{} {} -> {}\nRun {}",
+                    notice.name, notice.current, notice.latest, notice.command
+                ),
+                "kind": "warning",
+            }));
+        }
+        panels
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

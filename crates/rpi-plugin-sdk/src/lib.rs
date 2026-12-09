@@ -1581,6 +1581,14 @@ pub struct HostTuiCallbacks {
     /// A backend renders them in its transcript header, the way the native TUI
     /// does; an empty array means "none" and is not an error.
     pub get_notices: Option<extern "C" fn(out: *mut StbString, user_data: *mut c_void) -> i32>,
+    /// Write the update check result as a JSON array of panels into `out`:
+    /// `[{"title":"Update Available","body":"…"},…]`.
+    ///
+    /// The host runs the check before it hands over the terminal (a backend
+    /// must not block its first frame on the network), so this is a plain read.
+    /// An empty array means "no updates" and is not an error.
+    pub get_update_notices:
+        Option<extern "C" fn(out: *mut StbString, user_data: *mut c_void) -> i32>,
 }
 unsafe impl Send for HostTuiCallbacks {}
 unsafe impl Sync for HostTuiCallbacks {}

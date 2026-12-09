@@ -6101,6 +6101,8 @@ struct TuiBackendHostState {
     runtime: tokio::runtime::Handle,
     /// Startup notices the host wants shown in the transcript header.
     notices: Vec<String>,
+    /// Update check results, prefetched before the terminal is handed over.
+    update_panels: Vec<serde_json::Value>,
     /// Serializes the blocking callbacks: `block_on` may not be re-entered, and
     /// a plugin can call these from several of its own threads.
     gate: std::sync::Mutex<()>,
@@ -6315,6 +6317,18 @@ extern "C" fn backend_get_notices(
     )
 }
 
+/// Callback: the prefetched update-check panels.
+extern "C" fn backend_get_update_notices(
+    out: *mut rpi_plugin_sdk::StbString,
+    user_data: *mut std::ffi::c_void,
+) -> i32 {
+    if user_data.is_null() {
+        return 1;
+    }
+    let state = unsafe { &*(user_data as *const TuiBackendHostState) };
+    tui_backend_write_json(out, serde_json::Value::Array(state.update_panels.clone()))
+}
+
 /// Callback: the current working directory.
 extern "C" fn backend_get_cwd(
     out: *mut rpi_plugin_sdk::StbString,
@@ -6427,6 +6441,12 @@ async fn run_plugin_tui_backend(
         return crate::app::EXIT_RUNTIME;
     };
 
+    // The update check talks to the network; run it before the backend owns the
+    // screen so its first frame is never gated on a fetch.
+    let update_panels = crate::updates::check_rpi_startup()
+        .await
+        .panels_for_tui_backend();
+
     let sinks: Vec<_> = snapshot.agent_event_sinks().to_vec();
     let forwarder = event_rx.map(|rx| spawn_agent_event_forwarder(rx, sinks));
 
@@ -6438,6 +6458,7 @@ async fn run_plugin_tui_backend(
         model_catalog,
         cwd: reload_context.cwd.to_string_lossy().to_string(),
         notices: reload_context.startup_notices.clone(),
+        update_panels,
         runtime: tokio::runtime::Handle::current(),
         gate: std::sync::Mutex::new(()),
     });
@@ -6453,6 +6474,7 @@ async fn run_plugin_tui_backend(
         get_history: Some(backend_get_history),
         get_cwd: Some(backend_get_cwd),
         get_notices: Some(backend_get_notices),
+        get_update_notices: Some(backend_get_update_notices),
     };
 
     let start_fn = backend.start_fn;

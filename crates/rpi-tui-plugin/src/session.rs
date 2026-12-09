@@ -795,6 +795,9 @@ impl TuiSession {
             1,
             0,
         )));
+        // Closing rule of the welcome block. The update cards (when present)
+        // are appended after it, each wrapped in its own rules.
+        chat.add_child(Arc::new(rpi_tui::DynamicBorder::new()));
         // Startup notices: the host reports them (a restored session whose
         // directory fell back, an available update). The native TUI shows them
         // in the transcript header, so the plugin renders the same lines.
@@ -805,7 +808,44 @@ impl TuiSession {
             }
             chat.add_child(Arc::new(rpi_tui::DynamicBorder::new()));
         }
-        chat.add_child(Arc::new(rpi_tui::DynamicBorder::new()));
+        // Update-check cards. The native TUI appends these after the transcript
+        // header; the copy comes from the host so both screens read the same.
+        for panel in Self::host_update_panels(state) {
+            let title = panel.get("title").and_then(|v| v.as_str()).unwrap_or_default();
+            let body = panel.get("body").and_then(|v| v.as_str()).unwrap_or_default();
+            let color = match panel.get("kind").and_then(|v| v.as_str()) {
+                Some("error") => colors.error,
+                _ => colors.warning,
+            };
+            // Wrap the card in its own container, exactly as
+            // `add_update_panel` does: appending four loose children lets the
+            // stack hand the trailing rule a sliver of width instead of the row.
+            let card = Arc::new(Container::new());
+            card.add_child(Arc::new(Spacer::new(1)));
+            card.add_child(Arc::new(rpi_tui::DynamicBorder::with_color(color)));
+            card.add_child(Arc::new(Text::new(
+                format!("{}\n{body}", color.fg(&rpi_tui::bold(title))),
+                1,
+                0,
+            )));
+            card.add_child(Arc::new(rpi_tui::DynamicBorder::with_color(color)));
+            chat.add_child(card);
+        }
+    }
+
+    /// The host's prefetched update-check panels.
+    fn host_update_panels(state: &Arc<TuiState>) -> Vec<serde_json::Value> {
+        let mut out = rpi_plugin_sdk::StbString::empty();
+        let rc = match state.callbacks.get_update_notices {
+            Some(f) => f(&mut out, state.user_data),
+            None => return Vec::new(),
+        };
+        if rc != 0 || out.is_empty() {
+            return Vec::new();
+        }
+        let text = unsafe { out.to_string_lossy() };
+        unsafe { out.free_with(Some(state.callbacks.free_string)) };
+        serde_json::from_str::<Vec<serde_json::Value>>(&text).unwrap_or_default()
     }
 
     /// The host's startup notices, or an empty list on a host without the slot.
