@@ -197,26 +197,21 @@ impl NativeBindingProfile {
         };
         let provider = resolved.provider;
         let provider_hooks = callbacks.provider_hooks.clone();
-        let stream_options = self.stream_options.clone();
+        let stream_options = Arc::new(self.stream_options.clone());
         let stream = rpi_agent::async_stream_fn(move |model, context, options| {
             let provider = provider.clone();
             let hooks = provider_hooks.clone();
-            let pinned = stream_options.clone();
+            let pinned = Arc::clone(&stream_options);
             Box::pin(async move {
-                let mut context = std::borrow::Cow::Borrowed(context);
-                let mut options = pinned.merge_into(options.clone());
-                if let Some(hooks) = &hooks {
-                    if let Some(patch) = hooks.transform_context(model, &context) {
-                        if patch != rpi_ai::ContextPatch::default() {
-                            patch.apply(context.to_mut());
-                        }
-                    }
-                    if let Some(patch) = hooks.before_request_async(model, &context, &options).await
-                    {
-                        patch.apply(&mut options);
-                    }
-                }
-                provider.stream_simple(model, &context, &options).await
+                rpi_harness::open_provider_stream(
+                    provider.as_ref(),
+                    model,
+                    context,
+                    options,
+                    &pinned,
+                    hooks.as_deref(),
+                )
+                .await
             })
         });
         let mut builder = rpi_agent::AgentBuilder::new()
