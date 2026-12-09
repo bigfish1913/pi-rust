@@ -1,4 +1,8 @@
-use std::{io, path::Path, sync::Arc, time::Duration};
+use std::{
+    io::{self, IsTerminal},
+    sync::Arc,
+    time::Duration,
+};
 
 use crossterm::{
     event::{self, Event},
@@ -18,8 +22,39 @@ impl ExtensionTerminal {
         Self(Arc::new(driver))
     }
 
-    pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        rpi_extensions::load_process_terminal(path).map(Self::new)
+    pub(crate) fn open_frontend(args: &crate::args::Args) -> Result<Option<Self>, String> {
+        if !args.tui_extension {
+            return Ok(None);
+        }
+        if args.no_extensions || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Err("--tui requires extensions enabled and an interactive terminal".into());
+        }
+        if let Some(path) = &args.tui_driver {
+            return rpi_extensions::load_process_terminal(path)
+                .map(|driver| Some(Self::new(driver)))
+                .map_err(|error| error.to_string());
+        }
+        if let Some(driver) = rpi_extensions::find_process_terminal(&args.extension, None)
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(Some(Self::new(driver)));
+        }
+        if !args.dev_local_only && !args.project_only {
+            let root = crate::config::AgentHome::process()
+                .root()
+                .map_err(|error| error.to_string())?;
+            if root.is_dir() {
+                let lease = Arc::new(crate::resource_management::shared_lease(&root)?);
+                let paths =
+                    crate::install::active_native_artifacts_at(&root, Some("rpi-tui-extension"))?;
+                if let Some(driver) = rpi_extensions::find_process_terminal(&paths, Some(lease))
+                    .map_err(|error| error.to_string())?
+                {
+                    return Ok(Some(Self::new(driver)));
+                }
+            }
+        }
+        Err("--tui found no frontend driver in explicit extensions or the active rpi-tui-extension package; use --tui=PATH".into())
     }
 
     pub(crate) fn output(driver: Option<&Self>) -> Box<dyn Terminal> {

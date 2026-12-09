@@ -379,6 +379,7 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
     let mut i = 0;
     let mut host_arg_count = 0;
     let mut host_tui_arg_count = 0;
+    let mut host_tui_extension_arg_count = 0;
     let mut unsupported_host_rpc_flag = None;
     while i < args.len() {
         let arg = args[i].clone();
@@ -677,6 +678,7 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
             }
             "--extension" | "-e" => {
                 if let Some(v) = take_value(&mut result, &flag_key) {
+                    host_tui_extension_arg_count += if inline.is_some() { 1 } else { 2 };
                     result.extension.push(PathBuf::from(v));
                 }
             }
@@ -817,13 +819,16 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
         result.errors.push("--tui requires interactive mode".into());
     }
 
+    if result.tui_extension {
+        host_tui_arg_count += host_tui_extension_arg_count;
+    }
     if result.host.is_some()
         && !result.mini
         && result.mode != Mode::Rpc
         && args.len() != host_arg_count + host_tui_arg_count
     {
         result.errors.push(
-            "Host TUI accepts --tui=PATH, --tui-mode, --tui-footer, --theme and --no-themes; prompt options require --mini"
+            "Host TUI accepts --tui[=PATH], --extension with --tui, --tui-mode, --tui-footer, --theme and --no-themes; prompt options require --mini"
                 .into(),
         );
     }

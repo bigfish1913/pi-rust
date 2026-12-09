@@ -135,8 +135,10 @@ rpi_plugin_sdk::export_plugin!(|api| {
 
 扩展可注册 `tui` CLI 标志并导出 `rpi_plugin_process_terminal_v1`。`rpi --tui`
 在本地会话的已加载扩展中选取唯一同时提供注册标志和导出符号的驱动。
-`--tui=PATH` 显式加载一个前端驱动，适用于本地交互、`--resume`、`--host`、
-macOS 的 `--native-host` 和 `--connect`。显式加载只注册指定库，宿主给它提供
+本地交互、`--resume`、`--host`、macOS 的 `--native-host` 和 `--connect`
+可用 `--tui=PATH` 指定库。早期入口的裸 `--tui` 从显式 `--extension` 文件中选取
+驱动，或使用全局已安装 `rpi-tui-extension` 的活动产物。全局查找遵循资源作用域，
+读取登记和持有驱动期间共享全局资源租约。早期加载只注册选中的驱动，宿主给它提供
 注册接口和终端驱动 ABI。驱动负责当前进程的终端读写、尺寸和模式控制，各入口
 使用对应的原生渲染和会话生命周期。
 

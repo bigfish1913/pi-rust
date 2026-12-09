@@ -990,25 +990,7 @@ fn prepare_dev_extension(
 }
 
 fn open_frontend_terminal(args: &Args) -> Result<Option<ExtensionTerminal>, i32> {
-    if !args.tui_extension {
-        return Ok(None);
-    }
-    if args.no_extensions || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        eprintln!("error: --tui requires extensions enabled and an interactive terminal");
-        return Err(EXIT_USAGE);
-    }
-    let path = args
-        .tui_driver
-        .as_ref()
-        .or_else(|| match args.extension.as_slice() {
-            [path] => Some(path),
-            _ => None,
-        });
-    let Some(path) = path else {
-        eprintln!("error: this --tui entry requires an explicit frontend library; use --tui=PATH");
-        return Err(EXIT_USAGE);
-    };
-    ExtensionTerminal::open(path).map(Some).map_err(|error| {
+    ExtensionTerminal::open_frontend(args).map_err(|error| {
         eprintln!("error: {error}");
         EXIT_USAGE
     })

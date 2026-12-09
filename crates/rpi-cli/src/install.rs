@@ -810,12 +810,26 @@ pub fn unregistered_global_native_package_artifacts() -> Vec<PathBuf> {
 pub(crate) fn active_global_native_package_artifacts_at(
     agent_dir: &Path,
 ) -> Result<Vec<PathBuf>, String> {
+    active_native_artifacts_at(agent_dir, None)
+}
+
+pub(crate) fn active_native_artifacts_at(
+    agent_dir: &Path,
+    package: Option<&str>,
+) -> Result<Vec<PathBuf>, String> {
     let destination = agent_dir.join("extensions");
     let records =
         read_native_package_registry_at(&agent_dir.join(NATIVE_PACKAGES_FILE))?.into_records();
+    let package = package.map(normalize_name);
     let mut paths = Vec::new();
     let mut seen = HashSet::new();
     for record in records {
+        if package
+            .as_ref()
+            .is_some_and(|name| *name != normalize_name(&record.name))
+        {
+            continue;
+        }
         if record.artifacts.is_empty() {
             let wanted = normalize_name(&record.name);
             let Ok(entries) = std::fs::read_dir(&destination) else {

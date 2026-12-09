@@ -83,10 +83,11 @@ pub use event_log::{event_log_path, log_handler_invocation, EventLogger};
 #[cfg(unix)]
 pub use loader::SharedPluginImages;
 pub use loader::{
-    load_dir, load_explicit_session_owned, load_explicit_session_owned_checked, load_one,
-    load_process_terminal, load_session, load_session_mixed, load_session_mixed_guarded,
-    load_session_mixed_staged, merge_registries, ExplicitPluginLoadFailure, ExtensionSession,
-    LoadedPlugin, PluginKeepalive, PluginLoadCustody, PluginLoadError,
+    find_process_terminal, load_dir, load_explicit_session_owned,
+    load_explicit_session_owned_checked, load_one, load_process_terminal, load_session,
+    load_session_mixed, load_session_mixed_guarded, load_session_mixed_staged, merge_registries,
+    ExplicitPluginLoadFailure, ExtensionSession, LoadedPlugin, PluginKeepalive, PluginLoadCustody,
+    PluginLoadError,
 };
 pub use oauth::{
     list as list_oauth_providers, request as request_oauth,

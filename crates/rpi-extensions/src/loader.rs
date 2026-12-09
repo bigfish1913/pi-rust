@@ -232,27 +232,69 @@ pub fn load_one(
 
 /// Open an explicitly selected frontend driver without discovering agent extensions.
 pub fn load_process_terminal(path: &Path) -> std::io::Result<crate::ProcessTerminalDriver> {
-    let path = path.canonicalize().map_err(|error| {
+    find_process_terminal(&[path.to_path_buf()], None)?.ok_or_else(|| {
         std::io::Error::other(format!(
-            "could not resolve TUI driver {}: {error}",
+            "{} does not export a process-terminal v1 driver",
             path.display()
         ))
-    })?;
-    let library = open_library(&path, &path).map_err(std::io::Error::other)?;
-    // SAFETY: lookup only checks for the versioned export. It is called after
-    // successful registration, by the same path used by ordinary sessions.
-    if unsafe { library.get::<process_terminal::DriverExportV1>(process_terminal::SYMBOL) }.is_err()
-    {
-        return Err(std::io::Error::other(format!(
-            "{} does not export a process-terminal v1 driver",
+    })
+}
+
+/// Select a single frontend driver from trusted, caller-selected libraries.
+/// Registration runs only for the driver. A supplied resource guard remains
+/// live through its final cleanup, including a failed registration.
+pub fn find_process_terminal(
+    files: &[PathBuf],
+    host_guard: Option<Arc<dyn Send + Sync>>,
+) -> std::io::Result<Option<crate::ProcessTerminalDriver>> {
+    use std::io::Error;
+
+    let mut seen = std::collections::HashSet::new();
+    let mut selected = None;
+    for file in files {
+        let path = file.canonicalize().map_err(|error| {
+            Error::other(format!(
+                "could not resolve TUI candidate {}: {error}",
+                file.display()
+            ))
+        })?;
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let library = open_library(&path, &path).map_err(Error::other)?;
+        // SAFETY: this only checks for the versioned symbol in a live library.
+        if unsafe { library.get::<process_terminal::DriverExportV1>(process_terminal::SYMBOL) }
+            .is_ok()
+        {
+            if selected.is_some() {
+                return Err(Error::other(
+                    "--tui found multiple process-terminal extensions; select one with --tui=PATH",
+                ));
+            }
+            selected = Some((path, library));
+        }
+    }
+    let Some((path, library)) = selected else {
+        return Ok(None);
+    };
+    let plugin = Arc::new(
+        register_library(&path, library, Arc::new(NullDiagnostics), None, host_guard)
+            .map_err(|failure| Error::other(failure.error))?,
+    );
+    if plugin.registry.declared_owns_stdio() {
+        return Err(Error::other(format!(
+            "{} claims protocol stdio instead of a process terminal",
             path.display()
         )));
     }
-    let plugin = register_library(&path, library, Arc::new(NullDiagnostics), None, None)
-        .map_err(|failure| std::io::Error::other(failure.error))?;
-    let mut keepalive = PluginKeepalive::new(Vec::new(), None);
-    keepalive.plugins.push(Arc::new(plugin));
-    keepalive.open_process_terminal()
+    let export = plugin.process_terminal.ok_or_else(|| {
+        Error::other(format!(
+            "{} did not register the tui frontend flag",
+            path.display()
+        ))
+    })?;
+    // SAFETY: the registered v1 export and its callbacks are retained by plugin.
+    unsafe { crate::ProcessTerminalDriver::new(plugin, export()) }.map(Some)
 }
 
 fn load_one_guarded(
