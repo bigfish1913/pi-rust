@@ -1,5 +1,6 @@
 //! RPC wire compatibility between cold JSONL pages and the legacy full-branch path.
 use super::*;
+use crate::rpc::message_queries::messages;
 use rpi_agent::message::{AgentMessage, CustomMessage};
 use rpi_ai::types::{Api, AssistantMessage, StopReason};
 use rpi_harness::session::{
@@ -162,7 +163,7 @@ impl Fixture {
 }
 
 async fn get(harness: &AgentHarness, args: &Value) -> Result<Value, String> {
-    rpc_get_messages(&harness.lane("main"), harness, args).await
+    messages(&harness.lane("main"), harness, args).await
 }
 
 fn message_ids(page: &Value) -> Vec<String> {
@@ -360,7 +361,7 @@ async fn transcript_page_session_main_and_side_views_preserve_lane_snapshot() {
 
     // A separately moving lane must not replace the storage page's pinned leaf.
     let harness = Fixture::harness(fixture.jsonl.clone()).await;
-    let page = rpc_get_messages(&harness.lane("side"), &harness, &json!({}))
+    let page = messages(&harness.lane("side"), &harness, &json!({}))
         .await
         .unwrap();
     assert_eq!(page["leafId"], "metadata-5");
