@@ -1577,6 +1577,10 @@ pub struct HostTuiCallbacks {
     pub get_history: Option<extern "C" fn(out: *mut StbString, user_data: *mut c_void) -> i32>,
     /// Write the current working directory into `out`.
     pub get_cwd: Option<extern "C" fn(out: *mut StbString, user_data: *mut c_void) -> i32>,
+    /// Write the host's startup notices as a JSON array of strings into `out`.
+    /// A backend renders them in its transcript header, the way the native TUI
+    /// does; an empty array means "none" and is not an error.
+    pub get_notices: Option<extern "C" fn(out: *mut StbString, user_data: *mut c_void) -> i32>,
 }
 unsafe impl Send for HostTuiCallbacks {}
 unsafe impl Sync for HostTuiCallbacks {}

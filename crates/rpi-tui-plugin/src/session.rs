@@ -424,6 +424,7 @@ impl TuiSession {
                 return;
             }
             *state.status.lock().unwrap() = RunStatus::Working;
+            Self::set_footer_status(&state, RunStatus::Working);
             let _ = tx.send(TuiMessage::UserInput(text.to_string()));
             Self::add_user_message(&state, text);
             if let Some(scroll) = tui.get_primary_scroll_view() {
@@ -794,7 +795,32 @@ impl TuiSession {
             1,
             0,
         )));
+        // Startup notices: the host reports them (a restored session whose
+        // directory fell back, an available update). The native TUI shows them
+        // in the transcript header, so the plugin renders the same lines.
+        let notices = Self::host_notices(state);
+        if !notices.is_empty() {
+            for notice in &notices {
+                chat.add_child(Arc::new(Text::new(colors.muted.fg(notice), 1, 0)));
+            }
+            chat.add_child(Arc::new(rpi_tui::DynamicBorder::new()));
+        }
         chat.add_child(Arc::new(rpi_tui::DynamicBorder::new()));
+    }
+
+    /// The host's startup notices, or an empty list on a host without the slot.
+    fn host_notices(state: &Arc<TuiState>) -> Vec<String> {
+        let mut out = rpi_plugin_sdk::StbString::empty();
+        let rc = match state.callbacks.get_notices {
+            Some(f) => f(&mut out, state.user_data),
+            None => return Vec::new(),
+        };
+        if rc != 0 || out.is_empty() {
+            return Vec::new();
+        }
+        let text = unsafe { out.to_string_lossy() };
+        unsafe { out.free_with(Some(state.callbacks.free_string)) };
+        serde_json::from_str::<Vec<String>>(&text).unwrap_or_default()
     }
 
     /// `Label (n) value · value …`, accent on the count and muted on the list.
@@ -928,16 +954,31 @@ impl TuiSession {
     // Host callbacks
     // -----------------------------------------------------------------------
 
+    /// Mirror the run state in the footer the way the native TUI does
+    /// ("Working…" / "Aborting…" / nothing when idle).
+    fn set_footer_status(state: &Arc<TuiState>, status: RunStatus) {
+        let word = match status {
+            RunStatus::Idle => "",
+            RunStatus::Working => "Working…",
+        };
+        state.footer.set_status(word);
+    }
+
     /// Ask the host to stop the in-flight run. The status flips only after the
     /// host acknowledges: marking it Idle locally would make the UI claim the
     /// run ended while the agent is still working.
     fn send_abort(state: &Arc<TuiState>) {
+        // Show the request immediately: it may take a moment before the host
+        // settles the run and reports it back through `TurnEnd`.
+        state.footer.set_status("Aborting…");
+        state.tui.request_render(false);
         let aborted = match state.callbacks.abort {
             Some(abort) => abort(state.user_data) == 0,
             None => false,
         };
         if aborted {
             *state.status.lock().unwrap() = RunStatus::Idle;
+            Self::set_footer_status(state, RunStatus::Idle);
         }
     }
 
@@ -988,6 +1029,7 @@ impl TuiSession {
         match event {
             AgentEventEnvelope::TurnSettled => {
                 *state.status.lock().unwrap() = RunStatus::Idle;
+                Self::set_footer_status(state, RunStatus::Idle);
             }
             AgentEventEnvelope::AssistantStart { blocks } => {
                 let component = Arc::new(AssistantMessageComponent::new(
