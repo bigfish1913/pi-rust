@@ -307,12 +307,10 @@ impl NativeBindingProfile {
                 "requested tool is not preapproved by Host policy",
             ));
         }
-        if expected
-            .launch
-            .tools
-            .iter()
-            .any(|name| !crate::session::BUILTIN_TOOL_NAMES.contains(&name.as_str()))
-        {
+        if expected.launch.tools.iter().any(|name| {
+            let area_question = cfg!(unix) && mode == AgentMode::Persistent && name == "ask_user";
+            !(area_question || crate::session::BUILTIN_TOOL_NAMES.contains(&name.as_str()))
+        }) {
             return Err(BackendError::Binding(
                 "native binding does not implement requested tool",
             ));
