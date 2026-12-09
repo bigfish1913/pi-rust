@@ -26,11 +26,10 @@ name = "rpi_tui"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-rpi-tui = { path = "../rpi-tui", version = "1.0.0" }
-rpi-plugin-sdk = { path = "../rpi-plugin-sdk", version = "1.0.0" }
+rpi-tui = { path = "../rpi-tui", version = "^2.0.0" }
+rpi-plugin-sdk = { path = "../rpi-plugin-sdk", version = "^2.0.0" }
 crossterm = { version = "0.27", features = ["events", "bracketed-paste"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "io-std", "net"] }
-tokio-util = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1"
