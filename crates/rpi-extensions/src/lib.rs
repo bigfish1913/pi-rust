@@ -99,7 +99,8 @@ pub use provider_hooks::{ExtensionProviderContext, ExtensionProviderHooks};
 pub use registry::{
     assert_active, current_platform, platform_allows, ArgumentSuggester, BeforeAgentStartHandler,
     EventRegistration, ExtensionRegistry, ExtensionTool, ProviderManifest,
-    RegisteredAutocompleteProvider, RegisteredCommand, RegisteredCommandCompletions,
+    RegisteredAgentEventSink, RegisteredAutocompleteProvider, RegisteredCommand,
+    RegisteredCommandCompletions, RegisteredTuiBackend,
     RegisteredFlag, RegisteredHandler, RegisteredOAuthProvider, RegisteredProvider,
     RegisteredRenderer, RegisteredRendererKind, RegisteredShortcut, RegistrationInventory,
     RegistryEntry, RegistrySnapshot, ResourcesDiscoverHandler, ToolPromptMetadata,
@@ -357,6 +358,8 @@ impl HostApi {
             register_autocomplete_provider: Some(trampoline_register_autocomplete_provider),
             register_command_completions: Some(trampoline_register_command_completions),
             register_argument_suggester: Some(trampoline_register_argument_suggester),
+            register_tui_backend: Some(trampoline_register_tui_backend),
+            register_agent_event_sink: Some(trampoline_register_agent_event_sink),
             runtime_action: runtime_action_fn,
             dispatch_event: Some(trampoline_dispatch_event),
             user_data: ud,
@@ -1090,6 +1093,50 @@ extern "C" fn trampoline_register_argument_suggester(
             reg.register_argument_suggester(&command, handler, plugin_free_string, user_data)
         })
         .is_some()
+    });
+    if ok == Some(true) {
+        0
+    } else {
+        -1
+    }
+}
+
+/// `register_tui_backend` trampoline. Stores the plugin's `tui_start` /
+/// `tui_destroy` pair under the registering plugin's display name, which
+/// `--tui-backend <name>` later matches.
+extern "C" fn trampoline_register_tui_backend(
+    start_fn: rpi_plugin_sdk::TuiStartFn,
+    destroy_fn: rpi_plugin_sdk::TuiDestroyFn,
+    user_data: *mut c_void,
+) -> i32 {
+    if !current_api_present() {
+        return -1;
+    }
+    let name = with_current_api(|api| api.name.clone()).unwrap_or_default();
+    let ok = with_current_api(|api| {
+        api.with_registry(|reg| reg.register_tui_backend(name, start_fn, destroy_fn, user_data))
+            .is_some()
+    });
+    if ok == Some(true) {
+        0
+    } else {
+        -1
+    }
+}
+
+/// `register_agent_event_sink` trampoline. Records the plugin's event sink so
+/// the host can push run events to a TUI backend that owns the screen.
+extern "C" fn trampoline_register_agent_event_sink(
+    handler: rpi_plugin_sdk::AgentEventSinkFn,
+    plugin_free_string: FreeStringFn,
+    user_data: *mut c_void,
+) -> i32 {
+    if !current_api_present() {
+        return -1;
+    }
+    let ok = with_current_api(|api| {
+        api.with_registry(|reg| reg.register_agent_event_sink(handler, plugin_free_string, user_data))
+            .is_some()
     });
     if ok == Some(true) {
         0

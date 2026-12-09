@@ -1,0 +1,53 @@
+[package]
+name = "rpi-tui-plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Plugin TUI backend for rpi — 1:1 reproduction of the native interactive TUI, loaded as a cdylib extension"
+readme = "README.md"
+keywords = ["rpi", "tui", "agent", "plugin"]
+categories = ["command-line-interface", "api-bindings"]
+
+[package.metadata.rpi.prebuilt]
+supported-targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-musl",
+]
+
+[lib]
+name = "rpi_tui"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rpi-tui = { path = "../rpi-tui", version = "1.0.0" }
+rpi-plugin-sdk = { path = "../rpi-plugin-sdk", version = "1.0.0" }
+crossterm = { version = "0.27", features = ["events", "bracketed-paste"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "io-std", "net"] }
+tokio-util = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+tracing = "0.1"
+unicode-width = "0.1"
+unicode-segmentation = "1"
+base64 = "0.22"
+similar = { version = "2", features = ["text", "unicode"] }
+pulldown-cmark = { version = "0.12", default-features = false }
+regex = "1"
+
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = ["consoleapi", "processenv", "winbase", "wincon", "winuser"] }
+
+[features]
+default = []
+image-support = ["rpi-tui/image-support"]
+
+[lints.rust]
+unsafe_code = "allow"

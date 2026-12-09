@@ -163,6 +163,12 @@ pub struct Args {
     /// buffer. macOS defaults to regular so native selection and terminal
     /// scrollback remain available together; other platforms use fullscreen.
     pub tui_mode: TuiMode,
+    /// `--tui-backend <name>`: use a plugin-registered TUI backend instead of
+    /// the native one. `<name>` matches the owning extension's display name.
+    /// When set, the host loads the extension's `tui_start`/`tui_destroy`
+    /// functions and drives the TUI through FFI instead of the native
+    /// `interactive_tui` path.
+    pub tui_backend: Option<String>,
     /// `--tui-footer full|context|hidden|auto` controls the built-in footer.
     pub tui_footer: TuiFooter,
 
@@ -482,6 +488,16 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
                         other => result.errors.push(format!(
                             "Invalid --rpc-message-updates \"{other}\". Valid: snapshot, compact-deltas"
                         )),
+                    }
+                }
+            }
+            "--tui-backend" => {
+                if let Some(v) = take_value(&mut result, "--tui-backend") {
+                    host_tui_arg_count += if inline.is_some() { 1 } else { 2 };
+                    if v.is_empty() {
+                        result.errors.push("--tui-backend requires a name".to_string());
+                    } else {
+                        result.tui_backend = Some(v);
                     }
                 }
             }
@@ -947,6 +963,7 @@ pub fn print_help() {
   --token <token>                Auth token for `--connect` (printed by `--server`; may also
                                  be provided via the RPI_SERVER_TOKEN env var)
   --tui-mode <mode>              TUI buffer: regular or fullscreen (macOS default: regular)
+  --tui-backend <name>           Use a plugin-registered TUI backend (e.g. --tui-backend librpi_tui)
   --tui-footer <mode>            Native TUI footer: full (default), context, hidden, or auto
   --list-models [search]         List available models (with optional fuzzy search)
   --offline                      Disable startup network operations (same as RPI_OFFLINE=1)

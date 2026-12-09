@@ -66,6 +66,15 @@ impl<'a> EventView<'a> {
                 | EventTag::UiPromptStart
                 | EventTag::UiPromptEnd
                 | EventTag::EditorChange
+                // Run-stream events carry the RPC projection of the agent event
+                // as a JSON `data` payload (see `register_agent_event_sink`).
+                | EventTag::MessageStart
+                | EventTag::MessageUpdate
+                | EventTag::MessageEnd
+                | EventTag::ToolExecutionStart
+                | EventTag::ToolExecutionUpdate
+                | EventTag::ToolExecutionEnd
+                | EventTag::TurnStart
                 // The `turn_end` payload lives under its own tag. A host built
                 // against a pre-payload SDK only ever sends the payload-free
                 // `EventTag::TurnEnd`, so it can never reach the `data` read

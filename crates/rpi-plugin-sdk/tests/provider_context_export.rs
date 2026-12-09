@@ -91,7 +91,9 @@ fn api() -> sdk::PluginApi {
         register_autocomplete_provider: None,
         register_command_completions: None,
         register_argument_suggester: None,
-    }
+    register_tui_backend: None,
+    register_agent_event_sink: None,
+}
 }
 
 extern "C" fn emit(raw: sdk::StbString, data: *mut c_void) -> i32 {

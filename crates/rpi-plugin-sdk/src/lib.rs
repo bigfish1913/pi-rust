@@ -1509,6 +1509,89 @@ pub type CommandHandlerFn =
 pub type AutocompleteProviderFn =
     extern "C" fn(query_json: StbStringRef, out: *mut StbString, user_data: *mut c_void) -> i32;
 
+// ---------------------------------------------------------------------------
+// TUI backend — plugin-supplied interactive TUI
+// ---------------------------------------------------------------------------
+
+/// Registrar signature for a TUI backend. The plugin passes its `tui_start`
+/// and `tui_destroy` fn pointers; the host stores them for later invocation.
+///
+/// Returns `0` once stored, `-1` outside registration or on a host that cannot
+/// run a plugin TUI (no `HostTuiCallbacks` support, non-terminal stdout).
+pub type RegisterTuiBackendFn =
+    extern "C" fn(start_fn: TuiStartFn, destroy_fn: TuiDestroyFn, user_data: *mut c_void) -> i32;
+
+/// Plugin-exported: start a TUI session.
+///
+/// `callbacks` is a host-provided vtable of functions the plugin calls to
+/// interact with the agent (send prompt, abort, get state, …). `user_data` is
+/// the host's opaque session pointer and is passed back to every callback.
+/// `out_handle` receives a plugin-owned handle that `tui_destroy` later
+/// consumes.
+///
+/// The host calls this on a blocking thread, so the implementation may block.
+/// It must NOT return until the session ends (the user quits). Returns `0` on a
+/// clean exit and non-zero on failure; a non-zero return makes the host fall
+/// back to its native TUI rather than leave the terminal unusable.
+pub type TuiStartFn = extern "C" fn(
+    callbacks: *const HostTuiCallbacks,
+    user_data: *mut c_void,
+    out_handle: *mut *mut c_void,
+) -> i32;
+
+/// Plugin-exported: destroy a TUI session handle. Called exactly once by the
+/// host after `tui_start` returns, with the handle `tui_start` produced (a null
+/// handle is also accepted). Return value is ignored by the host.
+pub type TuiDestroyFn = extern "C" fn(handle: *mut c_void) -> i32;
+
+/// Host-side callback vtable passed to [`TuiStartFn`].
+///
+/// Every function is `extern \"C\"`, wrapped by the host against panics, and
+/// callable from the plugin's blocking thread. String arguments are
+/// [`StbStringRef`] (borrowed for the call); string outputs are [`StbString`]
+/// allocated by the host and reclaimed through [`HostTuiCallbacks::free_string`].
+///
+/// **Append-only**: the host fills this struct for the plugin it was built
+/// against; a plugin reads only the fields it knows. Do not reorder.
+#[repr(C)]
+pub struct HostTuiCallbacks {
+    /// Free a string the host allocated (mirrors [`PluginApi::free_string`]).
+    pub free_string: FreeStringFn,
+    /// Send a user prompt to the agent lane. Returns `0` on success.
+    pub send_prompt: Option<extern "C" fn(text: StbStringRef, user_data: *mut c_void) -> i32>,
+    /// Abort the in-flight run. Returns `0` on success.
+    pub abort: Option<extern "C" fn(user_data: *mut c_void) -> i32>,
+    /// Set the active model by id. Returns `0` on success.
+    pub set_model: Option<extern "C" fn(model_id: StbStringRef, user_data: *mut c_void) -> i32>,
+    /// Set the thinking level (`off`..`max`). Returns `0` on success.
+    pub set_thinking: Option<extern "C" fn(level: StbStringRef, user_data: *mut c_void) -> i32>,
+    /// Write a JSON state snapshot into `out`: `{\"model\":\"id\",\
+    /// \"thinking\":\"off\",\"streaming\":false,\"ready\":true}`.
+    pub get_state: Option<extern "C" fn(out: *mut StbString, user_data: *mut c_void) -> i32>,
+    /// Write the model catalog as JSON into `out`:
+    /// `[{\"id\":\"…\",\"provider\":\"…\",\"contextWindow\":N},…]`.
+    pub get_model_catalog:
+        Option<extern "C" fn(out: *mut StbString, user_data: *mut c_void) -> i32>,
+    /// Write the session transcript as JSON into `out`:
+    /// `[{\"role\":\"user|assistant\",\"text\":\"…\"},…]`.
+    pub get_history: Option<extern "C" fn(out: *mut StbString, user_data: *mut c_void) -> i32>,
+    /// Write the current working directory into `out`.
+    pub get_cwd: Option<extern "C" fn(out: *mut StbString, user_data: *mut c_void) -> i32>,
+}
+unsafe impl Send for HostTuiCallbacks {}
+unsafe impl Sync for HostTuiCallbacks {}
+
+/// Sink for live agent events (see [`PluginApi::register_agent_event_sink`]).
+///
+/// `event` is borrowed for the call: the host owns it and reclaims it when the
+/// handler returns, so a plugin that needs it later must copy it. Return `0` to
+/// acknowledge; a non-zero return makes the host log and drop the event.
+///
+/// The handler runs on a host thread and must not block. A TUI backend should
+/// queue here and let its own render loop drain the queue.
+pub type AgentEventSinkFn =
+    extern "C" fn(event: StablePluginEvent, plugin_free_string: FreeStringFn, user_data: *mut c_void) -> i32;
+
 /// Argument completions for one registered slash command (pi's
 /// `RegisteredCommand.getArgumentCompletions`).
 ///
@@ -2142,6 +2225,43 @@ pub struct PluginApi {
             user_data: *mut c_void,
         ) -> i32,
     >,
+    /// Register a plugin-provided TUI backend. Appended last so every earlier
+    /// field keeps its offset — a plugin compiled against a shorter
+    /// [`PluginApi`] stays valid without an ABI version bump.
+    ///
+    /// The plugin exports `tui_start` / `tui_destroy` functions; the host
+    /// stores the fn pointers plus `user_data` during registration and calls
+    /// them when the user selects this backend (`--tui-backend <name>`).
+    ///
+    /// Nullable: a host that predates this slot leaves it `None`, and a plugin
+    /// that wants a TUI backend should register through
+    /// [`register_tui_backend`], which reports `-1` on such a host so the
+    /// plugin can fall back to the native path.
+    pub register_tui_backend: Option<RegisterTuiBackendFn>,
+    /// Register a sink for live agent events. Appended after
+    /// `register_tui_backend` so every earlier offset stays valid; older hosts
+    /// supply `None`.
+    ///
+    /// A TUI backend needs the agent's stream to render assistant text and tool
+    /// runs. The vtable the host passes to `tui_start` only carries pull-style
+    /// accessors (`get_state`, `get_history`), so the push side lives here: the
+    /// plugin registers once during registration and the host forwards each
+    /// [`StablePluginEvent`] to it as the run produces them.
+    ///
+    /// The handler runs on a host thread and must not block; the plugin owns
+    /// any queueing it needs. `plugin_free_string` reclaims strings the handler
+    /// allocates, and `user_data` is the plugin's own pointer.
+    ///
+    /// Register through [`register_agent_event_sink`], which returns `-1` on a
+    /// host without this slot: that host cannot drive a plugin TUI, so the
+    /// plugin should not advertise a backend.
+    pub register_agent_event_sink: Option<
+        extern "C" fn(
+            handler: AgentEventSinkFn,
+            plugin_free_string: FreeStringFn,
+            user_data: *mut c_void,
+        ) -> i32,
+    >,
 }
 unsafe impl Send for PluginApi {}
 unsafe impl Sync for PluginApi {}
@@ -2178,6 +2298,50 @@ pub fn register_oauth_provider_cancellable(
         )
     } else {
         -1
+    }
+}
+
+/// Register a TUI backend (see [`TuiStartFn`] / [`TuiDestroyFn`]).
+///
+/// Returns the host's registration status, or `-1` when the host predates the
+/// slot (its `struct_size` does not reach it) or leaves it `None`. A plugin on
+/// such a host should not advertise a backend and must let the native TUI run.
+pub fn register_tui_backend(
+    api: &PluginApi,
+    start_fn: TuiStartFn,
+    destroy_fn: TuiDestroyFn,
+    user_data: *mut c_void,
+) -> i32 {
+    let end =
+        core::mem::offset_of!(PluginApi, register_tui_backend) + core::mem::size_of::<usize>();
+    if (api.struct_size as usize) < end {
+        return -1;
+    }
+    match api.register_tui_backend {
+        Some(register) => register(start_fn, destroy_fn, user_data),
+        None => -1,
+    }
+}
+
+/// Register a live agent-event sink (see [`AgentEventSinkFn`]).
+///
+/// Returns the host's registration status, or `-1` when the host predates the
+/// slot (its `struct_size` does not reach it) or leaves it `None`. A TUI backend
+/// that cannot receive events cannot render a run, so treat `-1` as "this host
+/// cannot drive a plugin TUI" and fall back to the native path.
+pub fn register_agent_event_sink(
+    api: &PluginApi,
+    handler: AgentEventSinkFn,
+    user_data: *mut c_void,
+) -> i32 {
+    let end =
+        core::mem::offset_of!(PluginApi, register_agent_event_sink) + core::mem::size_of::<usize>();
+    if (api.struct_size as usize) < end {
+        return -1;
+    }
+    match api.register_agent_event_sink {
+        Some(register) => register(handler, callbacks::free_string, user_data),
+        None => -1,
     }
 }
 
@@ -2660,6 +2824,8 @@ mod tests {
             register_autocomplete_provider: None,
             register_command_completions: None,
             register_argument_suggester: None,
+            register_tui_backend: None,
+            register_agent_event_sink: None,
         };
         // All optional slots are null → plugin must degrade.
         assert!(api.register_tool.is_none());
@@ -2791,9 +2957,21 @@ mod tests {
             command_completions + size_of::<usize>(),
             "register_argument_suggester must be appended after register_command_completions"
         );
+        let tui_backend = core::mem::offset_of!(PluginApi, register_tui_backend);
+        assert_eq!(
+            tui_backend,
+            argument_suggester + size_of::<usize>(),
+            "register_tui_backend must be appended after register_argument_suggester"
+        );
+        let agent_event_sink = core::mem::offset_of!(PluginApi, register_agent_event_sink);
+        assert_eq!(
+            agent_event_sink,
+            tui_backend + size_of::<usize>(),
+            "register_agent_event_sink must be appended after register_tui_backend"
+        );
         assert_eq!(
             size_of::<PluginApi>(),
-            argument_suggester + size_of::<usize>()
+            agent_event_sink + size_of::<usize>()
         );
         assert_eq!(align_of::<PluginApi>(), align_of::<*const ()>());
     }
@@ -2907,6 +3085,8 @@ mod tests {
             register_autocomplete_provider: None,
             register_command_completions: None,
             register_argument_suggester: None,
+            register_tui_backend: None,
+            register_agent_event_sink: None,
         }
     }
 

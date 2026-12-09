@@ -142,6 +142,30 @@ pub struct RegisteredAutocompleteProvider {
     pub user_data: *mut std::ffi::c_void,
 }
 
+/// A plugin-supplied interactive TUI backend (see
+/// [`rpi_plugin_sdk::TuiStartFn`]). The host stores the plugin's exported
+/// `tui_start` / `tui_destroy` pointers here and invokes them when the user
+/// selects the backend with `--tui-backend <name>`.
+#[derive(Clone)]
+pub struct RegisteredTuiBackend {
+    /// Display name of the registering plugin (cdylib file stem). `--tui-backend`
+    /// matches this.
+    pub plugin: String,
+    pub start_fn: rpi_plugin_sdk::TuiStartFn,
+    pub destroy_fn: rpi_plugin_sdk::TuiDestroyFn,
+    pub user_data: *mut std::ffi::c_void,
+}
+
+/// A plugin sink for live agent events (see
+/// [`rpi_plugin_sdk::AgentEventSinkFn`]). A TUI backend registers one so the
+/// host can push each run event while the backend owns the screen.
+#[derive(Clone, Copy)]
+pub struct RegisteredAgentEventSink {
+    pub handler: rpi_plugin_sdk::AgentEventSinkFn,
+    pub plugin_free_string: FreeStringFn,
+    pub user_data: *mut std::ffi::c_void,
+}
+
 /// A keyboard shortcut declared by a native extension (e.g. `"space"` for
 /// push-to-talk). The host records it so the TUI can route keys to it; the
 /// owning plugin receives the key via its `Input` event handler.
@@ -171,6 +195,14 @@ unsafe impl Sync for RegisteredCommandCompletions {}
 // from its own thread, so the plugin-side handler must be thread-safe.
 unsafe impl Send for RegisteredAutocompleteProvider {}
 unsafe impl Sync for RegisteredAutocompleteProvider {}
+
+// SAFETY: the backend contract makes `tui_start` callable from any host
+// thread and requires the plugin to keep its own state thread-safe; the
+// pointers are opaque to the host and only ever forwarded to the plugin.
+unsafe impl Send for RegisteredTuiBackend {}
+unsafe impl Sync for RegisteredTuiBackend {}
+unsafe impl Send for RegisteredAgentEventSink {}
+unsafe impl Sync for RegisteredAgentEventSink {}
 
 /// A CLI flag declared by a native extension. Values are supplied by the
 /// host's parsed `Args::unknown_flags` map and read by the plugin through the
@@ -471,6 +503,12 @@ pub struct ExtensionRegistry {
     /// registered the command. A bare list mirrors `tool_result`: the TUI
     /// resolves the matching suggester by command name at call time.
     argument_suggesters: Vec<ArgumentSuggester>,
+    /// Plugin-supplied TUI backends (first-wins by plugin name), selected with
+    /// `--tui-backend <name>`.
+    tui_backends: Vec<RegisteredTuiBackend>,
+    /// Sinks for live agent events, used by a plugin TUI backend that owns the
+    /// screen while a run streams. Fan-out in registration order.
+    agent_event_sinks: Vec<RegisteredAgentEventSink>,
     /// Registered custom providers (B5c). The host wraps each in a
     /// [`PluggableProvider`](crate::PluggableProvider). First-registration-wins on
     /// `provider_id`.
@@ -521,6 +559,8 @@ impl ExtensionRegistry {
             tool_result: Vec::new(),
             autocomplete: Vec::new(),
             argument_suggesters: Vec::new(),
+            tui_backends: Vec::new(),
+            agent_event_sinks: Vec::new(),
             providers: Vec::new(),
             provider_manifests: std::collections::BTreeMap::new(),
             oauth_providers: Vec::new(),
@@ -621,6 +661,51 @@ impl ExtensionRegistry {
     /// registered one — the TUI then keeps its built-in providers only).
     pub fn autocomplete_providers(&self) -> &[RegisteredAutocompleteProvider] {
         &self.autocomplete
+    }
+
+    /// Register a plugin TUI backend. First-wins on plugin name, matching the
+    /// other registration points: a plugin re-registering itself keeps the
+    /// earlier pointer pair.
+    pub fn register_tui_backend(
+        &mut self,
+        plugin: String,
+        start_fn: rpi_plugin_sdk::TuiStartFn,
+        destroy_fn: rpi_plugin_sdk::TuiDestroyFn,
+        user_data: *mut std::ffi::c_void,
+    ) {
+        if self.tui_backends.iter().any(|b| b.plugin == plugin) {
+            return;
+        }
+        self.tui_backends.push(RegisteredTuiBackend {
+            plugin,
+            start_fn,
+            destroy_fn,
+            user_data,
+        });
+    }
+
+    /// TUI backends in registration order.
+    pub fn tui_backends(&self) -> &[RegisteredTuiBackend] {
+        &self.tui_backends
+    }
+
+    /// Register a live agent-event sink.
+    pub fn register_agent_event_sink(
+        &mut self,
+        handler: rpi_plugin_sdk::AgentEventSinkFn,
+        plugin_free_string: FreeStringFn,
+        user_data: *mut std::ffi::c_void,
+    ) {
+        self.agent_event_sinks.push(RegisteredAgentEventSink {
+            handler,
+            plugin_free_string,
+            user_data,
+        });
+    }
+
+    /// Agent-event sinks in registration order.
+    pub fn agent_event_sinks(&self) -> &[RegisteredAgentEventSink] {
+        &self.agent_event_sinks
     }
 
     /// Register a CLI flag (first-wins by name). Returns `true` when an
@@ -974,6 +1059,8 @@ impl ExtensionRegistry {
             tool_result: self.tool_result.clone(),
             autocomplete: self.autocomplete.clone(),
             argument_suggesters: self.argument_suggesters.clone(),
+            tui_backends: self.tui_backends.clone(),
+            agent_event_sinks: self.agent_event_sinks.clone(),
             providers: self.providers.clone(),
             provider_manifests: self.provider_manifests.clone(),
             oauth_providers: self.oauth_providers.clone(),
@@ -1071,6 +1158,14 @@ impl ExtensionRegistry {
                 self.argument_suggesters.push(suggester);
             }
         }
+        for backend in other.tui_backends.drain(..) {
+            if self.tui_backends.iter().any(|b| b.plugin == backend.plugin) {
+                continue;
+            }
+            self.tui_backends.push(backend);
+        }
+        self.agent_event_sinks
+            .append(&mut other.agent_event_sinks);
         for p in other.providers.drain(..) {
             if self
                 .providers
@@ -1149,6 +1244,8 @@ pub struct RegistrySnapshot {
     tool_result: Vec<ToolResultHandler>,
     autocomplete: Vec<RegisteredAutocompleteProvider>,
     argument_suggesters: Vec<ArgumentSuggester>,
+    tui_backends: Vec<RegisteredTuiBackend>,
+    agent_event_sinks: Vec<RegisteredAgentEventSink>,
     providers: Vec<RegisteredProvider>,
     provider_manifests: std::collections::BTreeMap<String, ProviderManifest>,
     oauth_providers: Vec<RegisteredOAuthProvider>,
@@ -1244,6 +1341,17 @@ impl RegistrySnapshot {
     /// asked to contribute candidates.
     pub fn autocomplete_providers(&self) -> &[RegisteredAutocompleteProvider] {
         &self.autocomplete
+    }
+
+    /// The registered plugin TUI backends, registration order. Empty when no
+    /// plugin offered one — the host then runs its native TUI only.
+    pub fn tui_backends(&self) -> &[RegisteredTuiBackend] {
+        &self.tui_backends
+    }
+
+    /// The registered live agent-event sinks, registration order.
+    pub fn agent_event_sinks(&self) -> &[RegisteredAgentEventSink] {
+        &self.agent_event_sinks
     }
 
     /// The registered custom providers (B5c), registration order. The host wraps

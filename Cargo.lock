@@ -2364,6 +2364,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpi-tui-plugin"
+version = "1.0.0"
+dependencies = [
+ "base64",
+ "crossterm",
+ "pulldown-cmark",
+ "regex",
+ "rpi-plugin-sdk",
+ "rpi-tui",
+ "serde",
+ "serde_json",
+ "similar",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "unicode-segmentation",
+ "unicode-width",
+ "winapi",
+]
+
+[[package]]
 name = "rquickjs"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

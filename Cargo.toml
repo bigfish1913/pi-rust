@@ -10,6 +10,7 @@ members = [
     "crates/rpi-cli",
     "crates/rpi-runtime",
     "crates/rpi-tui",
+    "crates/rpi-tui-plugin",
     "crates/rpi-plugin-sdk",
     "crates/rpi-extensions",
     "examples/minimal",
