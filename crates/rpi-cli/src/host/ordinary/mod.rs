@@ -629,6 +629,17 @@ impl OrdinaryClient {
             .await
     }
 
+    #[cfg(unix)]
+    pub(in crate::host) async fn prepare_export(
+        &self,
+        request: &serde_json::Value,
+    ) -> Result<crate::rpc::session_export::SessionExport, String> {
+        self.upgrade()
+            .map_err(|error| error.to_string())?
+            .prepare_export(request)
+            .await
+    }
+
     /// Cheap volatile observation; does not scan transcripts or prove settlement.
     pub async fn snapshot(&self) -> BackendResult<BackendSnapshot> {
         self.upgrade()?.snapshot()

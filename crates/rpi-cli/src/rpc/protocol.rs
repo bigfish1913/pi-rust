@@ -47,6 +47,13 @@ pub enum Command {
     Abort,
     StopRun,
     GetState,
+    GetChangelog {
+        all: Option<bool>,
+        offset: Option<u64>,
+    },
+    SetSessionName {
+        name: String,
+    },
     GetReclaimedDraft {
         #[serde(rename = "batchId")]
         batch_id: Option<String>,
@@ -73,6 +80,18 @@ pub enum Command {
         limit: Option<usize>,
     },
     ReloadResources,
+    StartSessionExport {
+        format: Option<String>,
+    },
+    ReadSessionExport {
+        #[serde(rename = "exportId")]
+        export_id: String,
+        offset: u64,
+    },
+    ReleaseSessionExport {
+        #[serde(rename = "exportId")]
+        export_id: String,
+    },
     GetSessionTree {
         limit: Option<usize>,
         #[serde(rename = "beforeSeq")]
@@ -357,6 +376,8 @@ pub const SUPPORTED_COMMANDS: &[&str] = &[
     "get_durable_request",
     "get_durable_runs",
     "get_state",
+    "get_changelog",
+    "set_session_name",
     "get_commands",
     "list_package_commands",
     "invoke_package_command",
@@ -370,6 +391,9 @@ pub const SUPPORTED_COMMANDS: &[&str] = &[
     "get_tool_program_child_body",
     "get_history",
     "get_session_tree",
+    "start_session_export",
+    "read_session_export",
+    "release_session_export",
     "get_session_branch",
     "append_entry",
     "get_stats",

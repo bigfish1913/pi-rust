@@ -670,6 +670,7 @@ where
         crate::rpc::external_tools::ExternalTools::new(stdout.clone(), Arc::downgrade(&lane));
     let mut external_names = Vec::new();
     let mut reclaimed = crate::rpc::reclaimed_drafts::ReclaimedDrafts::default();
+    let mut exports = crate::rpc::session_export::Exports::default();
     let file_io_router = crate::session::file_io_router(harness);
     let mut owner = RpcOwner {
         harness,
@@ -1762,6 +1763,8 @@ where
                 state["queue"]["draftRecovery"] = serde_json::json!(1);
                 Ok(state)
             }
+            "get_changelog" => crate::changelog::rpc_page(&msg),
+            "set_session_name" => rpc_set_session_name(harness, &msg).await,
             "get_reclaimed_draft" => reclaimed.read(&msg),
             "release_reclaimed_drafts" => reclaimed.release(&msg),
             "list_package_commands" => Ok(package_commands.list()),
@@ -1791,6 +1794,13 @@ where
             }
             "get_history" => rpc_get_history(&lane, harness, &msg).await,
             "get_session_tree" => crate::rpc::session_tree::page(harness, &msg).await,
+            "start_session_export" => {
+                crate::rpc::session_export::SessionExport::prepare(harness, &msg)
+                    .await
+                    .map(|export| exports.start(export))
+            }
+            "read_session_export" => exports.read(&msg),
+            "release_session_export" => exports.release(&msg),
             "get_session_branch" => rpc_get_session_branch(harness, &msg).await,
             "append_entry" => rpc_append_entry(harness, &msg).await,
             "get_stats" => rpc_get_stats(&lane, harness).await,
@@ -2394,6 +2404,21 @@ fn prompt_run_json(result: rpi_harness::agent_harness::RunResult) -> serde_json:
     serde_json::json!({"runId":result.run_id, "outcome": outcome, "finalText": final_text, "error": error})
 }
 
+pub(crate) async fn rpc_set_session_name(
+    harness: &AgentHarness,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let name = request["name"].as_str().unwrap_or_default().trim();
+    if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+        return Err("name must contain 1-120 non-control characters".into());
+    }
+    harness
+        .set_name(Some(name))
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(serde_json::json!({"sessionName":name}))
+}
+
 pub(crate) async fn rpc_get_state(
     lane: &Arc<dyn AgentLane>,
     harness: &AgentHarness,
@@ -2433,6 +2458,8 @@ pub(crate) async fn rpc_get_state(
         "leafId": leaf_id,
         "context": context,
         "sessionId": harness.session().storage().metadata().id,
+        "sessionName": harness.get_name().await.ok().flatten(),
+        "rpiVersion": crate::VERSION,
         "activeOperation": active_operation,
         "queue": {
             // Text-only view: these consumers render a single-line pending row.

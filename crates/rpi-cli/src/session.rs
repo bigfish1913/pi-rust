@@ -4618,6 +4618,10 @@ pub(crate) async fn import_session_file(
     if has_progress && header.progress_format.is_none() {
         return Err("history-only artifact has an undeclared recovery companion".into());
     }
+    // This is a copy into the current workspace, including when the source
+    // was recorded on another machine. Keep its identity and timeline.
+    header.cwd = cwd.to_owned();
+    metadata.cwd = cwd.to_owned();
     // An imported history-only artifact receives the destination's empty store.
     // Imports of live-format sessions retain their validated companion instead.
     header.progress_format = Some("assistant-progress-v1".into());

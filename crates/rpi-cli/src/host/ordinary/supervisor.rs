@@ -1200,6 +1200,15 @@ impl Backend {
         let lane = harness.lane("main");
         match kind {
             "get_state" => Ok(crate::modes::rpc_get_state(&lane, harness).await),
+            "set_session_name" => {
+                let control = self.control.lock().await;
+                self.ready(&control).map_err(|error| error.to_string())?;
+                let result = crate::modes::rpc_set_session_name(harness, msg).await?;
+                if let Some(events) = self.area_events.get() {
+                    events.session_name_changed(&result["sessionName"]);
+                }
+                Ok(result)
+            }
             "get_branch_overview" => crate::modes::rpc_get_branch_overview(&lane).await,
             "get_context_files" => crate::rpc::context_files::context_files(harness).await,
             "get_context_inventory" => crate::rpc::context_inventory::page(harness, msg).await,
@@ -1296,6 +1305,14 @@ impl Backend {
             }
             _ => Err("command is unavailable for this Host area".into()),
         }
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn prepare_export(
+        &self,
+        request: &serde_json::Value,
+    ) -> Result<crate::rpc::session_export::SessionExport, String> {
+        crate::rpc::session_export::SessionExport::prepare(&self.harness, request).await
     }
 
     pub fn unsaved_messages(&self) -> Vec<UnsavedMessage> {

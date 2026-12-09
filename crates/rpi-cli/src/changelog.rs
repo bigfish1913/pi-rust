@@ -128,6 +128,39 @@ pub fn latest_release(entries: &[ChangelogEntry], current_version: &str) -> Vec<
         .collect()
 }
 
+/// Read the bundled notes through a bounded UTF-8 cursor.
+pub(crate) fn rpc_page(request: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use std::sync::OnceLock;
+
+    const PAGE_BYTES: usize = 16 * 1024;
+    static ALL: OnceLock<String> = OnceLock::new();
+    static LATEST: OnceLock<String> = OnceLock::new();
+    let notes = if request["all"] == true {
+        ALL.get_or_init(|| format_entries(&bundled_entries()))
+    } else {
+        LATEST.get_or_init(|| format_entries(&latest_release(&bundled_entries(), crate::VERSION)))
+    };
+    let offset = match request["offset"].as_u64() {
+        Some(offset) => usize::try_from(offset).map_err(|_| "invalid changelog offset")?,
+        None => 0,
+    };
+    if !notes.is_char_boundary(offset) {
+        return Err("invalid changelog offset".into());
+    }
+    let end = notes.floor_char_boundary(offset.saturating_add(PAGE_BYTES).min(notes.len()));
+    // Prefer a whole Markdown line when there is a newline inside the page.
+    let end = if end < notes.len() {
+        notes[offset..end]
+            .rfind('\n')
+            .map_or(end, |line_end| offset + line_end + 1)
+    } else {
+        end
+    };
+    Ok(
+        serde_json::json!({"markdown":&notes[offset..end],"nextOffset":(end < notes.len()).then_some(end)}),
+    )
+}
+
 /// Migrate only legacy markers that name a release in rpi's bundled history.
 /// A foreign version (for example Pi 0.85.1) must not suppress rpi updates.
 pub fn rpi_baseline<'a>(
@@ -254,6 +287,24 @@ pub async fn load_entries(allow_network: bool) -> Vec<ChangelogEntry> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rpc_pages_reassemble_the_installed_changelog() {
+        let expected = format_entries(&bundled_entries());
+        let mut actual = String::new();
+        loop {
+            let page = rpc_page(&serde_json::json!({"all":true,"offset":actual.len()})).unwrap();
+            let markdown = page["markdown"].as_str().unwrap();
+            assert!(markdown.len() <= 16 * 1024);
+            actual.push_str(markdown);
+            if page["nextOffset"].is_null() {
+                break;
+            }
+            assert!(!markdown.is_empty());
+            assert_eq!(page["nextOffset"], actual.len());
+        }
+        assert_eq!(actual, expected);
+    }
+
     use super::*;
 
     #[test]

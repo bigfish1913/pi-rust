@@ -34,6 +34,8 @@ pub(super) const RESPONSE_TOO_LARGE: &str =
     "Host response exceeds frame budget; request a smaller page";
 const COMMANDS: &[&str] = &[
     "get_state",
+    "get_changelog",
+    "set_session_name",
     "get_branch_overview",
     "get_context_files",
     "get_context_inventory",
@@ -42,6 +44,9 @@ const COMMANDS: &[&str] = &[
     "get_message_window",
     "get_history",
     "get_session_tree",
+    "start_session_export",
+    "read_session_export",
+    "release_session_export",
     "navigate",
     "get_available_models",
     "set_model",
@@ -94,6 +99,10 @@ impl Events {
 
     pub(in crate::host) fn thinking_changed(&self, level: &Value) {
         self.send(json!({"type":"thinking_level_changed", "thinkingLevel":level}));
+    }
+
+    pub(in crate::host) fn session_name_changed(&self, name: &serde_json::Value) {
+        self.send(json!({"type":"session_name_changed", "sessionName":name}));
     }
 
     pub(in crate::host) fn session_tree_changed(&self) {
@@ -370,6 +379,7 @@ impl Session {
             send(&mut write, &json!({"type":"agent_start"})).await?;
         }
         let mut seen_dialogs = BTreeSet::new();
+        let mut exports = crate::rpc::session_export::Exports::default();
         let mut dialog_poll = tokio::time::interval(DIALOG_POLL_INTERVAL);
         dialog_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -392,11 +402,23 @@ impl Session {
                 }
             };
             let kind = command["type"].as_str().unwrap_or_default();
-            let result = tokio::time::timeout(COMMAND_TIMEOUT, self.command(kind, &command))
-                .await
-                .unwrap_or_else(|_| {
-                    Err("Host command timed out; inspect the Session before retrying".into())
-                });
+            let result = tokio::time::timeout(COMMAND_TIMEOUT, async {
+                match kind {
+                    "get_changelog" => crate::changelog::rpc_page(&command),
+                    "start_session_export" => self
+                        .client
+                        .prepare_export(&command)
+                        .await
+                        .map(|export| exports.start(export)),
+                    "read_session_export" => exports.read(&command),
+                    "release_session_export" => exports.release(&command),
+                    _ => self.command(kind, &command).await,
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err("Host command timed out; inspect the Session before retrying".into())
+            });
             let id = &command["id"];
             let mut response = match result {
                 Ok(data) => {
