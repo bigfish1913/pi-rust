@@ -15,7 +15,7 @@ use std::sync::Arc;
 use libloading::Library;
 use thiserror::Error;
 
-use rpi_plugin_sdk::{process_terminal, RpiPluginRegisterUnified, RPI_PLUGIN_ABI_VERSION_UNIFIED};
+use rpi_plugin_sdk::{RpiPluginRegisterUnified, RPI_PLUGIN_ABI_VERSION_UNIFIED};
 
 #[cfg(unix)]
 mod shared_images;
@@ -88,7 +88,6 @@ pub struct LoadedPlugin {
     /// The registry snapshot built from this plugin's registrations. The host
     /// merges snapshots from all loaded plugins into one session registry.
     pub registry: ExtensionRegistry,
-    process_terminal: Option<process_terminal::DriverExport>,
     /// Retains the plugin-scoped action bridge used by its FFI callbacks.
     pub action_bridge: Option<Arc<ActionBridge>>,
     host_api: Option<Arc<HostApi>>,
@@ -230,73 +229,6 @@ pub fn load_one(
     load_one_guarded(path, path, diagnostics, action_bridge, None)
 }
 
-/// Open an explicitly selected frontend driver without discovering agent extensions.
-pub fn load_process_terminal(path: &Path) -> std::io::Result<crate::ProcessTerminalDriver> {
-    find_process_terminal(&[path.to_path_buf()], None)?.ok_or_else(|| {
-        std::io::Error::other(format!(
-            "{} does not export a process-terminal driver",
-            path.display()
-        ))
-    })
-}
-
-/// Select a single frontend driver from trusted, caller-selected libraries.
-/// Registration runs only for the driver. A supplied resource guard remains
-/// live through its final cleanup, including a failed registration.
-pub fn find_process_terminal(
-    files: &[PathBuf],
-    host_guard: Option<Arc<dyn Send + Sync>>,
-) -> std::io::Result<Option<crate::ProcessTerminalDriver>> {
-    use std::io::Error;
-
-    let mut seen = std::collections::HashSet::new();
-    let mut selected = None;
-    for file in files {
-        let path = file.canonicalize().map_err(|error| {
-            Error::other(format!(
-                "could not resolve TUI candidate {}: {error}",
-                file.display()
-            ))
-        })?;
-        if !seen.insert(path.clone()) {
-            continue;
-        }
-        let library = open_library(&path, &path).map_err(Error::other)?;
-        // SAFETY: this only checks for the entry point in a live library.
-        if unsafe { library.get::<process_terminal::DriverExport>(process_terminal::SYMBOL) }
-            .is_ok()
-        {
-            if selected.is_some() {
-                return Err(Error::other(
-                    "--tui found multiple process-terminal extensions; select one with --tui=PATH",
-                ));
-            }
-            selected = Some((path, library));
-        }
-    }
-    let Some((path, library)) = selected else {
-        return Ok(None);
-    };
-    let plugin = Arc::new(
-        register_library(&path, library, Arc::new(NullDiagnostics), None, host_guard)
-            .map_err(|failure| Error::other(failure.error))?,
-    );
-    if plugin.registry.declared_owns_stdio() {
-        return Err(Error::other(format!(
-            "{} claims protocol stdio instead of a process terminal",
-            path.display()
-        )));
-    }
-    let export = plugin.process_terminal.ok_or_else(|| {
-        Error::other(format!(
-            "{} did not register the tui frontend flag",
-            path.display()
-        ))
-    })?;
-    // SAFETY: the registered export and its callbacks are retained by plugin.
-    unsafe { crate::ProcessTerminalDriver::new(plugin, export) }.map(Some)
-}
-
 fn load_one_guarded(
     path: &Path,
     module: &Path,
@@ -368,7 +300,6 @@ fn register_library(
         path: path.clone(),
         abi_version,
         registry: ExtensionRegistry::new(),
-        process_terminal: None,
         host_api: None,
         diagnostics: diagnostics.clone(),
         host_guard,
@@ -478,17 +409,6 @@ fn register_library(
 
     tracing::debug!(path = %path.display(), abi_version, "loaded native plugin");
 
-    if registry.has_flag("tui") {
-        // Only registrations explicitly offering --tui opt into this ABI.
-        // SAFETY: the symbol names the SDK's stable negotiation entry point.
-        loaded.process_terminal = unsafe {
-            loaded
-                .library
-                .get::<process_terminal::DriverExport>(process_terminal::SYMBOL)
-        }
-        .ok()
-        .map(|symbol| *symbol);
-    }
     loaded.registry = registry;
     Ok(loaded)
 }
@@ -587,7 +507,7 @@ pub struct PluginKeepalive {
     /// loaded, or in tests.
     #[allow(dead_code)]
     action_bridge: Option<Arc<ActionBridge>>,
-    plugins: Vec<Arc<LoadedPlugin>>,
+    plugins: Vec<LoadedPlugin>,
 }
 
 impl PluginKeepalive {
@@ -602,35 +522,12 @@ impl PluginKeepalive {
         }
     }
 
-    /// Select the single process-terminal backend from registered extensions.
-    /// Discovery never calls into the plugin until uniqueness is established.
-    pub fn open_process_terminal(&self) -> std::io::Result<crate::ProcessTerminalDriver> {
-        let mut exports = self
-            .plugins
-            .iter()
-            .filter_map(|plugin| plugin.process_terminal.map(|export| (plugin, export)));
-        let (plugin, export) = exports.next().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "--tui requires a loaded process-terminal extension such as rpi-tui-extension",
-            )
-        })?;
-        if exports.next().is_some() {
-            return Err(std::io::Error::other(
-                "--tui found multiple process-terminal extensions; load exactly one",
-            ));
-        }
-        // SAFETY: the registered export is called with its own plugin retained
-        // through negotiation and all driver calls, including destroy.
-        unsafe { crate::ProcessTerminalDriver::new(Arc::clone(plugin), export) }
-    }
-
     /// Observe each owned plugin's final cleanup without retaining its code.
     /// Legacy raw `libraries` supplied to `new` have no cleanup receipts.
     pub fn cleanup_receipts(&self) -> Vec<PluginCleanupReceipt> {
         self.plugins
             .iter()
-            .map(|plugin| plugin.cleanup_receipt())
+            .map(LoadedPlugin::cleanup_receipt)
             .collect()
     }
 
@@ -978,7 +875,7 @@ fn load_session_mixed_impl(
     let loaded_paths: Vec<PathBuf> = loaded.iter().map(|p| p.path.clone()).collect();
     let session_registry = merge_registries(&mut loaded);
     let mut keepalive = PluginKeepalive::new(Vec::new(), action_bridge.clone());
-    keepalive.plugins = loaded.into_iter().map(Arc::new).collect();
+    keepalive.plugins = loaded;
     let snapshot = Arc::new(session_registry.snapshot());
     let keepalive = Arc::new(keepalive);
     ExtensionSession {
@@ -1005,7 +902,7 @@ pub struct PluginLoadCustody {
 impl PluginLoadCustody {
     fn from_plugins(plugins: Vec<LoadedPlugin>) -> Self {
         let mut keepalive = PluginKeepalive::new(Vec::new(), None);
-        keepalive.plugins = plugins.into_iter().map(Arc::new).collect();
+        keepalive.plugins = plugins;
         Self {
             keepalive: Arc::new(keepalive),
         }

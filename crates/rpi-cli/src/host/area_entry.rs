@@ -1,10 +1,6 @@
 //! Early CLI entry for native Host areas.
 
-use std::path::PathBuf;
-
-use crate::args::Args;
-
-const HELP: &str = "Usage: rpi --native-host [area] [--agent name] [--mode json|rpc] [--tui[=PATH]]\n       rpi --native-host --restore-areas\n\nJoin the native Host for an area, starting it on first use. The default\narea is configured in $RPI_CODING_AGENT_DIR/host.json. macOS only.\nUse --mode json to report the selected Host and Session.\nUse --restore-areas to start the initialized daemons listed in restoreAreas.";
+const HELP: &str = "Usage: rpi --native-host [area] [--agent name] [--mode json|rpc]\n       rpi --native-host --restore-areas\n\nJoin the native Host for an area, starting it on first use. The default\narea is configured in $RPI_CODING_AGENT_DIR/host.json. macOS only.\nUse --mode json to report the selected Host and Session.\nUse --restore-areas to start the initialized daemons listed in restoreAreas.";
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -29,17 +25,17 @@ pub(crate) async fn run(argv: &[String]) -> i32 {
         eprintln!("error: detached Host areas are currently supported on macOS");
         return 1;
     }
-    let Some((name, agent, mode, frontend)) = parse(argv) else {
+    let Some((name, agent, mode)) = parse(argv) else {
         eprintln!("{HELP}");
         return 2;
     };
     #[cfg(not(target_os = "macos"))]
     let result: Result<(), String> = {
-        let _ = (name, agent, mode, frontend);
+        let _ = (name, agent, mode);
         Err("detached Host areas are currently supported on macOS".into())
     };
     #[cfg(target_os = "macos")]
-    let result = enter(name, agent, mode, frontend).await;
+    let result = enter(name, agent, mode).await;
     match result {
         Ok(()) => 0,
         Err(error) => {
@@ -52,7 +48,7 @@ pub(crate) async fn run(argv: &[String]) -> i32 {
 #[cfg(target_os = "macos")]
 pub(crate) async fn run_default_terminal() -> Option<i32> {
     let result = match super::area::join_default_terminal().await {
-        Ok(Some(connection)) => super::area_terminal::run(connection, false, None).await,
+        Ok(Some(connection)) => super::area_terminal::run(connection, false).await,
         Ok(None) => return None,
         Err(error) => Err(error),
     };
@@ -73,7 +69,7 @@ pub(super) fn valid_name(name: &str) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
 }
 
-fn parse(argv: &[String]) -> Option<(Option<String>, Option<String>, Mode, Args)> {
+fn parse(argv: &[String]) -> Option<(Option<String>, Option<String>, Mode)> {
     let (flag, mut rest) = argv.split_first()?;
     let area = if let Some(value) = flag.strip_prefix("--host=") {
         Some(value.to_owned())
@@ -89,28 +85,10 @@ fn parse(argv: &[String]) -> Option<(Option<String>, Option<String>, Mode, Args)
     };
     let mut agent = None;
     let mut mode = Mode::Terminal;
-    let mut frontend = Args::default();
-    while let Some((flag, tail)) = rest.split_first() {
-        let explicit = flag.strip_prefix("--tui=");
-        if flag == "--tui" || explicit.is_some() {
-            if frontend.tui_extension || explicit == Some("") {
-                return None;
-            }
-            frontend.tui_extension = true;
-            frontend.tui_driver = explicit.map(PathBuf::from);
-            rest = tail;
-            continue;
-        }
-        let (value, tail) = tail.split_first()?;
-        rest = tail;
-        match [flag, value] {
+    for option in rest.chunks(2) {
+        match option {
             [flag, value] if flag == "--agent" && agent.is_none() && valid_name(value) => {
                 agent = Some(value.clone());
-            }
-            [flag, value]
-                if matches!(flag.as_str(), "--extension" | "-e") && !value.starts_with('-') =>
-            {
-                frontend.extension.push(PathBuf::from(value));
             }
             [flag, value] if flag == "--mode" && matches!(mode, Mode::Terminal) => {
                 mode = match value.as_str() {
@@ -122,22 +100,11 @@ fn parse(argv: &[String]) -> Option<(Option<String>, Option<String>, Mode, Args)
             _ => return None,
         }
     }
-    if (frontend.tui_extension && !matches!(mode, Mode::Terminal))
-        || (!frontend.tui_extension && !frontend.extension.is_empty())
-    {
-        return None;
-    }
-    Some((area, agent, mode, frontend))
+    Some((area, agent, mode))
 }
 
 #[cfg(target_os = "macos")]
-async fn enter(
-    name: Option<String>,
-    agent: Option<String>,
-    mode: Mode,
-    frontend: Args,
-) -> Result<(), String> {
-    let terminal = crate::interactive_tui::ExtensionTerminal::open_frontend(&frontend)?;
+async fn enter(name: Option<String>, agent: Option<String>, mode: Mode) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let connection = super::area::join(name, agent.as_deref(), cwd).await?;
     let host = connection.client.welcome();
@@ -150,7 +117,7 @@ async fn enter(
         });
         writeln!(std::io::stdout().lock(), "{state}").map_err(|e| e.to_string())?;
     } else {
-        return super::area_terminal::run(connection, matches!(mode, Mode::Rpc), terminal).await;
+        return super::area_terminal::run(connection, matches!(mode, Mode::Rpc)).await;
     }
     Ok(())
 }

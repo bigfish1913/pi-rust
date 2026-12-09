@@ -17,11 +17,11 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use rpi_tui::{
-    bold as tui_bold, Component, Container, Editor, Focusable, FooterComponent, ScrollView,
-    StackChild, StackEntry, StatusIndicator, Text, TuiAltScreen, VStack, WorkingState, TUI,
+    bold as tui_bold, Component, Container, Editor, Focusable, FooterComponent, ProcessTerminal,
+    ScrollView, StackChild, StackEntry, StatusIndicator, Text, TuiAltScreen, VStack, WorkingState,
+    TUI,
 };
 
-use crate::interactive_tui::ExtensionTerminal;
 use crate::session_driver::{DriverCommand, DriverEvent, DriverStatus, SessionDriver};
 use crate::transcript_view::TranscriptView;
 
@@ -31,14 +31,13 @@ use dialogs::ShellDialogs;
 /// Drive the generic shell against `driver` until the user exits (or the
 /// driver's event stream ends). `addr` is a display label for the banner.
 pub async fn run_driver_tui<D: SessionDriver>(driver: &D, addr: &str) -> Result<(), String> {
-    run_driver_tui_with_terminal(driver, addr, true, None).await
+    run_driver_tui_with_echo(driver, addr, true).await
 }
 
-pub(crate) async fn run_driver_tui_with_terminal<D: SessionDriver>(
+pub(crate) async fn run_driver_tui_with_echo<D: SessionDriver>(
     driver: &D,
     addr: &str,
     echo_prompt: bool,
-    terminal: Option<ExtensionTerminal>,
 ) -> Result<(), String> {
     let mut events = driver
         .events()
@@ -82,7 +81,7 @@ pub(crate) async fn run_driver_tui_with_terminal<D: SessionDriver>(
     let root: Arc<dyn Component> = Arc::new(root);
 
     let tui = Arc::new(TuiAltScreen::new(
-        ExtensionTerminal::output(terminal.as_ref()),
+        Box::new(ProcessTerminal::new()),
         false,
         None,
     ));
@@ -104,8 +103,13 @@ pub(crate) async fn run_driver_tui_with_terminal<D: SessionDriver>(
     let stop_reader = reader_stop.clone();
     let reader = tokio::task::spawn_blocking(move || {
         while !stop_reader.is_cancelled() {
-            match ExtensionTerminal::read_event(terminal.as_ref(), Duration::from_millis(50)) {
-                Ok(Some(event)) => {
+            match crossterm::event::poll(Duration::from_millis(50)) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => break,
+            }
+            match crossterm::event::read() {
+                Ok(event) => {
                     // The size is adopted from `Event::Resize` in the run loop
                     // below. Refreshing on every event used to invalidate the
                     // painted frame on each keystroke (a full repaint per key)
@@ -114,7 +118,6 @@ pub(crate) async fn run_driver_tui_with_terminal<D: SessionDriver>(
                         break;
                     }
                 }
-                Ok(None) => continue,
                 Err(_) => break,
             }
         }

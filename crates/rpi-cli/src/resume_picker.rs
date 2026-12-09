@@ -7,10 +7,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use rpi_tui::{
-    Container, SelectItem, SelectList, SelectListLayoutOptions, Spacer, Text, TuiAltScreen, TUI,
+    Container, ProcessTerminal, SelectItem, SelectList, SelectListLayoutOptions, Spacer, Text,
+    TuiAltScreen, TUI,
 };
-
-use crate::interactive_tui::ExtensionTerminal;
 
 /// Select a project session and return its ID before the main harness is built.
 ///
@@ -55,14 +54,6 @@ fn build_picker_view(items: Vec<SelectItem>) -> (Arc<Container>, Arc<SelectList>
 }
 
 pub(crate) async fn select_in_dir(cwd: &Path, dir: &Path) -> Result<Option<String>, String> {
-    select_in_dir_with_terminal(cwd, dir, None).await
-}
-
-pub(crate) async fn select_in_dir_with_terminal(
-    cwd: &Path,
-    dir: &Path,
-    terminal: Option<ExtensionTerminal>,
-) -> Result<Option<String>, String> {
     let cwd_text = cwd.to_string_lossy().into_owned();
     // Same default scope as the in-TUI `/session` picker: current project
     // first, All is an explicit Tab away (fork issue #13).
@@ -82,7 +73,7 @@ pub(crate) async fn select_in_dir_with_terminal(
     let (root, list, search) = build_picker_view(items);
 
     let tui = Arc::new(TuiAltScreen::new(
-        ExtensionTerminal::output(terminal.as_ref()),
+        Box::new(ProcessTerminal::new()),
         false,
         None,
     ));
@@ -117,14 +108,18 @@ pub(crate) async fn select_in_dir_with_terminal(
             .build()
             .map_err(|e| format!("session picker runtime: {e}"))?;
         loop {
-            let Some(event) =
-                ExtensionTerminal::read_event(terminal.as_ref(), Duration::from_millis(100))
-                    .map_err(|error| format!("could not read terminal input: {error}"))?
-            else {
-                // A resize event can be missed, and the picker has no other tick.
-                input_tui.ensure_size();
-                continue;
-            };
+            match crossterm::event::poll(Duration::from_millis(100)) {
+                Ok(true) => {}
+                // Watchdog: a resize event can be missed, and this picker owns
+                // no periodic tick of its own.
+                Ok(false) => {
+                    input_tui.ensure_size();
+                    continue;
+                }
+                Err(e) => return Err(format!("could not read terminal input: {e}")),
+            }
+            let event = crossterm::event::read()
+                .map_err(|e| format!("could not read terminal input: {e}"))?;
             match event {
                 Event::Resize(..) => input_tui.note_resize(),
                 other => {

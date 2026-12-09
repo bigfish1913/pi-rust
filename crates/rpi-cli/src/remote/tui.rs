@@ -5,20 +5,11 @@
 //! [`crate::session_driver::RemoteDriver`].
 
 use crate::app::EXIT_RUNTIME;
-use crate::interactive_tui::ExtensionTerminal;
 use crate::session_driver::RemoteDriver;
-use crate::tui_shell::run_driver_tui_with_terminal;
+use crate::tui_shell::run_driver_tui;
 
 /// Connect to a server and run the interactive client until the user exits.
 pub async fn run(addr: &str, token: Option<&str>) -> i32 {
-    run_with_terminal(addr, token, None).await
-}
-
-pub(crate) async fn run_with_terminal(
-    addr: &str,
-    token: Option<&str>,
-    terminal: Option<ExtensionTerminal>,
-) -> i32 {
     let driver = match RemoteDriver::connect(addr, token).await {
         Ok(driver) => driver,
         Err(error) => {
@@ -26,7 +17,7 @@ pub(crate) async fn run_with_terminal(
             return EXIT_RUNTIME;
         }
     };
-    let code = match run_driver_tui_with_terminal(&driver, addr, true, terminal).await {
+    let code = match run_driver_tui(&driver, addr).await {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("error: {error}");

@@ -159,10 +159,6 @@ pub struct Args {
     pub host: Option<String>,
     pub mode: Mode,
     pub rpc_message_updates: RpcMessageUpdates,
-    /// `--tui` selects a loaded process-terminal extension.
-    pub tui_extension: bool,
-    /// `--tui=PATH` selects a frontend library before agent resources load.
-    pub tui_driver: Option<PathBuf>,
     /// `--tui-mode regular|fullscreen` controls the interactive terminal
     /// buffer. macOS defaults to regular so native selection and terminal
     /// scrollback remain available together; other platforms use fullscreen.
@@ -379,7 +375,6 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
     let mut i = 0;
     let mut host_arg_count = 0;
     let mut host_tui_arg_count = 0;
-    let mut host_tui_extension_arg_count = 0;
     let mut unsupported_host_rpc_flag = None;
     while i < args.len() {
         let arg = args[i].clone();
@@ -489,24 +484,6 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
                         )),
                     }
                 }
-            }
-            "--tui" => {
-                if result.tui_extension {
-                    result
-                        .errors
-                        .push("--tui may only be specified once".into());
-                }
-                if let Some(path) = &inline {
-                    if path.is_empty() {
-                        result
-                            .errors
-                            .push("--tui=PATH requires a library path".into());
-                    } else {
-                        result.tui_driver = Some(PathBuf::from(path));
-                    }
-                }
-                host_tui_arg_count += 1;
-                result.tui_extension = true;
             }
             "--tui-mode" => {
                 if let Some(v) = take_value(&mut result, "--tui-mode") {
@@ -678,7 +655,6 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
             }
             "--extension" | "-e" => {
                 if let Some(v) = take_value(&mut result, &flag_key) {
-                    host_tui_extension_arg_count += if inline.is_some() { 1 } else { 2 };
                     result.extension.push(PathBuf::from(v));
                 }
             }
@@ -813,22 +789,13 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
         .errors
         .extend(fork_errors.into_iter().map(str::to_owned));
 
-    if result.tui_extension
-        && (result.print || result.mode != Mode::Text || (result.host.is_some() && result.mini))
-    {
-        result.errors.push("--tui requires interactive mode".into());
-    }
-
-    if result.tui_extension {
-        host_tui_arg_count += host_tui_extension_arg_count;
-    }
     if result.host.is_some()
         && !result.mini
         && result.mode != Mode::Rpc
         && args.len() != host_arg_count + host_tui_arg_count
     {
         result.errors.push(
-            "Host TUI accepts --tui[=PATH], --extension with --tui, --tui-mode, --tui-footer, --theme and --no-themes; prompt options require --mini"
+            "Host TUI accepts --tui-mode, --tui-footer, --theme and --no-themes; prompt options require --mini"
                 .into(),
         );
     }
@@ -979,7 +946,6 @@ pub fn print_help() {
                                  (no local provider/tools/session; all agent work is remote)
   --token <token>                Auth token for `--connect` (printed by `--server`; may also
                                  be provided via the RPI_SERVER_TOKEN env var)
-  --tui[=PATH]                  Use a process-terminal extension; PATH selects a frontend library
   --tui-mode <mode>              TUI buffer: regular or fullscreen (macOS default: regular)
   --tui-footer <mode>            Native TUI footer: full (default), context, hidden, or auto
   --list-models [search]         List available models (with optional fuzzy search)
@@ -1769,31 +1735,6 @@ mod tests {
         let a = parse_args(&s(&["--no-themes"]));
         assert!(a.no_themes);
         assert!(a.ignored.is_empty());
-    }
-
-    #[test]
-    fn tui_extension_is_a_switch_and_requires_interactive_mode() {
-        let parsed = parse_args(&s(&["--tui", "hello", "--tui-mode=fullscreen"]));
-        assert!(parsed.errors.is_empty());
-        assert!(parsed.tui_extension);
-        assert_eq!(parsed.messages, ["hello"]);
-        assert_eq!(parsed.tui_mode, TuiMode::Fullscreen);
-        let host = parse_args(&s(&["--host", "--tui=terminal.dylib"]));
-        assert!(host.errors.is_empty(), "{:?}", host.errors);
-        assert_eq!(
-            host.tui_driver.as_deref(),
-            Some(std::path::Path::new("terminal.dylib"))
-        );
-        for args in [
-            &["--tui="][..],
-            &["--tui", "--tui=terminal.dylib"],
-            &["--tui", "--print"],
-            &["--tui", "--mode=rpc"],
-            &["--tui", "--mode=json"],
-            &["--tui", "--host", "--mini"],
-        ] {
-            assert!(!parse_args(&s(args)).errors.is_empty(), "{args:?}");
-        }
     }
 
     #[test]

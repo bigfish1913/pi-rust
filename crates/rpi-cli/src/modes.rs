@@ -3686,47 +3686,6 @@ pub async fn interactive(
     startup: InteractiveStartup<'_>,
     reload_context: &crate::session::ReloadContext,
 ) -> i32 {
-    interactive_with_driver(
-        harness,
-        event_rx,
-        args,
-        model_catalog,
-        startup,
-        reload_context,
-        None,
-    )
-    .await
-}
-
-pub(crate) async fn interactive_with_driver(
-    harness: &AgentHarness,
-    event_rx: Option<tokio::sync::broadcast::Receiver<rpi_agent::AgentEvent>>,
-    args: &Args,
-    model_catalog: Vec<rpi_ai::Model>,
-    startup: InteractiveStartup<'_>,
-    reload_context: &crate::session::ReloadContext,
-    selected: Option<crate::interactive_tui::ExtensionTerminal>,
-) -> i32 {
-    use crate::interactive_tui::InteractiveTerminal;
-
-    let terminal = if let Some(selected) = selected {
-        InteractiveTerminal::Extension(selected)
-    } else if args.tui_extension {
-        let keepalive = reload_context
-            .extension_session
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .keepalive();
-        match keepalive.open_process_terminal() {
-            Ok(driver) => InteractiveTerminal::extension(driver),
-            Err(error) => {
-                eprintln!("error: {error}");
-                return crate::app::EXIT_USAGE;
-            }
-        }
-    } else {
-        InteractiveTerminal::Process
-    };
     Box::pin(interactive_with_terminal(
         harness,
         event_rx,
@@ -3734,7 +3693,7 @@ pub(crate) async fn interactive_with_driver(
         model_catalog,
         startup,
         reload_context,
-        terminal,
+        crate::interactive_tui::InteractiveTerminal::Process,
     ))
     .await
 }

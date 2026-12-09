@@ -4,11 +4,11 @@ use std::io;
 use std::sync::{mpsc as blocking, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crossterm::event::Event;
+use crossterm::event::{self, Event};
 use crossterm::terminal::WindowSize;
 use rpi_harness::agent_harness::{AgentHarness, AgentLane};
 use rpi_tui::terminal_image::{ImageProtocol, TerminalCapabilities};
-use rpi_tui::{InputEvent, Terminal, TerminalInfo};
+use rpi_tui::{InputEvent, ProcessTerminal, Terminal, TerminalInfo};
 use serde::{Deserialize, Serialize};
 use tokio::io::BufReader;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -16,7 +16,6 @@ use tokio::sync::mpsc;
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use crate::args::TuiFooter;
-use crate::interactive_tui::ExtensionTerminal;
 
 use super::terminal_event::EventDef;
 use super::{read_json, write_json};
@@ -52,15 +51,16 @@ struct AttachmentGeometry {
 }
 
 impl TerminalRequest {
-    pub fn new(args: &crate::args::Args, terminal: &dyn Terminal) -> Self {
+    pub fn new(args: &crate::args::Args) -> Self {
+        let terminal = ProcessTerminal::new();
         Self {
             regular: args.tui_mode == crate::args::TuiMode::Regular,
             footer: args.tui_footer,
             theme: args.theme.clone(),
             no_themes: args.no_themes,
             geometry: AttachmentGeometry {
-                size: Geometry::read(terminal),
-                osc52_max_encoded_length: crate::interactive_tui::attachment_osc52_limit(terminal),
+                size: Geometry::read(&terminal),
+                osc52_max_encoded_length: crate::interactive_tui::attachment_osc52_limit(&terminal),
             },
             images: match rpi_tui::terminal_image::detect_capabilities().protocol {
                 ImageProtocol::None => ImageSupport::None,
@@ -87,7 +87,7 @@ struct Geometry {
 }
 
 impl Geometry {
-    fn read(terminal: &dyn Terminal) -> Self {
+    fn read(terminal: &ProcessTerminal) -> Self {
         let info = terminal.info();
         let size = terminal.window_size();
         let size = size.as_ref();
@@ -442,7 +442,7 @@ pub(super) async fn serve(
 }
 
 struct ClientTerminal {
-    terminal: Box<dyn Terminal>,
+    terminal: ProcessTerminal,
     raw: bool,
     fullscreen: bool,
 }
@@ -461,8 +461,6 @@ impl Drop for ClientTerminal {
 pub(super) async fn attach(
     mut input: BufReader<OwnedReadHalf>,
     output: OwnedWriteHalf,
-    terminal: Box<dyn Terminal>,
-    driver: Option<ExtensionTerminal>,
 ) -> Result<i32, String> {
     let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
     let read = async move {
@@ -476,7 +474,7 @@ pub(super) async fn attach(
         std::future::pending::<()>().await;
     };
     tokio::select! {
-        result = attach_terminal(rx, output, terminal, driver) => result,
+        result = attach_terminal(rx, output) => result,
         _ = read => unreachable!(),
     }
 }
@@ -484,15 +482,13 @@ pub(super) async fn attach(
 async fn attach_terminal(
     mut input: mpsc::Receiver<Result<Option<Output>, String>>,
     mut output: OwnedWriteHalf,
-    terminal: Box<dyn Terminal>,
-    driver: Option<ExtensionTerminal>,
 ) -> Result<i32, String> {
     let mut tty = ClientTerminal {
-        terminal,
+        terminal: ProcessTerminal::new(),
         raw: false,
         fullscreen: false,
     };
-    let mut geometry = Geometry::read(tty.terminal.as_ref());
+    let mut geometry = Geometry::read(&tty.terminal);
     let mut timer = tokio::time::interval(IO_INTERVAL);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut next_resize_check = Instant::now();
@@ -512,7 +508,7 @@ async fn attach_terminal(
                     if raw { tty.terminal.enter_raw_mode(); } else { tty.terminal.exit_raw_mode(); }
                     tty.raw = raw;
                     if raw {
-                        let current = Geometry::read(tty.terminal.as_ref());
+                        let current = Geometry::read(&tty.terminal);
                         if current != geometry {
                             write_json(&mut output, &Input::Geometry(current)).await?;
                             geometry = current;
@@ -533,7 +529,7 @@ async fn attach_terminal(
             _ = timer.tick() => {
                 if tty.raw && Instant::now() >= next_resize_check {
                     tty.terminal.refresh_size();
-                    let current = Geometry::read(tty.terminal.as_ref());
+                    let current = Geometry::read(&tty.terminal);
                     if geometry != current {
                         write_json(&mut output, &Input::Geometry(current)).await?;
                         geometry = current;
@@ -542,11 +538,10 @@ async fn attach_terminal(
                 }
                 if tty.raw {
                     for _ in 0..32 {
-                        let Some(event) = ExtensionTerminal::read_event(driver.as_ref(), Duration::ZERO)
-                            .map_err(|error| error.to_string())?
-                        else {
+                        if !event::poll(Duration::ZERO).map_err(|error| error.to_string())? {
                             break;
-                        };
+                        }
+                        let event = event::read().map_err(|error| error.to_string())?;
                         let event = crate::interactive_tui::normalize_decoded_event(event);
                         write_json(&mut output, &Input::Event(event)).await?;
                     }

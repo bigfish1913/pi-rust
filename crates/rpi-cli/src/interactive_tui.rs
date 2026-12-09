@@ -43,8 +43,8 @@ use run::*;
 #[cfg(unix)]
 pub(crate) use run::{attachment_osc52_limit, edit_draft};
 mod terminal;
+pub(crate) use terminal::InteractiveTerminal;
 use terminal::TerminalInput;
-pub(crate) use terminal::{ExtensionTerminal, InteractiveTerminal};
 mod events;
 use events::*;
 mod selectors;
@@ -89,19 +89,19 @@ use rpi_harness::agent_harness::{AgentHarness, AgentLane, HarnessRunOutcome};
 use rpi_harness::session::types::{Entry, EntryOrder, EntryQuery};
 use rpi_tui::program_status::{BlockedKind, ProgramState, ProgramStatus, ReplyFilter};
 use rpi_tui::scroll_view::{OverscrollMode, ScrollbarMode};
-use rpi_tui::{bold as tui_bold, theme as current_theme};
 #[cfg(test)]
-use rpi_tui::{strip_ansi, ProcessTerminal};
+use rpi_tui::strip_ansi;
+use rpi_tui::{bold as tui_bold, theme as current_theme};
 use rpi_tui::{
     AltScreenSearch, AssistantBlock, AssistantMessageComponent, AssistantMessageOptions,
     AutocompleteItem, AutocompleteManager, AutocompleteSuggestions, BashExecutionComponent,
     BashTruncation, CombinedAutocompleteProvider, Component, Container, DynamicBorder, Editor,
     EditorOptions, EditorStyle, FilePathAutocompleteProvider, Focusable, FollowMode,
-    FooterComponent, Image, ImageOptions, Input, Loader, Markdown, ScrollView, ScrollViewOptions,
-    SearchBar, SearchableSelectList, SelectItem, SelectList, SettingItem, SettingsList,
-    SlashCommand as SlashCommandEntry, SlashCommandAutocompleteProvider, Spacer, StackChild,
-    StackEntry, StatusIndicator, Text, ThemeManager, ToolExecutionComponent, ToolStatus,
-    TuiAltScreen, UserMessageComponent, VStack, WorkingState, TUI,
+    FooterComponent, Image, ImageOptions, Input, Loader, Markdown, ProcessTerminal, ScrollView,
+    ScrollViewOptions, SearchBar, SearchableSelectList, SelectItem, SelectList, SettingItem,
+    SettingsList, SlashCommand as SlashCommandEntry, SlashCommandAutocompleteProvider, Spacer,
+    StackChild, StackEntry, StatusIndicator, Text, ThemeManager, ToolExecutionComponent,
+    ToolStatus, TuiAltScreen, UserMessageComponent, VStack, WorkingState, TUI,
 };
 
 #[allow(unused_imports)]
@@ -2109,7 +2109,7 @@ pub(crate) async fn interactive_tui_with_terminal(
                 "--- rpi TUI key trace start pid={} TERM={} raw_mode={} ---",
                 std::process::id(),
                 std::env::var("TERM").unwrap_or_else(|_| "(unset)".to_string()),
-                terminal_for_key.is_raw_mode(),
+                crossterm::terminal::is_raw_mode_enabled().unwrap_or(false),
             ));
         }
         loop {

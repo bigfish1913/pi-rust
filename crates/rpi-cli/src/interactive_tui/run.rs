@@ -612,7 +612,7 @@ pub(super) fn copy_to_clipboard(
     text: &str,
 ) -> bool {
     match session {
-        InteractiveTerminal::Process | InteractiveTerminal::Extension(_) => {
+        InteractiveTerminal::Process => {
             let terminal = tui.terminal();
             if is_remote_session() {
                 return emit_osc52(terminal, text, osc52_max_encoded_length());
