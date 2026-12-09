@@ -385,6 +385,7 @@ pub async fn rpc(
             message_updates,
             native_durable: false,
             home: crate::config::AgentHome::process(),
+            reload: None,
         },
     )
     .await
@@ -398,6 +399,7 @@ pub struct RpcOptions {
     pub message_updates: crate::args::RpcMessageUpdates,
     pub native_durable: bool,
     pub home: crate::config::AgentHome,
+    pub reload: Option<crate::session::ReloadContext>,
 }
 
 /// [`rpc_with_durable`] with the session's explicit agent home, so RPC
@@ -457,6 +459,7 @@ pub(crate) async fn rpc_host_session<R, W>(
             message_updates: context.args.rpc_message_updates,
             native_durable: context.args.native_durable,
             home,
+            reload: Some(context.clone()),
         },
         true,
         RpcLifetime {
@@ -597,6 +600,7 @@ where
             message_updates,
             native_durable: false,
             home: crate::config::AgentHome::process(),
+            reload: None,
         },
         true,
         RpcLifetime::default(),
@@ -629,7 +633,7 @@ fn child_observation_host(
 async fn rpc_with_native_durable_io<R, W>(
     harness: &AgentHarness,
     mut agent_events: Option<tokio::sync::broadcast::Receiver<AgentEvent>>,
-    model_catalog: Vec<rpi_ai::Model>,
+    mut model_catalog: Vec<rpi_ai::Model>,
     options: RpcOptions,
     correlated_execution: bool,
     lifetime: RpcLifetime,
@@ -642,11 +646,12 @@ where
 {
     let RpcOptions {
         ui_dialog,
-        oauth_snapshot,
+        mut oauth_snapshot,
         extension_session,
         message_updates,
         native_durable,
         home,
+        reload,
     } = options;
     let phase_diagnostics =
         std::env::var_os("RPI_RPC_DIAGNOSTICS").is_some_and(|value| value != "0");
@@ -836,6 +841,12 @@ where
     };
     let package_commands = crate::resource_selection::package_commands(harness);
     let mut ready = rpc_protocol::ready(message_updates);
+    if reload.is_some() && !harness.has_exact_resources() {
+        ready["supportedCommands"]
+            .as_array_mut()
+            .expect("ready lists commands")
+            .push(serde_json::json!("reload_resources"));
+    }
     if child_observation_host(extension_session.as_ref()).is_some() {
         use crate::extensions_actions::{
             child_observation_capabilities, CHILD_OBSERVATION_COMMANDS,
@@ -1697,6 +1708,39 @@ where
                 }
             }
             "get_context_files" => crate::rpc::context_files::context_files(harness).await,
+            "reload_resources" => {
+                if let Some(context) = &reload {
+                    if run_active.load(std::sync::atomic::Ordering::Acquire)
+                        || command_tasks.iter().any(|task| !task.is_finished())
+                        || lane
+                            .snapshot()
+                            .await
+                            .map_or(true, |state| state.active.is_some())
+                    {
+                        Err("wait for active operations before reloading resources".into())
+                    } else if !external_names.is_empty() {
+                        Err("remove configured external tools before reloading resources".into())
+                    } else {
+                        // The old snapshot can hold DLL residency through retirement.
+                        drop(oauth_snapshot.take());
+                        let outcome =
+                            crate::session::reload_extension_resources(harness, context).await;
+                        oauth_snapshot = context.extension_session.lock().unwrap().snapshot_arc();
+                        if !outcome.had_errors {
+                            model_catalog = context
+                                .catalog
+                                .read()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .clone();
+                        }
+                        Ok(serde_json::json!({"summary":outcome.summary,
+                            "details":outcome.details,"hadWarnings":outcome.had_warnings,
+                            "hadErrors":outcome.had_errors}))
+                    }
+                } else {
+                    Err("resource reload is unavailable for this RPC session".into())
+                }
+            }
             "get_state" => Ok(rpc_get_state(&lane, harness).await),
             "list_package_commands" => Ok(package_commands.list()),
             "get_commands" => {
@@ -1724,6 +1768,7 @@ where
                 crate::rpc::tool_program_queries::body(harness, &msg).await
             }
             "get_history" => rpc_get_history(&lane, harness, &msg).await,
+            "get_session_tree" => crate::rpc::session_tree::page(harness, &msg).await,
             "get_session_branch" => rpc_get_session_branch(harness, &msg).await,
             "append_entry" => rpc_append_entry(harness, &msg).await,
             "get_stats" => rpc_get_stats(&lane, harness).await,
@@ -1731,6 +1776,9 @@ where
             "queue_message" => rpc_queue_message(&lane, &msg).await,
             "cancel_queued" => rpc_cancel_queued(&lane, &msg).await,
             "clear_queue" => rpc_clear_queue(&lane).await,
+            "navigate" if run_active.load(std::sync::atomic::Ordering::Acquire) => {
+                Err("cannot navigate while a run or prompt validation is active".into())
+            }
             "navigate" => rpc_navigate(&lane, &msg, extension_session.as_ref()).await,
             "get_available_models" => Ok(rpc_get_available_models(&model_catalog)),
             "get_auth_status" => Ok(rpc_get_auth_status(
@@ -2859,7 +2907,7 @@ async fn rpc_clear_queue(lane: &Arc<dyn AgentLane>) -> Result<serde_json::Value,
     }))
 }
 
-async fn rpc_navigate(
+pub(crate) async fn rpc_navigate(
     lane: &Arc<dyn AgentLane>,
     msg: &serde_json::Value,
     extension_session: Option<&crate::session::ExtensionSessionCell>,
@@ -4834,6 +4882,7 @@ mod tests {
                     message_updates: crate::args::RpcMessageUpdates::default(),
                     native_durable: false,
                     home: crate::config::AgentHome::process(),
+                    reload: None,
                 },
                 correlated_execution,
                 RpcLifetime::default(),

@@ -54,6 +54,12 @@ pub enum Command {
     /// Read-only prompt provenance: the files the host actually composed into
     /// this session's system prompt, in load order. Carries no payload.
     GetContextFiles,
+    ReloadResources,
+    GetSessionTree {
+        limit: Option<usize>,
+        #[serde(rename = "beforeSeq")]
+        before_seq: Option<u64>,
+    },
     /// Native durable v1 shapes; strict validation belongs to its bounded adapter.
     GetDurableState {
         version: u32,
@@ -343,6 +349,7 @@ pub const SUPPORTED_COMMANDS: &[&str] = &[
     "get_tool_program_child_phases",
     "get_tool_program_child_body",
     "get_history",
+    "get_session_tree",
     "get_session_branch",
     "append_entry",
     "get_stats",

@@ -1209,6 +1209,7 @@ impl Backend {
             "get_message_summaries" => crate::rpc::message_queries::summaries(harness, msg).await,
             "get_message_window" => crate::rpc::message_queries::window(harness, msg).await,
             "get_history" => crate::modes::rpc_get_history(&lane, harness, msg).await,
+            "get_session_tree" => crate::rpc::session_tree::page(harness, msg).await,
             "get_available_models" => Ok(crate::modes::rpc_get_available_models(&self.area_models)),
             "get_commands" => {
                 let scope = self
@@ -1238,7 +1239,7 @@ impl Backend {
             "get_available_thinking_levels" => {
                 Ok(crate::modes::rpc_get_available_thinking_levels(&lane).await)
             }
-            "set_model" | "set_thinking_level" => {
+            "set_model" | "set_thinking_level" | "navigate" => {
                 // Serialize the live setting with run admission and owner close.
                 let control = self.control.lock().await;
                 self.ready(&control).map_err(|error| error.to_string())?;
@@ -1250,7 +1251,15 @@ impl Backend {
                 {
                     return Err(BackendError::Busy.to_string());
                 }
-                if kind == "set_model" {
+                if kind == "navigate" {
+                    let result = crate::modes::rpc_navigate(&lane, msg, None).await?;
+                    if result["outcome"] == "completed" {
+                        if let Some(events) = self.area_events.get() {
+                            events.session_tree_changed();
+                        }
+                    }
+                    Ok(result)
+                } else if kind == "set_model" {
                     let id = msg
                         .get("modelId")
                         .or_else(|| msg.get("model"))

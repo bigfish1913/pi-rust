@@ -818,6 +818,7 @@ async fn run_inner() -> i32 {
                             message_updates: parsed.rpc_message_updates,
                             native_durable: parsed.native_durable,
                             home: reload_context.home.clone(),
+                            reload: Some(reload_context.clone()),
                         },
                     )
                     .await

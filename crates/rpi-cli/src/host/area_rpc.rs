@@ -38,6 +38,8 @@ const COMMANDS: &[&str] = &[
     "get_message_summaries",
     "get_message_window",
     "get_history",
+    "get_session_tree",
+    "navigate",
     "get_available_models",
     "set_model",
     "get_available_thinking_levels",
@@ -89,6 +91,10 @@ impl Events {
 
     pub(in crate::host) fn thinking_changed(&self, level: &Value) {
         self.send(json!({"type":"thinking_level_changed", "thinkingLevel":level}));
+    }
+
+    pub(in crate::host) fn session_tree_changed(&self) {
+        self.send(json!({"type":"session_tree_changed"}));
     }
 
     pub(in crate::host) fn model_changed(&self, model: &rpi_ai::Model) {
