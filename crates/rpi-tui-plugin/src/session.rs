@@ -95,6 +95,7 @@ fn envelope_from_host(
             }
             Some(AgentEventEnvelope::AssistantEnd { blocks })
         }
+        EventTag::TurnEnd => Some(AgentEventEnvelope::TurnSettled),
         EventTag::ToolExecutionStart => Some(AgentEventEnvelope::ToolStart {
             id: payload
                 .get("toolCallId")
@@ -167,6 +168,8 @@ pub enum TuiMessage {
 
 #[derive(Debug, Clone)]
 pub enum AgentEventEnvelope {
+    /// A turn settled (or was aborted): the run is no longer working.
+    TurnSettled,
     AssistantStart { blocks: Vec<AssistantBlock> },
     AssistantUpdate { blocks: Vec<AssistantBlock> },
     AssistantEnd { blocks: Vec<AssistantBlock> },
@@ -190,7 +193,9 @@ pub struct TuiState {
     pub footer: Arc<FooterComponent>,
     pub editor: Arc<Editor>,
     pub tui: Arc<TuiAltScreen>,
-    pub active_selector: Mutex<Option<Arc<dyn Component + Send + Sync>>>,
+    /// The modal selector currently owning the keyboard, if any. It holds the
+    /// concrete list handle because `Arc<dyn Component>` cannot receive keys.
+    pub active_selector: Mutex<Option<Arc<SearchableSelectList>>>,
     pub hide_thinking: Mutex<bool>,
     pub tool_components: Mutex<HashMap<String, Arc<ToolExecutionComponent>>>,
     pub bash_components: Mutex<HashMap<String, Arc<BashExecutionComponent>>>,
@@ -265,9 +270,9 @@ impl TuiSession {
 
         // Footer
         let footer = Arc::new(FooterComponent::new());
-        footer.set_hints(
-            "Enter: Send | Shift+Enter: New line | Ctrl+C: Clear/Exit | Esc: Abort | Ctrl+L: Model | Ctrl+P: Cycle | /help",
-        );
+        // Kept short on purpose: the footer packs the hints and the model onto
+        // one line, and an over-long hint list truncates the model away.
+        footer.set_hints("Enter send · Esc abort · Ctrl+L model · /help");
 
         // Status + loader
         let _status_container = Arc::new(Container::new());
@@ -402,6 +407,7 @@ impl TuiSession {
                 Self::dispatch_slash(text, &state, &tx);
                 return;
             }
+            *state.status.lock().unwrap() = RunStatus::Working;
             let _ = tx.send(TuiMessage::UserInput(text.to_string()));
             Self::add_user_message(&state, text);
             if let Some(scroll) = tui.get_primary_scroll_view() {
@@ -410,6 +416,9 @@ impl TuiSession {
             tui.request_render(false);
             Self::push_history(&state, text);
         }));
+
+        // Paint the footer from the host's current state before the first frame.
+        Self::refresh_footer_state(&self.state);
 
         // Start render scheduler + readerless
         self.state.tui.start_render_scheduler();
@@ -490,9 +499,11 @@ impl TuiSession {
         editor: &Arc<Editor>,
         last_sigint_time: &mut Option<Instant>,
     ) {
-        // Check if a selector is active
-        if state.active_selector.lock().unwrap().is_some() {
-            // Selector key handling would go here
+        // A modal selector owns the keyboard: every key goes to the list (which
+        // runs its own on_select / on_cancel), and the editor never sees it.
+        let selector = state.active_selector.lock().unwrap().clone();
+        if let Some(selector) = selector {
+            selector.handle_key(*key);
             tui.request_render(false);
             return;
         }
@@ -529,6 +540,12 @@ impl TuiSession {
             }
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 tui.request_render(false);
+            }
+            KeyCode::Char('t')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && key.modifiers.contains(KeyModifiers::SHIFT) =>
+            {
+                Self::cycle_thinking_level(state);
             }
             KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let mut hide = state.hide_thinking.lock().unwrap();
@@ -627,13 +644,142 @@ impl TuiSession {
             return;
         }
         let list = Arc::new(SelectList::new(items, 10));
+
+        // Selecting switches the model on the host, then closes the modal.
+        let state_select = Arc::clone(state);
+        let list_select = Arc::clone(&list);
+        list.on_select(Arc::new(move |item: &SelectItem| {
+            let ok = match state_select.callbacks.set_model {
+                Some(set_model) => {
+                    set_model(StbStringRef::from_str(&item.value), state_select.user_data) == 0
+                }
+                None => false,
+            };
+            Self::close_selector(&state_select);
+            if ok {
+                Self::refresh_footer_state(&state_select);
+            }
+            if !ok {
+                Self::add_note_message(
+                    &state_select.chat_container,
+                    &format!("Could not switch to model {}", item.value),
+                );
+            }
+            state_select.tui.request_render(false);
+            let _ = list_select;
+        }));
+
+        // Escape backs out without touching the host.
+        let state_cancel = Arc::clone(state);
+        list.on_cancel(Arc::new(move || {
+            Self::close_selector(&state_cancel);
+            state_cancel.tui.request_render(false);
+        }));
+
         let selector = Arc::new(SearchableSelectList::new(
             Some("Select model"),
             None,
             list,
         ));
-        *state.active_selector.lock().unwrap() = Some(selector as Arc<dyn Component + Send + Sync>);
+        // Mount the modal in the dock slot that sits right above the editor, so
+        // it is visible instead of living only in `active_selector`.
+        state.autocomplete_container.clear();
+        state
+            .autocomplete_container
+            .add_child(selector.clone() as Arc<dyn Component>);
+        *state.active_selector.lock().unwrap() = Some(selector);
         state.tui.request_render(false);
+    }
+
+    fn close_selector(state: &Arc<TuiState>) {
+        state.autocomplete_container.clear();
+        *state.active_selector.lock().unwrap() = None;
+    }
+
+
+    /// Cycle the host's thinking level through the supported ladder and mirror
+    /// the result in the footer. Ctrl+T toggles visibility locally; Shift+Ctrl+T
+    /// changes the level the provider actually applies.
+    fn cycle_thinking_level(state: &Arc<TuiState>) {
+        const LADDER: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+        let current = Self::current_thinking_level(state);
+        let next = match current.as_deref() {
+            Some(level) => match LADDER.iter().position(|l| *l == level) {
+                Some(index) => LADDER[(index + 1) % LADDER.len()],
+                None => LADDER[0],
+            },
+            None => LADDER[0],
+        };
+        let applied = match state.callbacks.set_thinking {
+            Some(set) => set(StbStringRef::from_str(next), state.user_data) == 0,
+            None => false,
+        };
+        if applied {
+            Self::refresh_footer_state(state);
+            Self::add_note_message(
+                &state.chat_container,
+                &format!("thinking: {next}"),
+            );
+        } else {
+            Self::add_note_message(
+                &state.chat_container,
+                "thinking level could not be changed on this host",
+            );
+        }
+        state.tui.request_render(false);
+    }
+
+    /// The host's current thinking level, read from its state snapshot.
+    fn current_thinking_level(state: &Arc<TuiState>) -> Option<String> {
+        let mut out = rpi_plugin_sdk::StbString::empty();
+        let rc = match state.callbacks.get_state {
+            Some(f) => f(&mut out, state.user_data),
+            None => return None,
+        };
+        if rc != 0 || out.is_empty() {
+            return None;
+        }
+        let text = unsafe { out.to_string_lossy() };
+        unsafe { out.free_with(Some(state.callbacks.free_string)) };
+        let snapshot: serde_json::Value = serde_json::from_str(&text).ok()?;
+        snapshot
+            .get("thinking")
+            .and_then(|t| t.as_str())
+            .map(|s| s.to_string())
+    }
+
+    /// Reflect the host's current model / thinking level / cwd in the footer.
+    /// Without this the footer never changes, so a model switch looks like a
+    /// no-op to the user even when the host applied it.
+    fn refresh_footer_state(state: &Arc<TuiState>) {
+        let mut out = rpi_plugin_sdk::StbString::empty();
+        let rc = match state.callbacks.get_state {
+            Some(f) => f(&mut out, state.user_data),
+            None => return,
+        };
+        if rc != 0 || out.is_empty() {
+            return;
+        }
+        let text = unsafe { out.to_string_lossy() };
+        unsafe { out.free_with(Some(state.callbacks.free_string)) };
+        let Ok(snapshot) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return;
+        };
+        if let Some(model) = snapshot.get("model").and_then(|m| m.as_str()) {
+            if !model.is_empty() {
+                state.footer.set_model(model);
+            }
+        }
+        if let Some(thinking) = snapshot.get("thinking").and_then(|t| t.as_str()) {
+            if !thinking.is_empty() {
+                state.footer.set_thinking_level(Some(thinking));
+            }
+        }
+        if let Some(cwd) = snapshot.get("cwd").and_then(|c| c.as_str()) {
+            if !cwd.is_empty() {
+                state.footer.set_cwd(cwd);
+            }
+        }
     }
 
     fn fetch_model_catalog(callbacks: &HostTuiCallbacks, user_data: *mut std::ffi::c_void) -> String {
@@ -656,9 +802,17 @@ impl TuiSession {
     // Host callbacks
     // -----------------------------------------------------------------------
 
+    /// Ask the host to stop the in-flight run. The status flips only after the
+    /// host acknowledges: marking it Idle locally would make the UI claim the
+    /// run ended while the agent is still working.
     fn send_abort(state: &Arc<TuiState>) {
-        // Stub: in a full implementation this calls callbacks.abort()
-        *state.status.lock().unwrap() = RunStatus::Idle;
+        let aborted = match state.callbacks.abort {
+            Some(abort) => abort(state.user_data) == 0,
+            None => false,
+        };
+        if aborted {
+            *state.status.lock().unwrap() = RunStatus::Idle;
+        }
     }
 
     fn send_prompt(callbacks: &HostTuiCallbacks, user_data: *mut std::ffi::c_void, text: &str) {
@@ -706,6 +860,9 @@ impl TuiSession {
         tui: &Arc<TuiAltScreen>,
     ) {
         match event {
+            AgentEventEnvelope::TurnSettled => {
+                *state.status.lock().unwrap() = RunStatus::Idle;
+            }
             AgentEventEnvelope::AssistantStart { blocks } => {
                 let component = Arc::new(AssistantMessageComponent::new(
                     AssistantMessageOptions::default(),
