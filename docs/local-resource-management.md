@@ -1,42 +1,43 @@
 # Package and local snapshot management
 
-`rpi package` installs published agent packages and local package snapshots.
-`rpi skill` (also `rpi skills`) installs published Skills and manages local
-snapshots. `rpi extension` manages standalone local extension snapshots. Local
-installation copies existing artifacts or directories without contacting a network,
-running Cargo, registering native code, or changing a running agent. Use
-`rpi package link` or `rpi install` with `--path` or `--build` to compile
-Rust extensions.
+Use `rpi install` to install published extensions, Agent Packages, and Skills.
+Use `rpi import` to copy and register local Skill directories, compiled extensions,
+and unpacked Agent Packages. Importing works offline and leaves running sessions
+alone. To compile Rust extension source, use `rpi install --path PATH` for a global
+installation or `rpi package link --path PATH` for a project link.
 
 ## Published Skills
 
 ```sh
-rpi skills install rust-borrow-triage
-rpi skills install rust-borrow-triage --version 0.1.4 --scope project
+rpi install rust-borrow-triage --kind skill
+rpi install rust-borrow-triage --kind skills --version 0.1.4 --scope project
 ```
 
-Without `--path`, Skill installation uses the latest stable release of
+`rpi skill install NAME` and `rpi skills install NAME` also install published
+Skills. Skill installation uses the latest stable release of
 [pi-rust/rpi-skills](https://github.com/pi-rust/rpi-skills) and defaults to global
 scope. `--version` selects the Skill collection release. The installer reads its
 `index.json`, verifies the relevant domain archive against its release manifest,
-and installs the requested Skill as a standalone snapshot. Use `--path` and an
-explicit scope to install a local directory containing `SKILL.md`.
+and installs the requested Skill as a standalone snapshot. Use
+`rpi import skill NAME --path PATH --scope project` for a local directory
+containing `SKILL.md`.
 
 ## Published agent packages
 
 ```sh
-rpi package install NAME [--version VERSION | --manifest URL]
+rpi install NAME --kind package [--version VERSION | --manifest URL]
 rpi package update NAME --scope global [--version VERSION | --manifest URL]
 rpi package inspect NAME --scope global
 rpi package uninstall NAME --scope global
 ```
 
-`rpi install NAME` also accepts published Agent packages and Rust extensions.
-It checks the release manifests before downloading an archive. If both kinds have
+With no `--kind`, `rpi install NAME` looks up published Agent Packages and Rust
+extensions. It checks the release manifests before downloading an archive. If both kinds have
 matching releases, use `rpi install NAME --kind package` or
 `rpi install NAME --kind extension`. If a lookup fails, the command reports the
 failed source. `rpi install NAME --manifest URL` selects a published Agent package
-from the supplied manifest.
+from the supplied manifest. `rpi package install NAME` also accepts the same
+release selection options.
 
 The installer resolves the release, verifies and extracts its archive, and
 validates the packaged agent manifest before publishing it as a global snapshot.
@@ -45,12 +46,21 @@ the registry. The installer rechecks ownership under the mutation lease before
 publishing the downloaded package. Use `--manifest` again when updating from a
 custom release URL.
 
-## Commands and observations
+## Local imports and snapshots
+
+```sh
+rpi import skill NAME --path PATH --scope project
+rpi import extension NAME --path PATH --scope global
+rpi import package NAME --path PATH --scope project
+```
+
+Choose `project` or `global` explicitly. `skills` is also accepted as the import
+kind. `rpi <kind> install NAME --path PATH --scope …` remains available for
+existing scripts. Both forms report `"operation":"install"` in JSON v1.
 
 ```sh
 rpi package list --scope project|global
 rpi package inspect NAME --scope project|global
-rpi package install NAME --path PATH --scope project|global [--version TEXT]
 rpi package update NAME --path PATH --scope project|global [--version TEXT]
 rpi package reinstall NAME --path PATH --scope project|global [--version TEXT]
 rpi package remove NAME --scope project|global
@@ -61,8 +71,8 @@ rpi package recover --scope project|global
 `rpi package uninstall` is an alias for `rpi package remove`. Both require an
 explicit scope and report `"operation":"remove"` in JSON v1.
 
-Use `list`, `inspect`, `install`, `update`, `reinstall`, and `remove` with
-`rpi skill` or `rpi extension` to manage snapshots of that kind.
+Use `list`, `inspect`, `update`, `reinstall`, and `remove` with `rpi skill`,
+`rpi skills`, or `rpi extension` to manage snapshots of that kind.
 `rpi package recover` handles incomplete transactions for all three kinds in
 the selected scope. Scoped snapshot commands return bounded JSON v1, including
 errors. Names are portable ASCII identifiers. The optional local version is a
@@ -169,7 +179,7 @@ no transcript migration, task stopping, unload, or live capability widening occu
 For example, install a resource-only or combined bundle globally:
 
 ```sh
-rpi package install demo --path ../bundle --scope global
+rpi import package demo --path ../bundle --scope global
 rpi package inspect demo --scope global
 ```
 
