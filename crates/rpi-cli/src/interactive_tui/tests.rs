@@ -4108,6 +4108,7 @@ impl rpi_tui::AutocompleteProvider for DraftSpanProvider {
             start,
             end: cursor,
             is_path: false,
+            source: AutocompleteSource::Other,
         })
     }
 
@@ -4133,6 +4134,48 @@ fn tab_completion_keeps_text_after_the_caret_outside_the_draft_span() {
     assert!(
         text.contains("get-tail"),
         "text after the caret was outside the provider's span and must survive, got {text:?}"
+    );
+}
+
+/// A plugin draft candidate may itself start with `/` (`/do|报告 keep` +
+/// `/docs/`). The shape mimics a slash-command name, so Tab must go by the
+/// provider that produced the list, not by the leading slash.
+struct SlashLookingDraftProvider;
+
+impl rpi_tui::AutocompleteProvider for SlashLookingDraftProvider {
+    fn get_suggestions(&self, input: &str, cursor: usize) -> Option<AutocompleteSuggestions> {
+        if !input.get(..cursor)?.starts_with("/do") {
+            return None;
+        }
+        Some(AutocompleteSuggestions {
+            items: vec![AutocompleteItem::new("/docs/").with_insert_space(false)],
+            start: 0,
+            end: cursor,
+            is_path: false,
+            source: AutocompleteSource::Other,
+        })
+    }
+
+    fn name(&self) -> &str {
+        "slash-looking-draft"
+    }
+}
+
+#[test]
+fn plugin_draft_tab_keeps_text_after_the_caret_outside_the_provided_span() {
+    let state = autocomplete_test_state(5);
+    state
+        .autocomplete
+        .set_provider(Arc::new(SlashLookingDraftProvider));
+    let editor = Arc::new(Editor::simple());
+    editor.set_text("/do报告 keep");
+    editor.set_cursor(0, 3); // `/do|报告 keep`
+    refresh_autocomplete(&state, &editor);
+    assert!(accept_top_suggestion(&state, &editor));
+    assert_eq!(
+        editor.get_text(),
+        "/docs/报告 keep",
+        "a `/`-prefixed draft candidate owns only the provider's span"
     );
 }
 
