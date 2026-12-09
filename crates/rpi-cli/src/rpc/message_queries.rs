@@ -18,8 +18,8 @@ fn request_body(msg: &Value) -> Result<serde_json::Map<String, Value>, String> {
     Ok(body)
 }
 
-fn include_parent_ids(msg: &Value) -> Result<bool, String> {
-    match msg.get("includeParentIds") {
+fn include_parent_ids(value: Option<&Value>) -> Result<bool, String> {
+    match value {
         None => Ok(false),
         Some(value) => value
             .as_bool()
@@ -40,7 +40,7 @@ pub(crate) async fn summaries(harness: &AgentHarness, msg: &Value) -> Result<Val
     serde_json::to_value(result).map_err(|error| error.to_string())
 }
 pub(crate) async fn window(harness: &AgentHarness, msg: &Value) -> Result<Value, String> {
-    let include_parent_ids = include_parent_ids(msg)?;
+    let include_parent_ids = include_parent_ids(msg.get("includeParentIds"))?;
     let mut body = request_body(msg)?;
     body.remove("includeParentIds");
     let query: MessageWindowQuery =
@@ -63,6 +63,41 @@ pub(crate) async fn window(harness: &AgentHarness, msg: &Value) -> Result<Value,
         "hasMoreBefore":page.has_more_before, "hasMoreAfter":page.has_more_after,
         "leafId":page.leaf_id}),
     )
+}
+
+/// The transcript request carried by the native RPC command. Retain the raw
+/// flag so an explicit null or any other non-boolean keeps its field error.
+#[derive(Debug, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct GetMessagesRequest {
+    pub(super) limit: Option<u64>,
+    pub(super) before_id: Option<String>,
+    pub(super) include_parent_ids: Value,
+}
+
+impl Default for GetMessagesRequest {
+    fn default() -> Self {
+        Self {
+            limit: None,
+            before_id: None,
+            include_parent_ids: Value::Bool(false),
+        }
+    }
+}
+
+impl GetMessagesRequest {
+    /// Shared Host keeps its own default and cap, and ignores non-string cursors.
+    #[cfg(unix)]
+    pub(crate) fn for_host(msg: &Value) -> Self {
+        Self {
+            limit: Some(msg["limit"].as_u64().unwrap_or(100).clamp(1, 400)),
+            before_id: msg["beforeId"].as_str().map(str::to_owned),
+            include_parent_ids: msg
+                .get("includeParentIds")
+                .cloned()
+                .unwrap_or(Value::Bool(false)),
+        }
+    }
 }
 
 /// The window `get_messages` returns, expressed as a slice range plus whether an
@@ -90,24 +125,15 @@ fn page_window(
 pub(crate) async fn messages(
     lane: &Arc<dyn AgentLane>,
     harness: &AgentHarness,
-    msg: &Value,
+    request: GetMessagesRequest,
 ) -> Result<Value, String> {
-    const DEFAULT_LIMIT: usize = 400;
-    let include_parent_ids = include_parent_ids(msg)?;
-    let limit = msg
-        .get("limit")
-        .and_then(|value| value.as_u64())
-        .map(|value| value as usize)
-        .unwrap_or(DEFAULT_LIMIT)
-        .max(1);
+    const DEFAULT_LIMIT: u64 = 400;
+    let include_parent_ids = include_parent_ids(Some(&request.include_parent_ids))?;
+    let limit = (request.limit.unwrap_or(DEFAULT_LIMIT) as usize).max(1);
     // `beforeId` pages backwards: the returned window ends immediately before
     // the entry with that id, so a client can walk a long branch one page at a
     // time instead of always re-reading the tail.
-    let before_id = msg
-        .get("beforeId")
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
+    let before_id = request.before_id.filter(|value| !value.is_empty());
     let selected = harness
         .transcript_page(&TranscriptPageQuery {
             limit,

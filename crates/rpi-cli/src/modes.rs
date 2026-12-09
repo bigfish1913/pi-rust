@@ -1050,20 +1050,24 @@ where
             .await;
             continue;
         }
-        if kind != "prompt"
-            && rpc_protocol::SUPPORTED_COMMANDS.contains(&kind.as_str())
-            && serde_json::from_value::<rpc_protocol::Request>(msg.clone()).is_err()
-        {
-            write_line(
-                &stdout,
-                &rpc_protocol::response(
-                    Some(id.clone()),
-                    &kind,
-                    Err("invalid command payload".to_string()),
-                ),
-            )
-            .await;
-            continue;
+        if kind != "prompt" && rpc_protocol::SUPPORTED_COMMANDS.contains(&kind.as_str()) {
+            let result = match serde_json::from_value::<rpc_protocol::Request>(msg.clone()) {
+                Ok(rpc_protocol::Request {
+                    command: rpc_protocol::Command::GetMessages(request),
+                    ..
+                }) => Some(crate::rpc::message_queries::messages(&lane, harness, request).await),
+                // The remaining handlers below still consume the original frame.
+                Ok(_) => None,
+                Err(_) => Some(Err("invalid command payload".to_string())),
+            };
+            if let Some(result) = result {
+                write_line(
+                    &stdout,
+                    &rpc_protocol::response(Some(id.clone()), &kind, result.map(Some)),
+                )
+                .await;
+                continue;
+            }
         }
 
         match kind.as_str() {
@@ -1707,7 +1711,6 @@ where
                 }
                 Ok(data)
             }
-            "get_messages" => crate::rpc::message_queries::messages(&lane, harness, &msg).await,
             "get_tool_program_branch" => {
                 crate::rpc::tool_program_queries::branch(harness, &msg).await
             }
@@ -4522,6 +4525,51 @@ mod tests {
             .await
         });
         (client, output, task)
+    }
+
+    #[tokio::test]
+    async fn rpc_get_messages_preserves_validated_fields_and_wire_errors() {
+        use tokio::io::AsyncWriteExt;
+        let harness = AgentHarness::create(Default::default()).await.unwrap();
+        let view = harness.view();
+        for text in ["first", "second"] {
+            view.append_message(rpi_ai::UserMessage::new(text, 0).into())
+                .await
+                .unwrap();
+        }
+        let leaf = view.get_leaf_id().await.unwrap().unwrap();
+        let (mut client, output, task) =
+            start_test_rpc(harness, rpi_extensions::UiDialogMailbox::new());
+        let mut input = String::new();
+        for (id, parameters) in [
+            (
+                1,
+                serde_json::json!({"limit": 1, "beforeId": leaf, "includeParentIds": true}),
+            ),
+            (2, serde_json::json!({"limit": "1"})),
+            (3, serde_json::json!({"includeParentIds": null})),
+        ] {
+            let mut frame = parameters;
+            frame["type"] = serde_json::json!("get_messages");
+            frame["id"] = serde_json::json!(id);
+            input.push_str(&format!("{frame}\n"));
+        }
+        client.write_all(input.as_bytes()).await.unwrap();
+        let page = output.wait_for(|frame| frame["id"] == 1).await;
+        assert_eq!(page["success"], true);
+        assert_eq!(page["data"]["limit"], 1);
+        assert_eq!(page["data"]["beforeId"], leaf);
+        assert_eq!(page["data"]["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            page["data"]["messages"][0].get("parentId"),
+            Some(&serde_json::Value::Null)
+        );
+        let bad_limit = output.wait_for(|frame| frame["id"] == 2).await;
+        assert_eq!(bad_limit["error"], "invalid command payload");
+        let bad_flag = output.wait_for(|frame| frame["id"] == 3).await;
+        assert_eq!(bad_flag["error"], "includeParentIds must be a boolean");
+        drop(client);
+        assert_eq!(task.await.unwrap(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
