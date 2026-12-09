@@ -3136,7 +3136,15 @@ fn rpc_get_auth_status(
             .collect()
     });
     let auth_states = crate::credentials::statuses(&models, &store, &manifests);
-    let providers = rpc_auth_provider_ids(model_catalog, home)
+    let mut provider_ids = rpc_auth_provider_ids(model_catalog, home);
+    if let Some(snapshot) = oauth_snapshot {
+        provider_ids.extend(
+            rpi_extensions::list_oauth_providers(snapshot)
+                .into_iter()
+                .map(|provider| provider.id),
+        );
+    }
+    let providers = provider_ids
         .into_iter()
         .map(|provider| {
             let credential = store.get(&provider);
@@ -4551,6 +4559,41 @@ mod tests {
         assert_eq!(response(3)["success"], false);
         assert_eq!(response(4)["success"], false);
         assert_eq!(rpc_get_commands(None), serde_json::json!({"commands":[]}));
+    }
+
+    #[test]
+    fn rpc_auth_status_includes_oauth_providers_without_available_models() {
+        extern "C" fn unused_oauth(
+            _: rpi_plugin_sdk::StbStringRef,
+            _: *mut rpi_plugin_sdk::StbString,
+            _: *mut std::ffi::c_void,
+        ) -> i32 {
+            1
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let home = crate::config::AgentHome::from_option(Some(directory.path().into())).unwrap();
+        let mut registry = rpi_extensions::ExtensionRegistry::new();
+        assert!(
+            !registry.register_oauth_provider(rpi_extensions::RegisteredOAuthProvider {
+                plugin: "fixture".into(),
+                manifest_json: serde_json::json!({"id": "oauth-only"}).to_string(),
+                request_fn: unused_oauth,
+                control_fn: None,
+                plugin_free_string: rpi_plugin_sdk::callbacks::free_string,
+                user_data: std::ptr::null_mut(),
+            })
+        );
+        let snapshot = Some(Arc::new(registry.snapshot()));
+        let status = rpc_get_auth_status(&[], snapshot.as_ref(), &home);
+        let row = status["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["provider"] == "oauth-only")
+            .expect("non-catalog OAuth provider can be discovered before signing in");
+        assert_eq!(row["oauthAvailable"], true);
+        assert_eq!(row["ready"], false);
+        assert_eq!(row["oauth"], false);
     }
 
     #[test]
