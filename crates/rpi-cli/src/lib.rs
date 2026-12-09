@@ -35,6 +35,7 @@ pub mod args;
 pub mod auth;
 pub mod auth_guidance;
 pub mod brand;
+mod builtin_tools;
 mod cdn;
 pub mod changelog;
 pub mod config;
