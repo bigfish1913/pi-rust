@@ -47,6 +47,14 @@ pub enum Command {
     Abort,
     StopRun,
     GetState,
+    ConfigureExtensionUi {
+        status: Option<bool>,
+        draft: Option<bool>,
+    },
+    PublishEditorDraft {
+        text: String,
+        cursor: usize,
+    },
     GetChangelog {
         all: Option<bool>,
         offset: Option<u64>,
@@ -215,6 +223,9 @@ pub enum Command {
     },
     GetAvailableModels,
     GetAuthStatus,
+    LogoutProvider {
+        provider: String,
+    },
     GetProviderModels {
         api: String,
         #[serde(rename = "baseUrl")]
@@ -285,6 +296,13 @@ pub enum Command {
         model_id: String,
     },
     GetAvailableThinkingLevels,
+    SetModelDefaults {
+        provider: Option<String>,
+        #[serde(rename = "modelId")]
+        model_id: Option<String>,
+        #[serde(rename = "thinkingLevel")]
+        thinking_level: Option<Value>,
+    },
     SetThinkingLevel {
         level: rpi_ai::types::ThinkingLevel,
     },
@@ -412,6 +430,7 @@ pub const SUPPORTED_COMMANDS: &[&str] = &[
     "stop_run",
     "get_available_models",
     "get_auth_status",
+    "logout_provider",
     "get_provider_models",
     "test_provider_config",
     "oauth",
@@ -420,6 +439,7 @@ pub const SUPPORTED_COMMANDS: &[&str] = &[
     "update_provider_config",
     "delete_provider_config",
     "set_model",
+    "set_model_defaults",
     "get_available_thinking_levels",
     "set_thinking_level",
     "configure_file_io",

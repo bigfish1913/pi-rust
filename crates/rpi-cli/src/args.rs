@@ -1003,6 +1003,7 @@ pub fn print_help() {
   updates refresh --json        Check registries, then report update state as JSON
   auth login|check|logout        Manage persisted credentials in ~/.rpi/auth.json
                                 (see `rpi auth --help`)
+  trust [yes|no|clear]            Set or clear trust for the current project
   events path|tail               Inspect the extension event journal (needs
                                 RPI_EVENT_LOG=1; see `rpi events --help`)
   install <name>                 Install a published Agent package or Rust extension

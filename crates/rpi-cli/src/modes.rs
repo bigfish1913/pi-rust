@@ -752,7 +752,14 @@ where
     // `{"type":"ui_dialog_response",…}` on stdin. Without this a headless run
     // leaves the mailbox detached and every `UiDialog` call fails.
     ui_dialog.attach();
+    let extension_ui = reload.as_ref().map(|context| {
+        Arc::new(crate::rpc::ui_bridge::ExtensionUi::new(
+            context.ext_status.clone(),
+            context.editor_text.clone(),
+        ))
+    });
     let dialog_task = {
+        let extension_ui = extension_ui.clone();
         let mailbox = ui_dialog.clone();
         let out = stdout.clone();
         let ready = events_ready.clone();
@@ -764,6 +771,7 @@ where
                 _ = stop.cancelled() => return,
             }
             let mut shown = std::collections::HashSet::new();
+            let mut status_revision = None;
             loop {
                 // A stop signalled during this drain must trigger a final drain.
                 let stopping = stop.is_cancelled();
@@ -798,6 +806,11 @@ where
                     };
                     write_line(&out, &serde_json::to_value(event).unwrap()).await;
                     shown.insert(request.request_id);
+                }
+                if let Some(ui) = &extension_ui {
+                    for event in ui.events(&mut status_revision) {
+                        write_line(&out, &event).await;
+                    }
                 }
                 let closed: Vec<String> = shown
                     .iter()
@@ -848,6 +861,21 @@ where
             .as_array_mut()
             .expect("ready lists commands")
             .push(serde_json::json!("reload_resources"));
+    }
+    if extension_ui.is_some() {
+        ready["supportedCommands"]
+            .as_array_mut()
+            .expect("ready lists commands")
+            .extend([
+                serde_json::json!("configure_extension_ui"),
+                serde_json::json!("publish_editor_draft"),
+            ]);
+    }
+    if harness.has_exact_resources() {
+        ready["supportedCommands"]
+            .as_array_mut()
+            .expect("ready lists commands")
+            .retain(|command| command != "set_model_defaults");
     }
     if child_observation_host(extension_session.as_ref()).is_some() {
         use crate::extensions_actions::{
@@ -1763,6 +1791,14 @@ where
                 state["queue"]["draftRecovery"] = serde_json::json!(1);
                 Ok(state)
             }
+            "configure_extension_ui" => extension_ui
+                .as_ref()
+                .map(|ui| ui.configure(&msg))
+                .ok_or_else(|| "extension UI is unavailable for this session".into()),
+            "publish_editor_draft" => extension_ui
+                .as_ref()
+                .ok_or_else(|| "extension UI is unavailable for this session".to_owned())
+                .and_then(|ui| ui.draft(&msg)),
             "get_changelog" => crate::changelog::rpc_page(&msg),
             "set_session_name" => rpc_set_session_name(harness, &msg).await,
             "get_reclaimed_draft" => reclaimed.read(&msg),
@@ -1826,6 +1862,7 @@ where
             "test_provider_config" => rpc_test_provider_config(&msg).await,
             "oauth" => rpc_oauth(&oauth_snapshot, &msg, &home),
             "set_api_key" => rpc_set_api_key(&msg, &home).await,
+            "logout_provider" => rpc_logout_provider(&oauth_snapshot, &msg, &home),
             "set_provider_config" => rpc_set_provider_config(&msg, &home),
             "update_provider_config" => rpc_update_provider_config(&msg, &home),
             "delete_provider_config" => rpc_delete_provider_config(&msg, &home),
@@ -1833,6 +1870,15 @@ where
                 Err("cannot set model while a run or prompt validation is active".into())
             }
             "set_model" => rpc_set_model(&lane, &model_catalog, &msg).await,
+            "set_model_defaults" if harness.has_exact_resources() => {
+                Err("defaults are managed by the owner of this resource profile".into())
+            }
+            "set_model_defaults" if run_active.load(std::sync::atomic::Ordering::Acquire) => {
+                Err("wait for the current run before changing model defaults".into())
+            }
+            "set_model_defaults" => {
+                rpc_set_model_defaults(&lane, &model_catalog, &msg, &home).await
+            }
             "get_available_thinking_levels" => Ok(rpc_get_available_thinking_levels(&lane).await),
             "set_thinking_level" => rpc_set_thinking_level(&lane, &msg).await,
             "get_available_tools" => Ok(rpc_get_available_tools(&lane, harness).await),
@@ -3293,6 +3339,7 @@ fn rpc_get_auth_status(
                 "status": state.status,
                 "oauth": oauth,
                 "oauthAvailable": oauth_available,
+                "saved": credential.is_some(),
             })
         })
         .collect::<Vec<_>>();
@@ -3528,6 +3575,20 @@ fn rpc_delete_provider_config(
     }))
 }
 
+fn rpc_logout_provider(
+    snapshot: &Option<Arc<rpi_extensions::RegistrySnapshot>>,
+    request: &serde_json::Value,
+    home: &crate::config::AgentHome,
+) -> Result<serde_json::Value, String> {
+    let requested = request["provider"]
+        .as_str()
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+        .ok_or("logout requires a provider")?;
+    let removed = crate::auth::logout_provider(home, snapshot.as_ref(), requested)?;
+    Ok(serde_json::json!({"provider":requested,"removed":removed,"requiresRestart":removed}))
+}
+
 async fn rpc_set_api_key(
     msg: &serde_json::Value,
     home: &crate::config::AgentHome,
@@ -3707,6 +3768,34 @@ async fn rpc_set_model(
         .ok_or_else(|| format!("unknown model: {id}"))?;
     lane.set_model(model).await.map_err(|e| e.to_string())?;
     Ok(serde_json::json!({"modelId": id, "provider": provider}))
+}
+
+async fn rpc_set_model_defaults(
+    lane: &Arc<dyn AgentLane>,
+    catalog: &[rpi_ai::Model],
+    request: &serde_json::Value,
+    home: &crate::config::AgentHome,
+) -> Result<serde_json::Value, String> {
+    let fields = match (
+        request["modelId"].as_str(),
+        request["thinkingLevel"].is_null(),
+    ) {
+        (Some(_), true) => {
+            rpc_set_model(lane, catalog, request).await?;
+            let model = lane.get_model().await.map_err(|error| error.to_string())?;
+            vec![
+                ("defaultProvider", serde_json::json!(model.provider)),
+                ("defaultModel", serde_json::json!(model.id)),
+            ]
+        }
+        (None, false) => {
+            let result = rpc_set_thinking_level(lane, request).await?;
+            vec![("defaultThinkingLevel", result["thinkingLevel"].clone())]
+        }
+        _ => return Err("select one default model or one default thinking level".into()),
+    };
+    let result = home.save_default_fields(&fields);
+    Ok(serde_json::json!({"saved":result.is_ok(),"saveError":result.err()}))
 }
 
 pub(crate) async fn rpc_set_thinking_level(

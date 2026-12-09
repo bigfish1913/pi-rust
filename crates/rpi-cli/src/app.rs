@@ -255,6 +255,7 @@ async fn run_inner() -> i32 {
             return crate::auth::run_with_extensions(&argv[1..], extension_session.snapshot_arc())
                 .await;
         }
+        Some("trust") => return set_workspace_trust(&argv[1..]),
         Some("events") => return crate::events::run(&argv[1..]).await,
         Some("session") => return crate::session_gc::run(&argv[1..]).await,
         Some("update") => return crate::updates::run_self_update(&argv[1..]),
@@ -882,6 +883,37 @@ fn resolve_cwd() -> Result<std::path::PathBuf, i32> {
         eprintln!("error: could not determine the current directory: {error}");
         EXIT_USAGE
     })
+}
+
+fn set_workspace_trust(args: &[String]) -> i32 {
+    let value = match args {
+        [] => Some(true),
+        [arg] if matches!(arg.as_str(), "yes" | "y" | "true") => Some(true),
+        [arg] if matches!(arg.as_str(), "no" | "n" | "false") => Some(false),
+        [arg] if matches!(arg.as_str(), "clear" | "reset" | "none") => None,
+        [arg] if matches!(arg.as_str(), "--help" | "-h") => {
+            println!("Usage: rpi trust [yes|no|clear]");
+            return 0;
+        }
+        _ => {
+            eprintln!("Usage: rpi trust [yes|no|clear]");
+            return EXIT_USAGE;
+        }
+    };
+    let cwd = match resolve_cwd() {
+        Ok(cwd) => cwd,
+        Err(code) => return code,
+    };
+    match crate::config::set_project_trust(&cwd, value) {
+        Ok(()) => {
+            println!("{}", serde_json::json!({"trusted":value}));
+            0
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            EXIT_RUNTIME
+        }
+    }
 }
 
 fn export_if_requested(parsed: &Args) -> Option<i32> {
