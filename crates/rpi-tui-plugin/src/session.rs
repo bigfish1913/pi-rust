@@ -571,7 +571,7 @@ impl TuiSession {
                 Self::open_model_selector(state);
             }
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                tui.request_render(false);
+                Self::cycle_model(state);
             }
             KeyCode::Char('t')
                 if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -953,6 +953,62 @@ impl TuiSession {
     // -----------------------------------------------------------------------
     // Host callbacks
     // -----------------------------------------------------------------------
+
+    /// Switch to the next model in the host catalog, wrapping at the end. The
+    /// native TUI binds this to Ctrl+P; it is the quick path when the exact id
+    /// is already known, complementing the Ctrl+L picker.
+    fn cycle_model(state: &Arc<TuiState>) {
+        let catalog: Vec<serde_json::Value> =
+            match serde_json::from_str(&Self::fetch_model_catalog(state.callbacks, state.user_data))
+            {
+                Ok(items) => items,
+                Err(_) => return,
+            };
+        let ids: Vec<String> = catalog
+            .iter()
+            .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(str::to_string))
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let current = Self::current_model_id(state);
+        let next = match current.as_deref().and_then(|id| ids.iter().position(|x| x == id)) {
+            Some(index) => ids[(index + 1) % ids.len()].clone(),
+            None => ids[0].clone(),
+        };
+        let applied = match state.callbacks.set_model {
+            Some(set) => set(StbStringRef::from_str(&next), state.user_data) == 0,
+            None => false,
+        };
+        if applied {
+            Self::refresh_footer_state(state);
+        } else {
+            Self::add_note_message(
+                &state.chat_container,
+                &format!("Could not switch to model {next}"),
+            );
+        }
+        state.tui.request_render(false);
+    }
+
+    /// The host's active model id, read from its state snapshot.
+    fn current_model_id(state: &Arc<TuiState>) -> Option<String> {
+        let mut out = rpi_plugin_sdk::StbString::empty();
+        let rc = match state.callbacks.get_state {
+            Some(f) => f(&mut out, state.user_data),
+            None => return None,
+        };
+        if rc != 0 || out.is_empty() {
+            return None;
+        }
+        let text = unsafe { out.to_string_lossy() };
+        unsafe { out.free_with(Some(state.callbacks.free_string)) };
+        let snapshot: serde_json::Value = serde_json::from_str(&text).ok()?;
+        snapshot
+            .get("modelId")
+            .and_then(|m| m.as_str())
+            .map(|s| s.to_string())
+    }
 
     /// Mirror the run state in the footer the way the native TUI does
     /// ("Working…" / "Aborting…" / nothing when idle).

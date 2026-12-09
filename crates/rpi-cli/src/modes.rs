@@ -6242,6 +6242,7 @@ extern "C" fn backend_get_state(
         .as_ref()
         .and_then(|id| state.model_catalog.iter().find(|m| &m.id == id));
     let context_window = active.map(|m| m.context_window).unwrap_or(0);
+    let model_id = model.clone().unwrap_or_default();
     let model_label = active
         .map(|m| format!("({}) {}", m.provider, crate::tui_shell::short_model_name(&m.id)))
         .or(model)
@@ -6250,6 +6251,7 @@ extern "C" fn backend_get_state(
         out,
         serde_json::json!({
             "model": model_label,
+            "modelId": model_id,
             "thinking": thinking,
             "activeTools": tools,
             "cwd": &state.cwd,
