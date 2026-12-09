@@ -274,7 +274,12 @@ impl TuiSession {
         // Editor
         let keybindings = Arc::new(Keybindings::new());
         let editor = Arc::new(Editor::new(
-            EditorOptions::default(),
+            // The native TUI indents prompt text by one column; `Default` is 0,
+            // which would shift every typed line one cell left of the native.
+            EditorOptions {
+                padding_x: 1,
+                ..Default::default()
+            },
             EditorStyle::default(),
             keybindings.clone(),
         ));
@@ -427,6 +432,19 @@ impl TuiSession {
             tui.request_render(false);
             Self::push_history(&state, text);
         }));
+
+        // The transcript follows the tail: a keystroke at the dock must not
+        // shift the view off the newest line (the native TUI pins the scroll
+        // view to the end whenever the editor changes).
+        {
+            let tui_change = Arc::clone(&self.state.tui);
+            self.state.editor.on_change(Arc::new(move |_text: &str| {
+                if let Some(scroll) = tui_change.get_primary_scroll_view() {
+                    scroll.scroll_to_end();
+                }
+                tui_change.request_render(false);
+            }));
+        }
 
         // Paint the welcome header and footer from the host's current state
         // before the first frame.
