@@ -16,7 +16,7 @@
 //! 3. 铺 24 列 × 12 行字符格，每格上下两个半块，4×4 子采样求墨迹覆盖率；
 //! 4. 覆盖率 ≥ 48% 记为墨点，两半都有 → `█`，只有上半 → `▀`，只有下半 → `▄`。
 
-use rpi_tui::theme as current_theme;
+use crate::theme as current_theme;
 
 /// 输出列数。
 pub const COLS: usize = 24;
@@ -59,13 +59,13 @@ pub fn lockup() -> Vec<String> {
 /// 标志行的显示宽度。标志里只有半块字符和空格，都是 1 格，但用可见宽度计算
 /// 才能保证以后换字符时右边界还对齐。
 fn visible_cols(row: &str) -> usize {
-    rpi_tui::ansi::visible_width(row)
+    crate::ansi::visible_width(row)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rpi_tui::ansi::{strip_ansi, visible_width};
+    use crate::ansi::{strip_ansi, visible_width};
 
     #[test]
     fn lockup_has_stable_geometry() {

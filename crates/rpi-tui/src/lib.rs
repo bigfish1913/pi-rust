@@ -11,6 +11,7 @@
 
 pub mod alt_screen_search;
 pub mod ansi;
+pub mod brand;
 pub mod assistant_message;
 pub mod autocomplete;
 pub mod bash_execution;

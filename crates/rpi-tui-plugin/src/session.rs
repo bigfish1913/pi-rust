@@ -187,6 +187,17 @@ pub enum RunStatus {
     Working,
 }
 
+/// What the host reports about the running configuration, used to paint the
+/// welcome header the way the native TUI does.
+#[derive(Debug, Clone, Default)]
+pub struct Capabilities {
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub active_tools: Vec<String>,
+    pub cwd: Option<String>,
+    pub context_window: i64,
+}
+
 pub struct TuiState {
     pub status: Mutex<RunStatus>,
     pub chat_container: Arc<Container>,
@@ -417,7 +428,9 @@ impl TuiSession {
             Self::push_history(&state, text);
         }));
 
-        // Paint the footer from the host's current state before the first frame.
+        // Paint the welcome header and footer from the host's current state
+        // before the first frame.
+        Self::add_welcome_message(&self.state);
         Self::refresh_footer_state(&self.state);
 
         // Start render scheduler + readerless
@@ -729,6 +742,94 @@ impl TuiSession {
         state.tui.request_render(false);
     }
 
+
+    /// Paint the startup welcome header: the brand lockup, the tagline, the key
+    /// hint, the capability lists and a closing rule — the same order and copy
+    /// the native TUI uses, so the two startup screens read the same.
+    fn add_welcome_message(state: &Arc<TuiState>) {
+        let caps = Self::host_capabilities(state);
+        let colors = rpi_tui::theme::theme().colors;
+        let chat = &state.chat_container;
+
+        chat.add_child(Arc::new(rpi_tui::brand::BrandLockup::new()));
+        chat.add_child(Arc::new(Text::new(
+            colors
+                .muted
+                .fg("interactive TUI · library-first agent runtime"),
+            1,
+            0,
+        )));
+        chat.add_child(Arc::new(Text::new(
+            colors
+                .dim
+                .fg("Enter send · Shift+Enter newline · Ctrl+C clear · Esc abort · /help"),
+            1,
+            0,
+        )));
+        chat.add_child(Arc::new(Text::new(
+            Self::capability_line("Tools", &caps.active_tools),
+            1,
+            0,
+        )));
+        chat.add_child(Arc::new(Text::new(
+            Self::capability_line("Skills", &[]),
+            1,
+            0,
+        )));
+        chat.add_child(Arc::new(rpi_tui::DynamicBorder::new()));
+    }
+
+    /// `Label (n) value · value …`, accent on the count and muted on the list.
+    fn capability_line(label: &str, names: &[String]) -> String {
+        let colors = rpi_tui::theme::theme().colors;
+        let value = if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(" · ")
+        };
+        format!(
+            "{} {}",
+            colors.accent.fg(&format!("{label} ({})", names.len())),
+            colors.muted.fg(&value)
+        )
+    }
+
+    /// The host's state snapshot, read once per caller that needs several
+    /// fields (the welcome header wants tools and cwd together).
+    fn host_capabilities(state: &Arc<TuiState>) -> Capabilities {
+        let mut out = rpi_plugin_sdk::StbString::empty();
+        let rc = match state.callbacks.get_state {
+            Some(f) => f(&mut out, state.user_data),
+            None => return Capabilities::default(),
+        };
+        if rc != 0 || out.is_empty() {
+            return Capabilities::default();
+        }
+        let text = unsafe { out.to_string_lossy() };
+        unsafe { out.free_with(Some(state.callbacks.free_string)) };
+        let Ok(snapshot) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Capabilities::default();
+        };
+        Capabilities {
+            model: snapshot.get("model").and_then(|v| v.as_str()).map(str::to_string),
+            thinking: snapshot.get("thinking").and_then(|v| v.as_str()).map(str::to_string),
+            active_tools: snapshot
+                .get("activeTools")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|t| t.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            cwd: snapshot.get("cwd").and_then(|v| v.as_str()).map(str::to_string),
+            context_window: snapshot
+                .get("contextWindow")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+        }
+    }
+
     /// The host's current thinking level, read from its state snapshot.
     fn current_thinking_level(state: &Arc<TuiState>) -> Option<String> {
         let mut out = rpi_plugin_sdk::StbString::empty();
@@ -778,6 +879,13 @@ impl TuiSession {
         if let Some(cwd) = snapshot.get("cwd").and_then(|c| c.as_str()) {
             if !cwd.is_empty() {
                 state.footer.set_cwd(cwd);
+            }
+        }
+        // The native status row leads with context pressure and the window size;
+        // without this the plugin footer keeps showing the hint line instead.
+        if let Some(window) = snapshot.get("contextWindow").and_then(|v| v.as_i64()) {
+            if window > 0 {
+                state.footer.set_context_usage(Some(0.0), window);
             }
         }
     }

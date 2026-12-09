@@ -6234,12 +6234,24 @@ extern "C" fn backend_get_state(
         (model, thinking, tools)
     });
     let (model, thinking, tools) = snapshot.unwrap_or((None, None, Vec::new()));
+    // The native TUI labels the model as `(provider) short-name`; report the
+    // same string so a plugin footer reads identically.
+    let active = model
+        .as_ref()
+        .and_then(|id| state.model_catalog.iter().find(|m| &m.id == id));
+    let context_window = active.map(|m| m.context_window).unwrap_or(0);
+    let model_label = active
+        .map(|m| format!("({}) {}", m.provider, crate::tui_shell::short_model_name(&m.id)))
+        .or(model)
+        .unwrap_or_default();
     tui_backend_write_json(
         out,
         serde_json::json!({
-            "model": model,
+            "model": model_label,
             "thinking": thinking,
             "activeTools": tools,
+            "cwd": &state.cwd,
+            "contextWindow": context_window,
             "ready": true,
         }),
     )

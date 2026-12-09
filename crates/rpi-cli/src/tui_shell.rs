@@ -442,7 +442,7 @@ fn sync_working(editor: &Arc<Editor>, streaming: bool) {
 }
 
 /// The trailing path segment of a model id (`provider/model` → `model`).
-fn short_model_name(id: &str) -> String {
+pub(crate) fn short_model_name(id: &str) -> String {
     id.rsplit([':', '/'])
         .next()
         .filter(|segment| !segment.is_empty())
