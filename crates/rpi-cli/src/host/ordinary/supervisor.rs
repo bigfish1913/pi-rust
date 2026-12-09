@@ -79,6 +79,7 @@ impl ReclaimClock {
 #[cfg(unix)]
 pub(in crate::host) struct AreaPeer {
     pub(in crate::host) closed: CancellationToken,
+    pub(in crate::host) dialogs: Option<Arc<super::super::area_rpc::DialogPeer>>,
     clock: Option<watch::Sender<ReclaimClock>>,
 }
 
@@ -103,6 +104,10 @@ pub(super) struct Backend {
     harness: AgentHarness,
     #[cfg(unix)]
     area_events: std::sync::OnceLock<super::super::area_rpc::Events>,
+    #[cfg(unix)]
+    area_models: Vec<rpi_ai::Model>,
+    #[cfg(unix)]
+    area_dialogs: Option<super::super::area_rpc::Dialogs>,
     #[cfg(unix)]
     area_closed: CancellationToken,
     storage: JsonlSessionStorage,
@@ -195,6 +200,10 @@ async fn prepare_binding(
         binder,
         instruction_resources,
         extensions: _,
+        #[cfg(unix)]
+            area_models: _,
+        #[cfg(unix)]
+            area_dialogs: _,
         #[cfg(test)]
             filesystem: test_filesystem,
     } = binding;
@@ -316,6 +325,15 @@ async fn build_inner(
     binding: OrdinaryBinding,
     extensions: Option<Arc<super::super::NativeExtensionCustody>>,
 ) -> BackendResult<Arc<Backend>> {
+    #[cfg(unix)]
+    let mut binding = binding;
+    #[cfg(unix)]
+    let area_models = binding.area_models.take();
+    #[cfg(unix)]
+    let area_dialogs = binding
+        .area_dialogs
+        .take()
+        .map(super::super::area_rpc::Dialogs::new);
     let timeouts = catalog.resolve_timeouts(record.spec.timeouts)?;
     let run_timeout = timeouts
         .run
@@ -372,6 +390,32 @@ async fn build_inner(
             return Err(error);
         }
     }
+    #[cfg(unix)]
+    let area_models = {
+        let models = area_models.unwrap_or_else(|| {
+            options
+                .models
+                .iter()
+                .flat_map(|provider| {
+                    provider
+                        .models()
+                        .iter()
+                        .filter(|model| model.provider == provider.id())
+                        .cloned()
+                })
+                .collect()
+        });
+        let mut seen = BTreeSet::new();
+        std::iter::once(options.model.clone())
+            .chain(models)
+            .filter(|model| {
+                seen.insert((
+                    model.provider.to_ascii_lowercase(),
+                    model.id.to_ascii_lowercase(),
+                ))
+            })
+            .collect()
+    };
     options.require_native_durable = true;
     options.allow_existing_session = true;
     options.active_tool_names = record.spec.launch.tools.clone();
@@ -460,6 +504,10 @@ async fn build_inner(
         harness,
         #[cfg(unix)]
         area_events: std::sync::OnceLock::new(),
+        #[cfg(unix)]
+        area_models,
+        #[cfg(unix)]
+        area_dialogs,
         #[cfg(unix)]
         area_closed: CancellationToken::new(),
         storage,
@@ -1118,7 +1166,12 @@ impl Backend {
         };
         // Connection admission and unload consult the clock under the same
         // control lock. The connection holds no native owner or writer.
-        let peer = attach.then(|| {
+        let peer = if attach {
+            let dialogs = self
+                .area_dialogs
+                .as_ref()
+                .map(|dialogs| dialogs.attach())
+                .transpose()?;
             let clock = self.reclaim.clone();
             if let Some(clock) = &clock {
                 clock.send_modify(|state| {
@@ -1126,11 +1179,14 @@ impl Backend {
                     state.disconnected_since = None;
                 });
             }
-            AreaPeer {
+            Some(AreaPeer {
                 closed: self.area_closed.clone(),
+                dialogs,
                 clock,
-            }
-        });
+            })
+        } else {
+            None
+        };
         Ok((events, peer))
     }
 
@@ -1153,17 +1209,36 @@ impl Backend {
             "get_message_summaries" => crate::rpc::message_queries::summaries(harness, msg).await,
             "get_message_window" => crate::rpc::message_queries::window(harness, msg).await,
             "get_history" => crate::modes::rpc_get_history(&lane, harness, msg).await,
-            "get_available_models" => {
-                let model = lane
-                    .get_model()
-                    .await
-                    .map_err(|_| "Host model unavailable")?;
-                Ok(crate::modes::rpc_get_available_models(&[model]))
+            "get_available_models" => Ok(crate::modes::rpc_get_available_models(&self.area_models)),
+            "get_commands" => {
+                let scope = self
+                    .extensions
+                    .as_ref()
+                    .and_then(|custody| custody.call().ok());
+                let snapshot = scope
+                    .as_ref()
+                    .and_then(|scope| scope.session().snapshot_arc());
+                Ok(crate::modes::rpc_get_commands(snapshot.as_deref()))
+            }
+            "execute_command" => {
+                let scope = self
+                    .extensions
+                    .as_ref()
+                    .ok_or("no extensions registered for this Host area")?
+                    .call()
+                    .map_err(|error| error.to_string())?;
+                let request = msg.clone();
+                tokio::task::spawn_blocking(move || {
+                    let snapshot = scope.session().snapshot_arc();
+                    crate::modes::rpc_execute_command(snapshot.as_deref(), &request)
+                })
+                .await
+                .map_err(|_| "Host extension command worker failed")?
             }
             "get_available_thinking_levels" => {
                 Ok(crate::modes::rpc_get_available_thinking_levels(&lane).await)
             }
-            "set_thinking_level" => {
+            "set_model" | "set_thinking_level" => {
                 // Serialize the live setting with run admission and owner close.
                 let control = self.control.lock().await;
                 self.ready(&control).map_err(|error| error.to_string())?;
@@ -1175,11 +1250,37 @@ impl Backend {
                 {
                     return Err(BackendError::Busy.to_string());
                 }
-                let result = crate::modes::rpc_set_thinking_level(&lane, msg).await?;
-                if let Some(events) = self.area_events.get() {
-                    events.thinking_changed(&result["thinkingLevel"]);
+                if kind == "set_model" {
+                    let id = msg
+                        .get("modelId")
+                        .or_else(|| msg.get("model"))
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or("set_model requires `modelId`")?;
+                    let provider = msg.get("provider").and_then(serde_json::Value::as_str);
+                    let model = self
+                        .area_models
+                        .iter()
+                        .find(|model| {
+                            model.id.eq_ignore_ascii_case(id)
+                                && provider.is_none_or(|provider| {
+                                    model.provider.eq_ignore_ascii_case(provider)
+                                })
+                        })
+                        .ok_or_else(|| format!("unknown model: {id}"))?;
+                    lane.set_model(model.clone())
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    if let Some(events) = self.area_events.get() {
+                        events.model_changed(model);
+                    }
+                    Ok(serde_json::json!({"modelId": model.id, "provider": model.provider}))
+                } else {
+                    let result = crate::modes::rpc_set_thinking_level(&lane, msg).await?;
+                    if let Some(events) = self.area_events.get() {
+                        events.thinking_changed(&result["thinkingLevel"]);
+                    }
+                    Ok(result)
                 }
-                Ok(result)
             }
             _ => Err("command is unavailable for this Host area".into()),
         }

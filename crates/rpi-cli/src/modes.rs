@@ -1909,7 +1909,9 @@ impl Drop for RpcOwner<'_> {
     }
 }
 
-fn rpc_get_commands(snapshot: Option<&rpi_extensions::RegistrySnapshot>) -> serde_json::Value {
+pub(crate) fn rpc_get_commands(
+    snapshot: Option<&rpi_extensions::RegistrySnapshot>,
+) -> serde_json::Value {
     let commands: Vec<_> = snapshot
         .into_iter()
         .flat_map(|s| s.commands())
@@ -1920,7 +1922,7 @@ fn rpc_get_commands(snapshot: Option<&rpi_extensions::RegistrySnapshot>) -> serd
     serde_json::json!({"commands": commands})
 }
 
-fn rpc_execute_command(
+pub(crate) fn rpc_execute_command(
     snapshot: Option<&rpi_extensions::RegistrySnapshot>,
     request: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {

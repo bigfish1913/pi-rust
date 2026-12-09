@@ -139,6 +139,10 @@ pub struct OrdinaryBinding {
     // requires the explicit owned DLL custody below, never a generic callback.
     pub(super) instruction_resources: Option<Arc<super::NativeBindingResources>>,
     pub(super) extensions: Option<Arc<super::NativeExtensionCustody>>,
+    #[cfg(unix)]
+    pub(super) area_models: Option<Vec<rpi_ai::Model>>,
+    #[cfg(unix)]
+    area_dialogs: Option<rpi_extensions::UiDialogMailbox>,
     // Fault injection is test-only; production Session storage always uses the
     // explicitly bound OS environment, never a caller-supplied weak backend.
     #[cfg(test)]
@@ -156,6 +160,10 @@ impl OrdinaryBinding {
             binder: BindingResolver::Immediate(binder),
             instruction_resources: None,
             extensions: None,
+            #[cfg(unix)]
+            area_models: None,
+            #[cfg(unix)]
+            area_dialogs: None,
             #[cfg(test)]
             filesystem: None,
         })
@@ -178,6 +186,10 @@ impl OrdinaryBinding {
             binder: BindingResolver::Deferred(validator),
             instruction_resources: None,
             extensions: None,
+            #[cfg(unix)]
+            area_models: None,
+            #[cfg(unix)]
+            area_dialogs: None,
             #[cfg(test)]
             filesystem: None,
         })
@@ -188,6 +200,14 @@ impl OrdinaryBinding {
     /// Rust API does not expose DLLs through profile/model/IPC input.
     pub fn with_extensions(mut self, custody: Arc<super::NativeExtensionCustody>) -> Self {
         self.extensions = Some(custody);
+        self
+    }
+
+    /// Bind the per-Agent mailbox shared by trusted dialog producers and
+    /// authenticated area peers. Supply a fresh mailbox for each owner.
+    #[cfg(unix)]
+    pub fn with_area_dialogs(mut self, mailbox: rpi_extensions::UiDialogMailbox) -> Self {
+        self.area_dialogs = Some(mailbox);
         self
     }
 
@@ -210,6 +230,10 @@ impl OrdinaryBinding {
             binder: BindingResolver::Immediate(binder),
             instruction_resources: None,
             extensions: None,
+            #[cfg(unix)]
+            area_models: None,
+            #[cfg(unix)]
+            area_dialogs: None,
             #[cfg(test)]
             filesystem: None,
         }

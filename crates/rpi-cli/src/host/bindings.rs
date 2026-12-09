@@ -62,6 +62,27 @@ impl NativeBindingProfile {
         let (resolved, env) = self
             .resolve_binding(&expected, AgentMode::Persistent)
             .await?;
+        #[cfg(unix)]
+        let area_models = {
+            // Built-in discovery may add models to a provider catalog. For a
+            // named Host, only the launch model and explicit profile models
+            // on the already-bound provider/API are selectable.
+            let configured = self.runtime.models.providers.get(&resolved.model.provider);
+            rpi_runtime::provider::available_catalog(&resolved)
+                .into_iter()
+                .filter(|model| {
+                    model.provider == resolved.model.provider
+                        && model.api == resolved.model.api
+                        && (model.id == resolved.model.id
+                            || configured.is_some_and(|provider| {
+                                provider.models.iter().any(|entry| entry.id == model.id)
+                            }))
+                })
+                .collect()
+        };
+        let mailbox = (cfg!(unix) && expected.launch.tools.iter().any(|name| name == "ask_user"))
+            .then(rpi_extensions::UiDialogMailbox::new);
+        let tool_mailbox = mailbox.clone();
         let stream_options = self.stream_options.clone();
         let resources = self.instruction_resources.clone();
         let configured_resources = resources.clone();
@@ -90,7 +111,7 @@ impl NativeBindingProfile {
                     "saved resource inventory or version is unsupported by native binding",
                 ));
             }
-            let tools = native_tools(spec, &env)?;
+            let tools = native_tools(spec, &env, tool_mailbox.as_ref())?;
             let granted: BTreeSet<_> = spec.launch.tools.iter().cloned().collect();
             let before_tool_call: rpi_agent::BeforeToolCall = Arc::new(move |context, signal| {
                 let allowed = granted.contains(&context.tool_call.name) && !signal.is_cancelled();
@@ -144,6 +165,13 @@ impl NativeBindingProfile {
                 OrdinaryBinding::new(env, binder)?
             };
         binding.instruction_resources = resources;
+        #[cfg(unix)]
+        {
+            binding.area_models = Some(area_models);
+            if let Some(mailbox) = mailbox {
+                binding = binding.with_area_dialogs(mailbox);
+            }
+        }
         Ok(binding)
     }
 
@@ -165,7 +193,7 @@ impl NativeBindingProfile {
         custody: Arc<super::NativeExtensionCustody>,
     ) -> BackendResult<NativeMiniAgent> {
         let (resolved, env) = self.resolve_binding(&expected, AgentMode::Mini).await?;
-        let tools = native_tools(&expected, &env)?;
+        let tools = native_tools(&expected, &env, None)?;
         let granted: BTreeSet<_> = expected.launch.tools.iter().cloned().collect();
         let before_tool_call: rpi_agent::BeforeToolCall = Arc::new(move |context, signal| {
             let allowed = granted.contains(&context.tool_call.name) && !signal.is_cancelled();
@@ -407,7 +435,13 @@ impl NativeMiniAgent {
     }
 }
 
-fn native_tools(spec: &AgentSpec, env: &Arc<OsExecutionEnv>) -> BackendResult<Vec<HarnessTool>> {
+fn native_tools(
+    spec: &AgentSpec,
+    env: &Arc<OsExecutionEnv>,
+    #[cfg_attr(not(unix), allow(unused_variables))] mailbox: Option<
+        &rpi_extensions::UiDialogMailbox,
+    >,
+) -> BackendResult<Vec<HarnessTool>> {
     let ctx = ExecutionToolContext::new(env.clone(), Some(env.clone()));
     spec.launch
         .tools
@@ -433,6 +467,12 @@ fn native_tools(spec: &AgentSpec, env: &Arc<OsExecutionEnv>) -> BackendResult<Ve
                 )),
                 "edit" => HarnessTool::new(create_edit_tool(&ctx)),
                 "write" => HarnessTool::new(create_write_tool(&ctx)),
+                #[cfg(unix)]
+                "ask_user" => {
+                    HarnessTool::new(super::area_question::tool(mailbox.cloned().ok_or(
+                        BackendError::Binding("ask_user requires an interactive persistent Host"),
+                    )?))
+                }
                 "docs" => HarnessTool::new(crate::docs_tool::create_docs_tool())
                     .with_replay(ToolReplay::Safe),
                 _ => return Err(BackendError::Binding("unsupported native tool")),
