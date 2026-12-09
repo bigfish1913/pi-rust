@@ -156,28 +156,16 @@ pub(crate) fn build_session_context_owned(
 
     for entry in path_entries.into_iter().skip(start) {
         match entry {
-            Entry::Message(message) => {
-                if !matches!(
-                    &message.message,
-                    AgentMessage::Assistant(assistant)
-                        if assistant.stop_reason == StopReason::Deferred
-                ) {
-                    messages.push(message.message);
-                }
+            Entry::Message(entry) if is_context_message(&entry.message) => {
+                messages.push(entry.message);
             }
             Entry::Compaction(compaction) => {
                 messages.push(project_compaction_summary(&compaction));
                 messages.extend(compaction.retained_tail);
             }
-            Entry::BranchSummary(summary) if !summary.summary.is_empty() => {
-                messages.push(create_branch_summary_message(
-                    &summary.summary,
-                    &summary.from_id,
-                    summary.base.timestamp,
-                ));
-            }
-            // Custom entries have no registered projector on this fast path;
-            // all other entry kinds are state-only and model-invisible.
+            Entry::BranchSummary(summary) => messages.extend(project_branch_summary(&summary)),
+            // Deferred placeholders, custom entries without projectors, and
+            // state-only entries are invisible to the model.
             _ => {}
         }
     }
@@ -207,29 +195,7 @@ pub(crate) fn build_session_context_from_borrowed(path_entries: &[&Entry]) -> Se
         .unwrap_or(0);
     let mut messages = Vec::new();
     for entry in path_entries.iter().skip(start).copied() {
-        match entry {
-            Entry::Message(message) => {
-                if !matches!(
-                    &message.message,
-                    AgentMessage::Assistant(assistant)
-                        if assistant.stop_reason == StopReason::Deferred
-                ) {
-                    messages.push(message.message.clone());
-                }
-            }
-            Entry::Compaction(compaction) => {
-                messages.push(project_compaction_summary(compaction));
-                messages.extend(compaction.retained_tail.iter().cloned());
-            }
-            Entry::BranchSummary(summary) if !summary.summary.is_empty() => {
-                messages.push(create_branch_summary_message(
-                    &summary.summary,
-                    &summary.from_id,
-                    summary.base.timestamp,
-                ));
-            }
-            _ => {}
-        }
+        append_borrowed_context_messages(entry, &mut messages);
     }
     ctx.messages = messages;
     if let Some(started) = started {
@@ -261,31 +227,30 @@ pub fn session_entry_to_context_messages(
     entries: &[Entry],
     options: &SessionContextBuildOptions,
 ) -> Vec<AgentMessage> {
-    match entry {
-        Entry::Message(m) => {
-            if let AgentMessage::Assistant(a) = &m.message {
-                if a.stop_reason == StopReason::Deferred {
-                    return Vec::new();
-                }
-            }
-            vec![m.message.clone()]
-        }
-        Entry::Compaction(c) => compaction_to_context_messages(c),
-        Entry::BranchSummary(b) => branch_summary_to_context_messages(b),
-        Entry::Custom(c) => custom_to_context_messages(c, index, entries, options),
-        // model_change / thinking_level_change / active_tools_change → no context
-        // message (they only shape the derived state).
-        _ => Vec::new(),
+    if let Entry::Custom(custom) = entry {
+        return custom_to_context_messages(custom, index, entries, options);
     }
+    let mut messages = Vec::new();
+    append_borrowed_context_messages(entry, &mut messages);
+    messages
 }
 
-/// `createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp)`
-/// plus the retained tail. Mirrors the TS `compaction` branch.
-fn compaction_to_context_messages(c: &CompactionEntry) -> Vec<AgentMessage> {
-    let mut out = Vec::with_capacity(c.retained_tail.len() + 1);
-    out.push(project_compaction_summary(c));
-    out.extend(c.retained_tail.iter().cloned());
-    out
+fn is_context_message(message: &AgentMessage) -> bool {
+    !matches!(message, AgentMessage::Assistant(assistant) if assistant.stop_reason == StopReason::Deferred)
+}
+
+fn append_borrowed_context_messages(entry: &Entry, messages: &mut Vec<AgentMessage>) {
+    match entry {
+        Entry::Message(entry) if is_context_message(&entry.message) => {
+            messages.push(entry.message.clone());
+        }
+        Entry::Compaction(compaction) => {
+            messages.push(project_compaction_summary(compaction));
+            messages.extend(compaction.retained_tail.iter().cloned());
+        }
+        Entry::BranchSummary(summary) => messages.extend(project_branch_summary(summary)),
+        _ => {}
+    }
 }
 
 fn project_compaction_summary(c: &CompactionEntry) -> AgentMessage {
@@ -297,17 +262,10 @@ fn project_compaction_summary(c: &CompactionEntry) -> AgentMessage {
     )
 }
 
-/// `createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp)` —
-/// only when `entry.summary` is non-empty (mirrors TS `entry.summary && [...]`).
-fn branch_summary_to_context_messages(b: &BranchSummaryEntry) -> Vec<AgentMessage> {
-    if b.summary.is_empty() {
-        return Vec::new();
-    }
-    vec![create_branch_summary_message(
-        &b.summary,
-        &b.from_id,
-        b.base.timestamp,
-    )]
+fn project_branch_summary(entry: &BranchSummaryEntry) -> Option<AgentMessage> {
+    (!entry.summary.is_empty()).then(|| {
+        create_branch_summary_message(&entry.summary, &entry.from_id, entry.base.timestamp)
+    })
 }
 
 /// Custom entry → registered projector's messages, or `[]` when no projector is
@@ -380,12 +338,16 @@ pub fn build_session_context(
     let context_entry_count = context_entries.len();
     let mut messages = Vec::new();
     for (index, entry) in context_entries.iter().enumerate() {
-        messages.extend(session_entry_to_context_messages(
-            entry,
-            index,
-            &context_entries,
-            options,
-        ));
+        if let Entry::Custom(custom) = entry {
+            messages.extend(custom_to_context_messages(
+                custom,
+                index,
+                &context_entries,
+                options,
+            ));
+        } else {
+            append_borrowed_context_messages(entry, &mut messages);
+        }
     }
     ctx.messages = messages;
     if let Some(started) = started {
@@ -631,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_default_path_preserves_deferred_tail_summary_and_state() {
+    fn context_paths_agree_on_deferred_entries_branch_summaries_and_state() {
         let mut deferred =
             AssistantMessage::empty(rpi_ai::types::Api::Faux, "anthropic", "claude", 6);
         deferred.stop_reason = StopReason::Deferred;
@@ -688,7 +650,9 @@ mod tests {
                 })
             },
             thinking_level("off", "empty-tools", "off", 8),
-            msg_entry_p("tail", "off", user("tail"), 9),
+            branch_summary_entry("empty-summary", "off", "abandoned", "", 9),
+            branch_summary_entry("branch-summary", "empty-summary", "other", "summary", 10),
+            msg_entry_p("tail", "branch-summary", user("tail"), 11),
         ];
         let borrowed = build_session_context(&entries, &SessionContextBuildOptions::default());
         assert_eq!(
@@ -697,11 +661,27 @@ mod tests {
                 .iter()
                 .map(|message| message.role().as_str().to_string())
                 .collect::<Vec<_>>(),
-            ["compactionSummary", "user", "assistant", "user"]
+            [
+                "compactionSummary",
+                "user",
+                "assistant",
+                "branchSummary",
+                "user"
+            ]
         );
         assert_eq!(borrowed.model, Some(("anthropic".into(), "claude".into())));
         assert_eq!(borrowed.thinking_level, "off");
         assert_eq!(borrowed.active_tool_names, Some(vec![]));
+
+        let storage_context =
+            build_session_context_from_borrowed(&entries.iter().collect::<Vec<_>>());
+        assert_eq!(storage_context.messages, borrowed.messages);
+        assert_eq!(storage_context.model, borrowed.model);
+        assert_eq!(storage_context.thinking_level, borrowed.thinking_level);
+        assert_eq!(
+            storage_context.active_tool_names,
+            borrowed.active_tool_names
+        );
 
         let owned = build_session_context_owned(entries, &SessionContextBuildOptions::default());
         assert_eq!(owned.messages, borrowed.messages);
