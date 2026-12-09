@@ -646,7 +646,7 @@ impl TuiSession {
                 Self::open_model_selector(state);
             }
             "/theme" => {
-                Self::add_note_message(&chat, "Theme selector (stub — use /theme in native TUI)");
+                Self::open_theme_selector(state);
             }
             _ => {
                 Self::add_note_message(&chat, &format!("Unknown command: {text}"));
@@ -953,6 +953,54 @@ impl TuiSession {
     // -----------------------------------------------------------------------
     // Host callbacks
     // -----------------------------------------------------------------------
+
+    /// Open the theme picker. Applies the preset live through
+    /// `apply_theme_preset`, which updates the process-wide theme every
+    /// component reads, then repaints.
+    fn open_theme_selector(state: &Arc<TuiState>) {
+        use rpi_tui::theme::ThemePreset;
+        let presets = [
+            ("dark", "Dark", "Default dark palette"),
+            ("light", "Light", "Light background palette"),
+            ("monochrome", "Monochrome", "No color accents"),
+        ];
+        let items: Vec<SelectItem> = presets
+            .iter()
+            .map(|(value, label, description)| SelectItem {
+                value: (*value).to_string(),
+                label: (*label).to_string(),
+                description: Some((*description).to_string()),
+                search_text: None,
+            })
+            .collect();
+
+        let list = Arc::new(SelectList::new(items, 10));
+        let state_select = Arc::clone(state);
+        list.on_select(Arc::new(move |item: &SelectItem| {
+            let preset = match item.value.as_str() {
+                "dark" => ThemePreset::Dark,
+                "light" => ThemePreset::Light,
+                "monochrome" => ThemePreset::Monochrome,
+                _ => ThemePreset::Dark,
+            };
+            rpi_tui::theme::apply_theme_preset(preset);
+            Self::close_selector(&state_select);
+            state_select.tui.request_render(false);
+        }));
+        let state_cancel = Arc::clone(state);
+        list.on_cancel(Arc::new(move || {
+            Self::close_selector(&state_cancel);
+            state_cancel.tui.request_render(false);
+        }));
+
+        let selector = Arc::new(SearchableSelectList::new(Some("Select theme"), None, list));
+        state.autocomplete_container.clear();
+        state
+            .autocomplete_container
+            .add_child(selector.clone() as Arc<dyn Component>);
+        *state.active_selector.lock().unwrap() = Some(selector);
+        state.tui.request_render(false);
+    }
 
     /// Switch to the next model in the host catalog, wrapping at the end. The
     /// native TUI binds this to Ctrl+P; it is the quick path when the exact id
