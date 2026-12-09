@@ -30,7 +30,11 @@ const HISTORY_LIMIT: usize = 100;
 const OVERSIZED_HISTORY_NOTICE: &str =
     "Skipped oversized saved messages while loading Host history.";
 
-pub(super) async fn run(connection: Connection, rpc: bool) -> Result<(), String> {
+pub(super) async fn run(
+    connection: Connection,
+    rpc: bool,
+    terminal: Option<crate::interactive_tui::ExtensionTerminal>,
+) -> Result<(), String> {
     use std::io::IsTerminal;
     let Connection {
         name,
@@ -191,10 +195,11 @@ pub(super) async fn run(connection: Connection, rpc: bool) -> Result<(), String>
         write,
         events: Mutex::new(Some(rx)),
     };
-    let result = crate::tui_shell::run_driver_tui_with_echo(
+    let result = crate::tui_shell::run_driver_tui_with_terminal(
         &driver,
         &format!("{name} · {session_id}"),
         false,
+        terminal,
     )
     .await;
     reader.abort();

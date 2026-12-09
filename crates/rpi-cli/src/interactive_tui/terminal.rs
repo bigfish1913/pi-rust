@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::local_host::HostTerminal;
 
 mod extension;
+pub(crate) use extension::ExtensionTerminal;
 
 #[derive(Clone)]
 pub(crate) enum InteractiveTerminal {
@@ -39,8 +40,8 @@ impl InteractiveTerminal {
 
     pub(super) fn output(&self) -> Box<dyn Terminal> {
         match self {
-            Self::Process => Box::new(ProcessTerminal::new()),
-            Self::Extension(terminal) => Box::new(terminal.clone()),
+            Self::Process => ExtensionTerminal::output(None),
+            Self::Extension(terminal) => ExtensionTerminal::output(Some(terminal)),
             #[cfg(unix)]
             Self::Host(terminal) => Box::new(terminal.clone()),
         }
@@ -48,16 +49,10 @@ impl InteractiveTerminal {
 
     pub(super) fn read(&self, wait: Duration) -> io::Result<Option<TerminalInput>> {
         match self {
-            Self::Process => {
-                if crossterm::event::poll(wait)? {
-                    let event = normalize_decoded_event(crossterm::event::read()?);
-                    Ok(Some(TerminalInput::Event(event)))
-                } else {
-                    Ok(None)
-                }
-            }
-            Self::Extension(terminal) => Ok(terminal
-                .read(wait)?
+            Self::Process => Ok(ExtensionTerminal::read_event(None, wait)?
+                .map(normalize_decoded_event)
+                .map(TerminalInput::Event)),
+            Self::Extension(terminal) => Ok(ExtensionTerminal::read_event(Some(terminal), wait)?
                 .map(normalize_decoded_event)
                 .map(TerminalInput::Event)),
             #[cfg(unix)]

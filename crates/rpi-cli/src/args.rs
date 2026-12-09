@@ -161,6 +161,8 @@ pub struct Args {
     pub rpc_message_updates: RpcMessageUpdates,
     /// `--tui` selects a loaded process-terminal extension.
     pub tui_extension: bool,
+    /// `--tui=PATH` selects a frontend library before agent resources load.
+    pub tui_driver: Option<PathBuf>,
     /// `--tui-mode regular|fullscreen` controls the interactive terminal
     /// buffer. macOS defaults to regular so native selection and terminal
     /// scrollback remain available together; other platforms use fullscreen.
@@ -488,9 +490,21 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
                 }
             }
             "--tui" => {
-                if inline.is_some() {
-                    result.errors.push("--tui does not take a value".into());
+                if result.tui_extension {
+                    result
+                        .errors
+                        .push("--tui may only be specified once".into());
                 }
+                if let Some(path) = &inline {
+                    if path.is_empty() {
+                        result
+                            .errors
+                            .push("--tui=PATH requires a library path".into());
+                    } else {
+                        result.tui_driver = Some(PathBuf::from(path));
+                    }
+                }
+                host_tui_arg_count += 1;
                 result.tui_extension = true;
             }
             "--tui-mode" => {
@@ -797,11 +811,10 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
         .errors
         .extend(fork_errors.into_iter().map(str::to_owned));
 
-    if result.tui_extension && (result.print || result.mode != Mode::Text || result.host.is_some())
+    if result.tui_extension
+        && (result.print || result.mode != Mode::Text || (result.host.is_some() && result.mini))
     {
-        result
-            .errors
-            .push("--tui requires local interactive mode".into());
+        result.errors.push("--tui requires interactive mode".into());
     }
 
     if result.host.is_some()
@@ -810,7 +823,7 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
         && args.len() != host_arg_count + host_tui_arg_count
     {
         result.errors.push(
-            "Host TUI accepts --tui-mode, --tui-footer, --theme and --no-themes; prompt options require --mini"
+            "Host TUI accepts --tui=PATH, --tui-mode, --tui-footer, --theme and --no-themes; prompt options require --mini"
                 .into(),
         );
     }
@@ -961,7 +974,7 @@ pub fn print_help() {
                                  (no local provider/tools/session; all agent work is remote)
   --token <token>                Auth token for `--connect` (printed by `--server`; may also
                                  be provided via the RPI_SERVER_TOKEN env var)
-  --tui                         Use a loaded process-terminal extension
+  --tui[=PATH]                  Use a process-terminal extension; PATH selects a frontend library
   --tui-mode <mode>              TUI buffer: regular or fullscreen (macOS default: regular)
   --tui-footer <mode>            Native TUI footer: full (default), context, hidden, or auto
   --list-models [search]         List available models (with optional fuzzy search)
@@ -1760,8 +1773,15 @@ mod tests {
         assert!(parsed.tui_extension);
         assert_eq!(parsed.messages, ["hello"]);
         assert_eq!(parsed.tui_mode, TuiMode::Fullscreen);
+        let host = parse_args(&s(&["--host", "--tui=terminal.dylib"]));
+        assert!(host.errors.is_empty(), "{:?}", host.errors);
+        assert_eq!(
+            host.tui_driver.as_deref(),
+            Some(std::path::Path::new("terminal.dylib"))
+        );
         for args in [
-            &["--tui=fullscreen"][..],
+            &["--tui="][..],
+            &["--tui", "--tui=terminal.dylib"],
             &["--tui", "--print"],
             &["--tui", "--mode=rpc"],
             &["--tui", "--mode=json"],

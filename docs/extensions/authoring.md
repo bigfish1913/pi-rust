@@ -134,9 +134,11 @@ rpi_plugin_sdk::export_plugin!(|api| {
 ### 可选：进程终端驱动
 
 扩展可注册 `tui` CLI 标志并导出 `rpi_plugin_process_terminal_v1`。`rpi --tui`
-在已加载扩展中选取唯一同时提供注册标志和导出符号的驱动。此模式面向本地交互会话，
-使用原生 TUI 的渲染、键位、命令、对话框和会话生命周期。驱动提供同一进程的终端读写、
-尺寸和模式控制。`--tui-mode regular|fullscreen` 继续选择屏幕缓冲区。
+在本地会话的已加载扩展中选取唯一同时提供注册标志和导出符号的驱动。
+`--tui=PATH` 显式加载一个前端驱动，适用于本地交互、`--resume`、`--host`、
+macOS 的 `--native-host` 和 `--connect`。显式加载只注册指定库，宿主给它提供
+注册接口和终端驱动 ABI。驱动负责当前进程的终端读写、尺寸和模式控制，各入口
+使用对应的原生渲染和会话生命周期。
 
 [`rpi_plugin_sdk::process_terminal`](../../crates/rpi-plugin-sdk/src/process_terminal.rs)
 定义了 v1 的 C 函数表、操作编号和字符串所有权。宿主在最后一次驱动调用以及销毁

@@ -1,9 +1,12 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{io, path::Path, sync::Arc, time::Duration};
 
-use crossterm::{event::Event, terminal::WindowSize};
+use crossterm::{
+    event::{self, Event},
+    terminal::WindowSize,
+};
 use rpi_extensions::ProcessTerminalDriver;
 use rpi_plugin_sdk::process_terminal as op;
-use rpi_tui::{terminal::InputEvent, Terminal, TerminalInfo};
+use rpi_tui::{terminal::InputEvent, ProcessTerminal, Terminal, TerminalInfo};
 use serde::de::DeserializeOwned;
 
 /// Connects the shared native renderer and key loop to the extension's terminal.
@@ -13,6 +16,28 @@ pub(crate) struct ExtensionTerminal(Arc<ProcessTerminalDriver>);
 impl ExtensionTerminal {
     pub(crate) fn new(driver: ProcessTerminalDriver) -> Self {
         Self(Arc::new(driver))
+    }
+
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        rpi_extensions::load_process_terminal(path).map(Self::new)
+    }
+
+    pub(crate) fn output(driver: Option<&Self>) -> Box<dyn Terminal> {
+        match driver {
+            Some(driver) => Box::new(driver.clone()),
+            None => Box::new(ProcessTerminal::new()),
+        }
+    }
+
+    pub(crate) fn read_event(driver: Option<&Self>, wait: Duration) -> io::Result<Option<Event>> {
+        if let Some(driver) = driver {
+            return driver.read(wait);
+        }
+        if event::poll(wait)? {
+            event::read().map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
     pub(super) fn read(&self, wait: Duration) -> io::Result<Option<Event>> {

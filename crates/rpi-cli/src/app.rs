@@ -21,6 +21,7 @@ use std::path::Path;
 use rpi_ai::types::{ImageContent, ImageContentType};
 
 use crate::args::{parse_args, print_help, print_version, resolve_mode, Args, RunMode};
+use crate::interactive_tui::ExtensionTerminal;
 use crate::provider::{resolve_with_extensions, ResolveError};
 use crate::session::{build_prepared, prepare_cli_extensions, prepare_extensions, BuildError};
 use crate::startup_diagnostics::{Phase, StartupSpan};
@@ -166,13 +167,6 @@ async fn run_inner() -> i32 {
     if let Some(addr) = take_flag_value(&argv, "--connect") {
         if argv
             .iter()
-            .any(|arg| arg == "--tui" || arg.starts_with("--tui="))
-        {
-            eprintln!("error: --tui cannot be combined with --connect");
-            return EXIT_USAGE;
-        }
-        if argv
-            .iter()
             .any(|arg| arg == "--host" || arg.starts_with("--host="))
         {
             eprintln!("error: --host cannot be combined with --connect");
@@ -186,7 +180,25 @@ async fn run_inner() -> i32 {
             return EXIT_USAGE;
         }
         let token = resolve_connect_token(&argv);
-        return crate::remote::tui::run(&addr, token.as_deref()).await;
+        let terminal = if argv
+            .iter()
+            .any(|arg| arg == "--tui" || arg.starts_with("--tui="))
+        {
+            let parsed = parse_args(&argv);
+            if !parsed.errors.is_empty() {
+                for error in parsed.errors {
+                    eprintln!("error: {error}");
+                }
+                return EXIT_USAGE;
+            }
+            match open_frontend_terminal(&parsed) {
+                Ok(terminal) => terminal,
+                Err(error) => return error,
+            }
+        } else {
+            None
+        };
+        return crate::remote::tui::run_with_terminal(&addr, token.as_deref(), terminal).await;
     }
 
     // Normalize the CLI flag into RPI_OFFLINE so early-dispatch subcommands and
@@ -336,7 +348,11 @@ async fn run_inner() -> i32 {
         }
         #[cfg(unix)]
         {
-            return crate::local_host::run(parsed).await;
+            let terminal = match open_frontend_terminal(&parsed) {
+                Ok(terminal) => terminal,
+                Err(error) => return error,
+            };
+            return crate::local_host::run(parsed, terminal).await;
         }
         #[cfg(not(unix))]
         {
@@ -404,10 +420,17 @@ async fn run_inner() -> i32 {
 
     // Dev compilation is deferred until after native session resource preflight.
 
-    // `-r/--resume` is an interactive picker, unlike `-c/--continue` which
-    // immediately opens the latest session. Resolve the picker result before
-    // building the harness so cancelling does not create or modify a session.
-    if let Some(code) = resolve_resume(&mut parsed, &cwd).await {
+    let terminal = if parsed.resume || parsed.tui_driver.is_some() {
+        match open_frontend_terminal(&parsed) {
+            Ok(terminal) => terminal,
+            Err(error) => return error,
+        }
+    } else {
+        None
+    };
+    // Select a saved session before building the harness so cancellation does
+    // not create or modify a session. The selected terminal also drives the picker.
+    if let Some(code) = resolve_resume(&mut parsed, &cwd, terminal.clone()).await {
         return code;
     }
 
@@ -749,7 +772,7 @@ async fn run_inner() -> i32 {
             .await
         }
         RunMode::Interactive => {
-            crate::modes::interactive(
+            crate::modes::interactive_with_driver(
                 &harness,
                 Some(event_rx),
                 &parsed,
@@ -766,6 +789,7 @@ async fn run_inner() -> i32 {
                     no_themes: parsed.no_themes,
                 },
                 &reload_context,
+                terminal,
             )
             .await
         }
@@ -965,7 +989,36 @@ fn prepare_dev_extension(
     }
 }
 
-async fn resolve_resume(parsed: &mut Args, cwd: &Path) -> Option<i32> {
+fn open_frontend_terminal(args: &Args) -> Result<Option<ExtensionTerminal>, i32> {
+    if !args.tui_extension {
+        return Ok(None);
+    }
+    if args.no_extensions || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        eprintln!("error: --tui requires extensions enabled and an interactive terminal");
+        return Err(EXIT_USAGE);
+    }
+    let path = args
+        .tui_driver
+        .as_ref()
+        .or_else(|| match args.extension.as_slice() {
+            [path] => Some(path),
+            _ => None,
+        });
+    let Some(path) = path else {
+        eprintln!("error: this --tui entry requires an explicit frontend library; use --tui=PATH");
+        return Err(EXIT_USAGE);
+    };
+    ExtensionTerminal::open(path).map(Some).map_err(|error| {
+        eprintln!("error: {error}");
+        EXIT_USAGE
+    })
+}
+
+async fn resolve_resume(
+    parsed: &mut Args,
+    cwd: &Path,
+    terminal: Option<ExtensionTerminal>,
+) -> Option<i32> {
     if !parsed.resume {
         return None;
     }
@@ -975,7 +1028,7 @@ async fn resolve_resume(parsed: &mut Args, cwd: &Path) -> Option<i32> {
     }
 
     let session_dir = crate::session::configured_session_dir(parsed, cwd);
-    match crate::resume_picker::select_in_dir(cwd, &session_dir).await {
+    match crate::resume_picker::select_in_dir_with_terminal(cwd, &session_dir, terminal).await {
         Ok(Some(path)) => {
             parsed.resume = false;
             parsed.session = Some(path);

@@ -230,6 +230,31 @@ pub fn load_one(
     load_one_guarded(path, path, diagnostics, action_bridge, None)
 }
 
+/// Open an explicitly selected frontend driver without discovering agent extensions.
+pub fn load_process_terminal(path: &Path) -> std::io::Result<crate::ProcessTerminalDriver> {
+    let path = path.canonicalize().map_err(|error| {
+        std::io::Error::other(format!(
+            "could not resolve TUI driver {}: {error}",
+            path.display()
+        ))
+    })?;
+    let library = open_library(&path, &path).map_err(std::io::Error::other)?;
+    // SAFETY: lookup only checks for the versioned export. It is called after
+    // successful registration, by the same path used by ordinary sessions.
+    if unsafe { library.get::<process_terminal::DriverExportV1>(process_terminal::SYMBOL) }.is_err()
+    {
+        return Err(std::io::Error::other(format!(
+            "{} does not export a process-terminal v1 driver",
+            path.display()
+        )));
+    }
+    let plugin = register_library(&path, library, Arc::new(NullDiagnostics), None, None)
+        .map_err(|failure| std::io::Error::other(failure.error))?;
+    let mut keepalive = PluginKeepalive::new(Vec::new(), None);
+    keepalive.plugins.push(Arc::new(plugin));
+    keepalive.open_process_terminal()
+}
+
 fn load_one_guarded(
     path: &Path,
     module: &Path,

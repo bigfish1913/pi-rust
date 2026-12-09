@@ -229,7 +229,10 @@ enum OpenReply {
     },
 }
 
-pub(crate) async fn run(mut args: Args) -> i32 {
+pub(crate) async fn run(
+    mut args: Args,
+    terminal: Option<crate::interactive_tui::ExtensionTerminal>,
+) -> i32 {
     let requested = args.host.take().filter(|area| !area.is_empty());
     if !check_area(requested.as_deref()) {
         return EXIT_USAGE;
@@ -245,7 +248,7 @@ pub(crate) async fn run(mut args: Args) -> i32 {
     } else if args.mode == Mode::Rpc {
         exit_code(rpc::run_client(&home, area, args).await)
     } else {
-        exit_code(run_client(&home, area, &args).await)
+        exit_code(run_client(&home, area, &args, terminal).await)
     }
 }
 
@@ -831,7 +834,12 @@ async fn run_mini_client(home: &AgentHome, area: &str, mut args: Args) -> Result
     }
 }
 
-async fn run_client(home: &AgentHome, area: &str, args: &Args) -> Result<i32, String> {
+async fn run_client(
+    home: &AgentHome,
+    area: &str,
+    args: &Args,
+    driver: Option<crate::interactive_tui::ExtensionTerminal>,
+) -> Result<i32, String> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("rpi --host requires a terminal".into());
     }
@@ -839,13 +847,14 @@ async fn run_client(home: &AgentHome, area: &str, args: &Args) -> Result<i32, St
     let directory = host_directory(home, area)?;
     let (input, mut output) = connect(area, &directory).await?.into_split();
     let mut input = BufReader::new(input);
+    let tty = crate::interactive_tui::ExtensionTerminal::output(driver.as_ref());
     write_json(
         &mut output,
         &OpenSession {
             version: VERSION,
             workspace,
             mini: None,
-            terminal: Some(terminal::TerminalRequest::new(args)),
+            terminal: Some(terminal::TerminalRequest::new(args, tty.as_ref())),
             rpc: None,
         },
     )
@@ -854,7 +863,7 @@ async fn run_client(home: &AgentHome, area: &str, args: &Args) -> Result<i32, St
         .await
         .map_err(|_| "local Host session startup timed out")??;
     match opened {
-        Some(OpenReply::TerminalOpened) => terminal::attach(input, output).await,
+        Some(OpenReply::TerminalOpened) => terminal::attach(input, output, tty, driver).await,
         Some(OpenReply::Error { message }) => Err(message),
         _ => Err(format!("Host area {area:?} did not open a native terminal session. Restart the area if it is running an earlier rpi version.")),
     }
