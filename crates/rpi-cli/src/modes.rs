@@ -28,7 +28,9 @@ use rpi_harness::agent_harness::{
 use rpi_harness::events::{HarnessEvent, RunEndOutcome, WatchHandle, WatchListener};
 use rpi_harness::result::HarnessResult;
 use rpi_harness::session::session::SessionEntryCommit;
-use rpi_harness::session::types::{EntryOrder, EntryQuery, LaneRecord, RecordQuery};
+#[cfg(test)]
+use rpi_harness::session::types::EntryQuery;
+use rpi_harness::session::types::{EntryOrder, LaneRecord, RecordQuery};
 
 use tokio_util::task::AbortOnDropHandle;
 
