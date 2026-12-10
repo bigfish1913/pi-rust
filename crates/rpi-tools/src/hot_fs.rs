@@ -348,16 +348,17 @@ impl FileSystem for HotCacheFs {
 
     async fn open_read_file(&self, path: &str) -> Result<Option<Arc<dyn ReadFile>>, FileError> {
         let path = crate::fs_key(path);
-        // 轻量句柄：长度从冷库元数据取。range 读冷库（其条目页本就按需），
-        // read_all 才走缓存整读——打开不再先把整段会话塞进内存。
-        let len = self
-            .cold
-            .file_info(&path, None)
-            .await
-            .map(|info| info.size)
-            .unwrap_or(0);
+        // 轻量句柄：长度与代际都取冷库元数据；句柄绑定打开时的代际，
+        // 文件被替换后 range 读拒绝混代（与直连后端一致）。
+        let meta = self.cold.file_info(&path, None).await?;
         let fs: Arc<dyn FileSystem> = Arc::new(self.clone());
-        Ok(Some(Arc::new(crate::env::RangeReader::new(fs, path, len))))
+        Ok(Some(Arc::new(
+            crate::env::RangeReader::new(fs, path, meta.size).with_generation(Some(meta.mtime_ms)),
+        )))
+    }
+
+    async fn generation(&self, path: &str) -> Result<Option<i64>, FileError> {
+        self.cold.generation(path).await
     }
 
     async fn read_range(

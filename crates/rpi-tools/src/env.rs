@@ -217,6 +217,8 @@ pub struct RangeReader {
     fs: Arc<dyn FileSystem>,
     path: String,
     len: u64,
+    /// 打开时的文件代际（mtime）；替换路径后范围读据此拒绝混代。
+    generation: Option<i64>,
 }
 
 impl RangeReader {
@@ -225,7 +227,13 @@ impl RangeReader {
             fs,
             path: path.into(),
             len,
+            generation: None,
         }
+    }
+
+    pub fn with_generation(mut self, generation: Option<i64>) -> Self {
+        self.generation = generation;
+        self
     }
 }
 
@@ -236,6 +244,15 @@ impl ReadFile for RangeReader {
     }
 
     async fn read_range(&self, offset: u64, length: usize) -> Result<Vec<u8>, FileError> {
+        if let Some(expected) = self.generation {
+            let current = self.fs.generation(&self.path).await?;
+            if current != Some(expected) {
+                return Err(FileError::new(
+                    FileErrorCode::Unknown,
+                    format!("file replaced since open: {}", self.path),
+                ));
+            }
+        }
         self.fs.read_range(&self.path, offset, length, None).await
     }
 
@@ -323,6 +340,11 @@ pub trait FileSystem: Send + Sync {
         let start = (offset as usize).min(bytes.len());
         let end = start.saturating_add(length).min(bytes.len());
         Ok(bytes[start..end].to_vec())
+    }
+
+    /// 文件代际（存储 mtime）；不支持的后端返回 None。
+    async fn generation(&self, _path: &str) -> Result<Option<i64>, FileError> {
+        Ok(None)
     }
 
     /// Creates parent directories (recursive) automatically. Mirrors TS
@@ -689,11 +711,13 @@ mod capability_tests {
     async fn legacy_capabilities_keep_their_default_behavior() {
         let mut writer = LegacyAppender::default();
         let appender: &mut dyn AppendFile = &mut writer;
-        assert!(appender
-            .append_with_receipt(b"frame\n")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            appender
+                .append_with_receipt(b"frame\n")
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(writer.0, b"frame\n");
         let reader: Arc<dyn ReadFile> = Arc::new(LegacyReader);
         assert_eq!(reader.byte_len().await.unwrap(), None);

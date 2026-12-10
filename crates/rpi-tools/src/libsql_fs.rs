@@ -21,8 +21,8 @@
 //! reactor is required.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -169,7 +169,7 @@ impl TursoFs {
                  CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, bytes BLOB NOT NULL, mtime INTEGER NOT NULL, size INTEGER NOT NULL DEFAULT 0, segmented INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
                  CREATE TABLE IF NOT EXISTS dirs(path TEXT PRIMARY KEY) WITHOUT ROWID;
                  CREATE TABLE IF NOT EXISTS leases(path TEXT PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL) WITHOUT ROWID;
-                 CREATE TABLE IF NOT EXISTS entries(path TEXT NOT NULL, ord INTEGER NOT NULL, seq INTEGER, kind TEXT NOT NULL, entry_type TEXT, parent_id TEXT, id TEXT, lane TEXT, leaf_id TEXT, bytes BLOB NOT NULL, PRIMARY KEY(path, ord)) WITHOUT ROWID;
+                 CREATE TABLE IF NOT EXISTS entries(path TEXT NOT NULL, ord INTEGER NOT NULL, seq INTEGER, kind TEXT NOT NULL, entry_type TEXT, parent_id TEXT, id TEXT, lane TEXT, leaf_id TEXT, bytes BLOB NOT NULL, off INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(path, ord)) WITHOUT ROWID;
                  CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;",
             )
             .await
@@ -218,6 +218,49 @@ impl TursoFs {
                     conn.execute_batch(&format!("ALTER TABLE entries ADD COLUMN {column} TEXT;"))
                         .await?;
                 }
+            }
+
+            if !entry_columns.contains("off") {
+                conn.execute_batch("ALTER TABLE entries ADD COLUMN off INTEGER NOT NULL DEFAULT 0;")
+                    .await?;
+            }
+            conn.execute_batch("CREATE INDEX IF NOT EXISTS entries_path_off ON entries(path, off);").await?;
+            // 行字节偏移一次性回填（范围读按 off 直接定位重叠行）。标记后不再扫描。
+            let offsets_done: Option<String> = {
+                let mut rows = conn.query("SELECT value FROM meta WHERE key = 'entries_offsets_backfilled'", ()).await?;
+                rows.next().await?.map(|row| row.get::<String>(0)).transpose()?
+            };
+            if offsets_done.is_none() {
+                let mut paths: Vec<String> = Vec::new();
+                let mut rows = conn.query("SELECT DISTINCT path FROM entries", ()).await?;
+                while let Some(row) = rows.next().await? {
+                    paths.push(row.get::<String>(0)?);
+                }
+                drop(rows);
+                for path in paths {
+                    let mut rows = conn
+                        .query(
+                            "SELECT ord, length(bytes) FROM entries WHERE path = ?1 ORDER BY ord",
+                            libsql::params![&*path],
+                        )
+                        .await?;
+                    let mut off = 0u64;
+                    while let Some(row) = rows.next().await? {
+                        let ord: i64 = row.get(0)?;
+                        let len: i64 = row.get(1)?;
+                        conn.execute(
+                            "UPDATE entries SET off = ?3 WHERE path = ?1 AND ord = ?2",
+                            libsql::params![&*path, ord, off as i64],
+                        )
+                        .await?;
+                        off += len.max(0) as u64;
+                    }
+                }
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES('entries_offsets_backfilled', '1')",
+                    (),
+                )
+                .await?;
             }
             // 一次性回填：上一版写入的 entry 行没有 id/lane/leaf_id 元数据。
             // 逐行从 payload 重抽，写入 schema_meta 标记后不再扫描；单条超过
@@ -547,8 +590,10 @@ impl TursoFs {
             conn.execute("DELETE FROM entries WHERE path = ?1", libsql::params![key])
                 .await
                 .map_err(|e| err(FileErrorCode::Unknown, key, format!("turso fs: write: {e}")))?;
+            let mut off = 0u64;
             for (ord, line) in lines.iter().enumerate() {
-                Self::insert_entry_on(&conn, key, ord as i64, line).await?;
+                Self::insert_entry_on(&conn, key, ord as i64, off, line).await?;
+                off += line.bytes.len() as u64;
             }
             conn.execute(
                 "INSERT INTO files(path, bytes, mtime, size, segmented) VALUES(?1, X'', ?2, ?3, 1)
@@ -580,11 +625,12 @@ impl TursoFs {
         conn: &libsql::Connection,
         key: &str,
         ord: i64,
+        off: u64,
         line: &crate::jsonl_segment::SegmentLine<'_>,
     ) -> Result<(), FileError> {
         conn.execute(
-            "INSERT INTO entries(path, ord, seq, kind, entry_type, parent_id, id, lane, leaf_id, bytes)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO entries(path, ord, seq, kind, entry_type, parent_id, id, lane, leaf_id, bytes, off)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             libsql::params![
                 key,
                 ord,
@@ -595,7 +641,8 @@ impl TursoFs {
                 line.id.as_deref(),
                 line.lane.as_deref(),
                 line.leaf_id.as_deref(),
-                line.bytes
+                line.bytes,
+                off as i64
             ],
         )
         .await
@@ -629,20 +676,22 @@ impl TursoFs {
                         format!("turso fs: read prefix: {e}"),
                     )
                 })?;
-            return match rows.next().await.map_err(|e| {
+            let _ = match rows.next().await.map_err(|e| {
                 err(
                     FileErrorCode::Unknown,
                     key,
                     format!("turso fs: prefix row: {e}"),
                 )
             })? {
-                Some(row) => Ok(Some(row.get::<Vec<u8>>(0).map_err(|e| {
-                    err(
-                        FileErrorCode::Unknown,
-                        key,
-                        format!("turso fs: read prefix: {e}"),
-                    )
-                })?)),
+                Some(row) => {
+                    Ok::<Option<Vec<u8>>, FileError>(Some(row.get::<Vec<u8>>(0).map_err(|e| {
+                        err(
+                            FileErrorCode::Unknown,
+                            key,
+                            format!("turso fs: read prefix: {e}"),
+                        )
+                    })?))
+                }
                 None => Ok(None),
             };
         }
@@ -717,30 +766,27 @@ impl TursoFs {
                 };
             }
             let end = offset.saturating_add(len as u64).min(size);
-            let mut cover = 0u64; // 已覆盖的尾部字节（含本行）
             let mut chunks: Vec<(u64, Vec<u8>)> = Vec::new();
+            // 偏移索引：只取与 [offset,end) 重叠的行，不再复制整段正文。
             let mut rows = conn
                 .query(
-                    "SELECT bytes FROM entries WHERE path = ?1 ORDER BY ord DESC",
-                    libsql::params![key],
+                    "SELECT off, bytes FROM entries WHERE path = ?1 AND off < ?2 AND off + length(bytes) > ?3 ORDER BY off",
+                    libsql::params![key, end as i64, offset as i64],
                 )
                 .await
                 .map_err(|e| err(FileErrorCode::Unknown, key, format!("turso fs: range: {e}")))?;
-            while cover < size.saturating_sub(offset) {
-                let Some(row) = rows.next().await.map_err(|e| {
+            while let Some(row) = rows
+                .next()
+                .await
+                .map_err(|e| err(FileErrorCode::Unknown, key, format!("turso fs: range: {e}")))?
+            {
+                let start = row.get::<i64>(0).map_err(|e| {
                     err(FileErrorCode::Unknown, key, format!("turso fs: range: {e}"))
-                })?
-                else {
-                    break;
-                };
-                let bytes = row.get::<Vec<u8>>(0).map_err(|e| {
+                })? as u64;
+                let bytes = row.get::<Vec<u8>>(1).map_err(|e| {
                     err(FileErrorCode::Unknown, key, format!("turso fs: range: {e}"))
                 })?;
-                let start = size - cover - bytes.len() as u64;
-                cover += bytes.len() as u64;
-                if start < end && start + bytes.len() as u64 > offset {
-                    chunks.push((start, bytes));
-                }
+                chunks.push((start, bytes));
             }
             chunks.sort_by_key(|(start, _)| *start);
             let mut out = Vec::new();
@@ -1540,32 +1586,48 @@ impl FileSystem for TursoFs {
                 format!("turso fs: begin: {e}"),
             )
         })?;
+        // 事务覆盖全部早退路径：元数据 / 大小检查 / 旧 BLOB 转换出错也必须回滚，
+        // 否则共享连接停在事务里，下一条会话写入报 "cannot start a transaction".
+        macro_rules! tx_try {
+            ($e:expr) => {
+                match $e {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let _ = conn.execute_batch("ROLLBACK").await;
+                        return Err(error);
+                    }
+                }
+            };
+        }
+        // 事务覆盖全部早退路径：元数据 / 大小检查 / 旧 BLOB 转换出错也必须回滚。
         let bytes = content.as_bytes();
-        let meta = Self::read_meta_full_async_on(&conn, &path).await?;
+        let meta = tx_try!(Self::read_meta_full_async_on(&conn, &path).await);
         let current = meta.map(|(size, _, _)| size).unwrap_or(0);
-        crate::check_size(current + bytes.len() as u64, &path)?;
+        tx_try!(crate::check_size(current + bytes.len() as u64, &path));
         // 非 `.jsonl` 键（暂存/杂项）或段化标记为 0 且后缀不是 .jsonl → BLOB 追加。
         let segmented = crate::jsonl_segment::is_segmented_key(&path)
             || meta.is_some_and(|(_, _, segmented)| segmented);
         if segmented && meta.is_some_and(|(_, _, segmented)| !segmented) {
             // 旧库的整块 BLOB 会话首次追加：一次性转成行表（此后不再整块重写）。
-            let Some((blob, mtime)) = Self::read_file_on(&conn, &path).await? else {
+            let Some((blob, mtime)) = tx_try!(Self::read_file_on(&conn, &path).await) else {
                 let _ = conn.execute_batch("ROLLBACK").await;
                 return Ok(());
             };
             {
-                let lines = crate::jsonl_segment::split_segment_lines(&blob, &path)?;
+                let lines = tx_try!(crate::jsonl_segment::split_segment_lines(&blob, &path));
+                let mut off = 0u64;
                 for (ord, line) in lines.iter().enumerate() {
-                    Self::insert_entry_on(&conn, &path, ord as i64, line).await?;
+                    tx_try!(Self::insert_entry_on(&conn, &path, ord as i64, off, line).await);
+                    off += line.bytes.len() as u64;
                 }
-                conn.execute(
+                tx_try!(conn.execute(
                     "UPDATE files SET bytes = X'', segmented = 1, size = ?2, mtime = ?3 WHERE path = ?1",
                     libsql::params![&*path, blob.len() as i64, mtime],
                 )
                 .await
                 .map_err(|e| {
                     err(FileErrorCode::Unknown, &path, format!("turso fs: append convert: {e}"))
-                })?;
+                }));
             }
         }
         let result: Result<(), FileError> = async {
@@ -1651,9 +1713,12 @@ impl FileSystem for TursoFs {
                         }
                     }
                 }
+                let consumed_before = (bytes.len() - rest.len()) as u64;
+                let mut line_off = current + consumed_before;
                 for line in crate::jsonl_segment::split_segment_lines(rest, &path)? {
-                    Self::insert_entry_on(&conn, &path, next_ord, &line).await?;
+                    Self::insert_entry_on(&conn, &path, next_ord, line_off, &line).await?;
                     next_ord += 1;
+                    line_off += line.bytes.len() as u64;
                 }
                 let changed = conn
                     .execute(
@@ -1825,13 +1890,18 @@ impl FileSystem for TursoFs {
     ) -> Result<Option<Arc<dyn ReadFile>>, FileError> {
         let path = crate::fs_key(path);
         // 轻量句柄：只取 size，read_range 再按需读条目页。
-        let len = self
-            .read_meta_async(&path)
-            .await?
-            .map(|(size, _)| size)
-            .unwrap_or(0);
+        let meta = self.read_meta_async(&path).await?;
+        let len = meta.map(|(size, _)| size).unwrap_or(0);
+        let generation = meta.map(|(_, mtime)| mtime);
         let fs: Arc<dyn FileSystem> = Arc::new(self.clone());
-        Ok(Some(Arc::new(crate::env::RangeReader::new(fs, path, len))))
+        Ok(Some(Arc::new(
+            crate::env::RangeReader::new(fs, path, len).with_generation(generation),
+        )))
+    }
+
+    async fn generation(&self, path: &str) -> Result<Option<i64>, FileError> {
+        let key = crate::fs_key(path);
+        Ok(self.read_meta_async(&key).await?.map(|(_, mtime)| mtime))
     }
 
     async fn open_append_file(
@@ -2057,8 +2127,10 @@ impl FileSystem for TursoFs {
             if dest_segmented {
                 if let Some(blob) = blob {
                     let lines = crate::jsonl_segment::split_segment_lines(&blob, &source)?;
+                    let mut off = 0u64;
                     for (ord, line) in lines.iter().enumerate() {
-                        Self::insert_entry_on(&conn, &dest, ord as i64, line).await?;
+                        Self::insert_entry_on(&conn, &dest, ord as i64, off, line).await?;
+                        off += line.bytes.len() as u64;
                     }
                     conn.execute(
                         "INSERT INTO files(path, bytes, mtime, size, segmented) VALUES(?1, X'', ?2, ?3, 1)",
@@ -2500,6 +2572,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 追加失败（大小上限）后事务必须回滚：共享连接还能写另一条会话。
+    #[test]
+    fn append_overflow_rolls_back_transaction() {
+        let root = std::env::temp_dir().join(format!("rpi-turso-overflow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let fs = TursoFs::open(root.join("t.db"), &root).unwrap();
+        let oversized = normalize(&root.join("t/a.jsonl"));
+        let other = normalize(&root.join("t/b.jsonl"));
+        let big = "x".repeat(65 * 1024 * 1024);
+        run(fs.append_file(&oversized, FileContent::Text(big), None)).unwrap_err();
+        run(fs.append_file(&other, FileContent::Text("second\n".into()), None)).unwrap();
+        let got = run(fs.read_text_file(&other, None)).unwrap();
+        assert_eq!(got, "second\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn turso_fs_roundtrip_and_lease() {
         let root = dir();
@@ -2535,7 +2624,12 @@ mod size_tests {
     }
 
     fn dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rpi-turso-size-{}", std::process::id()));
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rpi-turso-size-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -2723,6 +2817,68 @@ mod size_tests {
             "{\"kind\":\"header\"}\n{\"kind\":\"entry\",\"seq\":1}\n"
         );
         assert_eq!(fs.entry_skeleton_sync(&path).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 打开的读句柄绑定打开时代际：文件被整体替换后范围读必须报错，
+    /// 不能把新旧行错位拼进同一篇。
+    #[tokio::test]
+    async fn open_read_file_rejects_range_after_replacement() {
+        let root = dir();
+        let fs = TursoFs::open(root.join("r.db"), &root).unwrap();
+        let path = normalize(&root.join("s/a.jsonl"));
+        fs.write_file(&path, FileContent::Text("aaaa\n".into()), None)
+            .await
+            .unwrap();
+        let reader = fs.open_read_file(&path).await.unwrap().unwrap();
+        assert_eq!(reader.read_range(0, 2).await.unwrap(), b"aa");
+        fs.write_file(&path, FileContent::Text("bbbbbb\n".into()), None)
+            .await
+            .unwrap();
+        assert!(reader.read_range(0, 2).await.is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 旧库（entries 无 off 列）open 必须迁移成功：建索引前先补列，
+    /// 并按已有行字节数回填偏移（review 回归：索引曾在 ALTER 之前创建）。
+    #[test]
+    fn open_migrates_legacy_entries_without_off_column() {
+        let root = dir();
+        let db = root.join("legacy.db");
+        run(async {
+            let db = libsql::Builder::new_local(&db).build().await.unwrap();
+            let conn = db.connect().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE entries(path TEXT NOT NULL, ord INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(path, ord)) WITHOUT ROWID;",
+            )
+            .await
+            .unwrap();
+            for (ord, bytes) in [(0i64, b"aa".to_vec()), (1, b"bbb".to_vec())] {
+                conn.execute(
+                    "INSERT INTO entries(path, ord, bytes) VALUES('k', ?1, ?2)",
+                    libsql::params![ord, bytes],
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let fs = TursoFs::open(&db, &root).unwrap();
+        let offsets = run(async {
+            let conn = fs.conn().await;
+            let mut rows = conn
+                .query("SELECT ord, off FROM entries ORDER BY ord", ())
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().await.unwrap() {
+                out.push((row.get::<i64>(0).unwrap(), row.get::<i64>(1).unwrap()));
+            }
+            out
+        });
+        assert_eq!(offsets, vec![(0, 0), (1, 2)]);
+        // 再次 open 幂等（索引/列已存在）。
+        drop(fs);
+        TursoFs::open(&db, &root).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 

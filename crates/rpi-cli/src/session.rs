@@ -34,11 +34,11 @@ use std::sync::{Arc, Mutex};
 use rpi_ai::Provider;
 use rpi_harness::agent_harness::AgentHarness;
 use rpi_harness::context_files::{format_project_context, load_project_context_files};
+use rpi_harness::session::Session;
 use rpi_harness::session::jsonl::{JsonlSessionMetadata, PreparedJsonlRestore};
 use rpi_harness::session::memory::{InMemorySessionStorage, SystemClock};
 use rpi_harness::session::session::DefaultIdGenerator;
 use rpi_harness::session::types::{ForkOptions, SessionMetadata};
-use rpi_harness::session::Session;
 use rpi_harness::system_prompt::compose_system_prompt;
 use rpi_harness::types::{
     AgentHarnessOptions, AgentHarnessResources, AgentHarnessStreamOptions, DrivingMode,
@@ -47,8 +47,8 @@ use rpi_harness::types::{
 #[cfg(windows)]
 use rpi_tools::create_powershell_tool;
 use rpi_tools::{
-    create_bash_tool, create_edit_tool, create_read_tool, create_write_tool, ExecutionToolContext,
-    MutationQueueRegistry, OsExecutionEnv,
+    ExecutionToolContext, MutationQueueRegistry, OsExecutionEnv, create_bash_tool,
+    create_edit_tool, create_read_tool, create_write_tool,
 };
 
 use crate::args::Args;
@@ -60,8 +60,8 @@ use crate::resource_dirs::{
 };
 use crate::startup_diagnostics::{Phase, StartupSpan};
 use rpi_extensions::{
-    emit_resources_discover, ExtensionEmitter, ExtensionSession, PluginDiagnostics,
-    PluginToolAdapter, TeeEmitter, ToolPromptMetadata,
+    ExtensionEmitter, ExtensionSession, PluginDiagnostics, PluginToolAdapter, TeeEmitter,
+    ToolPromptMetadata, emit_resources_discover,
 };
 
 // Preserve the existing public modes::rpc signature. This CLI-only attachment
@@ -3918,7 +3918,7 @@ fn session_root_of(session_path: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn session_fs(root: &Path, cwd: &Path) -> Result<Arc<dyn rpi_tools::FileSystem>, BuildError> {
+pub fn session_fs(root: &Path, cwd: &Path) -> Result<Arc<dyn rpi_tools::FileSystem>, BuildError> {
     if !session_store_is_db() {
         return Ok(Arc::new(OsExecutionEnv::with_cwd(cwd.to_path_buf())));
     }
@@ -3958,19 +3958,32 @@ fn session_fs(root: &Path, cwd: &Path) -> Result<Arc<dyn rpi_tools::FileSystem>,
         let cold = Arc::new(rpi_tools::libsql_fs::TursoFs::open(&db, cwd).map_err(|e| {
             BuildError::SessionOpen(format!("session store {}: {e}", db.display()))
         })?);
-        let hot = Arc::new(rpi_tools::redb_fs::RedbFs::open(&hot_db, cwd).map_err(|e| {
-            BuildError::SessionOpen(format!("session cache {}: {e}", hot_db.display()))
-        })?);
-        // 旧 redb 库 / 既有热缓存 → 冷库缺失键单向补齐（marker 幂等）。
-        let marker = rpi_tools::fs_key(&root.join(".redb-imported").to_string_lossy());
-        if let Err(e) = futures::executor::block_on(rpi_tools::hot_fs::import_missing_from_hot(
-            hot.as_ref(),
-            cold.as_ref(),
-            &marker,
-        )) {
-            eprintln!("[session] hot 冷库补齐失败：{e}");
+        // 热缓存打不开（别的进程占着 redb / 缓存文件损坏）不能拖垮会话面：
+        // 冷库是唯一真相，退化为直读冷库（本进程本次运行不缓存）。
+        match rpi_tools::redb_fs::RedbFs::open(&hot_db, cwd) {
+            Ok(hot) => {
+                let hot = Arc::new(hot);
+                // 旧 redb 库 / 既有热缓存 → 冷库缺失键单向补齐（marker 幂等）。
+                let marker = rpi_tools::fs_key(&root.join(".redb-imported").to_string_lossy());
+                if let Err(e) =
+                    futures::executor::block_on(rpi_tools::hot_fs::import_missing_from_hot(
+                        hot.as_ref(),
+                        cold.as_ref(),
+                        &marker,
+                    ))
+                {
+                    eprintln!("[session] hot 冷库补齐失败：{e}");
+                }
+                Arc::new(rpi_tools::hot_fs::HotCacheFs::new(hot, cold))
+            }
+            Err(e) => {
+                eprintln!(
+                    "[session] 热缓存打不开（{e}），本次直读冷库：{}",
+                    hot_db.display()
+                );
+                cold
+            }
         }
-        Arc::new(rpi_tools::hot_fs::HotCacheFs::new(hot, cold))
     } else {
         let target = Arc::new(rpi_tools::redb_fs::RedbFs::open(&db, cwd).map_err(|e| {
             BuildError::SessionOpen(format!("session store {}: {e}", db.display()))
@@ -6270,13 +6283,17 @@ mod tests {
         let hook = extension_tool_result_hook(sessions.clone());
         let output = rpi_agent::AgentToolResult::text("exit 3: secret output");
         // No plugin, and a plugin without a transform: the result is untouched.
-        assert!(invoke_test_result_hook(&hook, &output, true)
-            .await
-            .is_none());
+        assert!(
+            invoke_test_result_hook(&hook, &output, true)
+                .await
+                .is_none()
+        );
         *sessions.lock().unwrap() = test_session(true, false);
-        assert!(invoke_test_result_hook(&hook, &output, true)
-            .await
-            .is_none());
+        assert!(
+            invoke_test_result_hook(&hook, &output, true)
+                .await
+                .is_none()
+        );
 
         // A transform added later (as by /reload) sees success and error results.
         *sessions.lock().unwrap() = test_session(false, true);
@@ -6703,13 +6720,15 @@ mod tests {
             .open(tmp.path().join("source.jsonl.lock"))
             .unwrap();
         fs2::FileExt::try_lock_exclusive(&lock).unwrap();
-        assert!(import_session_file(
-            &source,
-            &tmp.path().to_string_lossy(),
-            &tmp.path().join("busy")
-        )
-        .await
-        .is_err());
+        assert!(
+            import_session_file(
+                &source,
+                &tmp.path().to_string_lossy(),
+                &tmp.path().join("busy")
+            )
+            .await
+            .is_err()
+        );
         drop(lock);
         let mut corrupt = String::from_utf8(original.clone()).unwrap();
         corrupt = corrupt.replace(
@@ -6718,21 +6737,25 @@ mod tests {
         );
         assert_ne!(corrupt.as_bytes(), original.as_slice());
         crate::session::write_session_bytes(&progress, corrupt.as_bytes()).unwrap();
-        assert!(import_session_file(
-            &source,
-            &tmp.path().to_string_lossy(),
-            &tmp.path().join("foreign")
-        )
-        .await
-        .is_err());
+        assert!(
+            import_session_file(
+                &source,
+                &tmp.path().to_string_lossy(),
+                &tmp.path().join("foreign")
+            )
+            .await
+            .is_err()
+        );
         std::fs::remove_file(&progress).unwrap();
-        assert!(import_session_file(
-            &source,
-            &tmp.path().to_string_lossy(),
-            &tmp.path().join("missing")
-        )
-        .await
-        .is_err());
+        assert!(
+            import_session_file(
+                &source,
+                &tmp.path().to_string_lossy(),
+                &tmp.path().join("missing")
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[test]
@@ -6780,13 +6803,14 @@ mod tests {
         let all = list_session_files_in_scope_sync(&cwd, &root, SessionScope::All);
         assert_eq!(all.len(), 3);
         let own_project = own.file_name().unwrap().to_str().unwrap();
-        assert!(all
-            .iter()
-            .any(|e| e.path == own_file && e.project.as_deref() == Some(own_project)));
-        assert!(all
-            .iter()
-            .any(|e| e.path == foreign_file
-                && e.project.as_deref() == Some("--some-other-project--")));
+        assert!(
+            all.iter()
+                .any(|e| e.path == own_file && e.project.as_deref() == Some(own_project))
+        );
+        assert!(
+            all.iter().any(|e| e.path == foreign_file
+                && e.project.as_deref() == Some("--some-other-project--"))
+        );
         assert!(all.iter().any(|e| e.path == legacy && e.project.is_none()));
 
         assert_eq!(SessionScope::Project.toggled(), SessionScope::All);
@@ -7099,15 +7123,19 @@ mod tests {
 
         let trusted = validate_settings_for_reload(&args, &cwd, true);
         let untrusted = validate_settings_for_reload(&args, &cwd, false);
-        assert!(trusted
-            .unwrap_err()
-            .contains("could not load project settings"));
+        assert!(
+            trusted
+                .unwrap_err()
+                .contains("could not load project settings")
+        );
         assert!(untrusted.is_ok());
 
         std::fs::write(agent.join("settings.json"), "{ malformed").unwrap();
-        assert!(validate_settings_for_reload(&args, &cwd, false)
-            .unwrap_err()
-            .contains("could not load global settings"));
+        assert!(
+            validate_settings_for_reload(&args, &cwd, false)
+                .unwrap_err()
+                .contains("could not load global settings")
+        );
 
         let local_only = Args {
             dev_local_only: true,
@@ -8221,15 +8249,19 @@ mod tests {
                 let Err(error) = prepared else {
                     panic!("Host accepted an invalid binding from the final write");
                 };
-                assert!(error
-                    .to_string()
-                    .contains("invalid persisted resource binding"));
+                assert!(
+                    error
+                        .to_string()
+                        .contains("invalid persisted resource binding")
+                );
                 let lease_probe = repo.prepare_restore_by_jsonl_metadata(&meta).await.unwrap();
-                assert!(lease_probe
-                    .reserve_current_writer()
-                    .await
-                    .unwrap()
-                    .is_some());
+                assert!(
+                    lease_probe
+                        .reserve_current_writer()
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
             } else {
                 let selection = SessionSelection::ByExactId {
                     id: meta.id.clone(),
@@ -8320,8 +8352,8 @@ mod tests {
         use rpi_ai::providers::faux::{FauxProvider, FauxScript};
         use rpi_harness::agent_harness::{AgentHarness, AgentLane, HarnessRunOutcome};
         use rpi_harness::session::jsonl::{
-            encode_header, JsonlSessionCreateOptions, JsonlSessionRepo, JsonlSessionRepoOptions,
-            JsonlV4Header,
+            JsonlSessionCreateOptions, JsonlSessionRepo, JsonlSessionRepoOptions, JsonlV4Header,
+            encode_header,
         };
         let tmp = tempfile::tempdir().unwrap();
         let sessions = tmp.path().join("sessions");

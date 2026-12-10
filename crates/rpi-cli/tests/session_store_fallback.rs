@@ -1,0 +1,84 @@
+//! hot 后端的降级约定：热缓存（redb）被**另一个进程**占着而打不开时，
+//! 会话面必须直读冷库（唯一真相）而不是整体打不开。
+//!
+//! 父进程先写冷库会话 A；子进程（本测试二进制自身）打开热缓存、写自己的
+//! 会话 B 并持锁；父进程再 `session_fs`（hot 后端）→ redb 打开失败 → 回退
+//! 冷库 → 仍能读到 A。子进程用不同会话，覆盖真实双进程并发场景。
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use rpi_cli::session::session_fs;
+use rpi_tools::env::{FileContent, FileSystem};
+use rpi_tools::{fs_key, libsql_fs::TursoFs, redb_fs::RedbFs};
+
+fn root() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rpi-session-hot-fallback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// 子进程角色：设置 `RPITEST_HOLD_REDB` 时打开热缓存、写会话 B 并持锁。
+/// 未设置时在父进程的常规跑批里直接返回。
+#[test]
+fn hot_lock_holder_child() {
+    let Ok(db) = std::env::var("RPITEST_HOLD_REDB") else {
+        return;
+    };
+    let root = PathBuf::from(std::env::var("RPITEST_ROOT").unwrap());
+    let hot = RedbFs::open(&db, &root).unwrap();
+    let key = fs_key(&root.join("default/sess-b.jsonl").to_string_lossy());
+    futures::executor::block_on(hot.write_file(&key, FileContent::Text("B\n".into()), None))
+        .unwrap();
+    std::fs::write(root.join("ready"), b"1").unwrap();
+    // 父进程杀掉之前一直持着 redb 的文件锁。
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+fn wait_for(path: &Path) {
+    let started = Instant::now();
+    while !path.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "child did not become ready"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn hot_cache_held_by_another_process_falls_back_to_cold() {
+    let root = root();
+    let cold_db = root.join(".store.sqlite");
+    let hot_db = root.join(".store.redb");
+    let session = fs_key(&root.join("default/sess-a.jsonl").to_string_lossy());
+    let cold = TursoFs::open(&cold_db, &root).unwrap();
+    futures::executor::block_on(cold.write_file(&session, FileContent::Text("A\n".into()), None))
+        .unwrap();
+    drop(cold);
+
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "hot_lock_holder_child", "--nocapture"])
+        .env("RPITEST_HOLD_REDB", &hot_db)
+        .env("RPITEST_ROOT", &root)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&root.join("ready"));
+
+    // 子进程的 redb 还持着锁：本进程的 hot 打开必须失败并回退冷库。
+    std::env::set_var("MIRACH_SESSION_STORE", "db");
+    std::env::set_var("MIRACH_SESSION_BACKEND", "hot");
+    let fs = session_fs(&root, &root).expect("hot cache blocked by another process must fall back");
+    std::env::remove_var("MIRACH_SESSION_STORE");
+    std::env::remove_var("MIRACH_SESSION_BACKEND");
+
+    // 不同会话（A 属于本进程、B 属于子进程）仍从冷库可读。
+    let bytes = futures::executor::block_on(fs.read_binary_file(&session, None)).unwrap();
+    assert_eq!(String::from_utf8(bytes).unwrap(), "A\n");
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&root);
+}

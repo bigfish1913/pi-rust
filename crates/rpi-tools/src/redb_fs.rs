@@ -26,8 +26,8 @@
 //! - Directories are logical (`dirs` table); no real directories are created.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -60,6 +60,12 @@ const ENTRIES: TableDefinition<
 > = TableDefinition::new("entries_v2");
 /// 段化标记（行表为准；BLOB 文件不在表里）。
 const SEGMENTED: TableDefinition<'static, &'static str, ()> = TableDefinition::new("segmented");
+/// 每行字节偏移（范围读直接定位重叠行，不复制全段正文）。
+const ENTRY_OFFSETS: TableDefinition<'static, (&'static str, u64), u64> =
+    TableDefinition::new("entry_offsets");
+/// offsets 表是否已为该键建立（写整文件时失效，下次打开重建）。
+const ENTRY_OFFSETS_VALID: TableDefinition<'static, &'static str, ()> =
+    TableDefinition::new("entry_offsets_valid");
 /// 逻辑文件大小（元数据不读行/不读 blob）。
 const SIZES: TableDefinition<'static, &'static str, u64> = TableDefinition::new("sizes");
 /// schema/迁移标记（`entries_backfilled` 等）。
@@ -945,6 +951,128 @@ impl RedbFs {
         dirs_insert(self, key)
     }
 
+    fn offsets_valid(&self, key: &str) -> Result<bool, FileError> {
+        let txn = self.db.begin_read().map_err(|e| {
+            err(
+                FileErrorCode::Unknown,
+                key,
+                format!("redb fs: read txn: {e}"),
+            )
+        })?;
+        let table = txn.open_table(ENTRY_OFFSETS_VALID).map_err(|e| {
+            err(
+                FileErrorCode::Unknown,
+                key,
+                format!("redb fs: offsets valid: {e}"),
+            )
+        })?;
+        Ok(table
+            .get(key)
+            .map_err(|e| {
+                err(
+                    FileErrorCode::Unknown,
+                    key,
+                    format!("redb fs: offsets valid: {e}"),
+                )
+            })?
+            .is_some())
+    }
+
+    /// 为旧库一次性建立行偏移索引（读整段一次，随后范围读只碰重叠行）。
+    fn ensure_offsets(&self, key: &str) -> Result<(), FileError> {
+        if self.offsets_valid(key)? {
+            return Ok(());
+        }
+        let txn = self.db.begin_write().map_err(|e| {
+            err(
+                FileErrorCode::Unknown,
+                key,
+                format!("redb fs: write txn: {e}"),
+            )
+        })?;
+        {
+            let entries = txn.open_table(ENTRIES).map_err(|e| {
+                err(
+                    FileErrorCode::Unknown,
+                    key,
+                    format!("redb fs: entries: {e}"),
+                )
+            })?;
+            let mut offsets = txn.open_table(ENTRY_OFFSETS).map_err(|e| {
+                err(
+                    FileErrorCode::Unknown,
+                    key,
+                    format!("redb fs: offsets: {e}"),
+                )
+            })?;
+            let mut off = 0u64;
+            for row in entries
+                .range::<(&str, u64)>((key, 0u64)..=(key, u64::MAX))
+                .map_err(|e| {
+                    err(
+                        FileErrorCode::Unknown,
+                        key,
+                        format!("redb fs: entries: {e}"),
+                    )
+                })?
+            {
+                let (k, value) = row.map_err(|e| {
+                    err(
+                        FileErrorCode::Unknown,
+                        key,
+                        format!("redb fs: entries: {e}"),
+                    )
+                })?;
+                if k.value().0 != key {
+                    break;
+                }
+                offsets.insert(&(key, k.value().1), off).map_err(|e| {
+                    err(FileErrorCode::Unknown, key, format!("redb fs: offset: {e}"))
+                })?;
+                off += value.value().7.len() as u64;
+            }
+            txn.open_table(ENTRY_OFFSETS_VALID)
+                .map_err(|e| {
+                    err(
+                        FileErrorCode::Unknown,
+                        key,
+                        format!("redb fs: offsets valid: {e}"),
+                    )
+                })?
+                .insert(key, ())
+                .map_err(|e| {
+                    err(
+                        FileErrorCode::Unknown,
+                        key,
+                        format!("redb fs: offsets valid: {e}"),
+                    )
+                })?;
+        }
+        txn.commit()
+            .map_err(|e| err(FileErrorCode::Unknown, key, format!("redb fs: commit: {e}")))
+    }
+
+    /// 行/偏移被改写又没同步维护索引时，丢掉 valid 标记让下次读重建。
+    fn invalidate_offsets(txn: &redb::WriteTransaction, key: &str) -> Result<(), FileError> {
+        txn.open_table(ENTRY_OFFSETS_VALID)
+            .map_err(|e| {
+                err(
+                    FileErrorCode::Unknown,
+                    key,
+                    format!("redb fs: offsets valid: {e}"),
+                )
+            })
+            .and_then(|mut table| {
+                table.remove(key).map(|_| ()).map_err(|e| {
+                    err(
+                        FileErrorCode::Unknown,
+                        key,
+                        format!("redb fs: offsets valid: {e}"),
+                    )
+                })
+            })
+    }
+
     /// Sync 区间读取（摘要尾窗）：段化文件从尾部按行覆盖，BLOB 整值切片。
     pub fn read_bytes_range_sync(
         &self,
@@ -962,6 +1090,9 @@ impl RedbFs {
         let Some((size, _)) = self.file_meta_sync(key)? else {
             return Ok(None);
         };
+        if !self.offsets_valid(key)? {
+            self.ensure_offsets(key)?;
+        }
         let end = offset.saturating_add(len as u64).min(size);
         let txn = self.db.begin_read().map_err(|e| {
             err(
@@ -970,6 +1101,41 @@ impl RedbFs {
                 format!("redb fs: read txn: {e}"),
             )
         })?;
+        let offsets = txn.open_table(ENTRY_OFFSETS).map_err(|e| {
+            err(
+                FileErrorCode::Unknown,
+                key,
+                format!("redb fs: offsets: {e}"),
+            )
+        })?;
+        // 只取与 [offset,end) 重叠的行：行体结束位置 = 下一行起点（末行 = 文件尾）。
+        let mut starts: Vec<(u64, u64)> = Vec::new();
+        for row in offsets
+            .range::<(&str, u64)>((key, 0u64)..=(key, u64::MAX))
+            .map_err(|e| {
+                err(
+                    FileErrorCode::Unknown,
+                    key,
+                    format!("redb fs: offsets: {e}"),
+                )
+            })?
+        {
+            let (k, off) = row.map_err(|e| {
+                err(
+                    FileErrorCode::Unknown,
+                    key,
+                    format!("redb fs: offsets: {e}"),
+                )
+            })?;
+            if k.value().0 != key {
+                break;
+            }
+            let start = off.value();
+            if start >= end {
+                break;
+            }
+            starts.push((k.value().1, start));
+        }
         let entries = txn.open_table(ENTRIES).map_err(|e| {
             err(
                 FileErrorCode::Unknown,
@@ -977,44 +1143,23 @@ impl RedbFs {
                 format!("redb fs: entries: {e}"),
             )
         })?;
-        let mut rows: Vec<(u64, Vec<u8>)> = Vec::new();
-        for row in entries
-            .range::<(&str, u64)>((key, 0u64)..=(key, u64::MAX))
-            .map_err(|e| {
-                err(
-                    FileErrorCode::Unknown,
-                    key,
-                    format!("redb fs: entries: {e}"),
-                )
-            })?
-        {
-            let (k, value) = row.map_err(|e| {
-                err(
-                    FileErrorCode::Unknown,
-                    key,
-                    format!("redb fs: entries: {e}"),
-                )
-            })?;
-            if k.value().0 != key {
-                break;
-            }
-            rows.push((k.value().1, value.value().7.to_vec()));
-        }
         let mut out = Vec::new();
-        let mut covered = size;
-        for (ord, bytes) in rows.into_iter().rev() {
-            let _ = ord;
-            let start = covered.saturating_sub(bytes.len() as u64);
-            covered = start;
-            if start < end && start + bytes.len() as u64 > offset {
-                let from = offset.saturating_sub(start) as usize;
-                let to = (end.saturating_sub(start) as usize).min(bytes.len());
-                if from < to {
-                    out.splice(0..0, bytes[from..to].iter().copied());
-                }
+        for (i, (ord, start)) in starts.iter().enumerate() {
+            let body_end = starts.get(i + 1).map(|(_, s)| *s).unwrap_or(size);
+            if body_end <= offset {
+                continue;
             }
-            if covered <= offset {
-                break;
+            let Some(value) = entries
+                .get(&(key, *ord))
+                .map_err(|e| err(FileErrorCode::Unknown, key, format!("redb fs: entry: {e}")))?
+            else {
+                continue;
+            };
+            let bytes = value.value().7;
+            let from = offset.saturating_sub(*start) as usize;
+            let to = (end.saturating_sub(*start) as usize).min(bytes.len());
+            if from < to {
+                out.extend_from_slice(&bytes[from..to]);
             }
         }
         Ok(Some(out))
@@ -1226,6 +1371,13 @@ impl RedbFs {
                 .map_err(|e| err(FileErrorCode::Unknown, key, format!("redb fs: insert: {e}")))?;
         }
         {
+            let mut offsets = txn.open_table(ENTRY_OFFSETS).map_err(|e| {
+                err(
+                    FileErrorCode::Unknown,
+                    key,
+                    format!("redb fs: offsets: {e}"),
+                )
+            })?;
             let mut entries = txn.open_table(ENTRIES).map_err(|e| {
                 err(
                     FileErrorCode::Unknown,
@@ -1267,7 +1419,12 @@ impl RedbFs {
                 })?;
             }
             for (ord, line) in lines.iter().enumerate() {
-                Self::insert_line(&mut entries, key, ord as u64, line)?;
+                let off = lines
+                    .iter()
+                    .take(ord)
+                    .map(|l| l.bytes.len() as u64)
+                    .sum::<u64>();
+                Self::insert_line(&mut entries, key, ord as u64, off, line, Some(&mut offsets))?;
             }
         }
         {
@@ -1302,6 +1459,22 @@ impl RedbFs {
                 .insert(key, bytes.len() as u64)
                 .map_err(|e| err(FileErrorCode::Unknown, key, format!("redb fs: sizes: {e}")))?;
         }
+        txn.open_table(ENTRY_OFFSETS_VALID)
+            .map_err(|e| {
+                err(
+                    FileErrorCode::Unknown,
+                    key,
+                    format!("redb fs: offsets valid: {e}"),
+                )
+            })?
+            .insert(key, ())
+            .map_err(|e| {
+                err(
+                    FileErrorCode::Unknown,
+                    key,
+                    format!("redb fs: offsets valid: {e}"),
+                )
+            })?;
         txn.commit()
             .map_err(|e| err(FileErrorCode::Unknown, key, format!("redb fs: commit: {e}")))
     }
@@ -1323,8 +1496,15 @@ impl RedbFs {
         >,
         key: &str,
         ord: u64,
+        off: u64,
         line: &crate::jsonl_segment::SegmentLine<'_>,
+        offsets: Option<&mut redb::Table<'_, (&str, u64), u64>>,
     ) -> Result<(), FileError> {
+        if let Some(offsets) = offsets {
+            offsets
+                .insert(&(key, ord), off)
+                .map_err(|e| err(FileErrorCode::Unknown, key, format!("redb fs: offset: {e}")))?;
+        }
         table
             .insert(
                 &(key, ord),
@@ -1727,6 +1907,13 @@ impl FileSystem for RedbFs {
                     format!("redb fs: entries: {e}"),
                 )
             })?;
+            let mut offsets = txn.open_table(ENTRY_OFFSETS).map_err(|e| {
+                err(
+                    FileErrorCode::Unknown,
+                    &path,
+                    format!("redb fs: offsets: {e}"),
+                )
+            })?;
             if !already_segmented {
                 // 旧库整块 BLOB 首次追加：一次性转行表（此后不再整块重写）。
                 let existing = txn
@@ -1742,11 +1929,20 @@ impl FileSystem for RedbFs {
                     .map_err(|e| err(FileErrorCode::Unknown, &path, format!("redb fs: get: {e}")))?
                     .map(|v| v.value().0.to_vec())
                     .unwrap_or_default();
+                let mut off = 0u64;
                 for (ord, line) in crate::jsonl_segment::split_segment_lines(&existing, &path)?
                     .iter()
                     .enumerate()
                 {
-                    Self::insert_line(&mut entries, &path, ord as u64, line)?;
+                    Self::insert_line(
+                        &mut entries,
+                        &path,
+                        ord as u64,
+                        off,
+                        line,
+                        Some(&mut offsets),
+                    )?;
+                    off += line.bytes.len() as u64;
                 }
                 next_ord = 0;
                 for row in entries
@@ -1806,6 +2002,7 @@ impl FileSystem for RedbFs {
                     next_ord = ord + 1;
                     if !last_bytes.ends_with(b"\n") {
                         if let Some(pos) = bytes.iter().position(|byte| *byte == b'\n') {
+                            let line_off = current.saturating_sub(last_bytes.len() as u64);
                             let mut merged = last_bytes;
                             merged.extend_from_slice(&bytes[..=pos]);
                             let line = crate::jsonl_segment::split_segment_lines(&merged, &path)?
@@ -1814,14 +2011,31 @@ impl FileSystem for RedbFs {
                                 .ok_or_else(|| {
                                     err(FileErrorCode::Unknown, &path, "merged entry vanished")
                                 })?;
-                            Self::insert_line(&mut entries, &path, ord, &line)?;
+                            Self::insert_line(
+                                &mut entries,
+                                &path,
+                                ord,
+                                line_off,
+                                &line,
+                                Some(&mut offsets),
+                            )?;
+                            let mut line_off = current + (pos as u64 + 1);
                             for line in
                                 crate::jsonl_segment::split_segment_lines(&bytes[pos + 1..], &path)?
                             {
-                                Self::insert_line(&mut entries, &path, next_ord, &line)?;
+                                Self::insert_line(
+                                    &mut entries,
+                                    &path,
+                                    next_ord,
+                                    line_off,
+                                    &line,
+                                    Some(&mut offsets),
+                                )?;
                                 next_ord += 1;
+                                line_off += line.bytes.len() as u64;
                             }
                         } else {
+                            let line_off = current.saturating_sub(last_bytes.len() as u64);
                             let mut merged = last_bytes;
                             merged.extend_from_slice(bytes);
                             let line = crate::jsonl_segment::split_segment_lines(&merged, &path)?
@@ -1830,9 +2044,33 @@ impl FileSystem for RedbFs {
                                 .ok_or_else(|| {
                                     err(FileErrorCode::Unknown, &path, "merged entry vanished")
                                 })?;
-                            Self::insert_line(&mut entries, &path, ord, &line)?;
+                            Self::insert_line(
+                                &mut entries,
+                                &path,
+                                ord,
+                                line_off,
+                                &line,
+                                Some(&mut offsets),
+                            )?;
                         }
+                        drop(offsets);
                         drop(entries);
+                        txn.open_table(ENTRY_OFFSETS_VALID)
+                            .map_err(|e| {
+                                err(
+                                    FileErrorCode::Unknown,
+                                    &path,
+                                    format!("redb fs: offsets valid: {e}"),
+                                )
+                            })?
+                            .insert(&*path, ())
+                            .map_err(|e| {
+                                err(
+                                    FileErrorCode::Unknown,
+                                    &path,
+                                    format!("redb fs: offsets valid: {e}"),
+                                )
+                            })?;
                         return Self::finish_segmented_append(
                             txn,
                             &path,
@@ -1842,11 +2080,36 @@ impl FileSystem for RedbFs {
                     }
                 }
             }
+            let mut consumed = 0u64;
             for line in crate::jsonl_segment::split_segment_lines(bytes, &path)? {
-                Self::insert_line(&mut entries, &path, next_ord, &line)?;
+                Self::insert_line(
+                    &mut entries,
+                    &path,
+                    next_ord,
+                    current + consumed,
+                    &line,
+                    Some(&mut offsets),
+                )?;
+                consumed += line.bytes.len() as u64;
                 next_ord += 1;
             }
         }
+        txn.open_table(ENTRY_OFFSETS_VALID)
+            .map_err(|e| {
+                err(
+                    FileErrorCode::Unknown,
+                    &path,
+                    format!("redb fs: offsets valid: {e}"),
+                )
+            })?
+            .insert(&*path, ())
+            .map_err(|e| {
+                err(
+                    FileErrorCode::Unknown,
+                    &path,
+                    format!("redb fs: offsets valid: {e}"),
+                )
+            })?;
         Self::finish_segmented_append(txn, &path, current + bytes.len() as u64, self.next_mtime())
     }
 
@@ -1919,12 +2182,21 @@ impl FileSystem for RedbFs {
 
     async fn open_read_file(&self, path: &str) -> Result<Option<Arc<dyn ReadFile>>, FileError> {
         let path = crate::fs_key(path);
-        let len = self
-            .file_meta_sync(&path)?
-            .map(|(size, _)| size)
-            .unwrap_or(0);
+        let meta = self.file_meta_sync(&path)?;
+        let len = meta.map(|(size, _)| size).unwrap_or(0);
+        let generation = meta.map(|(_, mtime)| mtime);
+        if self.is_segmented(&path)? {
+            self.ensure_offsets(&path)?;
+        }
         let fs: Arc<dyn FileSystem> = Arc::new(self.clone());
-        Ok(Some(Arc::new(crate::env::RangeReader::new(fs, path, len))))
+        Ok(Some(Arc::new(
+            crate::env::RangeReader::new(fs, path, len).with_generation(generation),
+        )))
+    }
+
+    async fn generation(&self, path: &str) -> Result<Option<i64>, FileError> {
+        let key = crate::fs_key(path);
+        Ok(self.file_meta_sync(&key)?.map(|(_, mtime)| mtime))
     }
 
     async fn open_append_file(&self, path: &str) -> Result<Option<Box<dyn AppendFile>>, FileError> {
@@ -2059,7 +2331,7 @@ impl FileSystem for RedbFs {
                         .into_iter()
                         .next()
                         .ok_or_else(|| err(FileErrorCode::Unknown, &path, "entry vanished"))?;
-                    Self::insert_line(&mut entries, &path, *ord, &line)?;
+                    Self::insert_line(&mut entries, &path, *ord, 0, &line, None)?;
                     cut = Some(ord + 1);
                     break;
                 }
@@ -2085,6 +2357,7 @@ impl FileSystem for RedbFs {
                     )
                 })?;
             }
+            Self::invalidate_offsets(&txn, &path)?;
             let mut sizes = txn.open_table(SIZES).map_err(|e| {
                 err(
                     FileErrorCode::Unknown,
@@ -2247,7 +2520,7 @@ impl FileSystem for RedbFs {
                         .iter()
                         .enumerate()
                     {
-                        Self::insert_line(&mut entries, &dest, ord as u64, line)?;
+                        Self::insert_line(&mut entries, &dest, ord as u64, 0, line, None)?;
                     }
                 } else if source_segmented {
                     // 段化 → BLOB：源行已物化进 dest，删掉源行。
@@ -2327,7 +2600,7 @@ impl FileSystem for RedbFs {
                         .into_iter()
                         .next()
                         .ok_or_else(|| err(FileErrorCode::Unknown, &source, "entry vanished"))?;
-                    Self::insert_line(&mut entries, &dest, ord, &line)?;
+                    Self::insert_line(&mut entries, &dest, ord, 0, &line, None)?;
                 }
             } else if !source_segmented {
                 let rows: Vec<(
@@ -2473,6 +2746,8 @@ impl FileSystem for RedbFs {
                 })?;
             }
         }
+        Self::invalidate_offsets(&txn, &source)?;
+        Self::invalidate_offsets(&txn, &dest)?;
         txn.commit().map_err(|e| {
             err(
                 FileErrorCode::Unknown,
@@ -2978,10 +3253,11 @@ mod tests {
         fs.rename_file(&path, &renamed, None).await.unwrap();
         assert!(!fs.exists(&path, None).await.unwrap());
         assert!(fs.exists(&renamed, None).await.unwrap());
-        assert!(fs
-            .has_file_with_suffix(&normalize(&root.join("s/--c--w--")), ".jsonl", None)
-            .await
-            .unwrap());
+        assert!(
+            fs.has_file_with_suffix(&normalize(&root.join("s/--c--w--")), ".jsonl", None)
+                .await
+                .unwrap()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3247,6 +3523,95 @@ mod tests {
     }
 
     /// 轻量打开句柄：长会话小范围读取只回该段，byte_len 如实。
+    /// 打开的读句柄绑定打开时代际：替换后范围读报错（与 libsql 同约束）。
+    #[tokio::test]
+    async fn open_read_file_rejects_range_after_replacement() {
+        let root = dir("range-generation");
+        let fs = RedbFs::open(root.join("r.redb"), &root).unwrap();
+        let path = normalize(&root.join("s/a.jsonl"));
+        fs.write_file(&path, FileContent::Text("aaaa\n".into()), None)
+            .await
+            .unwrap();
+        let reader = fs.open_read_file(&path).await.unwrap().unwrap();
+        assert_eq!(reader.read_range(0, 2).await.unwrap(), b"aa");
+        fs.write_file(&path, FileContent::Text("bbbbbb\n".into()), None)
+            .await
+            .unwrap();
+        assert!(reader.read_range(0, 2).await.is_err());
+    }
+    /// 半行合并追加后，被合并行的偏移必须保持原起点（范围读不串位）。
+    #[tokio::test]
+    async fn range_read_after_partial_append_uses_merged_offset() {
+        let root = dir("merge-offset");
+        let fs = RedbFs::open(root.join("m.redb"), &root).unwrap();
+        let path = normalize(&root.join("s/a.jsonl"));
+        fs.write_file(
+            &path,
+            FileContent::Text(
+                "first
+aaaa"
+                    .into(),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        fs.append_file(
+            &path,
+            FileContent::Text(
+                "bb
+"
+                .into(),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        let reader = fs.open_read_file(&path).await.unwrap().unwrap();
+        assert_eq!(
+            reader.read_range(10, 3).await.unwrap(),
+            b"bb
+"
+        );
+        assert_eq!(reader.read_range(0, 5).await.unwrap(), b"first");
+    }
+    /// rename 覆盖到已有过偏移索引的键：目标必须重建而不是沿用旧索引。
+    #[tokio::test]
+    async fn rename_invalidates_dest_offset_index() {
+        let root = dir("rename-offset");
+        let fs = RedbFs::open(root.join("r.redb"), &root).unwrap();
+        let src = normalize(&root.join("s/a.jsonl"));
+        let dest = normalize(&root.join("s/b.jsonl"));
+        fs.write_file(
+            &src,
+            FileContent::Text(
+                "one
+two
+"
+                .into(),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        fs.write_file(
+            &dest,
+            FileContent::Text(
+                "x
+"
+                .into(),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(fs.open_read_file(&dest).await.unwrap().is_some()); // 建旧索引
+        fs.remove(&dest, false, true, None).await.unwrap();
+        fs.rename_file(&src, &dest, None).await.unwrap();
+        let reader = fs.open_read_file(&dest).await.unwrap().unwrap();
+        assert_eq!(reader.read_range(4, 3).await.unwrap(), b"two");
+    }
+
     #[tokio::test]
     async fn open_read_file_reads_small_ranges() {
         let root = dir("range-reader");
@@ -3262,11 +3627,13 @@ mod tests {
         assert_eq!(reader.byte_len().await.unwrap(), Some(body.len() as u64));
         let got = reader.read_range(100, 64).await.unwrap();
         assert_eq!(got, body.as_bytes()[100..164].to_vec());
-        assert!(reader
-            .read_range(body.len() as u64 + 5, 8)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            reader
+                .read_range(body.len() as u64 + 5, 8)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// 旧版本写的整块 BLOB 会话：首次 append 必须无损转行表（升级路径）。
