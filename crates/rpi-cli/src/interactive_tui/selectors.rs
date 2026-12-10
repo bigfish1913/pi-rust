@@ -151,6 +151,7 @@ pub(super) fn close_selector(
     *state.active_extension_cancel.lock().unwrap() = None;
     tui.set_focus(Some(editor.clone()));
     tui.request_render(false);
+    state.set_program_dialog(None);
 }
 
 /// Build + open the `/model` selector. Items are the resolved catalog (display

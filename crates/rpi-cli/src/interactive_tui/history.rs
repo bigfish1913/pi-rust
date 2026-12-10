@@ -345,6 +345,7 @@ async fn restore_bound(state: &Arc<TuiState>, chat: &Arc<Container>) {
         publish();
     }
     state.footer.set_session_name(name.as_deref());
+    state.restore_program_status();
     if let Some(overview) = overview {
         apply_overview(&state.footer, &overview);
     }

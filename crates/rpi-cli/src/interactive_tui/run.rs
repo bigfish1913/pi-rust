@@ -144,6 +144,20 @@ pub(super) fn tui_session_storage_notice(error: &rpi_harness::result::HarnessErr
     )
 }
 
+fn report_run_outcome(
+    state: &TuiState,
+    result: &rpi_harness::result::HarnessResult<rpi_harness::agent_harness::RunResult>,
+) {
+    match result.as_ref().map(|result| &result.outcome) {
+        Ok(HarnessRunOutcome::Completed { .. }) => state.set_program_run(ProgramState::Done),
+        Ok(HarnessRunOutcome::Failed { error, .. }) => state.program_error(&error.message),
+        Ok(HarnessRunOutcome::Aborted { .. } | HarnessRunOutcome::Suspended { .. }) => {
+            state.set_program_run(ProgramState::Idle)
+        }
+        Err(error) => state.program_error(&error.to_string()),
+    }
+}
+
 pub(super) async fn run_prompt_streaming(
     lane: &Arc<dyn AgentLane>,
     prompt: &str,
@@ -153,6 +167,7 @@ pub(super) async fn run_prompt_streaming(
     streaming: bool,
     images: Vec<rpi_ai::types::ImageContent>,
 ) {
+    state.set_program_run(ProgramState::Working);
     state.set_status(RunStatus::Working);
     tui.request_render(false);
 
@@ -164,6 +179,7 @@ pub(super) async fn run_prompt_streaming(
             // Nothing to resume after all: leave the status alone and let the
             // normal prompt path take over.
             Ok(None) => {
+                state.set_program_run(ProgramState::Idle);
                 state.set_status(RunStatus::Idle);
                 tui.request_render(false);
                 return;
@@ -195,6 +211,7 @@ pub(super) async fn run_prompt_streaming(
         );
     }
 
+    report_run_outcome(state, &outcome);
     state.set_status(RunStatus::Idle);
     // Let the run's own writes reach the disk before this function returns.
     // A forced exit (`emergency_exit`) bypasses the shutdown sequence entirely,
@@ -322,6 +339,7 @@ pub(super) async fn run_skill_streaming(
     state: &Arc<TuiState>,
     streaming: bool,
 ) {
+    state.set_program_run(ProgramState::Working);
     state.set_status(RunStatus::Working);
     tui.request_render(false);
     let outcome = lane.skill(name, additional_instructions).await;
@@ -342,6 +360,7 @@ pub(super) async fn run_skill_streaming(
         );
     }
 
+    report_run_outcome(state, &outcome);
     state.set_status(RunStatus::Idle);
     // Skill runs also emit AgentEnd while their session writes may still be
     // queued. Wait for the writer before replacing the live transcript.
@@ -403,6 +422,7 @@ pub(super) async fn run_compact(
     tui: &Arc<TuiAltScreen>,
     state: &Arc<TuiState>,
 ) -> bool {
+    state.set_program_run(ProgramState::Working);
     state.set_status(RunStatus::Working);
     tui.request_render(false);
     let compacted = match lane.compact(None).await {
@@ -412,12 +432,24 @@ pub(super) async fn run_compact(
             // reset the badge to `?` until the next response reports the new
             // (much smaller) prompt size — mirrors pi's `percent: null`.
             state.footer.set_context_tokens(None);
-            matches!(
-                result.outcome,
-                rpi_harness::agent_harness::CompactionOutcome::Completed { .. }
-            )
+            use rpi_harness::agent_harness::CompactionOutcome;
+            match result.outcome {
+                CompactionOutcome::Completed { .. } => {
+                    state.set_program_run(ProgramState::Done);
+                    true
+                }
+                CompactionOutcome::Failed { error, .. } => {
+                    state.program_error(&error.message);
+                    false
+                }
+                CompactionOutcome::Aborted { .. } | CompactionOutcome::Declined { .. } => {
+                    state.set_program_run(ProgramState::Idle);
+                    false
+                }
+            }
         }
         Err(e) => {
+            state.program_error(&e.to_string());
             add_error_message(&state.notice_container(), &format!("Compact failed: {e}"));
             false
         }

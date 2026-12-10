@@ -546,12 +546,16 @@ rules, which are load-bearing rather than stylistic.
 
 ## Shared local Host on Unix
 
-`rpi --host [area]` runs independent Agent Sessions in one local Host process per
-area. It supports the ordinary interactive TUI, stdio RPC, and one-shot Mini
+`rpi --host [area]` runs one local Host broker per area. Each Agent Session
+uses a separate process, so the OS reclaims native extension resources when
+that session ends. The broker keeps the area socket open across sessions. It
+supports the ordinary interactive TUI, stdio RPC, and one-shot Mini
 with `rpi --host [area] --mini "prompt"`. The `default` area uses ordinary Session
 storage. Other areas use `local-host-v1/area-<name>/sessions` under the agent home
 unless an explicit Session directory is supplied. A named area can set `maxAgents`
-(default 32, range 1–256) and `idleTimeoutSeconds` (default 0, disabled).
+(default 32, range 1–256) and `idleTimeoutSeconds` (default 0, disabled). Each
+session process inherits a lower file descriptor limit or is capped at 1,024.
+The broker also reduces capacity when its own descriptor limit requires it.
 
 ## Persistent Shared Host areas on macOS
 
@@ -675,7 +679,7 @@ Join us to ask questions, share ideas and try early builds.
 <table>
   <tr>
     <td align="center" width="50%">
-      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-02"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-02" width="230" alt="WeChat group QR code"></a><br>
+      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-10"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-10" width="230" alt="WeChat group QR code"></a><br>
       <sub><b>WeChat</b> — Scan to join</sub>
     </td>
     <td align="center" width="50%">

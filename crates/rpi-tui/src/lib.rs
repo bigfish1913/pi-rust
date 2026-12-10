@@ -42,6 +42,7 @@ pub mod markdown;
 pub mod mermaid;
 pub mod oklab;
 pub mod overlay;
+pub mod program_status;
 pub mod render;
 pub mod scroll_view;
 pub mod search_bar;

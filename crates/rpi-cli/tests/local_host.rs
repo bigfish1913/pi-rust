@@ -268,6 +268,147 @@ async fn one_host_runs_independent_concurrent_sessions() {
         .expect("shared Host probe timed out");
 }
 
+#[tokio::test]
+async fn local_host_reclaims_descriptors_leaked_by_an_extension() {
+    let root = tempfile::Builder::new()
+        .prefix("rh-leak-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let agent = root.path().join("agent");
+    let extensions = agent.join("extensions");
+    let workspace = root.path().join("project");
+    let marker = root.path().join("listener");
+    let stuck = root.path().join("stuck");
+    std::fs::create_dir_all(&extensions).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    write_fixture(&agent, "127.0.0.1:1".parse().unwrap());
+
+    let source = root.path().join("leak.c");
+    std::fs::write(
+        &source,
+        r#"
+#include <arpa/inet.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+__attribute__((destructor)) static void on_unload(void) {
+    const char *stuck = getenv("RPI_TEST_STUCK_MARKER");
+    while (stuck && access(stuck, F_OK) == 0) pause();
+}
+
+int rpi_plugin_register(const void *api) {
+    struct rlimit cap;
+    if (!api || getrlimit(RLIMIT_NOFILE, &cap) != 0) return 1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 1;
+    struct sockaddr_in address = {0};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof(address);
+    if (bind(fd, (const struct sockaddr *)&address, size) || listen(fd, 1)
+        || getsockname(fd, (struct sockaddr *)&address, &size)) {
+        close(fd);
+        return 1;
+    }
+    FILE *marker = fopen(getenv("RPI_TEST_LEAK_MARKER"), "w");
+    if (!marker) {
+        close(fd);
+        return 1;
+    }
+    fprintf(marker, "%ld %u %llu\n", (long)getpid(),
+        ntohs(address.sin_port), (unsigned long long)cap.rlim_max);
+    fclose(marker);
+    return 0; // Keep the socket open after the library and session close.
+}
+"#,
+    )
+    .unwrap();
+    let (flag, library) = if cfg!(target_os = "macos") {
+        ("-dynamiclib", "libleak.dylib")
+    } else {
+        ("-shared", "libleak.so")
+    };
+    let compiled = Command::new("cc")
+        .args([flag, "-fPIC"])
+        .arg(&source)
+        .arg("-o")
+        .arg(extensions.join(library))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let mut host = Command::new(env!("CARGO_BIN_EXE_rpi"))
+        .arg("__rpi_local_host")
+        .current_dir(root.path())
+        .env("HOME", root.path())
+        .env("RPI_CODING_AGENT_DIR", &agent)
+        .env("RPI_CODING_AGENT_SESSION_DIR", root.path().join("sessions"))
+        .env("RPI_TEST_LEAK_MARKER", &marker)
+        .env("RPI_TEST_STUCK_MARKER", &stuck)
+        .env("RPI_OFFLINE", "1")
+        .env_remove("RPI_EXTENSIONS_DIR")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let host_pid = u64::from(host.id().unwrap());
+    let socket = agent.join("local-host-v1/rpc.sock");
+
+    timeout(Duration::from_secs(20), async {
+        for stop_host in [false, false, true] {
+            let (mut client, opened) = Client::open(&socket, &workspace).await;
+            assert_eq!(opened["host_pid"].as_u64(), Some(host_pid));
+            let marker = std::fs::read_to_string(&marker).unwrap();
+            let fields: Vec<u64> = marker
+                .split_whitespace()
+                .map(|field| field.parse().unwrap())
+                .collect();
+            let [worker_pid, port, descriptor_limit] = fields.as_slice() else {
+                panic!("invalid extension marker: {marker}");
+            };
+            assert_ne!(*worker_pid, host_pid, "extension ran in the broker");
+            assert!(*descriptor_limit <= 1024);
+            let address = ("127.0.0.1", u16::try_from(*port).unwrap());
+            assert_eq!(
+                std::net::TcpListener::bind(address).unwrap_err().kind(),
+                std::io::ErrorKind::AddrInUse,
+            );
+
+            if stop_host {
+                std::fs::write(&stuck, "").unwrap();
+                host.kill().await.unwrap();
+                // The extension cannot finish unloading. The orphan guard
+                // still releases its listener after a forced broker exit.
+                loop {
+                    match std::net::TcpListener::bind(address) {
+                        Ok(_) => break,
+                        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                            sleep(Duration::from_millis(20)).await;
+                        }
+                        Err(error) => panic!("failed to check worker socket: {error}"),
+                    }
+                }
+            } else {
+                client.0.get_mut().shutdown().await.unwrap();
+                let mut tail = Vec::new();
+                client.0.read_to_end(&mut tail).await.unwrap();
+                std::net::TcpListener::bind(address)
+                    .expect("client EOF must follow descriptor reclamation");
+                assert!(host.try_wait().unwrap().is_none());
+            }
+        }
+    })
+    .await
+    .expect("session worker did not release its descriptors");
+}
+
 fn journals(root: &Path) -> Vec<(std::path::PathBuf, String)> {
     let mut found = Vec::new();
     for project in std::fs::read_dir(root).unwrap() {

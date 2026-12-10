@@ -1,4 +1,5 @@
 use super::*;
+use rpi_harness::types::ToolReplay;
 
 #[test]
 fn host_durable_names_are_reserved_even_when_native_durable_is_disabled() {

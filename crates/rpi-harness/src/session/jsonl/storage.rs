@@ -796,12 +796,11 @@ impl JsonlSessionStorage {
         }
         drop(state);
         self.progress.require_idle_without_repair().await?;
-        crate::agent_harness::AgentHarness::validate_resource_transition_idle(
-            &crate::session::Session::new(Arc::new(self.clone()), None),
-        )
-        .await
-        .map_err(|e| SessionError::invalid_entry(e.to_string()))?;
-        Ok(())
+        let session = crate::session::Session::new(Arc::new(self.clone()), None);
+        crate::runtime::SessionRuntime::new(session)
+            .require_resource_transition_idle()
+            .await
+            .map_err(|error| SessionError::invalid_entry(error.message))
     }
 
     /// Read-only transition facts retain no storage or file capability.

@@ -133,7 +133,7 @@ impl Kind {
     fn parse(s: &str) -> Result<Self> {
         match s {
             "package" => Ok(Self::Package),
-            "skill" => Ok(Self::Skill),
+            "skill" | "skills" => Ok(Self::Skill),
             "extension" => Ok(Self::Extension),
             _ => Err("kind must be package, skill or extension".into()),
         }
@@ -1602,13 +1602,13 @@ fn success(o: &Options, data: Value) -> Value {
 }
 pub(crate) fn print_snapshot_help(kind: Kind) {
     println!(
-        "Local {} snapshots (JSON v1):\n  list --scope project|global\n  inspect|remove NAME --scope project|global\n  install|update|reinstall NAME --path PATH --scope project|global [--version TEXT]",
-        kind.command()
+        "Local {kind} snapshots (JSON v1):\n  rpi import {kind} NAME --path PATH --scope project|global [--version TEXT]\n  rpi {kind} list --scope project|global\n  rpi {kind} inspect|remove NAME --scope project|global\n  rpi {kind} update|reinstall NAME --path PATH --scope project|global [--version TEXT]",
+        kind = kind.command()
     );
     match kind {
-        Kind::Package => println!("  uninstall NAME --scope project|global  Alias for remove"),
+        Kind::Package => println!("  rpi package uninstall NAME --scope project|global  Alias for remove"),
         Kind::Skill => println!(
-            "\nInstall from pi-rust/rpi-skills (global by default):\n  install NAME [--version VERSION] [--scope project|global]"
+            "\nInstall from pi-rust/rpi-skills (global by default):\n  rpi install NAME --kind skill [--version VERSION] [--scope project|global]\n  rpi skill install NAME [options]    Alias: rpi skills install NAME [options]"
         ),
         Kind::Extension => {}
     }
@@ -1648,6 +1648,16 @@ pub(crate) fn run(kind: Kind, args: &[String]) -> i32 {
         return 0;
     }
     run_with_release(Some(kind), args, None)
+}
+
+pub(crate) fn run_import(args: &[String]) -> i32 {
+    if wants_help(args) {
+        println!("Usage: rpi import <skill|skills|extension|package> NAME --path PATH --scope project|global [--version TEXT]\n\nCopy and register a local Skill directory, compiled extension library, or unpacked Agent package.");
+        return 0;
+    }
+    let mut snapshot_args = vec!["install".into()];
+    snapshot_args.extend(crate::args::without_offline_flag(args));
+    run_with_release(None, &snapshot_args, None)
 }
 
 pub(crate) fn run_legacy(args: &[String]) -> i32 {

@@ -20,6 +20,7 @@ use super::overlay::OverlayManager;
 use super::scroll_view::ScrollView;
 use super::tui::{OverlayHandle, OverlayOptions, TuiMode, TuiStopOptions, TUI};
 use crate::ansi::{visible_width, CURSOR_MARKER};
+use crate::program_status::ProgramStatus;
 use crate::terminal::{InputEvent, Terminal, TerminalInfo};
 use crate::terminal_image::{kitty_image_id, with_frame_uploaded_images, CellDimensions};
 use crate::thinking_region::{
@@ -215,6 +216,7 @@ pub struct TuiAltScreen {
     scheduler_thread: Mutex<Option<JoinHandle<()>>>,
     /// Fullscreen text selection (anchor/focus in content coordinates).
     selection: crate::selection::SelectionState,
+    program_status: Mutex<ProgramStatusOutput>,
     /// Clickable per-message thinking regions resolved from the last painted
     /// frame (frame-scoped, like the cursor marker protocol). Empty until the
     /// renderer scans a frame that carries thinking-region markers.
@@ -348,6 +350,15 @@ fn normalize_main_screen_lines(mut lines: Vec<String>) -> Vec<String> {
     lines
 }
 
+#[derive(Default)]
+struct ProgramStatusOutput {
+    probed: bool,
+    supported: bool,
+    suspended: bool,
+    visible: bool,
+    latest: Option<String>,
+}
+
 impl TuiAltScreen {
     /// Create a new alternate screen TUI.
     pub fn new(
@@ -392,6 +403,7 @@ impl TuiAltScreen {
             scheduler: Arc::new(RenderScheduler::new()),
             scheduler_started: AtomicBool::new(false),
             scheduler_thread: Mutex::new(None),
+            program_status: Mutex::default(),
             selection: crate::selection::SelectionState::new(),
             thinking_regions: Mutex::new(Vec::new()),
             kitty_uploads: Mutex::new(crate::terminal_image::KittyUploads::new()),
@@ -789,6 +801,56 @@ impl TuiAltScreen {
         }
     }
 
+    /// Probe the terminal owning this screen once after entering raw mode.
+    pub fn probe_program_status(&self) {
+        let mut status = self.program_status.lock().unwrap();
+        if !status.probed && !status.supported {
+            status.probed = true;
+            self.write_program_status(crate::program_status::QUERY);
+        }
+    }
+
+    /// Publish the latest status when the terminal confirms support.
+    pub fn note_program_status_reply(&self) {
+        let mut status = self.program_status.lock().unwrap();
+        status.supported = true;
+        self.flush_program_status(&mut status);
+    }
+
+    /// Store the latest report, including while capability detection is pending.
+    pub fn set_program_status(&self, report: &ProgramStatus<'_>) {
+        let mut status = self.program_status.lock().unwrap();
+        let report = report.encode();
+        if status.latest.as_ref() != Some(&report) {
+            status.latest = Some(report);
+            self.flush_program_status(&mut status);
+        }
+    }
+
+    fn flush_program_status(&self, status: &mut ProgramStatusOutput) {
+        if status.supported && !status.suspended {
+            if let Some(report) = &status.latest {
+                self.write_program_status(report);
+                status.visible = true;
+            }
+        }
+    }
+
+    fn write_program_status(&self, report: &str) {
+        if let Ok(terminal) = self.terminal.lock() {
+            terminal.write(report);
+            terminal.flush();
+        }
+    }
+
+    fn hide_program_status(&self) {
+        let mut status = self.program_status.lock().unwrap();
+        status.suspended = true;
+        if std::mem::take(&mut status.visible) {
+            self.write_program_status(crate::program_status::CLEAR);
+        }
+    }
+
     /// Check if this implements ViewportTUI.
     pub fn is_viewport_tui(&self) -> bool {
         true
@@ -1014,6 +1076,7 @@ impl TuiAltScreen {
     /// Unlike the private `stop`, this keeps the render scheduler alive, so the
     /// same TUI can be resumed in place.
     pub fn suspend(&self) {
+        self.hide_program_status();
         self.set_render_suspended(true);
         if let Ok(terminal) = self.terminal.lock() {
             terminal.disable_mouse();
@@ -1043,6 +1106,10 @@ impl TuiAltScreen {
             }
             terminal.flush();
         }
+        let mut status = self.program_status.lock().unwrap();
+        status.suspended = false;
+        self.flush_program_status(&mut status);
+        drop(status);
         self.set_render_suspended(false);
     }
 
@@ -1781,6 +1848,7 @@ impl TUI for TuiAltScreen {
     }
 
     fn stop(&self, options: TuiStopOptions) {
+        self.hide_program_status();
         if let Ok(mut running) = self.running.lock() {
             *running = false;
         }
@@ -2147,6 +2215,30 @@ mod tests {
         }
         fn set_progress(&self, _active: bool) {}
         fn flush(&self) {}
+    }
+
+    #[test]
+    fn program_status_waits_for_reply_and_clears_on_stop() {
+        let terminal = ResizableTerminal::new(40, 8);
+        let output = terminal.output();
+        let tui = TuiAltScreen::new(Box::new(terminal), false, None);
+        let status = ProgramStatus {
+            state: crate::program_status::ProgramState::Working,
+            app: Some("rpi"),
+            message: None,
+        };
+        tui.probe_program_status();
+        tui.probe_program_status();
+        tui.set_program_status(&status);
+        assert_eq!(*output.lock().unwrap(), crate::program_status::QUERY);
+        tui.note_program_status_reply();
+        tui.set_program_status(&status);
+        assert_eq!(output.lock().unwrap().matches(&status.encode()).count(), 1);
+        tui.stop(Default::default());
+        assert!(output
+            .lock()
+            .unwrap()
+            .contains(crate::program_status::CLEAR));
     }
 
     #[test]

@@ -223,6 +223,8 @@ pub(super) fn open_extension_input(
     *ctx.state.active_extension_input.lock().unwrap() = Some(input.clone());
     ctx.editor_container.clear();
     ctx.editor_container.add_child(frame);
+    ctx.state
+        .set_program_dialog(Some((BlockedKind::Question, title)));
 
     let state = ctx.state.clone();
     let ec = ctx.editor_container.clone();
@@ -384,6 +386,8 @@ pub(super) fn open_extension_selector(
             command_cancel.clone(),
         );
     }));
+    ctx.state
+        .set_program_dialog(Some((BlockedKind::Question, title)));
     open_selector_with_view(
         &ctx.state,
         &ctx.editor_container,
@@ -446,6 +450,8 @@ pub(super) fn open_extension_editor(
     *ctx.state.active_extension_input.lock().unwrap() = None;
     ctx.editor_container.clear();
     ctx.editor_container.add_child(frame);
+    ctx.state
+        .set_program_dialog(Some((BlockedKind::Question, title)));
 
     let state = ctx.state.clone();
     let ec = ctx.editor_container.clone();
@@ -525,6 +531,7 @@ pub(super) fn close_extension_editor(
     editor.set_focused(true);
     tui.set_focus(Some(editor.clone()));
     tui.request_render(false);
+    state.set_program_dialog(None);
 }
 
 /// Sentinel option value that switches a freeform-capable selector into the
@@ -962,6 +969,8 @@ pub(super) fn open_ask_user_selector(
         "Enter select · Esc cancel"
     };
     let frame = ask_user_frame(&prompt, list.clone(), hint);
+    ctx.state
+        .set_program_dialog(Some((BlockedKind::Question, &prompt.question)));
     open_selector_with_view(
         &state,
         &editor_container,
@@ -991,6 +1000,8 @@ pub(super) fn open_ask_user_input(
     *ctx.state.active_extension_input.lock().unwrap() = Some(input.clone());
     ctx.editor_container.clear();
     ctx.editor_container.add_child(frame);
+    ctx.state
+        .set_program_dialog(Some((BlockedKind::Question, &prompt.question)));
     ctx.tui.set_focus(Some(input.clone()));
     ctx.tui.request_render(false);
 

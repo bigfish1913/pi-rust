@@ -332,7 +332,7 @@ async fn bounded_idle_classification_preserves_terminal_and_queue_kinds() {
         probe.put("main", "tip", kind).await;
         probe.put("main", "extension", custom()).await;
         assert_eq!(
-            AgentHarness::lane_is_resumable_checked(&probe.session(), "main")
+            recovery::lane_is_resumable(&probe.session(), "main", true, None)
                 .await
                 .unwrap(),
             expected
@@ -345,7 +345,7 @@ async fn bounded_idle_classification_preserves_terminal_and_queue_kinds() {
     }
     let empty = Probe::new();
     assert!(
-        !AgentHarness::lane_is_resumable_checked(&empty.session(), "main")
+        !recovery::lane_is_resumable(&empty.session(), "main", true, None)
             .await
             .unwrap()
     );
@@ -365,7 +365,7 @@ async fn bounded_idle_skips_multiple_batches_of_custom_and_context_on_pinned_lea
     }
     probe.move_after_read.store(true, Ordering::Relaxed);
     assert!(
-        AgentHarness::lane_is_resumable_checked(&probe.session(), "main")
+        recovery::lane_is_resumable(&probe.session(), "main", true, None)
             .await
             .unwrap()
     );
@@ -378,7 +378,7 @@ async fn bounded_idle_skips_multiple_batches_of_custom_and_context_on_pinned_lea
     probe.reset_reads();
     // The next independent check sees the concurrent assistant, not the old leaf.
     assert!(
-        !AgentHarness::lane_is_resumable_checked(&probe.session(), "main")
+        !recovery::lane_is_resumable(&probe.session(), "main", true, None)
             .await
             .unwrap()
     );
@@ -393,7 +393,7 @@ async fn bounded_idle_exhausts_custom_history_and_is_lane_scoped() {
         probe.put("side", &format!("custom-{i}"), custom()).await;
     }
     assert!(
-        !AgentHarness::lane_is_resumable_checked(&probe.session(), "side")
+        !recovery::lane_is_resumable(&probe.session(), "side", true, None)
             .await
             .unwrap()
     );
@@ -417,7 +417,7 @@ async fn bounded_idle_preserves_oldest_duplicate_target_kind_and_lane_filter() {
         probe.enqueue("main", "new", "tip", newest).await;
         probe.put("main", "tip", user("queued")).await;
         assert_eq!(
-            AgentHarness::lane_is_resumable_checked(&probe.session(), "main")
+            recovery::lane_is_resumable(&probe.session(), "main", true, None)
                 .await
                 .unwrap(),
             expected
@@ -444,7 +444,7 @@ async fn bounded_idle_read_errors_are_strict_but_legacy_is_best_effort() {
             _ => unreachable!(),
         }
         assert!(
-            AgentHarness::lane_is_resumable_checked(&probe.session(), "main")
+            recovery::lane_is_resumable(&probe.session(), "main", true, None)
                 .await
                 .is_err(),
             "{failure}"
@@ -481,7 +481,7 @@ async fn bounded_idle_long_history_decodes_only_one_batch_and_target_queue_paylo
         .await;
     probe.put("main", "tip", user("follow up")).await;
     assert!(
-        AgentHarness::lane_is_resumable_checked(&probe.session(), "main")
+        recovery::lane_is_resumable(&probe.session(), "main", true, None)
             .await
             .unwrap()
     );

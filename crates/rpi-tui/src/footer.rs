@@ -254,6 +254,11 @@ impl FooterComponent {
         }
     }
 
+    /// Read the session name currently shown in the footer.
+    pub fn session_name(&self) -> Option<String> {
+        self.session_name.lock().ok()?.clone()
+    }
+
     /// Replace the aggregated usage totals (line 2).
     pub fn set_usage(&self, totals: UsageTotals) {
         if let Ok(mut u) = self.usage.lock() {
