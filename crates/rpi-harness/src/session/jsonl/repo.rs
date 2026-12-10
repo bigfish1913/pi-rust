@@ -134,24 +134,19 @@ pub fn jsonl_session_directory_name(cwd: &str) -> String {
 /// Windows rejects with ERROR_INVALID_NAME. Normalize to the plain form the TS
 /// encoder sees; `UNC\` becomes a leading `\\`.
 ///
-/// This is a string check, not `cfg!(windows)`: a verbatim path encodes the
-/// same way on every host. Only the prefix's `?` is removed; a verbatim path's
-/// other characters are left untouched.
+/// Only the Win32 spelling counts: `\\?\` with backslashes. Off Windows, `/`
+/// is the separator and `\`, `?` are ordinary name characters, so a real POSIX
+/// path such as `/\?/tmp` must keep its `?` and stay distinct from `/tmp`.
+/// The prefix's `?` is the only thing dropped; the rest is left untouched.
 fn strip_verbatim_windows_prefix(cwd: &str) -> Cow<'_, str> {
-    let bytes = cwd.as_bytes();
-    let has_prefix = bytes.len() >= 4
-        && matches!(bytes[0], b'\\' | b'/')
-        && matches!(bytes[1], b'\\' | b'/')
-        && bytes[2] == b'?'
-        && matches!(bytes[3], b'\\' | b'/');
-    if !has_prefix {
+    if !cwd.starts_with(r"\\?\") {
         return Cow::Borrowed(cwd);
     }
     let rest = &cwd[4..];
     let rest_bytes = rest.as_bytes();
     let is_unc = rest_bytes.len() >= 4
         && rest_bytes[..3].eq_ignore_ascii_case(b"UNC")
-        && matches!(rest_bytes[3], b'\\' | b'/');
+        && rest_bytes[3] == b'\\';
     if is_unc {
         Cow::Owned(format!(r"\\{}", &rest[4..]))
     } else {
@@ -1030,20 +1025,32 @@ mod tests {
             "--C--Users-bob--"
         );
         assert_eq!(
-            jsonl_session_directory_name("//?/C:/Users/bob"),
-            "--C--Users-bob--"
-        );
-        assert_eq!(
             jsonl_session_directory_name(r"\\?\UNC\server\share\proj"),
             "---server-share-proj--"
         );
-        // The `UNC` designator is case-insensitive, and Win32 accepts either
-        // separator in the prefix.
+        // The `UNC` designator is case-insensitive.
         assert_eq!(
             jsonl_session_directory_name(r"\\?\unc\server\share\proj"),
             "---server-share-proj--"
         );
-        assert_eq!(jsonl_session_directory_name(r"//?\C:\dev"), "--C--dev--");
+    }
+
+    /// `\` and `?` are legal POSIX name characters, so `/\?/tmp` is a real
+    /// absolute path. Normalizing it would collide with `/tmp` and hide the
+    /// project's existing sessions.
+    #[test]
+    fn posix_paths_keep_the_lookalike_prefix() {
+        assert_eq!(jsonl_session_directory_name("/tmp"), "--tmp--");
+        assert_eq!(jsonl_session_directory_name("/\\?/tmp"), "---?-tmp--");
+        assert_eq!(jsonl_session_directory_name("//?/tmp"), "---?-tmp--");
+        assert_ne!(
+            jsonl_session_directory_name("/\\?/tmp"),
+            jsonl_session_directory_name("/tmp")
+        );
+        assert_ne!(
+            jsonl_session_directory_name("//?/tmp"),
+            jsonl_session_directory_name("/tmp")
+        );
     }
 
     /// End-to-end guard for the verbatim-cwd failure: `create_dir` rejected the
