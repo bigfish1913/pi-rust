@@ -535,7 +535,7 @@ MIT，详见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。
 <table>
   <tr>
     <td align="center" width="50%">
-      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-02"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-02" width="230" alt="微信交流群二维码"></a><br>
+      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-10"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-10" width="230" alt="微信交流群二维码"></a><br>
       <sub><b>微信交流群</b> — 扫码加入</sub>
     </td>
     <td align="center" width="50%">
