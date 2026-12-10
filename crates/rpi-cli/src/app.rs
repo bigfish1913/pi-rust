@@ -547,6 +547,37 @@ async fn run_inner() -> i32 {
         Ok(extension) => extension,
         Err(code) => return code,
     };
+    // Keep the normal mode and writer path until an installed frontend claims
+    // stdio. The RPC child never receives this launcher-only selection.
+    if dev_options.is_none()
+        && can_auto_select_tui(
+            &parsed,
+            &argv,
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+        )
+        && crate::install::installed_tui_available()
+    {
+        if let Some(session_dir) = parsed.session_dir.as_deref().and_then(Path::to_str) {
+            let restoring = parsed.continue_session || parsed.session.is_some();
+            let session = restored_cwd.as_ref().and_then(|restored| {
+                restored.local_terminal_session_path(&launch_cwd, Path::new(session_dir))
+            });
+            if !restoring || session.is_some() {
+                parsed.unknown_flags.insert(
+                    "rpi-auto-tui-v1".into(),
+                    serde_json::json!({
+                        "screen": match parsed.tui_mode {
+                            crate::args::TuiMode::Regular => "regular",
+                            crate::args::TuiMode::Fullscreen => "fullscreen",
+                        },
+                        "session": session,
+                        "sessionDir": session_dir,
+                    }),
+                );
+            }
+        }
+    }
     let extension_prepare = StartupSpan::start(Phase::ExtensionPrepare);
     let prepared =
         match prepare_cli_extensions(&parsed, &cwd, project_trusted, restored_cwd.as_ref()) {
@@ -892,6 +923,91 @@ async fn run_inner() -> i32 {
         dev.cleanup();
     }
     exit_code
+}
+
+fn can_auto_select_tui(parsed: &Args, argv: &[String], stdin_tty: bool, stdout_tty: bool) -> bool {
+    if parsed.native_tui
+        || !stdin_tty
+        || !stdout_tty
+        || !matches!(
+            resolve_mode(parsed, stdin_tty, stdout_tty),
+            RunMode::Interactive
+        )
+        || !parsed.unknown_flags.is_empty()
+        || !parsed.messages.is_empty()
+        || !parsed.file_args.is_empty()
+        || !parsed.ignored.is_empty()
+        || [
+            parsed.continue_session,
+            parsed.session.is_some(),
+            parsed.no_session,
+        ]
+        .into_iter()
+        .filter(|selected| *selected)
+        .count()
+            > 1
+    {
+        return false;
+    }
+
+    // Admit only options understood by the frontend. Future native options
+    // automatically keep native behavior until the frontend supports them.
+    let mut args = argv.iter();
+    while let Some(arg) = args.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(flag, value)| (flag, Some(value)));
+        match flag {
+            "--model"
+            | "--provider"
+            | "--models"
+            | "--base-url"
+            | "--thinking"
+            | "--system-prompt"
+            | "--append-system-prompt"
+            | "--session"
+            | "--session-dir"
+            | "--tui-mode"
+            | "--tui-footer"
+            | "--tools"
+            | "-t"
+            | "--exclude-tools"
+            | "-xt" => {
+                if inline.is_none()
+                    && !args
+                        .next()
+                        .is_some_and(|value| !value.starts_with('-') || value == "-")
+                {
+                    return false;
+                }
+            }
+            "--continue"
+            | "-c"
+            | "--resume"
+            | "-r"
+            | "--offline"
+            | "--approve"
+            | "-a"
+            | "--no-approve"
+            | "-na"
+            | "--no-skills"
+            | "-ns"
+            | "--no-prompt-templates"
+            | "-np"
+            | "--no-context-files"
+            | "-nc"
+            | "--no-tools"
+            | "-nt"
+            | "--no-builtin-tools"
+            | "-nbt"
+            | "--native-durable"
+            | "--no-native-durable"
+            | "--no-session"
+                if inline.is_none() => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn handle_parse_short_circuits(parsed: &Args) -> Option<i32> {
@@ -1353,6 +1469,41 @@ fn print_build_error(e: &BuildError) {
 mod tests {
     use super::*;
     use crate::args::Args;
+
+    #[test]
+    fn auto_tui_keeps_native_modes_and_unmapped_arguments() {
+        for args in [
+            vec![],
+            vec!["--resume", "--tui-mode=regular"],
+            vec!["--continue", "--model", "test-model", "--no-approve"],
+        ] {
+            let argv: Vec<_> = args.into_iter().map(str::to_owned).collect();
+            let parsed = parse_args(&argv);
+            assert!(can_auto_select_tui(&parsed, &argv, true, true), "{argv:?}");
+            assert!(!can_auto_select_tui(&parsed, &argv, false, true));
+            assert!(!can_auto_select_tui(&parsed, &argv, true, false));
+        }
+        for args in [
+            vec!["--native-tui"],
+            vec!["--mode", "rpc"],
+            vec!["--host=work"],
+            vec!["--tui"],
+            vec!["--web"],
+            vec!["--no-extensions"],
+            vec!["--resource-config", "resources.json"],
+            vec!["--project-only"],
+            vec!["--theme", "custom"],
+            vec!["hello"],
+            vec!["@notes.md"],
+            vec!["--fork", "saved"],
+            vec!["--session-id", "id"],
+            vec!["--continue", "--no-session"],
+        ] {
+            let argv: Vec<_> = args.into_iter().map(str::to_owned).collect();
+            let parsed = parse_args(&argv);
+            assert!(!can_auto_select_tui(&parsed, &argv, true, true), "{argv:?}");
+        }
+    }
 
     #[test]
     fn take_flag_value_supports_both_spellings() {

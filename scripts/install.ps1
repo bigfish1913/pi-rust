@@ -14,7 +14,8 @@ source instead, use 'cargo install rpi-cli'.
 param(
     [string] $Version = '',
     [string] $Dir = '',
-    [switch] $DryRun
+    [switch] $DryRun,
+    [switch] $WithoutTui
 )
 
 $ErrorActionPreference = 'Stop'
@@ -128,6 +129,16 @@ try {
     & $Destination --version
     if ($LASTEXITCODE -ne 0) {
         throw "Installed rpi could not run --version (exit code $LASTEXITCODE)."
+    }
+    if (-not $WithoutTui) {
+        $InstallHelp = & $Destination install --help
+        if (($InstallHelp -join "`n") -match 'rpi install rpi-tui ') {
+            & $Destination install rpi-tui
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning 'The RPC TUI could not be installed. rpi can still start with the built-in TUI.'
+                $global:LASTEXITCODE = 0
+            }
+        }
     }
 }
 finally {

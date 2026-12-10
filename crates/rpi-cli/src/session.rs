@@ -3531,6 +3531,19 @@ pub(crate) struct RestoredSessionCwd {
 }
 
 impl RestoredSessionCwd {
+    pub(crate) fn local_terminal_session_path(
+        &self,
+        launch_cwd: &Path,
+        root: &Path,
+    ) -> Option<&Path> {
+        let adopted = self.adopted.as_deref()?;
+        let root = launch_cwd.join(root).canonicalize().ok()?;
+        (crate::session_cwd::is_same_directory(adopted, launch_cwd)
+            && self.path.starts_with(root)
+            && self.path.to_str().is_some())
+        .then_some(self.path.as_path())
+    }
+
     /// Verify the file whose cwd was used before trust and resource discovery.
     fn metadata_for_restore(
         &self,

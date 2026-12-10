@@ -105,6 +105,8 @@ rpi --version
 npm 安装器从 GitHub Releases 下载对应平台的二进制，并按包内固定的 SHA-256 校验值验证归档和可执行文件。
 支持 macOS（x64/ARM64）、Windows（x64）和 Linux（x64 glibc/musl、ARM64 glibc）。
 
+Shell、PowerShell 和全局 npm 安装器会在宿主支持时执行 `rpi install rpi-tui`。扩展安装后，仍然用 `rpi` 启动。`rpi --native-tui` 可在本次启动使用内置界面。Shell 加 `--without-tui`、PowerShell 加 `-WithoutTui`，或为 npm 设置 `RPI_INSTALL_TUI=0`，可跳过扩展安装。扩展下载失败时，仍可使用内置界面。通过其他渠道安装 rpi 后，可手动运行 `rpi install rpi-tui`。
+
 **通过 crates.io 安装**（需要 Rust 1.88 或更新版本）
 
 ```bash

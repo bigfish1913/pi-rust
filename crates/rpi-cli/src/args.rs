@@ -164,6 +164,8 @@ pub struct Args {
     /// buffer. macOS defaults to regular so native selection and terminal
     /// scrollback remain available together; other platforms use fullscreen.
     pub tui_mode: TuiMode,
+    /// Use the built-in TUI even when the RPC frontend is installed.
+    pub native_tui: bool,
     /// `--tui-footer full|context|hidden|auto` controls the built-in footer.
     pub tui_footer: TuiFooter,
 
@@ -486,6 +488,7 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
                     }
                 }
             }
+            "--native-tui" => result.native_tui = true,
             "--tui-mode" => {
                 if let Some(v) = take_value(&mut result, "--tui-mode") {
                     host_tui_arg_count += if inline.is_some() { 1 } else { 2 };
@@ -948,6 +951,7 @@ pub fn print_help() {
                                  (no local provider/tools/session; all agent work is remote)
   --token <token>                Auth token for `--connect` (printed by `--server`; may also
                                  be provided via the RPI_SERVER_TOKEN env var)
+  --native-tui                   Use the built-in terminal frontend for this launch
   --tui-mode <mode>              TUI buffer: regular or fullscreen (macOS default: regular)
   --tui-footer <mode>            Native TUI footer: full (default), context, hidden, or auto
   --list-models [search]         List available models (with optional fuzzy search)
