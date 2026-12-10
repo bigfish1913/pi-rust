@@ -419,7 +419,10 @@ pub async fn rpc_with_durable_home(
         crate::rpc::execution::lifecycle_enabled(
             std::env::var_os(crate::rpc::execution::LIFECYCLE_ENV).as_deref(),
         ),
-        RpcLifetime::default(),
+        RpcLifetime {
+            local_user_shell: crate::rpc::user_shell::enabled(),
+            ..RpcLifetime::default()
+        },
         tokio::io::BufReader::new(tokio::io::stdin()),
         std::io::stdout(),
     )
@@ -465,6 +468,7 @@ pub(crate) async fn rpc_host_session<R, W>(
         RpcLifetime {
             cancel_on_eof: true,
             idle_timeout,
+            ..RpcLifetime::default()
         },
         input,
         output,
@@ -612,6 +616,7 @@ where
 
 #[derive(Default)]
 struct RpcLifetime {
+    local_user_shell: bool,
     cancel_on_eof: bool,
     idle_timeout: Option<std::time::Duration>,
 }
@@ -854,6 +859,10 @@ where
     let submitted_prompts = Arc::new(tokio::sync::Mutex::new(
         None::<std::collections::HashSet<String>>,
     ));
+    let shell_context = reload
+        .as_ref()
+        .filter(|_| lifetime.local_user_shell && !harness.has_exact_resources());
+    let mut user_shell: Option<crate::rpc::user_shell::UserShell> = None;
     let mut run_task: Option<OwnedRpcRun> = None;
     let mut run_cancel = tokio_util::sync::CancellationToken::new();
     let mut run_stop = tokio_util::sync::CancellationToken::new();
@@ -870,6 +879,22 @@ where
     };
     let package_commands = crate::resource_selection::package_commands(harness);
     let mut ready = rpc_protocol::ready(message_updates);
+    if shell_context.is_some() {
+        ready["supportedCommands"]
+            .as_array_mut()
+            .expect("ready lists commands")
+            .extend([
+                serde_json::json!("run_user_shell"),
+                serde_json::json!("abort_user_shell"),
+            ]);
+        ready["supportedEvents"]
+            .as_array_mut()
+            .expect("ready lists events")
+            .extend([
+                serde_json::json!("user_shell_progress"),
+                serde_json::json!("user_shell_finished"),
+            ]);
+    }
     if reload.is_some() && !harness.has_exact_resources() {
         ready["supportedCommands"]
             .as_array_mut()
@@ -1225,7 +1250,80 @@ where
                 ));
                 continue;
             }
+            "run_user_shell" | "abort_user_shell" if shell_context.is_none() => {
+                write_line(
+                    &stdout,
+                    &rpc_protocol::response(
+                        Some(id),
+                        &kind,
+                        Err("User shell is unavailable for this native connection".into()),
+                    ),
+                )
+                .await;
+                continue;
+            }
+            "run_user_shell" => {
+                let result = if user_shell
+                    .as_ref()
+                    .is_some_and(crate::rpc::user_shell::UserShell::is_active)
+                {
+                    Err("A user shell command is already running".into())
+                } else {
+                    let context = shell_context.expect("shell requests require a local connection");
+                    crate::rpc::user_shell::UserShell::start(
+                        &msg,
+                        lane.clone(),
+                        context.shell_execution_env(),
+                        context.cwd.clone(),
+                        stdout.clone(),
+                    )
+                    .map(|shell| {
+                        let receipt = serde_json::json!({"shellId":shell.id()});
+                        user_shell = Some(shell);
+                        Some(receipt)
+                    })
+                };
+                write_line(&stdout, &rpc_protocol::response(Some(id), &kind, result)).await;
+                continue;
+            }
+            "abort_user_shell" => {
+                let shell = user_shell
+                    .as_ref()
+                    .filter(|shell| shell.is_active() && msg["shellId"] == shell.id());
+                if let Some(shell) = shell {
+                    shell.cancel();
+                }
+                write_line(
+                    &stdout,
+                    &rpc_protocol::response(
+                        Some(id),
+                        &kind,
+                        Ok(Some(serde_json::json!({"aborted":shell.is_some()}))),
+                    ),
+                )
+                .await;
+                continue;
+            }
+            "navigate" | "reload_resources"
+                if user_shell
+                    .as_ref()
+                    .is_some_and(crate::rpc::user_shell::UserShell::is_active) =>
+            {
+                write_line(
+                    &stdout,
+                    &rpc_protocol::response(
+                        Some(id),
+                        &kind,
+                        Err("Wait for the user shell command before changing the session".into()),
+                    ),
+                )
+                .await;
+                continue;
+            }
             "stop" => {
+                if let Some(shell) = &user_shell {
+                    shell.cancel();
+                }
                 cancel_on_exit = true;
                 run_cancel.cancel();
                 abort_for_rpc_shutdown(&lane, native_durable).await;
@@ -1807,7 +1905,35 @@ where
             "get_state" => {
                 let mut state = rpc_get_state(&lane, harness).await;
                 state["queue"]["draftRecovery"] = serde_json::json!(1);
+                if shell_context.is_some() {
+                    state["userShellId"] = serde_json::json!(user_shell
+                        .as_ref()
+                        .filter(|shell| shell.is_active())
+                        .map(|shell| shell.id()));
+                }
                 Ok(state)
+            }
+            "get_session_display" => rpi_harness::session::SessionValues::load(harness.session())
+                .await
+                .map(|values| serde_json::json!({
+                    "hideThinking": values.get_as::<bool>("display.hide_thinking"),
+                    "toolOutputsExpanded": values.get_as::<bool>("display.tool_outputs_expanded"),
+                }))
+                .map_err(|error| error.to_string()),
+            "set_session_display" => {
+                let key = match msg["preference"].as_str() {
+                    Some("hideThinking") => Some("display.hide_thinking"),
+                    Some("toolOutputsExpanded") => Some("display.tool_outputs_expanded"),
+                    _ => None,
+                };
+                match key {
+                    Some(key) => rpi_harness::session::SessionValueWriter::new(harness.session().clone())
+                        .set(key, msg["enabled"].clone())
+                        .await
+                        .map(|_| serde_json::json!({"enabled": msg["enabled"]}))
+                        .map_err(|error| error.to_string()),
+                    None => Err("Unknown session display preference".into()),
+                }
             }
             "configure_extension_ui" => extension_ui
                 .as_ref()
@@ -1938,6 +2064,9 @@ where
     // belongs to one TUI, so disconnect cancels that session's run.
     // Release approvals and await settlement before tearing down the session.
     ui_dialog.detach();
+    if let Some(shell) = user_shell.take() {
+        shell.shutdown().await;
+    }
     if cancel_on_exit && !(native_durable && native_shutdown_reconciled) {
         run_cancel.cancel();
         abort_for_rpc_shutdown(&lane, native_durable).await;

@@ -12,6 +12,7 @@ pub(crate) mod prompt_content;
 pub(crate) mod protocol;
 pub(crate) mod reclaimed_drafts;
 pub(crate) mod ui_bridge;
+pub(crate) mod user_shell;
 pub(crate) mod writer;
 
 pub(crate) mod message_queries;

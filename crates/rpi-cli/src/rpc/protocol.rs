@@ -47,6 +47,11 @@ pub enum Command {
     Abort,
     StopRun,
     GetState,
+    GetSessionDisplay,
+    SetSessionDisplay {
+        preference: String,
+        enabled: bool,
+    },
     GetHttpIdleTimeout,
     SetHttpIdleTimeout {
         millis: u64,
@@ -398,6 +403,8 @@ pub const SUPPORTED_COMMANDS: &[&str] = &[
     "get_durable_request",
     "get_durable_runs",
     "get_state",
+    "get_session_display",
+    "set_session_display",
     "get_http_idle_timeout",
     "set_http_idle_timeout",
     "get_changelog",
