@@ -3178,6 +3178,27 @@ fn provider_switch_applies_live_and_keeps_configured_protocol_for_duplicate_mode
 }
 
 #[test]
+fn provider_selector_opens_on_the_live_provider() {
+    with_isolated_config_dir(|| {
+        let items = provider_selector_items(&[], Some("openai"));
+        let index = provider_selector_current_index(&items, Some("openai")).unwrap();
+        assert_eq!(items[index].value, "openai");
+        assert_ne!(index, 0, "the live provider is not the first catalog row");
+        // Provider ids are matched case-insensitively, like the `(current)` marker.
+        assert_eq!(
+            provider_selector_current_index(&items, Some("OpenAI")),
+            Some(index)
+        );
+        // A provider outside the catalog keeps the default first row.
+        assert_eq!(
+            provider_selector_current_index(&items, Some("local-llm")),
+            None
+        );
+        assert_eq!(provider_selector_current_index(&items, None), None);
+    });
+}
+
+#[test]
 fn provider_selector_marks_the_live_provider_instead_of_the_saved_default() {
     with_isolated_config_dir(|| {
         let mut settings = crate::settings::Settings::default();
