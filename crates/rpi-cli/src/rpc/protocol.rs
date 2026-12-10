@@ -32,8 +32,8 @@ impl PromptStreamingBehavior {
     }
 }
 
-/// Payload schema for `Request`. Only deserialization matters: the dispatcher
-/// matches on the raw `type` string, so the parsed fields are never read.
+/// Payload schema for `Request`. The dispatcher uses the decoded payload for
+/// `get_messages`; legacy handlers still receive the original JSON.
 #[allow(dead_code)]
 #[derive(Debug, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -97,11 +97,7 @@ pub enum Command {
     /// Read-only identity snapshot for ToolProgram live reconciliation.
     GetToolProgramBranch,
     /// Read-only snapshot of the current branch's message entries.
-    GetMessages {
-        limit: Option<u64>,
-        #[serde(rename = "beforeId")]
-        before_id: Option<String>,
-    },
+    GetMessages(super::message_queries::GetMessagesRequest),
     /// Optional bounded user summaries and transcript windows.
     GetMessageSummaries {
         limit: Option<u64>,
@@ -702,16 +698,16 @@ mod tests {
     #[test]
     fn get_messages_payload_keeps_its_limit_and_cursor() {
         let request: Request = serde_json::from_value(json!({
-            "type": "get_messages", "id": 3, "limit": 25, "beforeId": "entry-12"
+            "type": "get_messages", "id": 3, "limit": 25, "beforeId": "entry-12",
+            "includeParentIds": true
         }))
         .unwrap();
-        assert!(matches!(
-            request.command,
-            Command::GetMessages {
-                limit: Some(25),
-                before_id: Some(_)
-            }
-        ));
+        let Command::GetMessages(query) = request.command else {
+            panic!("expected a transcript request");
+        };
+        assert_eq!(query.limit, Some(25));
+        assert_eq!(query.before_id.as_deref(), Some("entry-12"));
+        assert_eq!(query.include_parent_ids, true);
     }
 
     #[test]
