@@ -3906,10 +3906,39 @@ fn session_store_path(root: &Path) -> PathBuf {
 
 /// hot 后端的热缓存文件（可丢；缺失即空缓存）。
 fn session_hot_path(root: &Path) -> PathBuf {
-    root.join(".store.redb")
+    root.join(".store.cache.redb")
 }
 
 /// 会话文件路径 = `<root>/<bucket>/<id>.jsonl` → 反推会话根（祖辈两级）。
+/// 旧版本把 hot 缓存与独立 redb 库共用一个 `.store.redb`：缓存命中会把
+/// 带 8 字节戳记的副本写回去，切回 redb 时"只补缺失"又跳过这些键，读方
+/// 会拿到戳记前缀。首次发现旧文件且没有独立缓存时：先把缺失键补进冷库
+/// （导入剥戳记），再把文件改名成缓存文件；redb 后端随后从冷库重建。
+fn migrate_legacy_shared_redb(root: &Path, cwd: &Path) -> Result<(), BuildError> {
+    let legacy = root.join(".store.redb");
+    let cache = session_hot_path(root);
+    if cache.exists() || !legacy.exists() {
+        return Ok(());
+    }
+    let cold =
+        rpi_tools::libsql_fs::TursoFs::open(root.join(".store.sqlite"), cwd).map_err(|e| {
+            BuildError::SessionOpen(format!("legacy cold store {}: {e}", root.display()))
+        })?;
+    let source = rpi_tools::redb_fs::RedbFs::open(&legacy, cwd).map_err(|e| {
+        BuildError::SessionOpen(format!("legacy hot cache {}: {e}", legacy.display()))
+    })?;
+    let marker = rpi_tools::fs_key(&root.join(".redb-imported").to_string_lossy());
+    futures::executor::block_on(rpi_tools::hot_fs::import_missing_from_hot(
+        &source, &cold, &marker,
+    ))
+    .map_err(|e| BuildError::SessionOpen(format!("legacy redb import: {e}")))?;
+    drop(cold);
+    drop(source);
+    std::fs::rename(&legacy, &cache)
+        .map_err(|e| BuildError::SessionOpen(format!("legacy cache rename: {e}")))?;
+    Ok(())
+}
+
 fn session_root_of(session_path: &str) -> PathBuf {
     Path::new(session_path)
         .ancestors()
@@ -3925,18 +3954,22 @@ pub fn session_fs(root: &Path, cwd: &Path) -> Result<Arc<dyn rpi_tools::FileSyst
     std::fs::create_dir_all(root)
         .map_err(|e| BuildError::SessionOpen(format!("sessions root {}: {e}", root.display())))?;
     let db = session_store_path(root);
+    let backend = session_store_backend();
+    migrate_legacy_shared_redb(root, cwd)?;
     // 同一库文件进程内只能开一次（后端独占锁）→ 按路径缓存句柄
     static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<dyn rpi_tools::FileSystem>>>,
+        std::sync::Mutex<
+            std::collections::HashMap<(PathBuf, &'static str), Arc<dyn rpi_tools::FileSystem>>,
+        >,
     > = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = cache
         .lock()
         .map_err(|_| BuildError::SessionOpen("session store cache poisoned".into()))?;
-    if let Some(fs) = guard.get(&db) {
+    if let Some(fs) = guard.get(&(db.clone(), backend)) {
         return Ok(Arc::clone(fs));
     }
-    let fs: Arc<dyn rpi_tools::FileSystem> = if session_store_backend() == "sqlite" {
+    let fs: Arc<dyn rpi_tools::FileSystem> = if backend == "sqlite" {
         let target = Arc::new(rpi_tools::libsql_fs::TursoFs::open(&db, cwd).map_err(|e| {
             BuildError::SessionOpen(format!("session store {}: {e}", db.display()))
         })?);
@@ -3953,7 +3986,7 @@ pub fn session_fs(root: &Path, cwd: &Path) -> Result<Arc<dyn rpi_tools::FileSyst
             }
         }
         target
-    } else if session_store_backend() == "hot" {
+    } else if backend == "hot" {
         let hot_db = session_hot_path(root);
         let cold = Arc::new(rpi_tools::libsql_fs::TursoFs::open(&db, cwd).map_err(|e| {
             BuildError::SessionOpen(format!("session store {}: {e}", db.display()))
@@ -4012,7 +4045,7 @@ pub fn session_fs(root: &Path, cwd: &Path) -> Result<Arc<dyn rpi_tools::FileSyst
         write_bytes_sync(fs.as_ref(), &import_marker, b"1")
             .map_err(|e| BuildError::SessionOpen(format!("import marker: {e}")))?;
     }
-    guard.insert(db, Arc::clone(&fs));
+    guard.insert((db, backend), Arc::clone(&fs));
     Ok(fs)
 }
 

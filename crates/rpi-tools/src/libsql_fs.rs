@@ -75,8 +75,13 @@ struct SharedStore {
     conn: futures::lock::Mutex<libsql::Connection>,
 }
 
+/// 测试探针：范围读实际物化的正文字节数（验证只取重叠行）。
+pub(crate) static RANGE_BODY_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// libSQL-backed [`FileSystem`]. Cheap to clone (shares the one connection).
 #[derive(Clone)]
+
 pub struct TursoFs {
     shared: Arc<SharedStore>,
     cwd: PathBuf,
@@ -786,6 +791,8 @@ impl TursoFs {
                 let bytes = row.get::<Vec<u8>>(1).map_err(|e| {
                     err(FileErrorCode::Unknown, key, format!("turso fs: range: {e}"))
                 })?;
+                RANGE_BODY_BYTES
+                    .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 chunks.push((start, bytes));
             }
             chunks.sort_by_key(|(start, _)| *start);
@@ -2836,6 +2843,36 @@ mod size_tests {
             .await
             .unwrap();
         assert!(reader.read_range(0, 2).await.is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    /// 靠近文件头的短范围读只物化重叠行，不扫整段会话正文。
+    #[tokio::test]
+    async fn early_small_range_only_hydrates_overlapping_rows() {
+        let root = dir();
+        let fs = TursoFs::open(root.join("b.db"), &root).unwrap();
+        let path = normalize(&root.join("s/long.jsonl"));
+        let body: String = (0..400)
+            .map(|i| {
+                format!(
+                    "{{\"kind\":\"entry\",\"seq\":{i},\"pad\":\"{}\"}}
+",
+                    "x".repeat(1100)
+                )
+            })
+            .collect();
+        fs.write_file(&path, FileContent::Text(body.clone()), None)
+            .await
+            .unwrap();
+        let reader = fs.open_read_file(&path).await.unwrap().unwrap();
+        let before = RANGE_BODY_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+        let got = reader.read_range(0, 32).await.unwrap();
+        let hydrated = RANGE_BODY_BYTES.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert_eq!(got, body.as_bytes()[..32].to_vec());
+        assert!(
+            hydrated < 64 * 1024,
+            "hydrated {hydrated} bytes of {} for a 32-byte head read",
+            body.len()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

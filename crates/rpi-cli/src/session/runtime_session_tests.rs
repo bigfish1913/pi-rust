@@ -1,7 +1,7 @@
 use super::*;
 
 fn write_selector_fixture(path: &Path, id: &str, cwd: &str) {
-    use rpi_harness::session::jsonl::{codec::encode_header, JsonlV4Header};
+    use rpi_harness::session::jsonl::{JsonlV4Header, codec::encode_header};
 
     // 默认 JSONL 模式没有库替我们建目录。
     if let Some(parent) = path.parent() {
@@ -56,15 +56,19 @@ async fn saved_session_selectors_prefer_exact_matches_and_report_ambiguity() {
     let fork_error = resolve_fork_source("prefix-", &cwd, &root)
         .await
         .unwrap_err();
-    assert!(restore_error
-        .to_string()
-        .contains("multiple saved sessions"));
+    assert!(
+        restore_error
+            .to_string()
+            .contains("multiple saved sessions")
+    );
     assert_eq!(restore_error.to_string(), fork_error.to_string());
     for selector in ["directory-only", "absent.jsonl", ""] {
-        assert!(find_session_metadata(selector, &cwd, &root)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            find_session_metadata(selector, &cwd, &root)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     write_selector_fixture(&root.join("second/duplicate.jsonl"), "prefix-one", &cwd);
@@ -125,10 +129,12 @@ async fn saved_session_paths_name_only_the_target_and_skip_unrelated_bad_headers
         "sessions/project/corrupt.jsonl",
         "./outside.jsonl",
     ] {
-        assert!(find_session_metadata(selector, &cwd, &root)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            find_session_metadata(selector, &cwd, &root)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
     assert!(
         resolve_fork_source("sessions/project/missing-selected.jsonl", &cwd, &root)
@@ -592,9 +598,11 @@ async fn launch_fork_cuts_at_or_before_a_historical_message() {
     for entry in ["missing", &custom] {
         let args = launch(entry, "at");
         let selection = select_session_in_dir(&args, root.clone());
-        assert!(build_session(&selection, &cwd, None, None, None)
-            .await
-            .is_err());
+        assert!(
+            build_session(&selection, &cwd, None, None, None)
+                .await
+                .is_err()
+        );
     }
     assert_eq!(list_session_files_sync(&root).len(), 3);
     assert_eq!(crate::session::read_session_bytes(&path).unwrap(), original);

@@ -94,11 +94,15 @@ impl HotCacheFs {
 
     async fn hot_lookup(&self, path: &str, size: u64, mtime: i64) -> Option<Vec<u8>> {
         let raw = self.hot.read_binary_file(path, None).await.ok()?;
-        let stamp = stamp_of(&raw)?;
-        if stamp != mtime || (raw.len() - 8) as u64 != size {
-            return None;
+        // 旧版本共用 .store.redb 时缓存里可能是未加戳记的原始 JSONL：
+        // 长度对上就按原样命中（迁移未及改名的缓存也能读）。
+        if let Some(stamp) = stamp_of(&raw) {
+            if stamp != mtime || (raw.len() - 8) as u64 != size {
+                return None;
+            }
+            return Some(raw[8..].to_vec());
         }
-        Some(raw[8..].to_vec())
+        (raw.len() as u64 == size).then_some(raw)
     }
 
     async fn hot_store(&self, path: &str, mtime: i64, bytes: &[u8]) {

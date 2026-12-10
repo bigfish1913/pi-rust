@@ -117,8 +117,13 @@ fn file_name_of(key: &str) -> &str {
     key.rsplit('/').next().unwrap_or(key)
 }
 
+/// 测试探针：范围读实际物化的正文字节数（验证只取重叠行）。
+pub(crate) static RANGE_BODY_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// A redb-backed [`FileSystem`]. Cheap to clone (the database handle is shared).
 #[derive(Clone)]
+
 pub struct RedbFs {
     db: Arc<Database>,
     cwd: PathBuf,
@@ -1156,6 +1161,7 @@ impl RedbFs {
                 continue;
             };
             let bytes = value.value().7;
+            RANGE_BODY_BYTES.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             let from = offset.saturating_sub(*start) as usize;
             let to = (end.saturating_sub(*start) as usize).min(bytes.len());
             if from < to {
@@ -3538,6 +3544,35 @@ mod tests {
             .await
             .unwrap();
         assert!(reader.read_range(0, 2).await.is_err());
+    }
+    /// 同上：redb 不能先复制全部行再切片。
+    #[tokio::test]
+    async fn early_small_range_only_hydrates_overlapping_rows() {
+        let root = dir("range-bytes");
+        let fs = RedbFs::open(root.join("b.redb"), &root).unwrap();
+        let path = normalize(&root.join("s/long.jsonl"));
+        let body: String = (0..400)
+            .map(|i| {
+                format!(
+                    "{{\"kind\":\"entry\",\"seq\":{i},\"pad\":\"{}\"}}
+",
+                    "x".repeat(1100)
+                )
+            })
+            .collect();
+        fs.write_file(&path, FileContent::Text(body.clone()), None)
+            .await
+            .unwrap();
+        let reader = fs.open_read_file(&path).await.unwrap().unwrap();
+        let before = RANGE_BODY_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+        let got = reader.read_range(0, 32).await.unwrap();
+        let hydrated = RANGE_BODY_BYTES.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert_eq!(got, body.as_bytes()[..32].to_vec());
+        assert!(
+            hydrated < 64 * 1024,
+            "hydrated {hydrated} bytes of {} for a 32-byte head read",
+            body.len()
+        );
     }
     /// 半行合并追加后，被合并行的偏移必须保持原起点（范围读不串位）。
     #[tokio::test]

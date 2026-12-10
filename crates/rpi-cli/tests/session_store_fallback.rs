@@ -19,6 +19,12 @@ fn root() -> PathBuf {
     dir
 }
 
+/// env 是进程级的，两个用例串行进出。
+fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap()
+}
+
 /// 子进程角色：设置 `RPITEST_HOLD_REDB` 时打开热缓存、写会话 B 并持锁。
 /// 未设置时在父进程的常规跑批里直接返回。
 #[test]
@@ -50,6 +56,7 @@ fn wait_for(path: &Path) {
 #[test]
 fn hot_cache_held_by_another_process_falls_back_to_cold() {
     let root = root();
+    let _env = env_lock();
     let cold_db = root.join(".store.sqlite");
     let hot_db = root.join(".store.redb");
     let session = fs_key(&root.join("default/sess-a.jsonl").to_string_lossy());
@@ -80,5 +87,32 @@ fn hot_cache_held_by_another_process_falls_back_to_cold() {
 
     let _ = child.kill();
     let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 热缓存与独立 redb 库分文件：缓存命中过的会话切回 redb 后仍是原始 JSONL，
+/// 不带 8 字节缓存戳记。
+#[test]
+fn hot_cache_then_switch_to_redb_keeps_raw_history() {
+    let _env = env_lock();
+    let root = root();
+    let key = fs_key(&root.join("default/sess-h.jsonl").to_string_lossy());
+    let raw = "{\"kind\":\"header\"}
+{\"kind\":\"entry\"}
+";
+    std::env::set_var("MIRACH_SESSION_STORE", "db");
+    std::env::set_var("MIRACH_SESSION_BACKEND", "hot");
+    let hot = session_fs(&root, &root).unwrap();
+    futures::executor::block_on(hot.write_file(&key, FileContent::Text(raw.into()), None)).unwrap();
+    // 读一次让热缓存命中并写入缓存文件（老实现会写进独立库共用的文件）。
+    let _ = futures::executor::block_on(hot.read_binary_file(&key, None)).unwrap();
+    assert!(root.join(".store.cache.redb").exists());
+
+    std::env::set_var("MIRACH_SESSION_BACKEND", "redb");
+    let redb = session_fs(&root, &root).unwrap();
+    let got = futures::executor::block_on(redb.read_binary_file(&key, None)).unwrap();
+    assert_eq!(String::from_utf8(got).unwrap(), raw);
+    std::env::remove_var("MIRACH_SESSION_STORE");
+    std::env::remove_var("MIRACH_SESSION_BACKEND");
     let _ = std::fs::remove_dir_all(&root);
 }
