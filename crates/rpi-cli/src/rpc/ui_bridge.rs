@@ -16,14 +16,13 @@ const WORKSPACE: u8 = 4;
 // A side thread can outlive the window. Keep the wire snapshot bounded and
 // select display fields explicitly; the host still owns the full history.
 pub(crate) fn side_view(view: Option<Value>) -> Value {
-    let Some(view) = view else { return Value::Null };
-    let clip = |v: &Value, bytes: usize| {
-        let text = v.as_str().unwrap_or_default();
-        text[..text.floor_char_boundary(bytes.min(text.len()))].to_owned()
+    let Some(mut view) = view else {
+        return Value::Null;
     };
-    let mut turns: Vec<_> = view["turns"].as_array().into_iter().flatten().rev().take(8).map(|t|json!({"question":clip(&t["question"],2048),"text":clip(&t["text"],8192),"error":clip(&t["error"],1024)})).collect();
-    turns.reverse();
-    json!({"threadId":view["threadId"],"owner":view["owner"],"focusRevision":view["focusRevision"],"status":view["status"],"turns":turns,"queued":view["queued"].as_array().map(Vec::len).unwrap_or_default()})
+    let turns = view["turns"].take();
+    // Native already bounds retained side history and each active reply.
+    // Omit redundant top-level text, but retain every admitted turn.
+    json!({"threadId":view["threadId"],"owner":view["owner"],"focusRevision":view["focusRevision"],"status":view["status"],"turns":turns,"queued":view["queued"].as_array().map(Vec::len).unwrap_or_default(),"historyTruncated":view["historyTruncated"]})
 }
 
 pub(crate) struct ExtensionUi {
@@ -111,6 +110,17 @@ impl ExtensionUi {
         if self.subscriptions.load(Ordering::Acquire) & DRAFT == 0 {
             return Err("local extension input is disabled".into());
         }
+        if kind == "read_extension_panels" && self.workspace_enabled() {
+            return self.panels_page(
+                request["revision"]
+                    .as_u64()
+                    .ok_or("missing panel revision")?,
+                request["offset"]
+                    .as_u64()
+                    .and_then(|offset| offset.try_into().ok())
+                    .ok_or("invalid panel offset")?,
+            );
+        }
         if kind == "extension_document_frame" && self.workspace_enabled() {
             return Ok(crate::interactive_tui::pet::document_frame(
                 &self.status,
@@ -188,6 +198,54 @@ impl ExtensionUi {
         }
     }
 
+    fn panels_page(&self, revision: u64, offset: usize) -> Result<Value, String> {
+        if self.status.revision() != revision {
+            return Err("panel snapshot changed".into());
+        }
+        let specs = self.status.panels();
+        if offset > specs.len() || self.status.revision() != revision {
+            return Err("panel snapshot changed".into());
+        }
+        let mut panels = Vec::new();
+        let mut visibility = json!({});
+        let mut bytes = 0;
+        let total = specs.len();
+        for (index, spec) in specs.into_values().enumerate() {
+            if matches!(
+                spec.layout,
+                rpi_extensions::PanelLayout::EditorAbove
+                    | rpi_extensions::PanelLayout::EditorBelow
+                    | rpi_extensions::PanelLayout::Footer
+            ) && (!spec.title.trim().is_empty()
+                || spec.lines.iter().any(|s| !s.trim().is_empty()))
+            {
+                if let Some(key) = match spec.footer_visibility {
+                    rpi_extensions::FooterVisibility::Hidden => Some("hidden"),
+                    rpi_extensions::FooterVisibility::Context => Some("context"),
+                    _ => None,
+                } {
+                    let threshold = spec.min_screen_width.max(4) as u64;
+                    visibility[key] = json!(visibility[key]
+                        .as_u64()
+                        .map_or(threshold, |v| v.min(threshold)));
+                }
+            }
+            if index != offset + panels.len() {
+                continue;
+            }
+            let value = serde_json::to_value(spec).map_err(|e| e.to_string())?;
+            let size = value.to_string().len();
+            if panels.is_empty() || bytes + size <= 384 * 1024 {
+                panels.push(value);
+                bytes += size;
+            }
+        }
+        let end = offset + panels.len();
+        Ok(
+            json!({"type":"extension_panels","panels":panels,"footerVisibility":visibility,"revision":revision,"nextOffset":(end<total).then_some(end)}),
+        )
+    }
+
     pub(crate) fn events(&self, previous: &mut Option<u64>) -> Vec<Value> {
         let enabled = self.subscriptions.load(Ordering::Acquire);
         let mut events = Vec::new();
@@ -206,39 +264,11 @@ impl ExtensionUi {
                     json!({"type":"extension_status","text":&text[..end],"document":document}),
                 );
                 if self.workspace_enabled() {
-                    let mut panels = Vec::new();
-                    let mut visibility = json!({});
-                    let mut bytes = 0;
-                    for spec in self.status.panels().into_values() {
-                        if matches!(
-                            spec.layout,
-                            rpi_extensions::PanelLayout::EditorAbove
-                                | rpi_extensions::PanelLayout::EditorBelow
-                                | rpi_extensions::PanelLayout::Footer
-                        ) && (!spec.title.trim().is_empty()
-                            || spec.lines.iter().any(|s| !s.trim().is_empty()))
-                        {
-                            if let Some(key) = match spec.footer_visibility {
-                                rpi_extensions::FooterVisibility::Hidden => Some("hidden"),
-                                rpi_extensions::FooterVisibility::Context => Some("context"),
-                                _ => None,
-                            } {
-                                let threshold = spec.min_screen_width.max(4) as u64;
-                                visibility[key] = json!(visibility[key]
-                                    .as_u64()
-                                    .map_or(threshold, |v| v.min(threshold)));
-                            }
-                        }
-                        let Ok(value) = serde_json::to_value(spec) else {
-                            continue;
-                        };
-                        bytes += value.to_string().len();
-                        if bytes > 384 * 1024 {
-                            break;
-                        }
-                        panels.push(value);
+                    if let Ok(page) = self.panels_page(revision, 0) {
+                        events.push(page);
+                    } else {
+                        return events;
                     }
-                    events.push(json!({"type":"extension_panels","panels":panels,"footerVisibility":visibility}));
                 }
                 *previous = Some(revision);
             }
@@ -276,6 +306,34 @@ impl Drop for ExtensionUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_panel_snapshot_is_complete_and_cursors_are_revision_bound() {
+        let status = ExtensionStatusMailbox::new();
+        let lines = vec!["p".repeat(2000); 64].join("\n");
+        for id in ["a", "b", "c", "d"] {
+            status
+                .component(1, json!({"op":"register","id":id,"slot":"editor.above"}))
+                .unwrap();
+            status
+                .component(1, json!({"op":"update","id":id,"title":id,"text":lines}))
+                .unwrap();
+        }
+        let bridge = ExtensionUi::new(status.clone(), EditorTextMailbox::new());
+        let rev = status.revision();
+        let first = bridge.panels_page(rev, 0).unwrap();
+        let offset = first["nextOffset"].as_u64().unwrap() as usize;
+        let second = bridge.panels_page(rev, offset).unwrap();
+        let titles: Vec<_> = [&first, &second]
+            .into_iter()
+            .flat_map(|p| p["panels"].as_array().unwrap())
+            .map(|p| p["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, ["a", "b", "c", "d"]);
+        assert!(second["nextOffset"].is_null());
+        status.remove_owner(1);
+        assert!(bridge.panels_page(rev, offset).is_err());
+    }
 
     #[test]
     fn publishes_status_and_byte_aligned_drafts_only_after_opt_in() {

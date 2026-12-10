@@ -930,6 +930,7 @@ where
                 serde_json::json!("extension_prompt"),
                 serde_json::json!("side_question_action"),
                 serde_json::json!("extension_document_frame"),
+                serde_json::json!("read_extension_panels"),
                 serde_json::json!("render_markdown"),
             ]);
         ready["supportedEvents"]
@@ -1987,7 +1988,7 @@ where
                     ui.configure(&msg, current.as_ref(), shell_context.is_some())
                 })
                 .ok_or_else(|| "extension UI is unavailable for this session".into()),
-            "complete_editor" | "extension_key" | "extension_prompt" | "extension_document_frame" | "render_markdown" => match (&extension_ui, shell_context) {
+            "complete_editor" | "extension_key" | "extension_prompt" | "extension_document_frame" | "read_extension_panels" | "render_markdown" => match (&extension_ui, shell_context) {
                 (Some(ui), Some(context)) => ui.input(&kind, &msg, context),
                 _ => Err("extension UI is unavailable for this session".into()),
             },

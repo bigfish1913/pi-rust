@@ -163,7 +163,15 @@ fn display_row(
             }
             message
         }
-        _ => return Ok(None),
+        Entry::ModelChange(e) => {
+            json!({"role":"entry","content":format!("Model changed to {}:{}",e.provider,e.model_id)})
+        }
+        Entry::ThinkingLevel(e) => {
+            json!({"role":"entry","content":format!("Thinking level: {}",e.thinking_level)})
+        }
+        Entry::ActiveTools(e) => {
+            json!({"role":"entry","content":format!("Active tools: {}",e.active_tool_names.join(", "))})
+        }
     };
     if row["role"] == "assistant" {
         let snapshot = session.and_then(|s| s.lock().ok()?.snapshot_arc());
