@@ -11,12 +11,12 @@
 
 pub mod alt_screen_search;
 pub mod ansi;
-pub mod brand;
 pub mod assistant_message;
 pub mod autocomplete;
 pub mod bash_execution;
 pub mod bordered_loader;
 pub mod box_component;
+pub mod brand;
 pub mod component;
 pub mod container;
 pub mod countdown_timer;

@@ -3471,18 +3471,19 @@ pub(crate) async fn interactive_with_terminal(
     // `--tui-backend <name>` selects a plugin-registered backend: the host
     // loads the extension's `tui_start`/`tui_destroy` and drives the TUI
     // through FFI instead of the native path. The plugin owns the screen, so
-    // every return from here skips the native TUI/REPL branch below.
-    if let Some(backend_name) = &args.tui_backend {
-        return run_plugin_tui_backend(
+    // its return must still reach the `SessionShutdown` dispatch below: an
+    // early `return` here skipped extension teardown on every plugin-session
+    // exit, a normal `/quit` included.
+    let code = if let Some(backend_name) = &args.tui_backend {
+        run_plugin_tui_backend(
             harness,
             event_rx,
             model_catalog,
             reload_context,
             backend_name,
         )
-        .await;
-    }
-    let code = if terminal.is_host() || force_tui || crate::interactive_tui::is_tui_supported() {
+        .await
+    } else if terminal.is_host() || force_tui || crate::interactive_tui::is_tui_supported() {
         // Use TUI-based interactive mode. The TUI future is intentionally
         // heap-allocated: its large state machine otherwise overflows the
         // default Windows main-thread stack before its body starts polling.
@@ -3514,9 +3515,21 @@ pub(crate) async fn interactive_with_terminal(
 
     // `SessionShutdown`: the interactive session closed (TUI/REPL returned) —
     // extensions release resources, disconnect, persist state. Fired after the
-    // UI returns so it always runs (even on early-return paths inside the TUI).
-    // A veto here is **advisory** (the session is already closing) — warn and
-    // continue.
+    // UI returns so it always runs (even on early-return paths inside the TUI)
+    // and for the plugin TUI backend as well. A veto here is **advisory** (the
+    // session is already closing) — warn and continue.
+    dispatch_interactive_session_shutdown(reload_context).await;
+
+    code
+}
+
+/// Fire `SessionShutdown` once the interactive UI has returned — the native
+/// TUI/REPL path and the plugin TUI backend both reach this single call site,
+/// so a plugin-session exit fires the shutdown hook exactly once.
+///
+/// A veto here is advisory (the session is already closing): the reason is
+/// logged and the exit continues.
+async fn dispatch_interactive_session_shutdown(reload_context: &crate::session::ReloadContext) {
     if let Some(reason) = crate::session::dispatch_session_event_async(
         reload_context,
         rpi_plugin_sdk::EventTag::SessionShutdown,
@@ -3527,8 +3540,6 @@ pub(crate) async fn interactive_with_terminal(
             "[rpi] extension vetoed SessionShutdown (ignored, session closing): {reason}"
         );
     }
-
-    code
 }
 
 /// Simple REPL-based interactive mode (fallback for non-TTY environments).
@@ -6068,6 +6079,135 @@ mod native_durable_admission_tests {
             crate::native_durable::MAX_IN_FLIGHT
         );
     }
+
+    #[test]
+    fn backend_abort_reaches_the_lane_while_a_prompt_settlement_is_pending() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // `*mut c_void` is not `Send`; the host state box is shared by both
+        // callback threads for the duration of the test only.
+        #[derive(Clone, Copy)]
+        struct SendPtr(*mut std::ffi::c_void);
+        // SAFETY: the box outlives every use here; the pointer is only
+        // dereferenced on the callback threads while the box is live.
+        unsafe impl Send for SendPtr {}
+        unsafe impl Sync for SendPtr {}
+        // Review P1 regression: `backend_send_prompt` holds the callback gate
+        // for the whole settlement window of a prompt, so a gated abort could
+        // only reach the lane after the run it is supposed to cancel had
+        // already finished — Esc on an active run settled nothing until the
+        // provider returned. The send-style callback below parks the gate on a
+        // future held open by a test signal (the "provider response still
+        // pending" stand-in); the abort must still reach the lane and settle
+        // while that signal stays unreleased.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        let harness = runtime
+            .block_on(AgentHarness::create(Default::default()))
+            .unwrap();
+        let state = Box::new(TuiBackendHostState {
+            harness: &harness,
+            model_catalog: vec![],
+            cwd: std::env::temp_dir().to_string_lossy().to_string(),
+            notices: vec![],
+            update_panels: vec![],
+            runtime: runtime.handle().clone(),
+            gate: std::sync::Mutex::new(()),
+        });
+        let user_data = Box::into_raw(state) as *mut std::ffi::c_void;
+        let user_data = SendPtr(user_data);
+
+        // The "provider response still pending" signal.
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate_parked = Arc::new(AtomicBool::new(false));
+        let gate_parked_clone = gate_parked.clone();
+        let release_clone = release.clone();
+
+        // Plugin thread: the send-style callback parks the gate until the
+        // signal releases the prompt's settlement.
+        let parked = std::thread::spawn(move || {
+            let user_data = user_data;
+            gate_parked_clone.store(true, Ordering::Release);
+            let state = unsafe { &*(user_data.0 as *const TuiBackendHostState) };
+            tui_backend_block_on(state, async move {
+                release_clone.notified().await;
+            });
+        });
+        while !gate_parked.load(Ordering::Acquire) {}
+
+        // Host thread: Esc → abort. On the gated path this hung until the
+        // prompt finished; bounded so the failure is a clear assertion, not
+        // a stuck test.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let user_data = user_data;
+            backend_abort(user_data.0);
+            let _ = done_tx.send(());
+        });
+        match done_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(()) => {}
+            Err(_) => panic!(
+                "backend_abort did not reach the lane while a prompt settlement was still pending (queued behind the callback gate)"
+            ),
+        }
+
+        // Only now release the pending prompt settlement.
+        release.notify_waiters();
+        parked.join().unwrap();
+        unsafe { drop(Box::from_raw(user_data.0)) };
+    }
+
+    #[tokio::test]
+    async fn agent_event_forwarder_frees_each_event_buffer_once_after_fan_out() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Review P2 regression: `spawn_agent_event_forwarder` allocated an
+        // owning `StbString` per event and never reclaimed it — one leaked
+        // allocation per forwarded event, and still one when no sink was
+        // registered (the buffer is host-allocated either way).
+        static FREES: AtomicUsize = AtomicUsize::new(0);
+        static SINK_CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn counting_free(_: rpi_plugin_sdk::StbString) {
+            FREES.fetch_add(1, Ordering::SeqCst);
+        }
+        extern "C" fn recording_sink(
+            _: rpi_plugin_sdk::StablePluginEvent,
+            _: rpi_plugin_sdk::FreeStringFn,
+            _: *mut std::ffi::c_void,
+        ) -> i32 {
+            SINK_CALLS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+
+        // Fan-out to one registered sink.
+        let (tx, rx) = tokio::sync::broadcast::channel::<AgentEvent>(8);
+        let forwarder = spawn_agent_event_forwarder(
+            rx,
+            vec![rpi_extensions::RegisteredAgentEventSink {
+                handler: recording_sink,
+                plugin_free_string: counting_free,
+                user_data: std::ptr::null_mut(),
+            }],
+            counting_free,
+        );
+        tx.send(AgentEvent::TurnStart).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(SINK_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(FREES.load(Ordering::SeqCst), 1);
+        drop(tx);
+        forwarder.await.unwrap();
+
+        // No sinks registered: the host still frees the single buffer.
+        let (tx, rx) = tokio::sync::broadcast::channel::<AgentEvent>(8);
+        let forwarder = spawn_agent_event_forwarder(rx, vec![], counting_free);
+        tx.send(AgentEvent::TurnStart).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(FREES.load(Ordering::SeqCst), 2);
+        drop(tx);
+        forwarder.await.unwrap();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6128,6 +6268,16 @@ extern "C" fn backend_send_prompt(
 }
 
 /// Callback: abort the in-flight run.
+///
+/// Deliberately does **not** go through the [`tui_backend_block_on`] gate:
+/// `backend_send_prompt` holds that gate for the whole settlement window of
+/// a prompt, so a gated abort could only reach the lane after the run it is
+/// supposed to cancel had already finished — Esc on an active run did
+/// nothing until the provider returned. `Handle::block_on` from a second
+/// thread is safe concurrently with another `block_on` (the gate exists to
+/// keep one blocking driver from re-entering `block_on`, not to serialize
+/// independent operations), so abort runs ungated and reaches the lane at
+/// once.
 extern "C" fn backend_abort(user_data: *mut std::ffi::c_void) -> i32 {
     if user_data.is_null() {
         return 1;
@@ -6135,9 +6285,9 @@ extern "C" fn backend_abort(user_data: *mut std::ffi::c_void) -> i32 {
     let state = unsafe { &*(user_data as *const TuiBackendHostState) };
     let harness = unsafe { &*state.harness };
     let lane = harness.lane("main");
-    match tui_backend_block_on(state, async move { lane.abort().await }) {
-        Some(Ok(_)) => 0,
-        _ => 1,
+    match state.runtime.block_on(async move { lane.abort().await }) {
+        Ok(_) => 0,
+        Err(_) => 1,
     }
 }
 
@@ -6231,7 +6381,13 @@ extern "C" fn backend_get_state(
     let context_window = active.map(|m| m.context_window).unwrap_or(0);
     let model_id = model.clone().unwrap_or_default();
     let model_label = active
-        .map(|m| format!("({}) {}", m.provider, crate::tui_shell::short_model_name(&m.id)))
+        .map(|m| {
+            format!(
+                "({}) {}",
+                m.provider,
+                crate::tui_shell::short_model_name(&m.id)
+            )
+        })
         .or(model)
         .unwrap_or_default();
     tui_backend_write_json(
@@ -6336,7 +6492,9 @@ extern "C" fn backend_get_cwd(
 /// The payload reuses the RPC projection so a plugin sees exactly the wire shape
 /// every other `AgentEvent` consumer sees, instead of a second hand-written
 /// schema drifting from it.
-fn agent_event_to_plugin(event: &AgentEvent) -> Option<(rpi_plugin_sdk::EventTag, serde_json::Value)> {
+fn agent_event_to_plugin(
+    event: &AgentEvent,
+) -> Option<(rpi_plugin_sdk::EventTag, serde_json::Value)> {
     use rpi_plugin_sdk::EventTag;
     let tag = match event {
         AgentEvent::TurnStart => EventTag::TurnStart,
@@ -6355,9 +6513,15 @@ fn agent_event_to_plugin(event: &AgentEvent) -> Option<(rpi_plugin_sdk::EventTag
 /// Forward the live agent stream to the registered sinks until the run channel
 /// closes. Runs as its own task so the plugin's blocking `tui_start` never has
 /// to poll.
+///
+/// `host_free` reclaims the per-event JSON buffers: the SDK contract hands
+/// sinks a *borrow* for the call and the host frees each buffer once after
+/// fan-out (including when no sink is registered — the buffer is host-owned
+/// either way). The production caller passes the SDK's host `free_string`.
 fn spawn_agent_event_forwarder(
     mut rx: tokio::sync::broadcast::Receiver<AgentEvent>,
     sinks: Vec<rpi_extensions::RegisteredAgentEventSink>,
+    host_free: rpi_plugin_sdk::FreeStringFn,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -6368,10 +6532,20 @@ fn spawn_agent_event_forwarder(
                     };
                     let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
                     let data = rpi_plugin_sdk::StbString::from_string(text);
+                    // The SDK contract: event buffers are *borrowed* during
+                    // fan-out — handlers must not free or retain them — and the
+                    // host frees each buffer once after every handler returns.
+                    // `StablePluginEvent` is a `Copy` view, so every sink sees
+                    // the same allocation and one free reclaims it for all.
+                    // The buffer is host-allocated even when no sink is
+                    // registered, so it is reclaimed in that case too.
                     let stable = rpi_plugin_sdk::StablePluginEvent::data(tag, data);
                     for sink in &sinks {
                         let _ = (sink.handler)(stable, sink.plugin_free_string, sink.user_data);
                     }
+                    // Reclaim the host allocation with the host's own
+                    // `free_string`, exactly once, after fan-out.
+                    unsafe { rpi_plugin_sdk::StbString::free_with(data, Some(host_free)) };
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -6409,7 +6583,13 @@ async fn run_plugin_tui_backend(
         .iter()
         .find(|b| b.plugin == backend_name)
         .or_else(|| backends.iter().find(|b| b.plugin.contains(backend_name)))
-        .or_else(|| if backends.len() == 1 { backends.first() } else { None });
+        .or_else(|| {
+            if backends.len() == 1 {
+                backends.first()
+            } else {
+                None
+            }
+        });
     let Some(backend) = backend.cloned() else {
         eprintln!(
             "[rpi] --tui-backend: '{backend_name}' not found. Available: {}",
@@ -6433,7 +6613,8 @@ async fn run_plugin_tui_backend(
         .panels_for_tui_backend();
 
     let sinks: Vec<_> = snapshot.agent_event_sinks().to_vec();
-    let forwarder = event_rx.map(|rx| spawn_agent_event_forwarder(rx, sinks));
+    let forwarder = event_rx
+        .map(|rx| spawn_agent_event_forwarder(rx, sinks, rpi_plugin_sdk::callbacks::free_string));
 
     // Everything below owns raw pointers. They are moved into the spawned task,
     // which also reclaims the host state, so this future never holds a

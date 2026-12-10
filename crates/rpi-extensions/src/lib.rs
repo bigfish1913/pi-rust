@@ -100,11 +100,10 @@ pub use registry::{
     assert_active, current_platform, platform_allows, ArgumentSuggester, BeforeAgentStartHandler,
     EventRegistration, ExtensionRegistry, ExtensionTool, ProviderManifest,
     RegisteredAgentEventSink, RegisteredAutocompleteProvider, RegisteredCommand,
-    RegisteredCommandCompletions, RegisteredTuiBackend,
-    RegisteredFlag, RegisteredHandler, RegisteredOAuthProvider, RegisteredProvider,
-    RegisteredRenderer, RegisteredRendererKind, RegisteredShortcut, RegistrationInventory,
-    RegistryEntry, RegistrySnapshot, ResourcesDiscoverHandler, ToolPromptMetadata,
-    DEFAULT_PRIORITY,
+    RegisteredCommandCompletions, RegisteredFlag, RegisteredHandler, RegisteredOAuthProvider,
+    RegisteredProvider, RegisteredRenderer, RegisteredRendererKind, RegisteredShortcut,
+    RegisteredTuiBackend, RegistrationInventory, RegistryEntry, RegistrySnapshot,
+    ResourcesDiscoverHandler, ToolPromptMetadata, DEFAULT_PRIORITY,
 };
 pub use resources::{emit_resources_discover, DiscoveredResources};
 pub use status::ExtensionStatusMailbox;
@@ -1135,8 +1134,10 @@ extern "C" fn trampoline_register_agent_event_sink(
         return -1;
     }
     let ok = with_current_api(|api| {
-        api.with_registry(|reg| reg.register_agent_event_sink(handler, plugin_free_string, user_data))
-            .is_some()
+        api.with_registry(|reg| {
+            reg.register_agent_event_sink(handler, plugin_free_string, user_data)
+        })
+        .is_some()
     });
     if ok == Some(true) {
         0

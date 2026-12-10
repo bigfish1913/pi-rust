@@ -1601,8 +1601,11 @@ unsafe impl Sync for HostTuiCallbacks {}
 ///
 /// The handler runs on a host thread and must not block. A TUI backend should
 /// queue here and let its own render loop drain the queue.
-pub type AgentEventSinkFn =
-    extern "C" fn(event: StablePluginEvent, plugin_free_string: FreeStringFn, user_data: *mut c_void) -> i32;
+pub type AgentEventSinkFn = extern "C" fn(
+    event: StablePluginEvent,
+    plugin_free_string: FreeStringFn,
+    user_data: *mut c_void,
+) -> i32;
 
 /// Argument completions for one registered slash command (pi's
 /// `RegisteredCommand.getArgumentCompletions`).

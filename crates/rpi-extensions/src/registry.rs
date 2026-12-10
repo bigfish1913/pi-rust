@@ -1164,8 +1164,7 @@ impl ExtensionRegistry {
             }
             self.tui_backends.push(backend);
         }
-        self.agent_event_sinks
-            .append(&mut other.agent_event_sinks);
+        self.agent_event_sinks.append(&mut other.agent_event_sinks);
         for p in other.providers.drain(..) {
             if self
                 .providers

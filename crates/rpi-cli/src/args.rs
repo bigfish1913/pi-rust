@@ -495,7 +495,9 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
                 if let Some(v) = take_value(&mut result, "--tui-backend") {
                     host_tui_arg_count += if inline.is_some() { 1 } else { 2 };
                     if v.is_empty() {
-                        result.errors.push("--tui-backend requires a name".to_string());
+                        result
+                            .errors
+                            .push("--tui-backend requires a name".to_string());
                     } else {
                         result.tui_backend = Some(v);
                     }

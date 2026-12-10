@@ -18,12 +18,12 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rpi_plugin_sdk::{HostTuiCallbacks, StbStringRef};
 use rpi_tui::{
     theme, AltScreenSearch, AssistantBlock, AssistantMessageComponent, AssistantMessageOptions,
-    AutocompleteManager, BashExecutionComponent, Component, Container, Editor,
-    EditorOptions, EditorStyle, FilePathAutocompleteProvider, Focusable, FollowMode,
-    FooterComponent, Keybindings, Loader, ProcessTerminal, ScrollView, ScrollViewOptions,
-    SearchBar, SearchableSelectList, SelectItem, SelectList, SlashCommand,
-    SlashCommandAutocompleteProvider, Spacer, StackChild, StackEntry, Text, ThemeManager,
-    ToolExecutionComponent, TuiAltScreen, UserMessageComponent, VStack, TUI,
+    AutocompleteManager, BashExecutionComponent, Component, Container, Editor, EditorOptions,
+    EditorStyle, FilePathAutocompleteProvider, Focusable, FollowMode, FooterComponent, Keybindings,
+    Loader, ProcessTerminal, ScrollView, ScrollViewOptions, SearchBar, SearchableSelectList,
+    SelectItem, SelectList, SlashCommand, SlashCommandAutocompleteProvider, Spacer, StackChild,
+    StackEntry, Text, ThemeManager, ToolExecutionComponent, TuiAltScreen, TuiStopOptions,
+    UserMessageComponent, VStack, TUI,
 };
 use tokio::sync::mpsc;
 
@@ -140,8 +140,9 @@ pub extern "C" fn handle_agent_event(
 ) -> i32 {
     let tag = unsafe { rpi_plugin_sdk::events::EventView::from_raw(&event) }.tag();
     let payload = match unsafe { rpi_plugin_sdk::events::EventView::from_raw(&event) }.data_text() {
-        Some(text) => serde_json::from_str::<serde_json::Value>(&text)
-            .unwrap_or(serde_json::Value::Null),
+        Some(text) => {
+            serde_json::from_str::<serde_json::Value>(&text).unwrap_or(serde_json::Value::Null)
+        }
         None => return 0,
     };
     let Some(envelope) = envelope_from_host(tag, &payload) else {
@@ -170,11 +171,25 @@ pub enum TuiMessage {
 pub enum AgentEventEnvelope {
     /// A turn settled (or was aborted): the run is no longer working.
     TurnSettled,
-    AssistantStart { blocks: Vec<AssistantBlock> },
-    AssistantUpdate { blocks: Vec<AssistantBlock> },
-    AssistantEnd { blocks: Vec<AssistantBlock> },
-    ToolStart { id: String, name: String, args: String },
-    ToolEnd { id: String, result: String, is_error: bool },
+    AssistantStart {
+        blocks: Vec<AssistantBlock>,
+    },
+    AssistantUpdate {
+        blocks: Vec<AssistantBlock>,
+    },
+    AssistantEnd {
+        blocks: Vec<AssistantBlock>,
+    },
+    ToolStart {
+        id: String,
+        name: String,
+        args: String,
+    },
+    ToolEnd {
+        id: String,
+        result: String,
+        is_error: bool,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -256,11 +271,20 @@ impl TuiSession {
         if !std::io::stdout().is_terminal() {
             return Err("stdout is not a terminal".to_string());
         }
+        Self::build(callbacks, user_data, Box::new(ProcessTerminal::new()))
+    }
 
+    /// Assemble the session over an explicit terminal. Production always uses
+    /// the process terminal (`new`); tests inject a recording stub so terminal
+    /// restoration is observable without a tty.
+    fn build(
+        callbacks: &HostTuiCallbacks,
+        user_data: *mut std::ffi::c_void,
+        terminal: Box<dyn rpi_tui::Terminal>,
+    ) -> Result<Self, String> {
         let (tx, rx) = mpsc::unbounded_channel::<TuiMessage>();
 
         // Terminal + TUI
-        let terminal = Box::new(ProcessTerminal::new());
         let tui = Arc::new(TuiAltScreen::new(terminal, true, None));
 
         // Theme
@@ -296,14 +320,31 @@ impl TuiSession {
 
         // Autocomplete
         let slash_commands = vec![
-            SlashCommand { name: "/help".into(), description: "Show help".into() },
-            SlashCommand { name: "/model".into(), description: "Switch model".into() },
-            SlashCommand { name: "/theme".into(), description: "Change theme".into() },
-            SlashCommand { name: "/exit".into(), description: "Exit".into() },
-            SlashCommand { name: "/abort".into(), description: "Abort run".into() },
+            SlashCommand {
+                name: "/help".into(),
+                description: "Show help".into(),
+            },
+            SlashCommand {
+                name: "/model".into(),
+                description: "Switch model".into(),
+            },
+            SlashCommand {
+                name: "/theme".into(),
+                description: "Change theme".into(),
+            },
+            SlashCommand {
+                name: "/exit".into(),
+                description: "Exit".into(),
+            },
+            SlashCommand {
+                name: "/abort".into(),
+                description: "Abort run".into(),
+            },
         ];
         let mut combined = rpi_tui::CombinedAutocompleteProvider::new();
-        combined.add_provider(Arc::new(SlashCommandAutocompleteProvider::new(slash_commands)));
+        combined.add_provider(Arc::new(SlashCommandAutocompleteProvider::new(
+            slash_commands,
+        )));
         combined.add_provider(Arc::new(FilePathAutocompleteProvider::with_root(
             std::env::current_dir().unwrap_or_default(),
         )));
@@ -369,13 +410,13 @@ impl TuiSession {
             StackChild::Entry(StackEntry::new(footer.clone())),
         ]));
 
-        let transcript_stack = Arc::new(rpi_tui::HStack::from_entries(vec![
-            StackEntry::new(scroll_view.clone())
-                .basis(0)
-                .grow(1)
-                .shrink(1)
-                .min_size(1),
-        ]));
+        let transcript_stack = Arc::new(rpi_tui::HStack::from_entries(vec![StackEntry::new(
+            scroll_view.clone(),
+        )
+        .basis(0)
+        .grow(1)
+        .shrink(1)
+        .min_size(1)]));
         let root = VStack::from_children(vec![
             StackChild::Entry(
                 StackEntry::new(transcript_stack.clone())
@@ -472,7 +513,14 @@ impl TuiSession {
                 if crossterm::event::poll(std::time::Duration::from_millis(100)).unwrap_or(false) {
                     match crossterm::event::read() {
                         Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
-                            Self::handle_key(&key, &state_key, &tx_key, &tui_key, &editor_key, &mut last_sigint_time);
+                            Self::handle_key(
+                                &key,
+                                &state_key,
+                                &tx_key,
+                                &tui_key,
+                                &editor_key,
+                                &mut last_sigint_time,
+                            );
                         }
                         Ok(Event::Resize(_cols, _rows)) => {
                             tui_key.ensure_size();
@@ -511,10 +559,24 @@ impl TuiSession {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
 
-        // Signal key loop to stop
+        // Signal key loop to stop, then join its reader: the stop flag ends
+        // the loop, but joining is what actually reclaims it — a detached
+        // `spawn_blocking` reader would keep polling stdin after the session
+        // is gone and steal keys from whatever the shell runs next.
         *self.running.lock().unwrap() = false;
-        // Detach the key handle (it checks `running` and exits)
-        drop(key_handle);
+        // `spawn_blocking` returns a `JoinHandle`: this thread is a
+        // blocking-pool thread (not an async context), so driving the handle
+        // through `Handle::block_on` joins the reader without re-entering
+        // anything — waiting for the key loop to finish before the terminal
+        // is restored.
+        let _ = tokio::runtime::Handle::current().block_on(key_handle);
+
+        // `start_readerless` entered raw mode and the alternate screen.
+        // `stop` shuts the scheduler, leaves the alt buffer cleanly, and
+        // restores cooked mode before the host regains control: without it a
+        // normal `/quit` left the terminal in raw mode inside the alternate
+        // screen.
+        self.state.tui.stop(TuiStopOptions::default());
 
         0
     }
@@ -544,7 +606,9 @@ impl TuiSession {
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let now = Instant::now();
                 match last_sigint_time {
-                    Some(last) if now.duration_since(*last) < std::time::Duration::from_millis(500) => {
+                    Some(last)
+                        if now.duration_since(*last) < std::time::Duration::from_millis(500) =>
+                    {
                         // Double Ctrl+C — exit
                         let _ = tx.send(TuiMessage::Exit);
                     }
@@ -661,7 +725,11 @@ impl TuiSession {
             .unwrap_or_default()
             .into_iter()
             .map(|m| {
-                let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let id = m
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 SelectItem {
                     value: id.clone(),
                     label: id,
@@ -708,11 +776,7 @@ impl TuiSession {
             state_cancel.tui.request_render(false);
         }));
 
-        let selector = Arc::new(SearchableSelectList::new(
-            Some("Select model"),
-            None,
-            list,
-        ));
+        let selector = Arc::new(SearchableSelectList::new(Some("Select model"), None, list));
         // Mount the modal in the dock slot that sits right above the editor, so
         // it is visible instead of living only in `active_selector`.
         state.autocomplete_container.clear();
@@ -727,7 +791,6 @@ impl TuiSession {
         state.autocomplete_container.clear();
         *state.active_selector.lock().unwrap() = None;
     }
-
 
     /// Cycle the host's thinking level through the supported ladder and mirror
     /// the result in the footer. Ctrl+T toggles visibility locally; Shift+Ctrl+T
@@ -748,10 +811,7 @@ impl TuiSession {
         };
         if applied {
             Self::refresh_footer_state(state);
-            Self::add_note_message(
-                &state.chat_container,
-                &format!("thinking: {next}"),
-            );
+            Self::add_note_message(&state.chat_container, &format!("thinking: {next}"));
         } else {
             Self::add_note_message(
                 &state.chat_container,
@@ -760,7 +820,6 @@ impl TuiSession {
         }
         state.tui.request_render(false);
     }
-
 
     /// Paint the startup welcome header: the brand lockup, the tagline, the key
     /// hint, the capability lists and a closing rule — the same order and copy
@@ -811,8 +870,14 @@ impl TuiSession {
         // Update-check cards. The native TUI appends these after the transcript
         // header; the copy comes from the host so both screens read the same.
         for panel in Self::host_update_panels(state) {
-            let title = panel.get("title").and_then(|v| v.as_str()).unwrap_or_default();
-            let body = panel.get("body").and_then(|v| v.as_str()).unwrap_or_default();
+            let title = panel
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let body = panel
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
             let color = match panel.get("kind").and_then(|v| v.as_str()) {
                 Some("error") => colors.error,
                 _ => colors.warning,
@@ -895,8 +960,14 @@ impl TuiSession {
             return Capabilities::default();
         };
         Capabilities {
-            model: snapshot.get("model").and_then(|v| v.as_str()).map(str::to_string),
-            thinking: snapshot.get("thinking").and_then(|v| v.as_str()).map(str::to_string),
+            model: snapshot
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            thinking: snapshot
+                .get("thinking")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
             active_tools: snapshot
                 .get("activeTools")
                 .and_then(|v| v.as_array())
@@ -906,7 +977,10 @@ impl TuiSession {
                         .collect()
                 })
                 .unwrap_or_default(),
-            cwd: snapshot.get("cwd").and_then(|v| v.as_str()).map(str::to_string),
+            cwd: snapshot
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
             context_window: snapshot
                 .get("contextWindow")
                 .and_then(|v| v.as_i64())
@@ -974,7 +1048,10 @@ impl TuiSession {
         }
     }
 
-    fn fetch_model_catalog(callbacks: &HostTuiCallbacks, user_data: *mut std::ffi::c_void) -> String {
+    fn fetch_model_catalog(
+        callbacks: &HostTuiCallbacks,
+        user_data: *mut std::ffi::c_void,
+    ) -> String {
         // Calls host callback get_model_catalog(out_ptr, user_data)
         let mut out = rpi_plugin_sdk::StbString::empty();
         let out_ptr: *mut rpi_plugin_sdk::StbString = &mut out;
@@ -1046,12 +1123,12 @@ impl TuiSession {
     /// native TUI binds this to Ctrl+P; it is the quick path when the exact id
     /// is already known, complementing the Ctrl+L picker.
     fn cycle_model(state: &Arc<TuiState>) {
-        let catalog: Vec<serde_json::Value> =
-            match serde_json::from_str(&Self::fetch_model_catalog(state.callbacks, state.user_data))
-            {
-                Ok(items) => items,
-                Err(_) => return,
-            };
+        let catalog: Vec<serde_json::Value> = match serde_json::from_str(
+            &Self::fetch_model_catalog(state.callbacks, state.user_data),
+        ) {
+            Ok(items) => items,
+            Err(_) => return,
+        };
         let ids: Vec<String> = catalog
             .iter()
             .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(str::to_string))
@@ -1060,7 +1137,10 @@ impl TuiSession {
             return;
         }
         let current = Self::current_model_id(state);
-        let next = match current.as_deref().and_then(|id| ids.iter().position(|x| x == id)) {
+        let next = match current
+            .as_deref()
+            .and_then(|id| ids.iter().position(|x| x == id))
+        {
             Some(index) => ids[(index + 1) % ids.len()].clone(),
             None => ids[0].clone(),
         };
@@ -1144,7 +1224,9 @@ impl TuiSession {
     }
 
     fn add_assistant_message(state: &Arc<TuiState>, text: &str) {
-        let component = Arc::new(AssistantMessageComponent::new(AssistantMessageOptions::default()));
+        let component = Arc::new(AssistantMessageComponent::new(
+            AssistantMessageOptions::default(),
+        ));
         component.update_blocks(&[AssistantBlock::Text(text.to_string())]);
         state.chat_container.add_child(component);
         state.message_seq.fetch_add(1, Ordering::SeqCst);
@@ -1216,7 +1298,11 @@ impl TuiSession {
             }
             AgentEventEnvelope::ToolStart { id, name, args } => {
                 let comp = Arc::new(ToolExecutionComponent::new(name, args));
-                state.tool_components.lock().unwrap().insert(id.clone(), comp);
+                state
+                    .tool_components
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), comp);
             }
             AgentEventEnvelope::ToolEnd { id, .. } => {
                 if let Some(comp) = state.tool_components.lock().unwrap().remove(id) {
@@ -1230,5 +1316,151 @@ impl TuiSession {
             scroll.scroll_to_end();
         }
         tui.request_render(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// A terminal stub that records the lifecycle transitions the TUI makes,
+    /// so a test can assert the session restores what it set up. Mirrors
+    /// `ProcessTerminal`'s semantics (`stop` is what exits raw mode).
+    struct RecordingTerminal {
+        entered_raw: Arc<AtomicUsize>,
+        exited_raw: Arc<AtomicUsize>,
+        stopped: Arc<AtomicUsize>,
+    }
+
+    impl RecordingTerminal {
+        fn new(
+            entered_raw: Arc<AtomicUsize>,
+            exited_raw: Arc<AtomicUsize>,
+            stopped: Arc<AtomicUsize>,
+        ) -> Self {
+            Self {
+                entered_raw,
+                exited_raw,
+                stopped,
+            }
+        }
+    }
+
+    impl rpi_tui::Terminal for RecordingTerminal {
+        fn info(&self) -> rpi_tui::TerminalInfo {
+            rpi_tui::TerminalInfo {
+                columns: 80,
+                rows: 24,
+                ..Default::default()
+            }
+        }
+        fn write(&self, _data: &str) {}
+        fn hide_cursor(&self) {}
+        fn show_cursor(&self) {}
+        fn move_cursor(&self, _row: usize, _col: usize) {}
+        fn clear_screen(&self) {}
+        fn set_title(&self, _title: &str) {}
+        fn enable_mouse(&self) {}
+        fn disable_mouse(&self) {}
+        fn enter_raw_mode(&self) {
+            self.entered_raw.fetch_add(1, Ordering::SeqCst);
+        }
+        fn exit_raw_mode(&self) {
+            self.exited_raw.fetch_add(1, Ordering::SeqCst);
+        }
+        fn refresh_size(&self) {}
+        fn window_size(&self) -> Option<crossterm::terminal::WindowSize> {
+            None
+        }
+        fn start(
+            &self,
+            _on_input: Box<dyn Fn(rpi_tui::InputEvent) + Send + Sync>,
+            _on_resize: Box<dyn Fn() + Send + Sync>,
+        ) {
+        }
+        fn stop(&self) {
+            // `ProcessTerminal::stop` restores cooked mode; mirror that in
+            // the recording so "terminal modes restored" is observable.
+            self.stopped.fetch_add(1, Ordering::SeqCst);
+            self.exited_raw.fetch_add(1, Ordering::SeqCst);
+        }
+        fn is_tty(&self) -> bool {
+            true
+        }
+        fn set_progress(&self, _active: bool) {}
+        fn flush(&self) {}
+    }
+
+    fn test_callbacks() -> HostTuiCallbacks {
+        HostTuiCallbacks {
+            free_string: rpi_plugin_sdk::callbacks::free_string,
+            send_prompt: None,
+            abort: None,
+            set_model: None,
+            set_thinking: None,
+            get_state: None,
+            get_model_catalog: None,
+            get_history: None,
+            get_cwd: None,
+            get_notices: None,
+            get_update_notices: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quit_joins_the_key_reader_and_restores_terminal_modes() {
+        // Review P1 regression: the plugin exit path set the reader's stop
+        // flag and detached the task handle — it never joined the reader nor
+        // called `TuiAltScreen::stop`, so a normal `/quit` left the terminal
+        // in raw mode inside the alternate screen.
+        //
+        // `TuiSession` carries the host's opaque `user_data` pointer and so
+        // is not `Send`; the wrapper keeps the whole value moving into the
+        // task as one unit (the pointer is only ever dereferenced by the
+        // host's own callbacks, never from here).
+        struct SendSession(TuiSession);
+        unsafe impl Send for SendSession {}
+        unsafe impl Sync for SendSession {}
+        let entered_raw = Arc::new(AtomicUsize::new(0));
+        let exited_raw = Arc::new(AtomicUsize::new(0));
+        let stopped = Arc::new(AtomicUsize::new(0));
+        let session = TuiSession::build(
+            &test_callbacks(),
+            std::ptr::null_mut(),
+            Box::new(RecordingTerminal::new(
+                entered_raw.clone(),
+                exited_raw.clone(),
+                stopped.clone(),
+            )),
+        )
+        .unwrap();
+
+        // A normal `/quit` ends the run loop (the loop exits on the stop
+        // flag it sets itself right before cleanup); the exit path behind it
+        // must join the key reader and restore the terminal.
+        *session.running.lock().unwrap() = false;
+        let session = SendSession(session);
+        let handle = tokio::task::spawn_blocking(move || {
+            let session = session;
+            session.0.run()
+        });
+        let code = handle.await.unwrap();
+
+        assert_eq!(code, 0);
+        assert!(
+            entered_raw.load(Ordering::SeqCst) >= 1,
+            "start_readerless must enter raw mode before the loop"
+        );
+        assert_eq!(
+            exited_raw.load(Ordering::SeqCst),
+            1,
+            "/quit must leave raw mode exactly once"
+        );
+        assert_eq!(
+            stopped.load(Ordering::SeqCst),
+            1,
+            "/quit must stop the terminal exactly once"
+        );
     }
 }
