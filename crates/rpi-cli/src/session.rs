@@ -39,7 +39,6 @@ use rpi_harness::session::memory::{InMemorySessionStorage, SystemClock};
 use rpi_harness::session::session::DefaultIdGenerator;
 use rpi_harness::session::types::{ForkOptions, SessionMetadata};
 use rpi_harness::session::Session;
-use rpi_harness::system_prompt::compose_system_prompt;
 use rpi_harness::types::{
     AgentHarnessOptions, AgentHarnessResources, AgentHarnessStreamOptions, DrivingMode,
     HarnessTool, HarnessToolExecution, ToolReplay,
@@ -65,6 +64,7 @@ use rpi_extensions::{
 };
 
 mod discovery;
+mod prompt_sources;
 
 use discovery::{find_session_metadata, resolve_fork_source, resolve_restore_target};
 pub use discovery::{
@@ -75,6 +75,7 @@ pub use discovery::{
 pub(crate) use discovery::{
     list_session_metadata_in_dir, list_session_metadata_in_scope_in_dir, session_metadata_at,
 };
+use prompt_sources::PromptSources;
 
 // Preserve the existing public modes::rpc signature. This CLI-only attachment
 // table holds no session/router alive and keys by storage allocation identity,
@@ -1114,79 +1115,24 @@ pub async fn build_prepared(
             }
         }
     }
-    // ---- System prompt base (precedence: --system-prompt > SYSTEM.md > default) ----
-    // Mirrors pi `discoverSystemPromptFile` (`resource-loader.ts:1022-1034`):
-    // an explicit `--system-prompt` text or file wins, then the discovered
-    // project or global `SYSTEM.md`, then the built-in default.
-    // Whether this model sees its own prior reasoning again decides how the
-    // working-state rule is worded (see `default_system_prompt`).
     let prompt_resources = StartupSpan::start(Phase::PromptResources);
     let prior_reasoning_replayed = rpi_ai::model::prior_reasoning_is_replayed(&resolved.model);
-    let prompt_tools = active.clone();
     let prompt_metadata = extension_tool_prompt_metadata(&extension_session);
-    let default_prompt = || {
-        default_system_prompt_with_tool_prompts(
-            &cwd_str,
-            prior_reasoning_replayed,
-            &prompt_tools,
-            &prompt_metadata,
-        )
-    };
-    let mut context_paths = Vec::new();
-    let base_prompt = match args.system_prompt.as_deref() {
-        Some(explicit) => resolve_prompt_input(explicit, &mut context_paths),
-        None if project_trusted && resource_selection.is_none() => {
-            match home.discover_system_prompt_file(cwd, true) {
-                Some(path) => {
-                    read_prompt_source(&path, &mut context_paths).unwrap_or_else(default_prompt)
-                }
-                None => default_prompt(),
-            }
-        }
-        None => default_prompt(),
-    };
-
-    // ---- Append-text sources (precedence: --append-system-prompt > APPEND_SYSTEM.md) ----
-    // Mirrors pi `appendSystemPrompt` (`resource-loader.ts:525-542`). Explicit
-    // `--append-system-prompt` flags are joined together; when none are given, a
-    // discovered `APPEND_SYSTEM.md` (project-wins over global) provides the
-    // append text. `--append-system-prompt` takes a value that may be a literal
-    // string OR a readable file path (mirrors TS `resolvePromptInput`).
-    let mut append_texts: Vec<String> = Vec::new();
-    for extra in &args.append_system_prompt {
-        append_texts.push(resolve_prompt_input(extra, &mut context_paths));
-    }
-    if let Some(selected) = &resource_selection {
-        if let Some(package) = selected
-            .package
-            .as_ref()
-            .filter(|_| selected.package_commands.digest().is_some())
-        {
-            append_texts.push(format!(
-                "Installed agent package root: {}. Resolve references to the package's skills/, optional-skills/, instructions/, and commands/ against this installed root. Resolve workspace files and project scripts against the current working directory.",
-                package.root.display()
-            ));
-        }
-        for (path, _, text) in &selected.instructions {
-            append_texts.push(text.clone());
-            context_paths.push(path.to_string_lossy().into_owned());
-        }
-    }
-    if args.append_system_prompt.is_empty() && resource_selection.is_none() {
-        if let Some(path) = project_trusted
-            .then(|| home.discover_append_system_prompt_file(cwd))
-            .flatten()
-        {
-            if let Some(text) = read_prompt_source(&path, &mut context_paths) {
-                append_texts.push(text);
-            }
-        }
-    }
-    let append_join = if append_texts.is_empty() {
-        None
-    } else {
-        Some(append_texts.join("\n\n"))
-    };
+    let mut prompt_sources = PromptSources::resolve(
+        home,
+        args,
+        cwd,
+        project_trusted,
+        resource_selection.as_ref(),
+        || {
+            default_system_prompt_with_tool_prompts(
+                &cwd_str,
+                prior_reasoning_replayed,
+                &active,
+                &prompt_metadata,
+            )
+        },
+    );
 
     // ---- Resource discovery (skills + prompt-templates + context-files) ----
     // The env is OS-backed, rooted at cwd. Each `--no-*` flag suppresses its
@@ -1270,11 +1216,7 @@ pub async fn build_prepared(
         // (the global step returns None anyway).
         let agent_dir_path = agent_dir.clone().unwrap_or_else(|| cwd.to_path_buf());
         let files = load_project_context_files(&env_dyn, cwd, &agent_dir_path).await;
-        context_paths.extend(
-            files
-                .iter()
-                .map(|file| file.path.to_string_lossy().into_owned()),
-        );
+        prompt_sources.record_context_files(&files);
         format_project_context(&files)
     };
 
@@ -1310,24 +1252,7 @@ pub async fn build_prepared(
         }
     }
 
-    // ---- Compose the full system prompt ----
-    // Order mirrors pi `buildSystemPrompt` (`system-prompt.ts:28-72`):
-    // base → append → context → skills. The skills listing is the harness's own
-    // section: `AgentHarness::compose_prompt` appends `<available_skills>` (gated
-    // on the `read` tool + `disable_model_invocation`, applied inside
-    // `format_skills_for_system_prompt`). So we pass None for skills here (the
-    // harness adds the listing itself) and fold only base+append+context into
-    // the prompt we hand the harness.
-    let system_prompt = compose_system_prompt(
-        Some(&base_prompt),
-        &[], // skills: harness appends the listing itself
-        if context_block.is_empty() {
-            None
-        } else {
-            Some(&context_block)
-        },
-        append_join.as_deref(),
-    );
+    let system_prompt = prompt_sources.compose(&context_block);
 
     // ---- Debug: dump the resolved system-prompt sections (verification) ----
     // A verification affordance for Part-A resource discovery: prints the
@@ -1347,8 +1272,8 @@ pub async fn build_prepared(
             "default"
         };
         eprintln!("[base source: {base_src}]");
-        eprintln!("--- base ---\n{base_prompt}");
-        if let Some(append) = append_join.as_deref() {
+        eprintln!("--- base ---\n{}", prompt_sources.base);
+        if let Some(append) = prompt_sources.append.as_deref() {
             eprintln!("--- append ---\n{append}");
         } else {
             eprintln!("--- append: (none) ---");
@@ -1529,7 +1454,7 @@ pub async fn build_prepared(
         tools,
         system_prompt: Some(system_prompt),
         resources: AgentHarnessResources {
-            context_files: context_paths,
+            context_files: prompt_sources.paths,
             skills: if skills.is_empty() {
                 None
             } else {
@@ -2732,62 +2657,25 @@ where
     );
     let mut active = active_tool_names(&tools, &effective_args);
     active = filter_active_tool_names(active, &effective_args);
-    let prompt_tools = active.clone();
     let prompt_metadata = extension_tool_prompt_metadata(&extension_session);
     let prior_reasoning_replayed = rpi_ai::model::prior_reasoning_is_replayed(&ctx.resolved_model);
-    let default_prompt = || {
-        default_system_prompt_with_tool_prompts(
-            &cwd_str,
-            prior_reasoning_replayed,
-            &prompt_tools,
-            &prompt_metadata,
-        )
-    };
-    let mut context_paths = Vec::new();
-    let base_prompt = match effective_args.system_prompt.as_deref() {
-        Some(explicit) => resolve_prompt_input(explicit, &mut context_paths),
-        None if project_trusted => match ctx.home.discover_system_prompt_file(&ctx.cwd, true) {
-            Some(path) => {
-                read_prompt_source(&path, &mut context_paths).unwrap_or_else(default_prompt)
-            }
-            None => default_prompt(),
+    let mut prompt_sources = PromptSources::resolve(
+        &ctx.home,
+        &effective_args,
+        &ctx.cwd,
+        project_trusted,
+        None,
+        || {
+            default_system_prompt_with_tool_prompts(
+                &cwd_str,
+                prior_reasoning_replayed,
+                &active,
+                &prompt_metadata,
+            )
         },
-        None => default_prompt(),
-    };
-    let mut append_texts: Vec<String> = Vec::new();
-    for extra in &effective_args.append_system_prompt {
-        append_texts.push(resolve_prompt_input(extra, &mut context_paths));
-    }
-    if effective_args.append_system_prompt.is_empty() {
-        if let Some(path) = project_trusted
-            .then(|| ctx.home.discover_append_system_prompt_file(&ctx.cwd))
-            .flatten()
-        {
-            if let Some(text) = read_prompt_source(&path, &mut context_paths) {
-                append_texts.push(text);
-            }
-        }
-    }
-    context_paths.extend(
-        context_files
-            .iter()
-            .map(|file| file.path.to_string_lossy().into_owned()),
     );
-    let append_join = if append_texts.is_empty() {
-        None
-    } else {
-        Some(append_texts.join("\n\n"))
-    };
-    let system_prompt = compose_system_prompt(
-        Some(&base_prompt),
-        &[],
-        if context_block.is_empty() {
-            None
-        } else {
-            Some(&context_block)
-        },
-        append_join.as_deref(),
-    );
+    prompt_sources.record_context_files(&context_files);
+    let system_prompt = prompt_sources.compose(&context_block);
 
     // ---- Rebuild the emitter (TeeEmitter over fresh ExtensionEmitter) ----
     let emitter: Arc<dyn rpi_agent::AgentEmitter> = match extension_session.snapshot_arc() {
@@ -2800,7 +2688,7 @@ where
 
     // ---- 5. Push the rebuilt state into the live harness via the B5d setters ----
     let resources = AgentHarnessResources {
-        context_files: context_paths,
+        context_files: prompt_sources.paths,
         skills: if skills.is_empty() {
             None
         } else {
@@ -4252,37 +4140,6 @@ pub(crate) async fn create_jsonl_session_with_id(
     Ok(Session::new(storage_arc, None))
 }
 
-/// Resolve a CLI prompt argument as a readable file or literal text, like Pi.
-fn resolve_prompt_input(input: &str, sources: &mut Vec<String>) -> String {
-    let path = Path::new(input);
-    if !path.is_file() {
-        return input.to_owned();
-    }
-    read_prompt_source(path, sources).unwrap_or_else(|| input.to_owned())
-}
-
-/// Record provenance at the successful read, rather than rediscovering files
-/// during rendering (which could report a shadowed or unreadable file).
-fn read_prompt_source(path: &Path, sources: &mut Vec<String>) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
-    let source = absolute.to_string_lossy().into_owned();
-    if !sources.contains(&source) {
-        sources.push(source);
-    }
-    Some(
-        text.strip_prefix('\u{feff}')
-            .map(str::to_owned)
-            .unwrap_or(text),
-    )
-}
-
 #[cfg(test)]
 mod goal_outbox_smoke_tests;
 #[cfg(test)]
@@ -4772,30 +4629,6 @@ mod tests {
                     ]}),
                 );
             });
-    }
-
-    #[test]
-    fn prompt_source_read_failures_and_literals_do_not_create_file_provenance() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("SYSTEM.md");
-        let mut sources = Vec::new();
-        assert!(read_prompt_source(&file, &mut sources).is_none());
-        std::fs::write(&file, [0xff, 0xfe]).unwrap();
-        assert!(read_prompt_source(&file, &mut sources).is_none());
-        let unreadable = file.to_str().unwrap();
-        assert_eq!(resolve_prompt_input(unreadable, &mut sources), unreadable);
-        assert_eq!(
-            resolve_prompt_input("literal instructions", &mut sources),
-            "literal instructions"
-        );
-        assert!(sources.is_empty());
-        std::fs::write(&file, "loaded instructions").unwrap();
-        assert_eq!(
-            read_prompt_source(&file, &mut sources).as_deref(),
-            Some("loaded instructions")
-        );
-        assert!(read_prompt_source(&file, &mut sources).is_some());
-        assert_eq!(sources, vec![file.to_string_lossy().into_owned()]);
     }
 
     extern "C" fn deny_test_tool_call(
