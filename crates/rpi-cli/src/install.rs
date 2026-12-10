@@ -210,6 +210,7 @@ enum InstallKind {
     Auto,
     Extension,
     Package,
+    Skill,
 }
 
 #[derive(Debug, Clone)]
@@ -223,6 +224,7 @@ struct InstallOptions {
     repository: Option<String>,
     cdn: Option<String>,
     manifest: Option<String>,
+    scope: Option<String>,
     kind: InstallKind,
 }
 
@@ -250,6 +252,16 @@ pub async fn run_async(args: &[String]) -> i32 {
                 1
             }
         };
+    }
+    if options.kind == InstallKind::Skill {
+        let mut args = vec!["install".into(), options.package];
+        if let Some(version) = options.version {
+            args.extend(["--version".into(), version]);
+        }
+        if let Some(scope) = options.scope {
+            args.extend(["--scope".into(), scope]);
+        }
+        return crate::resource_management::run_skill(&args).await;
     }
     if options.kind == InstallKind::Package {
         let mut args = vec![options.package];
@@ -1885,6 +1897,7 @@ fn parse_args(args: &[String]) -> Result<InstallOptions, String> {
     let mut repository = None;
     let mut cdn = None;
     let mut manifest = None;
+    let mut scope = None;
     let mut kind = InstallKind::Auto;
     let mut i = 0;
     while i < args.len() {
@@ -1902,8 +1915,15 @@ fn parse_args(args: &[String]) -> Result<InstallOptions, String> {
                 kind = match value(args, i, "--kind")?.as_str() {
                     "extension" => InstallKind::Extension,
                     "package" => InstallKind::Package,
-                    _ => return Err("--kind requires extension or package".into()),
+                    "skill" | "skills" => InstallKind::Skill,
+                    _ => return Err("--kind requires extension, package, skill, or skills".into()),
                 };
+            }
+            "--scope" => {
+                i += 1;
+                if scope.replace(value(args, i, "--scope")?).is_some() {
+                    return Err("--scope may only be supplied once".into());
+                }
             }
             "--manifest" => {
                 i += 1;
@@ -1949,6 +1969,12 @@ fn parse_args(args: &[String]) -> Result<InstallOptions, String> {
     }
     let extension_options =
         build || path.is_some() || repository.is_some() || cdn.is_some() || force;
+    if scope.is_some() && kind != InstallKind::Skill {
+        return Err("--scope requires --kind skill or --kind skills".into());
+    }
+    if kind == InstallKind::Skill && (extension_options || manifest.is_some()) {
+        return Err("Skill installation accepts --version and --scope; use `rpi import skill` for a local Skill".into());
+    }
     if (kind == InstallKind::Package || manifest.is_some()) && extension_options {
         return Err("Agent package installation cannot use Rust extension options".into());
     }
@@ -1972,7 +1998,8 @@ fn parse_args(args: &[String]) -> Result<InstallOptions, String> {
             package_name_from_manifest(path)?
         }
     };
-    if !valid_package_name(&package) {
+    // The Skill installer validates resource names, which can contain dots.
+    if kind != InstallKind::Skill && !valid_package_name(&package) {
         return Err(format!("invalid Cargo package name `{package}`"));
     }
     Ok(InstallOptions {
@@ -1985,6 +2012,7 @@ fn parse_args(args: &[String]) -> Result<InstallOptions, String> {
         repository,
         cdn,
         manifest,
+        scope,
         kind,
     })
 }
@@ -2052,7 +2080,40 @@ fn help_requested() -> &'static str {
 }
 
 pub fn print_help() {
-    println!("Usage: rpi install [<name>] [options]\n\nInstall a published Agent package or Rust extension globally. A name is checked against both publication sources unless the kind is explicit.\nExtensions can also be upgraded through this command. Agent package upgrades use `rpi package update`.\n\nOptions:\n  --kind <kind>        Install an extension or package without looking up the other kind\n  --version <version>  Install an exact release version\n  --manifest <URL>     Install an Agent package from a release manifest\n\nRust extension options (select the extension installer):\n  --github <owner/repo> Use this GitHub repository; default version comes from package-specific tags\n  --cdn <URL>           Download release archives from this HTTPS CDN; manifests remain on GitHub\n  --build              Explicitly compile the extension with Cargo\n  --path <directory>   Build a local extension crate; crate name may be omitted\n  --locked             Require Cargo.lock to remain unchanged (with --build/--path)\n  --force, -f          Reinstall the same version or allow a downgrade/replacement\n  --help, -h           Show this help\n\nExamples:\n  rpi install rpi-todo\n  rpi install rpi-todo --version 0.2.0\n  rpi install my-agent --kind package\n  rpi install my-extension --github owner/repo --version 1.2.3\n  rpi install rpi-todo --build\n  rpi install --path . --force\n\nA missing or incompatible prebuilt release is an error; Cargo compilation requires --build.");
+    println!(
+        "Usage: rpi install [NAME] [options]
+
+Install a published extension, Agent package, or Skill. With no --kind, look up
+NAME as an extension and an Agent package. Published installs default to global.
+Use `rpi import` for local Skill directories, compiled libraries, or unpacked packages.
+
+Options:
+  --kind <kind>         Select extension, package, skill, or skills
+  --version <version>   Select an exact release (the collection version for Skills)
+  --scope project|global
+                        Select the destination for a Skill (default: global)
+  --manifest <URL>      Install an Agent package from a release manifest
+
+Rust extension options:
+  --github <owner/repo> Use this GitHub repository; default version comes from package-specific tags
+  --cdn <URL>           Download release archives from this HTTPS CDN; manifests remain on GitHub
+  --build               Explicitly compile the extension with Cargo
+  --path <directory>    Build a local extension crate; crate name may be omitted
+  --locked              Require Cargo.lock to remain unchanged (with --build/--path)
+  --force, -f           Reinstall the same version or allow a downgrade/replacement
+  --help, -h            Show this help
+
+Examples:
+  rpi install rpi-todo
+  rpi install my-agent --kind package
+  rpi install rust-borrow-triage --kind skill --scope project
+  rpi install my-extension --github owner/repo --version 1.2.3
+  rpi install rpi-todo --build
+  rpi install --path . --force
+
+Use `rpi package update` to update an Agent package. A missing or incompatible
+prebuilt release is an error; use --build to compile a published extension."
+    );
 }
 
 fn print_uninstall_help() {

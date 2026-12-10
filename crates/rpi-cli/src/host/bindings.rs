@@ -9,9 +9,10 @@ use super::{
     ordinary::{BackendError, BackendResult, OrdinaryBinding},
     AgentMode, AgentSpec, ExecutionMode,
 };
-use rpi_harness::types::{AgentHarnessOptions, AgentHarnessStreamOptions, HarnessTool, ToolReplay};
+use crate::builtin_tools;
+use rpi_harness::types::{AgentHarnessOptions, AgentHarnessStreamOptions, HarnessTool};
 use rpi_runtime::{ModelRequest, ProviderRegistry, RuntimeConfig};
-use rpi_tools::{tools::*, OsExecutionEnv};
+use rpi_tools::{BashToolOptions, ExecutionToolContext, OsExecutionEnv};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -278,7 +279,7 @@ impl NativeBindingProfile {
             .launch
             .tools
             .iter()
-            .any(|name| !crate::session::BUILTIN_TOOL_NAMES.contains(&name.as_str()))
+            .any(|name| builtin_tools::get(name).is_none())
         {
             return Err(BackendError::Binding(
                 "native binding does not implement requested tool",
@@ -404,34 +405,17 @@ impl NativeMiniAgent {
 
 fn native_tools(spec: &AgentSpec, env: &Arc<OsExecutionEnv>) -> BackendResult<Vec<HarnessTool>> {
     let ctx = ExecutionToolContext::new(env.clone(), Some(env.clone()));
+    let bash_options = BashToolOptions {
+        default_timeout: Some(rpi_tools::tools::bash::DEFAULT_BASH_TIMEOUT_SECONDS),
+        ..Default::default()
+    };
     spec.launch
         .tools
         .iter()
         .map(|name| {
-            Ok(match name.as_str() {
-                "read" => HarnessTool::new(create_read_tool(
-                    &ctx,
-                    Some(ReadToolOptions {
-                        image_processor: Some(Arc::new(
-                            rpi_tools::image_processing::InlineImageProcessor,
-                        )),
-                        ..Default::default()
-                    }),
-                ))
-                .with_replay(ToolReplay::Safe),
-                "bash" => HarnessTool::new(create_bash_tool(
-                    &ctx,
-                    Some(BashToolOptions {
-                        default_timeout: Some(rpi_tools::tools::bash::DEFAULT_BASH_TIMEOUT_SECONDS),
-                        ..Default::default()
-                    }),
-                )),
-                "edit" => HarnessTool::new(create_edit_tool(&ctx)),
-                "write" => HarnessTool::new(create_write_tool(&ctx)),
-                "docs" => HarnessTool::new(crate::docs_tool::create_docs_tool())
-                    .with_replay(ToolReplay::Safe),
-                _ => return Err(BackendError::Binding("unsupported native tool")),
-            })
+            let tool =
+                builtin_tools::get(name).ok_or(BackendError::Binding("unsupported native tool"))?;
+            Ok(tool.create(&ctx, &bash_options))
         })
         .collect()
 }

@@ -879,9 +879,9 @@ impl RuntimeActionHost for HarnessActionHost {
         &self,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let request = crate::modes::branch_entry_query(&args)?;
+        let request = crate::session_branch::branch_entry_query(&args)?;
         let (entries, session_id, leaf_id) =
-            crate::modes::branch_snapshot(&self.harness()?, &request).await?;
+            crate::session_branch::branch_snapshot(&self.harness()?, &request).await?;
         let entries = entries
             .iter()
             .map(serde_json::to_value)
