@@ -41,17 +41,14 @@ use rpi_harness::session::types::{ForkOptions, SessionMetadata};
 use rpi_harness::session::Session;
 use rpi_harness::types::{
     AgentHarnessOptions, AgentHarnessResources, AgentHarnessStreamOptions, DrivingMode,
-    HarnessTool, HarnessToolExecution, ToolReplay,
+    HarnessTool, HarnessToolExecution,
 };
 #[cfg(windows)]
 use rpi_tools::create_powershell_tool;
-use rpi_tools::{
-    create_bash_tool, create_edit_tool, create_read_tool, create_write_tool, ExecutionToolContext,
-    MutationQueueRegistry, OsExecutionEnv,
-};
+use rpi_tools::{ExecutionToolContext, MutationQueueRegistry, OsExecutionEnv};
 
 use crate::args::Args;
-use crate::docs_tool::create_docs_tool;
+use crate::builtin_tools;
 use crate::provider::ResolvedModel;
 use crate::resource_dirs::{
     load_prompt_templates_with_precedence, load_skills_with_precedence, project_extension_dirs,
@@ -127,8 +124,7 @@ pub(crate) fn file_io_router(
     })
 }
 
-/// The coding tools registered by the CLI by default.
-pub const BUILTIN_TOOL_NAMES: &[&str] = &["read", "bash", "edit", "write", "docs"];
+pub use crate::builtin_tools::BUILTIN_TOOL_NAMES;
 
 /// The default coding system prompt for the CLI's built-in tools.
 ///
@@ -283,15 +279,10 @@ fn extension_tool_prompt_metadata(
 
 /// One-line prompt descriptions of the tools rpi itself registers.
 fn builtin_tool_snippet(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "read" => "Read file contents",
-        "bash" => "Execute Bash commands (Bash/POSIX syntax, also on Windows)",
-        "edit" => "Find/replace edits to existing files",
-        "write" => "Create or overwrite files",
-        "docs" => "Look up rpi commands, extensions, Pi package compatibility and .rpi configuration instead of guessing",
-        "powershell" => "Execute PowerShell commands on Windows",
-        _ => return None,
-    })
+    if name == "powershell" {
+        return Some("Execute PowerShell commands on Windows");
+    }
+    builtin_tools::get(name).map(|tool| tool.prompt_snippet)
 }
 
 /// How a launch selects its session. A restored session renders its transcript
@@ -3298,39 +3289,11 @@ fn build_tools_bound(
     if args.no_tools {
         return Vec::new();
     }
-    // Keep the coding tools aligned with Pi and expose rpi's read-only docs
-    // lookup as a default assistant capability.
-    //
-    // Replay policy (native `ToolDeclaration.replay`): only tools that are
-    // genuinely free of side effects may be re-run when a crash leaves their
-    // outcome unknown — everything else must stay `Never`, because replaying
-    // `bash`/`write`/`edit` would duplicate a side effect. `HarnessTool::new`
-    // already defaults to `Never`, so this is opt-in per read-only tool.
-    let mut all: Vec<(&'static str, HarnessTool)> = vec![
-        (
-            "read",
-            HarnessTool::new(create_read_tool(
-                ctx,
-                Some(rpi_tools::tools::read::ReadToolOptions {
-                    image_processor: Some(Arc::new(
-                        rpi_tools::image_processing::InlineImageProcessor,
-                    )),
-                    ..Default::default()
-                }),
-            ))
-            .with_replay(ToolReplay::Safe),
-        ),
-        (
-            "bash",
-            HarnessTool::new(create_bash_tool(ctx, Some(bash_options_for(home)))),
-        ),
-        ("edit", HarnessTool::new(create_edit_tool(ctx))),
-        ("write", HarnessTool::new(create_write_tool(ctx))),
-        (
-            "docs",
-            HarnessTool::new(create_docs_tool()).with_replay(ToolReplay::Safe),
-        ),
-    ];
+    let bash_options = bash_options_for(home);
+    let mut all: Vec<_> = builtin_tools::DEFAULT_TOOLS
+        .iter()
+        .map(|tool| (tool.name, tool.create(ctx, &bash_options)))
+        .collect();
 
     if args.native_durable {
         // Mixed read/write tool is NEVER safe for automatic replay.
@@ -4148,6 +4111,7 @@ mod runtime_session_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rpi_harness::types::ToolReplay;
 
     #[tokio::test]
     async fn shell_path_follows_each_explicit_home_at_startup_and_reload() {
