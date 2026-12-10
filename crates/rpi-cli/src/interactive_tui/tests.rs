@@ -3178,6 +3178,58 @@ fn provider_switch_applies_live_and_keeps_configured_protocol_for_duplicate_mode
 }
 
 #[test]
+fn tools_selector_lists_every_registered_tool() {
+    // Registry order as the harness reports it, including the two tools the CLI
+    // registers itself. The old rows came from the five-name builtin constant,
+    // so `durable` and `powershell` had no row and could not be toggled.
+    let registry: Vec<(String, String)> = [
+        ("read", "Read file contents"),
+        (
+            "bash",
+            "Execute Bash commands (Bash/POSIX syntax, also on Windows)",
+        ),
+        ("edit", "Find/replace edits to existing files"),
+        ("write", "Create or overwrite files"),
+        ("docs", "Look up rpi commands"),
+        (
+            "durable",
+            "Prototype native session/lane durable workflow and manual queue. No scheduler.",
+        ),
+        ("powershell", "Execute PowerShell commands on Windows"),
+    ]
+    .iter()
+    .map(|(name, description)| ((*name).to_string(), (*description).to_string()))
+    .collect();
+    let active: Vec<String> = ["read", "bash"]
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+    let items = tools_selector_items(&registry, &active);
+
+    assert_eq!(items.len(), registry.len());
+    let row = |name: &str| items.iter().find(|item| item.value == name).unwrap();
+    assert_eq!(row("read").label, "[x] read");
+    assert_eq!(row("docs").label, "[ ] docs");
+    assert_eq!(row("powershell").label, "[ ] powershell");
+    // Descriptions come from the same one-line snippets the system prompt uses.
+    assert!(row("bash").description.as_deref().unwrap().contains("Bash"));
+    // A tool without a snippet falls back to the first sentence of its schema.
+    assert_eq!(
+        row("durable").description.as_deref(),
+        Some("Prototype native session/lane durable workflow and manual queue")
+    );
+    // And an empty schema description still yields a readable row.
+    let unnamed = tools_selector_items(&[("custom".to_string(), String::new())], &[]);
+    assert_eq!(
+        unnamed[0].description.as_deref(),
+        Some("Toggle tool on/off")
+    );
+    // `[x]` follows the active set, not the row order.
+    let all_off = tools_selector_items(&registry, &[]);
+    assert!(all_off.iter().all(|item| item.label.starts_with("[ ]")));
+}
+
+#[test]
 fn provider_selector_opens_on_the_live_provider() {
     with_isolated_config_dir(|| {
         let items = provider_selector_items(&[], Some("openai"));

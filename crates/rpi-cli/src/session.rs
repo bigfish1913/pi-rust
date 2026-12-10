@@ -278,7 +278,7 @@ fn extension_tool_prompt_metadata(
 }
 
 /// One-line prompt descriptions of the tools rpi itself registers.
-fn builtin_tool_snippet(name: &str) -> Option<&'static str> {
+pub(crate) fn builtin_tool_snippet(name: &str) -> Option<&'static str> {
     if name == "powershell" {
         return Some("Execute PowerShell commands on Windows");
     }

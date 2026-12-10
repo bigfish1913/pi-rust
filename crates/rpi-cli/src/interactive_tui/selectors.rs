@@ -1267,17 +1267,59 @@ pub(super) fn open_thinking_selector(
     );
 }
 
-/// Build + open the `/tools` selector. Lists the 7 builtin tool names; each
+/// Row text: the curated one-line snippet when the CLI has one, else the first
+/// sentence of the tool's own schema description (extension tools included),
+/// else the placeholder the selector used before.
+fn tool_row_description(name: &str, registered: &str) -> String {
+    if let Some(snippet) = crate::session::builtin_tool_snippet(name) {
+        return snippet.to_string();
+    }
+    let sentence = registered
+        .split_once(". ")
+        .map(|(first, _)| first)
+        .unwrap_or(registered);
+    let sentence = sentence.split_whitespace().collect::<Vec<_>>().join(" ");
+    let sentence = sentence.trim_end_matches('.').trim();
+    if sentence.is_empty() {
+        "Toggle tool on/off".to_string()
+    } else {
+        sentence.to_string()
+    }
+}
+
+/// One row per registered tool: `[x]`/`[ ]` mirrors the live active set and the
+/// description says what the tool does, so a row is not a repeated
+/// "Toggle tool on/off". `registered` is `(name, schema description)` in
+/// registry order.
+pub(super) fn tools_selector_items(
+    registered: &[(String, String)],
+    active: &[String],
+) -> Vec<SelectItem> {
+    registered
+        .iter()
+        .map(|(name, description)| {
+            let on = active.iter().any(|active| active == name);
+            let checkbox = if on { "[x]" } else { "[ ]" };
+            SelectItem::new(name, &format!("{checkbox} {name}"))
+                .with_description(&tool_row_description(name, description))
+        })
+        .collect()
+}
+
+/// Build + open the `/tools` selector. Lists every registered tool — the same
+/// set the startup banner counts, `durable` and `powershell` included; each
 /// visit reads the live active set via `lane.get_active_tools()` (best-effort,
 /// resolved synchronously by the opener using `tokio::runtime::Handle` block_on
-/// — the blocking key thread can't await) and selecting a tool **toggles** it
-/// on/off via `lane.set_active_tools`. Active tools are marked `(on)`.
+/// — the blocking key thread can't await) and selecting a row **toggles** it
+/// on/off via `lane.set_active_tools` without closing the panel, like
+/// `/scoped-models`. `[x]` marks a tool that is currently on.
 pub(super) fn open_tools_selector(
     state: &Arc<TuiState>,
     editor_container: &Arc<Container>,
     editor: &Arc<Editor>,
     tui: &Arc<TuiAltScreen>,
     lane: &Arc<dyn AgentLane>,
+    registered: &[(String, String)],
 ) {
     // Best-effort read of the current active set. The opener runs on the async
     // runtime (it's called from the main loop's channel dispatch or the submit
@@ -1289,49 +1331,63 @@ pub(super) fn open_tools_selector(
             .unwrap_or_default(),
         Err(_) => Vec::new(),
     };
-    // An empty active set is the harness sentinel for "all registered tools"
-    // (the selector only exposes built-ins). Expand it before rendering and
-    // toggling so the first `/tools` visit does not show every tool as off or
-    // accidentally reduce the active set to the one item selected.
-    if active.is_empty() {
-        active = crate::session::BUILTIN_TOOL_NAMES
+    // The catalog of rows comes from the registry, not from the active set: a
+    // tool that is currently off still needs a row. `get_active_tools` alone
+    // used to be expanded with the five-name builtin constant, so the tools
+    // contributed by the CLI itself (`durable`, `powershell`) had no row and
+    // could not be toggled from the UI.
+    let registry: Vec<(String, String)> = if registered.is_empty() {
+        crate::session::BUILTIN_TOOL_NAMES
             .iter()
-            .map(|name| (*name).to_string())
-            .collect();
+            .map(|name| ((*name).to_string(), String::new()))
+            .collect()
+    } else {
+        registered.to_vec()
+    };
+    let names: Vec<String> = registry.iter().map(|(name, _)| name.clone()).collect();
+    // An empty active set is the harness sentinel for "all registered tools".
+    // Expand it before rendering and toggling so the first `/tools` visit does
+    // not show every tool as off or reduce the active set to one item.
+    if active.is_empty() {
+        active = names.clone();
     }
-    let mut items: Vec<SelectItem> = Vec::new();
-    for name in crate::session::BUILTIN_TOOL_NAMES {
-        let on = active.iter().any(|a| a == name);
-        let label = if on {
-            format!("{name} (on)")
-        } else {
-            (*name).to_string()
-        };
-        items.push(SelectItem::new(name, &label).with_description("Toggle tool on/off"));
-    }
-    let list = Arc::new(SelectList::new(items, 10));
+    let list = Arc::new(SelectList::new(
+        tools_selector_items(&registry, &active),
+        10,
+    ));
+    // Weak: the list owns the callback, so a strong handle would be a cycle.
+    let list_sel = Arc::downgrade(&list);
 
-    // Capture the active set so on_select can toggle without re-reading.
-    let active_captured = active.clone();
+    // Toggling updates this set and redraws the rows in place.
+    let current = Arc::new(std::sync::Mutex::new(active.clone()));
     let state_sel = state.clone();
-    let ec_sel = editor_container.clone();
-    let editor_sel = editor.clone();
     let tui_sel = tui.clone();
     let chat_sel = state.notice_container();
     let lane_sel = lane.clone();
     list.on_select(Arc::new(move |item| {
-        let mut next = active_captured.clone();
-        if let Some(pos) = next.iter().position(|a| a == &item.value) {
-            next.remove(pos);
-        } else {
-            next.push(item.value.clone());
-        }
-        let on = next.iter().any(|a| a == &item.value);
+        let next = {
+            let mut current = current.lock().unwrap_or_else(|error| error.into_inner());
+            match current.iter().position(|name| name == &item.value) {
+                Some(pos) => {
+                    current.remove(pos);
+                }
+                None => current.push(item.value.clone()),
+            }
+            current.clone()
+        };
+        let on = next.iter().any(|name| name == &item.value);
         let lane = lane_sel.clone();
         let next_clone = next.clone();
         state_sel.session_write_tasks.spawn(async move {
             let _ = lane.set_active_tools(next_clone).await;
         });
+        // Redraw the rows and keep the cursor on the row that changed.
+        if let Some(list) = list_sel.upgrade() {
+            list.set_items(tools_selector_items(&registry, &next));
+            if let Some(index) = names.iter().position(|name| name == &item.value) {
+                list.set_selected_index(index);
+            }
+        }
         let list_str = if next.is_empty() {
             "(none)".to_string()
         } else {
@@ -1346,7 +1402,7 @@ pub(super) fn open_tools_selector(
                 list_str
             ),
         );
-        close_selector(&state_sel, &ec_sel, &editor_sel, &tui_sel);
+        tui_sel.request_render(false);
     }));
     let state_cancel = state.clone();
     let ec_cancel = editor_container.clone();
