@@ -76,7 +76,7 @@ async fn import(args: &[String]) -> i32 {
             ..Default::default()
         };
         let dir = crate::session::configured_session_dir(&args, &cwd);
-        crate::session::import_session_file(&source, &cwd.to_string_lossy(), &dir).await
+        crate::session::import_session_copy(&source, &cwd.to_string_lossy(), &dir, true).await
     }
     .await;
     match result {

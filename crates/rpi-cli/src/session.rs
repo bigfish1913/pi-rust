@@ -3840,6 +3840,15 @@ pub(crate) async fn import_session_file(
     cwd: &str,
     dir: &Path,
 ) -> Result<Session, String> {
+    import_session_copy(source, cwd, dir, false).await
+}
+
+pub(crate) async fn import_session_copy(
+    source: &Path,
+    cwd: &str,
+    dir: &Path,
+    adopt_current_workspace: bool,
+) -> Result<Session, String> {
     use rpi_harness::session::jsonl::{
         JsonlSessionCreateOptions, JsonlSessionRepo, JsonlSessionRepoOptions, JsonlSessionStorage,
     };
@@ -3919,10 +3928,12 @@ pub(crate) async fn import_session_file(
     if has_progress && header.progress_format.is_none() {
         return Err("history-only artifact has an undeclared recovery companion".into());
     }
-    // This is a copy into the current workspace, including when the source
-    // was recorded on another machine. Keep its identity and timeline.
-    header.cwd = cwd.to_owned();
-    metadata.cwd = cwd.to_owned();
+    // The CLI import can adopt a workspace before reopening the copied session.
+    // The native interactive import retains the recorded project in its log.
+    if adopt_current_workspace {
+        header.cwd = cwd.to_owned();
+        metadata.cwd = cwd.to_owned();
+    }
     // An imported history-only artifact receives the destination's empty store.
     // Imports of live-format sessions retain their validated companion instead.
     header.progress_format = Some("assistant-progress-v1".into());
