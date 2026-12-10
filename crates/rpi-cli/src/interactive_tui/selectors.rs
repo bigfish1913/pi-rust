@@ -874,7 +874,11 @@ pub(super) fn open_provider_selector(
     }
     // The trailing actions turn the picker into a small management surface.
     items.extend(provider_action_items());
+    let selected = provider_selector_current_index(&items, current_provider);
     let mut list = SelectList::new(items, 10);
+    if let Some(index) = selected {
+        list.set_selected_index(index);
+    }
     list.set_layout(provider_selector_layout());
     let list = Arc::new(list);
 
@@ -919,6 +923,20 @@ pub(super) fn open_provider_selector(
         list,
         SelectorKind::Provider,
     );
+}
+
+/// Row the provider picker opens on: the provider the session is already
+/// using, when the catalog lists it. `/model` and `/theme` already open on the
+/// current item; `/provider` opened on the first catalog row instead, so Enter
+/// switched providers rather than confirming the current one.
+pub(super) fn provider_selector_current_index(
+    items: &[SelectItem],
+    current: Option<&str>,
+) -> Option<usize> {
+    let current = current?;
+    items
+        .iter()
+        .position(|item| item.value.eq_ignore_ascii_case(current))
 }
 
 /// Pick a provider for `/login`, then run its OAuth or API-key flow.
