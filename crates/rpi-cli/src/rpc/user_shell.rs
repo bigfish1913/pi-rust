@@ -49,7 +49,10 @@ impl UserShell {
                 cancel: Some(&worker_cancel),
                 on_chunk: Some(Box::new(move |_, read| {
                     let output = read().output;
-                    let from = output.ceil_char_boundary(output.len().saturating_sub(8192));
+                    let mut from = output.len().saturating_sub(8192);
+                    while !output.is_char_boundary(from) {
+                        from += 1;
+                    }
                     progress.send_replace(output[from..].to_owned());
                 })),
                 return_execution_errors: true,

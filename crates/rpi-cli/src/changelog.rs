@@ -147,7 +147,10 @@ pub(crate) fn rpc_page(request: &serde_json::Value) -> Result<serde_json::Value,
     if !notes.is_char_boundary(offset) {
         return Err("invalid changelog offset".into());
     }
-    let end = notes.floor_char_boundary(offset.saturating_add(PAGE_BYTES).min(notes.len()));
+    let mut end = offset.saturating_add(PAGE_BYTES).min(notes.len());
+    while !notes.is_char_boundary(end) {
+        end -= 1;
+    }
     // Prefer a whole Markdown line when there is a newline inside the page.
     let end = if end < notes.len() {
         notes[offset..end]

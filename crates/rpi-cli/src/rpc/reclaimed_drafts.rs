@@ -74,7 +74,10 @@ impl ReclaimedDrafts {
         if offset >= encoded.len() || !encoded.is_char_boundary(offset) {
             return Err("invalid recalled draft offset".into());
         }
-        let end = encoded.floor_char_boundary((offset + CHUNK_BYTES).min(encoded.len()));
+        let mut end = (offset + CHUNK_BYTES).min(encoded.len());
+        while !encoded.is_char_boundary(end) {
+            end -= 1;
+        }
         let next = (end < encoded.len()).then_some(end);
         Ok(json!({"chunk":&encoded[offset..end],"nextOffset":next}))
     }
