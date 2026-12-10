@@ -494,6 +494,7 @@ pub struct ExtensionRegistry {
     /// claiming plugin projects `true`). The scoped ActionBridge arbitrates
     /// exclusivity before registries are merged. Default `false`.
     owns_stdio: bool,
+    ephemeral_stdio_session: bool,
     /// Shared staleness flag. `true` while the session owning this registry is
     /// active; set `false` on swap/`/reload`. Tool/event dispatch checks it.
     active: Arc<AtomicBool>,
@@ -528,6 +529,7 @@ impl ExtensionRegistry {
             priority: DEFAULT_PRIORITY,
             platforms: Vec::new(),
             owns_stdio: false,
+            ephemeral_stdio_session: false,
             active: Arc::new(AtomicBool::new(true)),
         }
     }
@@ -752,6 +754,7 @@ impl ExtensionRegistry {
             });
         if value.get("ownsStdio").and_then(|v| v.as_bool()) == Some(true) {
             self.record_stdio_claim();
+            self.ephemeral_stdio_session |= value["stdioSession"].as_str() == Some("ephemeral");
         }
         self.apply_declaration(priority, platforms);
         true
@@ -979,6 +982,7 @@ impl ExtensionRegistry {
             oauth_providers: self.oauth_providers.clone(),
             renderers: self.renderers.clone(),
             owns_stdio: self.owns_stdio,
+            ephemeral_stdio_session: self.ephemeral_stdio_session,
             active: Arc::clone(&self.active),
         }
     }
@@ -1124,6 +1128,7 @@ impl ExtensionRegistry {
         // session own stdio. The live bridge has already checked the exclusive
         // owner; this flag projects that claim into the immutable snapshot.
         self.owns_stdio |= other.owns_stdio;
+        self.ephemeral_stdio_session |= other.ephemeral_stdio_session;
     }
 }
 
@@ -1157,6 +1162,7 @@ pub struct RegistrySnapshot {
     /// host reads this after `load_session` to defer `read_piped_stdin` and run
     /// the headless `Rpc` lifecycle. See [`ExtensionRegistry::declared_owns_stdio`].
     owns_stdio: bool,
+    ephemeral_stdio_session: bool,
     active: Arc<AtomicBool>,
 }
 
@@ -1195,6 +1201,10 @@ impl RegistrySnapshot {
     /// Whether any loaded plugin claimed ownership of the host process's stdio
     /// (`declare {"ownsStdio":true}`). The host uses this to defer
     /// `read_piped_stdin` and run the headless `Rpc` lifecycle.
+    pub fn ephemeral_stdio_session(&self) -> bool {
+        self.owns_stdio && self.ephemeral_stdio_session
+    }
+
     pub fn owns_stdio(&self) -> bool {
         self.owns_stdio
     }

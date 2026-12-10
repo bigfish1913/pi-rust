@@ -137,6 +137,7 @@ pub struct Args {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
+    pub rpc_startup_credential: bool,
     /// `--base-url` — overrides `ANTHROPIC_BASE_URL` + each model's base URL,
     /// for third-party Anthropic-compatible gateways/proxies.
     pub base_url: Option<String>,
@@ -577,6 +578,7 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
             "--debug-system-prompt" => result.debug_system_prompt = true,
             "--provider" => result.provider = take_value(&mut result, "--provider"),
             "--model" => result.model = take_value(&mut result, "--model"),
+            "--rpc-startup-credential" => result.rpc_startup_credential = true,
             "--api-key" => result.api_key = take_value(&mut result, "--api-key"),
             "--base-url" => result.base_url = take_value(&mut result, "--base-url"),
             "--timeout" => {

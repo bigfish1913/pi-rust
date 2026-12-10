@@ -778,6 +778,11 @@ where
         ))
     });
     let dialog_task = {
+        let local_bridge = reload
+            .as_ref()
+            .filter(|_| lifetime.local_user_shell && !harness.has_exact_resources())
+            .map(|ctx| ctx.action_bridge.clone());
+        let parent_id = harness.session().storage().metadata().id.clone();
         let extension_ui = extension_ui.clone();
         let mailbox = ui_dialog.clone();
         let out = stdout.clone();
@@ -791,6 +796,7 @@ where
             }
             let mut shown = std::collections::HashSet::new();
             let mut status_revision = None;
+            let mut side_revision = None;
             loop {
                 // A stop signalled during this drain must trigger a final drain.
                 let stopping = stop.is_cancelled();
@@ -829,6 +835,38 @@ where
                 if let Some(ui) = &extension_ui {
                     for event in ui.events(&mut status_revision) {
                         write_line(&out, &event).await;
+                    }
+                    if ui.workspace_enabled() {
+                        let host = local_bridge.as_ref().and_then(|cell| {
+                            cell.lock()
+                                .ok()?
+                                .as_ref()
+                                .filter(|bridge| bridge.is_active())
+                                .map(|bridge| bridge.clone_host())
+                        });
+                        if let Some(host) = host {
+                            let revision = host.side_question_revision();
+                            let identity = Arc::as_ptr(&host) as *const () as usize;
+                            if side_revision != Some((identity, revision)) {
+                                side_revision = Some((identity, revision));
+                                let view = host
+                                    .side_question_views()
+                                    .into_iter()
+                                    .filter(|v| v["sessionId"] == parent_id && v["visible"] == true)
+                                    .max_by_key(|v| {
+                                        v["focusRevision"].as_u64().unwrap_or_default()
+                                    });
+                                write_line(&out, &serde_json::json!({"type":"side_question_view", "view":crate::rpc::ui_bridge::side_view(view)})).await;
+                            }
+                        } else if side_revision.take().is_some() {
+                            write_line(
+                                &out,
+                                &serde_json::json!({"type":"side_question_view", "view":null}),
+                            )
+                            .await;
+                        }
+                    } else {
+                        side_revision = None;
                     }
                 }
                 let closed: Vec<String> = shown
@@ -884,8 +922,15 @@ where
             .as_array_mut()
             .expect("ready lists commands")
             .extend([
+                serde_json::json!("get_display_history"),
                 serde_json::json!("run_user_shell"),
                 serde_json::json!("abort_user_shell"),
+                serde_json::json!("complete_editor"),
+                serde_json::json!("extension_key"),
+                serde_json::json!("extension_prompt"),
+                serde_json::json!("side_question_action"),
+                serde_json::json!("extension_document_frame"),
+                serde_json::json!("render_markdown"),
             ]);
         ready["supportedEvents"]
             .as_array_mut()
@@ -1937,8 +1982,26 @@ where
             }
             "configure_extension_ui" => extension_ui
                 .as_ref()
-                .map(|ui| ui.configure(&msg))
+                .map(|ui| {
+                    let current = extension_session.as_ref().and_then(|cell|cell.lock().ok()?.snapshot_arc());
+                    ui.configure(&msg, current.as_ref(), shell_context.is_some())
+                })
                 .ok_or_else(|| "extension UI is unavailable for this session".into()),
+            "complete_editor" | "extension_key" | "extension_prompt" | "extension_document_frame" | "render_markdown" => match (&extension_ui, shell_context) {
+                (Some(ui), Some(context)) => ui.input(&kind, &msg, context),
+                _ => Err("extension UI is unavailable for this session".into()),
+            },
+            "side_question_action" if shell_context.is_some() && extension_ui.as_ref().is_some_and(|ui|ui.workspace_enabled()) => {
+                let host = shell_context.and_then(|ctx|ctx.action_bridge.lock().ok()?.as_ref().filter(|bridge|bridge.is_active()).map(|bridge|bridge.clone_host()));
+                match (host, msg["owner"].as_u64(), msg["threadId"].as_str(), msg["op"].as_str()) {
+                    (Some(host),Some(owner),Some(thread),Some(op @ ("start" | "hide" | "cancel"))) => {
+                        let question = msg["question"].as_str().unwrap_or_default();
+                        if thread.len() > 256 || question.len() > 65536 { Err("side question exceeds size limit".into()) }
+                        else {host.side_question_ui(owner, thread.to_owned(), serde_json::json!({"op":op,"question":question})).await}
+                    }
+                    _ => Err("invalid or stale side question".into()),
+                }
+            }
             "publish_editor_draft" => extension_ui
                 .as_ref()
                 .ok_or_else(|| "extension UI is unavailable for this session".to_owned())
@@ -1965,7 +2028,12 @@ where
             "release_reclaimed_drafts" => reclaimed.release(&msg),
             "list_package_commands" => Ok(package_commands.list()),
             "get_commands" => {
-                let mut data = rpc_get_commands(oauth_snapshot.as_deref());
+                let current = extension_session.as_ref().and_then(|cell| cell.lock().ok()?.snapshot_arc());
+                let mut data = rpc_get_commands(current.as_deref().or(oauth_snapshot.as_deref()));
+                if msg["includeBuiltins"] == true {
+                    data["builtins"] = serde_json::json!(crate::interactive_tui::build_builtin_commands_for_abi(native_durable)
+                        .into_iter().map(|(name, description)| serde_json::json!({"name":name,"description":description})).collect::<Vec<_>>());
+                }
                 if native_durable {
                     data["commands"].as_array_mut().expect("command array").push(serde_json::json!({
                         "name":"durable", "description":crate::native_durable::COMMAND_DESCRIPTION
@@ -1973,6 +2041,7 @@ where
                 }
                 Ok(data)
             }
+            "get_display_history" if shell_context.is_some() => crate::rpc::message_queries::display_page(harness, &msg, shell_context.map(|ctx|&ctx.extension_session)).await,
             "get_messages" => rpc_get_messages(&lane, harness, &msg).await,
             "get_tool_program_branch" => {
                 crate::rpc::tool_program_queries::branch(harness, &msg).await

@@ -1,6 +1,9 @@
 //! Connection-scoped access to the existing extension UI mailboxes.
 
+mod completion;
+
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rpi_extensions::{EditorTextMailbox, EditorTextMode, ExtensionStatusMailbox};
 use serde_json::{json, Value};
@@ -8,39 +11,85 @@ use serde_json::{json, Value};
 pub(crate) const MAX_DRAFT_BYTES: usize = 65_536;
 const STATUS: u8 = 1;
 const DRAFT: u8 = 2;
+const WORKSPACE: u8 = 4;
+
+// A side thread can outlive the window. Keep the wire snapshot bounded and
+// select display fields explicitly; the host still owns the full history.
+pub(crate) fn side_view(view: Option<Value>) -> Value {
+    let Some(view) = view else { return Value::Null };
+    let clip = |v: &Value, bytes: usize| {
+        let text = v.as_str().unwrap_or_default();
+        text[..text.floor_char_boundary(bytes.min(text.len()))].to_owned()
+    };
+    let mut turns: Vec<_> = view["turns"].as_array().into_iter().flatten().rev().take(8).map(|t|json!({"question":clip(&t["question"],2048),"text":clip(&t["text"],8192),"error":clip(&t["error"],1024)})).collect();
+    turns.reverse();
+    json!({"threadId":view["threadId"],"owner":view["owner"],"focusRevision":view["focusRevision"],"status":view["status"],"turns":turns,"queued":view["queued"].as_array().map(Vec::len).unwrap_or_default()})
+}
 
 pub(crate) struct ExtensionUi {
     status: ExtensionStatusMailbox,
+    started: std::time::Instant,
     editor: EditorTextMailbox,
     subscriptions: AtomicU8,
+    paths: OnceLock<rpi_tui::FilePathAutocompleteProvider>,
+    prompt: Mutex<Option<Arc<rpi_extensions::RegistrySnapshot>>>,
 }
 
 impl ExtensionUi {
     pub(crate) fn new(status: ExtensionStatusMailbox, editor: EditorTextMailbox) -> Self {
         Self {
             status,
+            started: std::time::Instant::now(),
             editor,
             subscriptions: AtomicU8::new(0),
+            paths: OnceLock::new(),
+            prompt: Mutex::new(None),
         }
     }
 
-    pub(crate) fn configure(&self, request: &Value) -> Value {
+    pub(crate) fn configure(
+        &self,
+        request: &Value,
+        snapshot: Option<&Arc<rpi_extensions::RegistrySnapshot>>,
+        owned: bool,
+    ) -> Value {
         let status = request["status"] == true;
         let draft = request["draft"] == true;
         self.subscriptions.store(
-            u8::from(status) * STATUS | u8::from(draft) * DRAFT,
+            u8::from(status) * STATUS
+                | u8::from(draft) * DRAFT
+                | u8::from(owned && request["workspace"] == true) * WORKSPACE,
             Ordering::Release,
         );
         if !draft {
             self.editor.set_draft("", 0);
         }
-        json!({"status":status,"draft":draft})
+        if !draft {
+            self.set_prompt(None);
+        }
+        let shortcuts = snapshot
+            .filter(|s| draft && !s.handlers_for(rpi_plugin_sdk::EventTag::Input).is_empty())
+            .into_iter()
+            .flat_map(|s| s.shortcuts())
+            .map(|s| s.key.as_str())
+            .collect::<Vec<_>>();
+        json!({"status":status,"draft":draft,"shortcuts":shortcuts,"markdown":owned && snapshot.is_some_and(|s| !s.renderers_of(rpi_extensions::RegisteredRendererKind::Markdown).is_empty())})
+    }
+
+    pub(crate) fn workspace_enabled(&self) -> bool {
+        self.subscriptions.load(Ordering::Acquire) & WORKSPACE != 0
     }
 
     pub(crate) fn draft(&self, request: &Value) -> Result<Value, String> {
         if self.subscriptions.load(Ordering::Acquire) & DRAFT == 0 {
             return Err("extension draft observation is disabled".into());
         }
+        let (text, cursor) = Self::draft_fields(request)?;
+        self.editor.set_draft(text, cursor);
+        Ok(json!({"updated":true}))
+    }
+
+    fn draft_fields(request: &Value) -> Result<(&str, usize), String> {
         let text = request["text"]
             .as_str()
             .filter(|text| text.len() <= MAX_DRAFT_BYTES)
@@ -50,8 +99,93 @@ impl ExtensionUi {
             .and_then(|cursor| usize::try_from(cursor).ok())
             .filter(|cursor| text.is_char_boundary(*cursor))
             .ok_or("invalid editor cursor")?;
-        self.editor.set_draft(text, cursor);
-        Ok(json!({"updated":true}))
+        Ok((text, cursor))
+    }
+
+    pub(crate) fn input(
+        &self,
+        kind: &str,
+        request: &Value,
+        context: &crate::session::ReloadContext,
+    ) -> Result<Value, String> {
+        if self.subscriptions.load(Ordering::Acquire) & DRAFT == 0 {
+            return Err("local extension input is disabled".into());
+        }
+        if kind == "extension_document_frame" && self.workspace_enabled() {
+            return Ok(crate::interactive_tui::pet::document_frame(
+                &self.status,
+                request["width"].as_u64().unwrap_or(80).min(1000) as usize,
+                request["height"].as_u64().unwrap_or(24).min(1000) as usize,
+                (self.started.elapsed().as_millis() / 320) as u64,
+            ));
+        }
+        if kind == "complete_editor" {
+            let (text, cursor) = Self::draft_fields(request)?;
+            let paths = self.paths.get_or_init(|| {
+                rpi_tui::FilePathAutocompleteProvider::with_root(context.cwd.clone())
+            });
+            return Ok(completion::suggest(
+                &context.extension_session,
+                paths,
+                text,
+                cursor,
+            ));
+        }
+        let snapshot = context
+            .extension_session
+            .lock()
+            .map_err(|_| "extension session is unavailable")?
+            .snapshot_arc();
+        match kind {
+            "render_markdown" => {
+                let texts = request["blocks"]
+                    .as_array()
+                    .filter(|v| v.len() <= 256)
+                    .ok_or("invalid Markdown blocks")?;
+                let transform = crate::interactive_tui::build_markdown_transformer(snapshot);
+                let mut result = Vec::with_capacity(texts.len());
+                let mut size = 0;
+                for block in texts {
+                    let raw = block.as_str().ok_or("invalid Markdown block")?;
+                    let rendered = transform.as_ref().map(|f| f(raw)).filter(|s| s != raw);
+                    size += rendered.as_ref().map_or(0, String::len);
+                    if size > 1024 * 1024 {
+                        return Err("Markdown result exceeds frame budget".into());
+                    }
+                    result.push(rendered);
+                }
+                Ok(json!({"blocks":result}))
+            }
+            "extension_key" => completion::key(snapshot.as_deref(), request),
+            "extension_prompt" => {
+                let open = request["open"]
+                    .as_bool()
+                    .ok_or("expected prompt visibility")?;
+                self.set_prompt(snapshot.filter(|_| open));
+                Ok(json!({"open":open}))
+            }
+            _ => Err("unrecognized extension input".into()),
+        }
+    }
+
+    fn set_prompt(&self, next: Option<Arc<rpi_extensions::RegistrySnapshot>>) {
+        use rpi_plugin_sdk::EventTag;
+        let mut current = self.prompt.lock().expect("extension prompt");
+        if current
+            .as_ref()
+            .zip(next.as_ref())
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return;
+        }
+        let previous = std::mem::replace(&mut *current, next.clone());
+        drop(current);
+        if let Some(snapshot) = previous.filter(|s| s.is_active()) {
+            rpi_extensions::dispatch_empty_event(&snapshot, EventTag::UiPromptEnd);
+        }
+        if let Some(snapshot) = next {
+            rpi_extensions::dispatch_empty_event(&snapshot, EventTag::UiPromptStart);
+        }
     }
 
     pub(crate) fn events(&self, previous: &mut Option<u64>) -> Vec<Value> {
@@ -60,9 +194,52 @@ impl ExtensionUi {
         if enabled & STATUS != 0 {
             let revision = self.status.revision();
             if *previous != Some(revision) {
-                let text = self.status.text();
+                let document =
+                    self.workspace_enabled() && crate::interactive_tui::pet::active(&self.status);
+                let text = if document {
+                    self.status.text_except(&["rpi.pet"])
+                } else {
+                    self.status.text()
+                };
                 let end = text.floor_char_boundary(text.len().min(8192));
-                events.push(json!({"type":"extension_status","text":&text[..end]}));
+                events.push(
+                    json!({"type":"extension_status","text":&text[..end],"document":document}),
+                );
+                if self.workspace_enabled() {
+                    let mut panels = Vec::new();
+                    let mut visibility = json!({});
+                    let mut bytes = 0;
+                    for spec in self.status.panels().into_values() {
+                        if matches!(
+                            spec.layout,
+                            rpi_extensions::PanelLayout::EditorAbove
+                                | rpi_extensions::PanelLayout::EditorBelow
+                                | rpi_extensions::PanelLayout::Footer
+                        ) && (!spec.title.trim().is_empty()
+                            || spec.lines.iter().any(|s| !s.trim().is_empty()))
+                        {
+                            if let Some(key) = match spec.footer_visibility {
+                                rpi_extensions::FooterVisibility::Hidden => Some("hidden"),
+                                rpi_extensions::FooterVisibility::Context => Some("context"),
+                                _ => None,
+                            } {
+                                let threshold = spec.min_screen_width.max(4) as u64;
+                                visibility[key] = json!(visibility[key]
+                                    .as_u64()
+                                    .map_or(threshold, |v| v.min(threshold)));
+                            }
+                        }
+                        let Ok(value) = serde_json::to_value(spec) else {
+                            continue;
+                        };
+                        bytes += value.to_string().len();
+                        if bytes > 384 * 1024 {
+                            break;
+                        }
+                        panels.push(value);
+                    }
+                    events.push(json!({"type":"extension_panels","panels":panels,"footerVisibility":visibility}));
+                }
                 *previous = Some(revision);
             }
         } else {
@@ -91,6 +268,7 @@ impl ExtensionUi {
 
 impl Drop for ExtensionUi {
     fn drop(&mut self) {
+        self.set_prompt(None);
         self.editor.set_draft("", 0);
     }
 }
@@ -112,11 +290,11 @@ mod tests {
         let draft = json!({"text":"例","cursor":3});
         assert!(bridge.events(&mut previous).is_empty());
         assert!(bridge.draft(&draft).is_err());
-        bridge.configure(&json!({"status":true}));
+        bridge.configure(&json!({"status":true}), None, false);
         assert_eq!(bridge.events(&mut previous)[0]["text"], "ready");
         assert!(bridge.events(&mut previous).is_empty());
         assert!(bridge.draft(&draft).is_err());
-        bridge.configure(&json!({"status":true,"draft":true}));
+        bridge.configure(&json!({"status":true,"draft":true}), None, false);
         assert!(bridge.draft(&json!({"text":"例","cursor":1})).is_err());
         assert!(bridge.draft(&draft).is_ok());
         assert_eq!(editor.draft().cursor, 3);

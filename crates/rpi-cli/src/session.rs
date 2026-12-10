@@ -1059,7 +1059,18 @@ pub async fn build_prepared(
     // same root, so the caller pins it into `args` before either runs.
     build_tools.finish();
     let writer_restore = StartupSpan::start(Phase::WriterRestore);
+    // A stdio launcher that drives its own child needs no durable writer in
+    // this process. Keep preflight and trust resolution before plugin load.
+    let ephemeral_owner = !shared_host
+        && resource_selection.is_none()
+        && extension_session
+            .snapshot()
+            .is_some_and(|s| s.ephemeral_stdio_session());
     let session = match transition_session {
+        None if ephemeral_owner => {
+            drop(prepared_restore);
+            ephemeral_session()
+        }
         Some(session) => session,
         None => {
             build_session(

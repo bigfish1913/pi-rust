@@ -307,6 +307,45 @@ async fn run_inner() -> i32 {
         return code;
     }
 
+    if parsed.rpc_startup_credential {
+        if parsed.mode != crate::args::Mode::Rpc
+            || parsed.host.is_some()
+            || parsed.api_key.is_some()
+        {
+            eprintln!("private credential handoff requires owned stdio RPC");
+            return EXIT_USAGE;
+        }
+        use std::io::{Read, Write};
+        let mut stdout = std::io::stdout().lock();
+        if writeln!(
+            stdout,
+            "{{\"type\":\"startup_credential_request\",\"protocol\":\"rpi\",\"version\":1}}"
+        )
+        .and_then(|_| stdout.flush())
+        .is_err()
+        {
+            return EXIT_USAGE;
+        }
+        drop(stdout);
+        let read = || -> Option<String> {
+            let mut stdin = std::io::stdin().lock();
+            let mut length = [0u8; 4];
+            stdin.read_exact(&mut length).ok()?;
+            let length = u32::from_be_bytes(length) as usize;
+            if !(1..=65536).contains(&length) {
+                return None;
+            }
+            let mut bytes = vec![0; length];
+            stdin.read_exact(&mut bytes).ok()?;
+            String::from_utf8(bytes).ok()
+        };
+        let Some(secret) = read() else {
+            eprintln!("invalid RPC startup credential");
+            return EXIT_USAGE;
+        };
+        parsed.api_key = Some(secret);
+    }
+
     if parsed.host.is_some() {
         if package_name.is_some() {
             eprintln!("error: --host cannot be combined with `rpi run package`");
