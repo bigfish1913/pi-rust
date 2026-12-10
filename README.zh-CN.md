@@ -426,7 +426,7 @@ export_plugin!(|api| {
 
 ## Unix 本地共享 Host
 
-`rpi --host [area]` 在每个区域的同一个本地 Host 进程中运行独立的智能体会话，支持普通交互式 TUI、stdio RPC，以及通过 `rpi --host [area] --mini "prompt"` 单次运行。`default` 区域使用普通会话存储。其他区域默认使用 agent 目录下的 `local-host-v1/area-<name>/sessions`，也可以显式指定会话目录。命名区域可设置 `maxAgents`（默认 32，范围 1–256）和 `idleTimeoutSeconds`（默认 0，关闭）。
+`rpi --host [area]` 为每个区域运行一个本地 Host 代理。每个智能体会话在独立的子进程中运行，进程退出后由操作系统回收原生扩展持有的进程资源。Host 代理支持普通交互式 TUI、stdio RPC，以及通过 `rpi --host [area] --mini "prompt"` 单次运行。`default` 区域使用普通会话存储。其他区域默认使用 agent 目录下的 `local-host-v1/area-<name>/sessions`，也可以显式指定会话目录。命名区域可设置 `maxAgents`（默认 32，范围 1–256）和 `idleTimeoutSeconds`（默认 0，关闭）。会话子进程的文件描述符上限为 1,024，继承的上限更小时按较小值执行。Host 代理会根据自己的描述符上限限制并发会话数。
 
 ## macOS 持久化共享 Host 区域
 

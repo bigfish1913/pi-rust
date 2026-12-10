@@ -1,4 +1,4 @@
-//! One local process per area serves TUI sessions and one-shot Mini runs.
+//! One broker per area supervises isolated TUI, RPC, and Mini processes.
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
@@ -15,6 +15,7 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -24,6 +25,7 @@ use crate::config::AgentHome;
 mod rpc;
 mod terminal;
 mod terminal_event;
+mod worker;
 pub(crate) use terminal::{HostTerminal, NativeInput};
 
 pub(crate) const DAEMON_COMMAND: &str = "__rpi_local_host";
@@ -32,8 +34,6 @@ const VERSION: u32 = 1;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const DEFAULT_MAX_AGENTS: usize = 32;
-// Each active session keeps one Tokio blocking worker for its RPC writer.
-// Leave at least half of the default 512-worker pool for other work.
 const MAX_CONFIGURED_AGENTS: usize = 256;
 const MAX_CAPACITY_REJECTIONS: usize = 8;
 
@@ -44,7 +44,7 @@ struct HostConfig {
     areas: BTreeMap<String, AreaConfig>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct AreaConfig {
     provider: Option<String>,
@@ -250,6 +250,9 @@ pub(crate) async fn run(mut args: Args) -> i32 {
 }
 
 pub(crate) async fn run_daemon_command(args: &[String]) -> i32 {
+    if args.len() == 1 && args[0] == worker::COMMAND {
+        return exit_code(worker::run().await.map(|()| 0));
+    }
     if args.len() > 1 {
         return EXIT_USAGE;
     }
@@ -411,14 +414,6 @@ async fn run_daemon(
     profile: Option<&AreaConfig>,
 ) -> Result<(), String> {
     let directory = host_directory(home, area)?;
-    let args = Args {
-        mode: Mode::Rpc,
-        session_dir: (area != DEFAULT_AREA).then(|| directory.join("sessions")),
-        provider: profile.and_then(|config| config.provider.clone()),
-        model: profile.and_then(|config| config.model.clone()),
-        tools: profile.and_then(|config| config.tools.clone()),
-        ..crate::args::parse_args(&[])
-    };
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -449,14 +444,25 @@ async fn run_daemon(
     let max_agents = profile
         .and_then(|config| config.max_agents)
         .unwrap_or(DEFAULT_MAX_AGENTS);
-    let idle_timeout = profile
-        .filter(|config| config.idle_timeout_seconds != 0)
-        .map(|config| Duration::from_secs(u64::from(config.idle_timeout_seconds)));
-    let plugin_images = Arc::new(rpi_extensions::SharedPluginImages::default());
+    let max_agents = worker::broker_capacity(max_agents)?;
+    let startup = Arc::new(worker::Startup {
+        host_pid: std::process::id(),
+        session_dir: (area != DEFAULT_AREA).then(|| directory.join("sessions")),
+        profile: profile.cloned().unwrap_or_default(),
+    });
     let capacity = Arc::new(Semaphore::new(max_agents));
     let rejections = Arc::new(Semaphore::new(MAX_CAPACITY_REJECTIONS));
-    loop {
-        let (stream, _) = match listener.accept().await {
+    let shutdown = CancellationToken::new();
+    let mut termination = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|error| error.to_string())?;
+    let mut connections = JoinSet::new();
+    let accept_result = loop {
+        let accepted = tokio::select! {
+            _ = termination.recv() => break Ok(()),
+            _ = connections.join_next(), if !connections.is_empty() => continue,
+            accepted = listener.accept() => accepted,
+        };
+        let (stream, _) = match accepted {
             Ok(accepted) => accepted,
             Err(error)
                 if matches!(
@@ -469,26 +475,23 @@ async fn run_daemon(
                 continue;
             }
             Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => continue,
-            Err(error) => return Err(error.to_string()),
+            Err(error) => break Err(error.to_string()),
         };
         if check_peer(&stream).is_err() {
             continue;
         }
         if let Ok(permit) = Arc::clone(&capacity).try_acquire_owned() {
-            let home = home.clone();
-            let args = args.clone();
-            let plugin_images = plugin_images.clone();
-            tokio::spawn(async move {
+            let startup = startup.clone();
+            let shutdown = shutdown.clone();
+            connections.spawn(async move {
                 let _permit = permit;
-                if let Err(error) =
-                    serve_session(stream, home, args, idle_timeout, plugin_images).await
-                {
+                if let Err(error) = worker::serve(stream, &startup, shutdown).await {
                     tracing::debug!(%error, "local Host connection ended");
                 }
             });
         } else if let Ok(permit) = Arc::clone(&rejections).try_acquire_owned() {
             let message = format!("Host area {area:?} is full (maxAgents: {max_agents})");
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 let _permit = permit;
                 let (input, mut output) = stream.into_split();
                 let mut input = BufReader::new(input);
@@ -500,25 +503,31 @@ async fn run_daemon(
                 }
             });
         }
-    }
+    };
+    drop(listener);
+    shutdown.cancel();
+    while connections.join_next().await.is_some() {}
+    accept_result
 }
 
 async fn serve_session(
-    stream: UnixStream,
+    mut input: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut output: OwnedWriteHalf,
+    open: OpenSession,
     home: AgentHome,
-    mut args: Args,
-    idle_timeout: Option<Duration>,
-    plugin_images: Arc<rpi_extensions::SharedPluginImages>,
+    startup: worker::Startup,
 ) -> Result<(), String> {
-    let (input, mut output) = stream.into_split();
-    let mut input = BufReader::new(input);
-    // A startup probe is allowed to disconnect without allocating a session.
-    let Some(open) = timeout(WRITE_TIMEOUT, read_json::<OpenSession>(&mut input))
-        .await
-        .map_err(|_| "local Host opening request timed out")??
-    else {
-        return Ok(());
+    let mut args = Args {
+        mode: Mode::Rpc,
+        session_dir: startup.session_dir,
+        provider: startup.profile.provider,
+        model: startup.profile.model,
+        tools: startup.profile.tools,
+        ..crate::args::parse_args(&[])
     };
+    let idle_timeout = (startup.profile.idle_timeout_seconds != 0)
+        .then(|| Duration::from_secs(u64::from(startup.profile.idle_timeout_seconds)));
+    let plugin_images = Arc::new(rpi_extensions::SharedPluginImages::default());
     if open.version != VERSION {
         return write_json(
             &mut output,
@@ -680,7 +689,7 @@ async fn serve_session(
     let opened = write_json(
         &mut output,
         &OpenReply::Opened {
-            host_pid: std::process::id(),
+            host_pid: startup.host_pid,
             agent_id: uuid::Uuid::new_v4().to_string(),
             session_id: harness.session_id(),
         },
