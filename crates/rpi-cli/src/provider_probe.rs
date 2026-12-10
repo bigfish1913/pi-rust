@@ -124,12 +124,7 @@ pub async fn test_connection(
 fn request_headers(api: &str, api_key: &str) -> Result<reqwest::header::HeaderMap, String> {
     let api = api.trim();
     let api_key = api_key.trim();
-    if !matches!(
-        api,
-        "anthropic-messages" | "openai-completions" | "openai-responses"
-    ) {
-        return Err("unsupported provider protocol".into());
-    }
+    crate::config::validate_provider_protocol(api)?;
     if api_key.is_empty() {
         return Err("API key is required".into());
     }

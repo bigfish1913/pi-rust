@@ -1,8 +1,16 @@
 //! Optional bounded branch transcript reads, independent of UI/HTTP formats.
-use rpi_harness::agent_harness::AgentHarness;
-use rpi_harness::session::types::{Entry, MessageSummaryQuery, MessageWindowQuery};
+use std::sync::Arc;
+
+use rpi_harness::agent_harness::{AgentHarness, AgentLane};
+use rpi_harness::session::types::{
+    BranchBounds, EntryOrder, EntryQuery, MessageSummaryQuery, MessageWindowQuery,
+    TranscriptPageQuery,
+};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
+
+use crate::transcript_projection::{project_entry, project_transcript};
+
 fn request_body(msg: &Value) -> Result<serde_json::Map<String, Value>, String> {
     let mut body = msg.as_object().ok_or("query must be an object")?.clone();
     body.remove("type");
@@ -10,8 +18,8 @@ fn request_body(msg: &Value) -> Result<serde_json::Map<String, Value>, String> {
     Ok(body)
 }
 
-pub(crate) fn include_parent_ids(msg: &Value) -> Result<bool, String> {
-    match msg.get("includeParentIds") {
+fn include_parent_ids(value: Option<&Value>) -> Result<bool, String> {
+    match value {
         None => Ok(false),
         Some(value) => value
             .as_bool()
@@ -23,26 +31,6 @@ fn query<T: DeserializeOwned>(msg: &Value) -> Result<T, String> {
     serde_json::from_value(Value::Object(request_body(msg)?)).map_err(|error| error.to_string())
 }
 
-pub(crate) fn project_entry(
-    entry: &Entry,
-    include_parent_ids: bool,
-) -> Result<Option<Value>, String> {
-    let mut value = match entry {
-        Entry::Message(message) => {
-            serde_json::to_value(&message.message).map_err(|error| error.to_string())?
-        }
-        Entry::Compaction(compaction) => json!({
-            "role":"compaction", "tokensBefore":compaction.tokens_before,
-            "retainedMessages":compaction.retained_tail.len(), "timestamp":compaction.base.timestamp
-        }),
-        _ => return Ok(None),
-    };
-    value["entryId"] = json!(entry.id());
-    if include_parent_ids {
-        value["parentId"] = json!(entry.parent_id());
-    }
-    Ok(Some(value))
-}
 pub(crate) async fn summaries(harness: &AgentHarness, msg: &Value) -> Result<Value, String> {
     let query: MessageSummaryQuery = query(msg)?;
     let result = harness
@@ -52,7 +40,7 @@ pub(crate) async fn summaries(harness: &AgentHarness, msg: &Value) -> Result<Val
     serde_json::to_value(result).map_err(|error| error.to_string())
 }
 pub(crate) async fn window(harness: &AgentHarness, msg: &Value) -> Result<Value, String> {
-    let include_parent_ids = include_parent_ids(msg)?;
+    let include_parent_ids = include_parent_ids(msg.get("includeParentIds"))?;
     let mut body = request_body(msg)?;
     body.remove("includeParentIds");
     let query: MessageWindowQuery =
@@ -75,6 +63,171 @@ pub(crate) async fn window(harness: &AgentHarness, msg: &Value) -> Result<Value,
         "hasMoreBefore":page.has_more_before, "hasMoreAfter":page.has_more_after,
         "leafId":page.leaf_id}),
     )
+}
+
+/// The transcript request carried by the native RPC command. Retain the raw
+/// flag so an explicit null or any other non-boolean keeps its field error.
+#[derive(Debug, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct GetMessagesRequest {
+    pub(super) limit: Option<u64>,
+    pub(super) before_id: Option<String>,
+    pub(super) include_parent_ids: Value,
+}
+
+impl Default for GetMessagesRequest {
+    fn default() -> Self {
+        Self {
+            limit: None,
+            before_id: None,
+            include_parent_ids: Value::Bool(false),
+        }
+    }
+}
+
+impl GetMessagesRequest {
+    /// Shared Host keeps its own default and cap, and ignores non-string cursors.
+    #[cfg(unix)]
+    pub(crate) fn for_host(msg: &Value) -> Self {
+        Self {
+            limit: Some(msg["limit"].as_u64().unwrap_or(100).clamp(1, 400)),
+            before_id: msg["beforeId"].as_str().map(str::to_owned),
+            include_parent_ids: msg
+                .get("includeParentIds")
+                .cloned()
+                .unwrap_or(Value::Bool(false)),
+        }
+    }
+}
+
+/// The window `get_messages` returns, expressed as a slice range plus whether an
+/// older page still exists. `before` is the index of the `beforeId` entry.
+fn page_window(
+    total: usize,
+    limit: usize,
+    before: Option<usize>,
+) -> (std::ops::Range<usize>, bool) {
+    match before {
+        Some(index) => {
+            let start = index.saturating_sub(limit);
+            (start..index, start > 0)
+        }
+        None => {
+            let skip = total.saturating_sub(limit);
+            (skip..total, skip > 0)
+        }
+    }
+}
+
+/// Read-only snapshot of the current branch, oldest first. Messages are
+/// projected with the same `AgentMessage` encoding the event stream uses, so a
+/// client can render a transcript without understanding session entries.
+pub(crate) async fn messages(
+    lane: &Arc<dyn AgentLane>,
+    harness: &AgentHarness,
+    request: GetMessagesRequest,
+) -> Result<Value, String> {
+    const DEFAULT_LIMIT: u64 = 400;
+    let include_parent_ids = include_parent_ids(Some(&request.include_parent_ids))?;
+    let limit = (request.limit.unwrap_or(DEFAULT_LIMIT) as usize).max(1);
+    // `beforeId` pages backwards: the returned window ends immediately before
+    // the entry with that id, so a client can walk a long branch one page at a
+    // time instead of always re-reading the tail.
+    let before_id = request.before_id.filter(|value| !value.is_empty());
+    let selected = harness
+        .transcript_page(&TranscriptPageQuery {
+            limit,
+            before_id: before_id.clone(),
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    let (window, total, has_more, leaf_id) = if let Some(page) = selected {
+        // The storage pins/counts the branch using metadata and hydrates only
+        // this window. Use its snapshot leaf, not a later lane position.
+        (
+            project_transcript(page.entries, include_parent_ids)?,
+            page.total,
+            page.has_more,
+            page.leaf_id,
+        )
+    } else {
+        // Legacy/custom storage keeps the original projection and error rules.
+        let entries = harness
+            .find_entries_on_branch(
+                &EntryQuery {
+                    order: Some(EntryOrder::OldestFirst),
+                    ..Default::default()
+                },
+                &BranchBounds::default(),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut items = project_transcript(entries, include_parent_ids)?;
+        let total = items.len();
+        let before_index = match &before_id {
+            Some(before) => Some(
+                items
+                    .iter()
+                    .position(|(id, _)| id == before)
+                    .ok_or_else(|| format!("beforeId not found: {before}"))?,
+            ),
+            None => None,
+        };
+        let (range, has_more) = page_window(total, limit, before_index);
+        let window = items.drain(range).collect::<Vec<_>>();
+        (
+            window,
+            total,
+            has_more,
+            lane.get_leaf_id().await.ok().flatten(),
+        )
+    };
+    let first_id = window.first().map(|(id, _)| id.clone());
+    let last_id = window.last().map(|(id, _)| id.clone());
+    let messages = window
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect::<Vec<_>>();
+    let pending_resume = lane.has_pending_resume().await;
+    Ok(json!({
+        "messages": messages,
+        "total": total,
+        "truncated": has_more,
+        "limit": limit,
+        "firstId": first_id,
+        "lastId": last_id,
+        "hasMore": has_more,
+        "beforeId": before_id,
+        "leafId": leaf_id,
+        "pendingResume": pending_resume,
+    }))
+}
+
+#[cfg(test)]
+mod page_window_tests {
+    use super::page_window;
+
+    #[test]
+    fn tail_is_kept_without_before_id() {
+        // 12 items, limit 5 -> keep the last 5, more behind.
+        assert_eq!(page_window(12, 5, None), (7..12, true));
+        // Fewer items than the limit -> everything, nothing behind.
+        assert_eq!(page_window(3, 5, None), (0..3, false));
+    }
+
+    #[test]
+    fn before_id_opens_the_window_immediately_before_it() {
+        // Page back from index 10 with limit 4 -> [6,10), more behind.
+        assert_eq!(page_window(12, 4, Some(10)), (6..10, true));
+        // Same, but reaching the very start -> no more behind.
+        assert_eq!(page_window(12, 10, Some(10)), (0..10, false));
+    }
+
+    #[test]
+    fn limit_larger_than_the_branch_never_underflows() {
+        assert_eq!(page_window(5, 100, Some(2)), (0..2, false));
+        assert_eq!(page_window(5, 100, None), (0..5, false));
+    }
 }
 
 #[cfg(test)]

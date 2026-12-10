@@ -679,6 +679,83 @@ pub struct ProviderModelConfig<'a> {
     pub max_tokens: Option<u64>,
 }
 
+const MAX_PROVIDER_FIELD_BYTES: usize = 4096;
+
+struct ProviderConfigInput<'a> {
+    provider_id: &'a str,
+    api: &'a str,
+    base_url: &'a str,
+    api_key: Option<&'a str>,
+    model: ProviderModelConfig<'a>,
+}
+
+impl<'a> ProviderConfigInput<'a> {
+    /// A supplied key must be nonblank. The update path treats a blank key as
+    /// omitted before calling this function, which preserves the saved key.
+    fn validate_fields(
+        provider_id: &'a str,
+        api: &'a str,
+        base_url: &'a str,
+        api_key: Option<&'a str>,
+        mut model: ProviderModelConfig<'a>,
+        missing_fields: &str,
+    ) -> Result<Self, String> {
+        let provider_id = provider_id.trim();
+        let api = api.trim();
+        let base_url = base_url.trim();
+        let api_key = api_key.map(str::trim);
+        model.id = model.id.trim();
+        model.name = model.name.map(str::trim).filter(|name| !name.is_empty());
+        if [provider_id, api, base_url, model.id].contains(&"") || api_key == Some("") {
+            return Err(missing_fields.into());
+        }
+        for (label, value) in [
+            ("provider", Some(provider_id)),
+            ("protocol", Some(api)),
+            ("base URL", Some(base_url)),
+            ("API key", api_key),
+            ("model ID", Some(model.id)),
+            ("model name", model.name),
+        ] {
+            if value.is_some_and(|value| value.len() > MAX_PROVIDER_FIELD_BYTES) {
+                return Err(format!("{label} is too long"));
+            }
+        }
+        Ok(Self {
+            provider_id,
+            api,
+            base_url,
+            api_key,
+            model,
+        })
+    }
+
+    fn validate_model_limits(&self) -> Result<(), String> {
+        if self.model.context_window == Some(0) {
+            return Err("context window must be greater than zero".into());
+        }
+        if self.model.max_tokens == Some(0) {
+            return Err("max output tokens must be greater than zero".into());
+        }
+        Ok(())
+    }
+
+    fn validate_endpoint(&self) -> Result<(), String> {
+        validate_provider_protocol(self.api)?;
+        if !(self.base_url.starts_with("http://") || self.base_url.starts_with("https://")) {
+            return Err("base URL must start with http:// or https://".into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_provider_protocol(api: &str) -> Result<(), String> {
+    match api {
+        "anthropic-messages" | "openai-completions" | "openai-responses" => Ok(()),
+        _ => Err("unsupported provider protocol".into()),
+    }
+}
+
 /// Add one user-configured provider and its first model to `models.json`.
 ///
 /// This is shared by the interactive provider form and RPC clients so both
@@ -713,56 +790,23 @@ pub(crate) fn add_provider_at(
     model: ProviderModelConfig<'_>,
     supports_images: Option<bool>,
 ) -> Result<(), String> {
-    let ProviderModelConfig {
-        id: model_id,
-        name: model_name,
-        context_window,
-        max_tokens,
-    } = model;
-    const MAX_FIELD: usize = 4096;
-    let provider_id = provider_id.trim();
-    let api = api.trim();
-    let base_url = base_url.trim();
-    let api_key = api_key.trim();
-    let model_id = model_id.trim();
-    let model_name = model_name.map(str::trim).filter(|value| !value.is_empty());
-    if provider_id.is_empty()
-        || api.is_empty()
-        || base_url.is_empty()
-        || api_key.is_empty()
-        || model_id.is_empty()
-    {
-        return Err("provider, protocol, base URL, API key, and model ID are required".into());
-    }
-    for (label, value) in [
-        ("provider", provider_id),
-        ("protocol", api),
-        ("base URL", base_url),
-        ("API key", api_key),
-        ("model ID", model_id),
-    ] {
-        if value.len() > MAX_FIELD {
-            return Err(format!("{label} is too long"));
-        }
-    }
-    if model_name.is_some_and(|value| value.len() > MAX_FIELD) {
-        return Err("model name is too long".into());
-    }
-    if context_window == Some(0) {
-        return Err("context window must be greater than zero".into());
-    }
-    if max_tokens == Some(0) {
-        return Err("max output tokens must be greater than zero".into());
-    }
-    if !matches!(
+    let input = ProviderConfigInput::validate_fields(
+        provider_id,
         api,
-        "anthropic-messages" | "openai-completions" | "openai-responses"
-    ) {
-        return Err("unsupported provider protocol".into());
-    }
-    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
-        return Err("base URL must start with http:// or https://".into());
-    }
+        base_url,
+        Some(api_key),
+        model,
+        "provider, protocol, base URL, API key, and model ID are required",
+    )?;
+    input.validate_model_limits()?;
+    input.validate_endpoint()?;
+    let ProviderConfigInput {
+        provider_id,
+        api,
+        base_url,
+        api_key,
+        model,
+    } = input;
     let mut config = load_models_config_at(agent_dir).map_err(|error| error.to_string())?;
     if config.providers.contains_key(provider_id) {
         return Err(format!(
@@ -774,18 +818,18 @@ pub(crate) fn add_provider_at(
         ProviderConfig {
             name: None,
             base_url: Some(base_url.to_owned()),
-            api_key: Some(api_key.to_owned()),
+            api_key: api_key.map(str::to_owned),
             api: Some(api.to_owned()),
             headers: None,
             auth_header: None,
             models: vec![ModelDefinition {
-                id: model_id.to_owned(),
-                name: model_name.map(str::to_owned),
+                id: model.id.to_owned(),
+                name: model.name.map(str::to_owned),
                 base_url: None,
                 reasoning: None,
                 thinking_level_map: None,
-                context_window,
-                max_tokens,
+                context_window: model.context_window,
+                max_tokens: model.max_tokens,
                 cost: None,
                 input: supports_images.map(|supports| {
                     if supports {
@@ -835,35 +879,23 @@ pub(crate) fn update_provider_at(
     model: ProviderModelConfig<'_>,
     supports_images: bool,
 ) -> Result<(), String> {
-    let ProviderModelConfig {
-        id: model_id,
-        name: model_name,
-        context_window,
-        max_tokens,
-    } = model;
-    let provider_id = provider_id.trim();
-    let api = api.trim();
-    let base_url = base_url.trim();
-    let model_id = model_id.trim();
-    let model_name = model_name.map(str::trim).filter(|value| !value.is_empty());
-    if provider_id.is_empty() || api.is_empty() || base_url.is_empty() || model_id.is_empty() {
-        return Err("provider, protocol, base URL, and model ID are required".into());
-    }
-    if !matches!(
+    let input = ProviderConfigInput::validate_fields(
+        provider_id,
         api,
-        "anthropic-messages" | "openai-completions" | "openai-responses"
-    ) {
-        return Err("unsupported provider protocol".into());
-    }
-    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
-        return Err("base URL must start with http:// or https://".into());
-    }
-    if context_window == Some(0) {
-        return Err("context window must be greater than zero".into());
-    }
-    if max_tokens == Some(0) {
-        return Err("max output tokens must be greater than zero".into());
-    }
+        base_url,
+        api_key.filter(|key| !key.trim().is_empty()),
+        model,
+        "provider, protocol, base URL, and model ID are required",
+    )?;
+    input.validate_endpoint()?;
+    input.validate_model_limits()?;
+    let ProviderConfigInput {
+        provider_id,
+        api,
+        base_url,
+        api_key,
+        model,
+    } = input;
     let mut config = load_models_config_at(agent_dir).map_err(|error| error.to_string())?;
     let provider = config
         .providers
@@ -871,18 +903,18 @@ pub(crate) fn update_provider_at(
         .ok_or_else(|| format!("provider {provider_id:?} has no models.json configuration"))?;
     provider.api = Some(api.to_owned());
     provider.base_url = Some(base_url.to_owned());
-    if let Some(api_key) = api_key.map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(api_key) = api_key {
         provider.api_key = Some(api_key.to_owned());
     }
-    let model = provider
+    let saved_model = provider
         .models
         .first_mut()
         .ok_or_else(|| format!("provider {provider_id:?} has no model to update"))?;
-    model.id = model_id.to_owned();
-    model.name = model_name.map(str::to_owned);
-    model.context_window = context_window;
-    model.max_tokens = max_tokens;
-    model.input = Some(if supports_images {
+    saved_model.id = model.id.to_owned();
+    saved_model.name = model.name.map(str::to_owned);
+    saved_model.context_window = model.context_window;
+    saved_model.max_tokens = model.max_tokens;
+    saved_model.input = Some(if supports_images {
         vec!["text".to_string(), "image".to_string()]
     } else {
         vec!["text".to_string()]
@@ -1533,6 +1565,96 @@ mod tests {
             .unwrap()
             .providers
             .contains_key("gateway"));
+    }
+
+    #[test]
+    fn oversized_provider_updates_leave_models_file_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Some(temp.path());
+        let api = "openai-responses";
+        let url = "https://api.example.test/v1";
+        let key = "test-key";
+        let model = |id, name| ProviderModelConfig {
+            id,
+            name,
+            context_window: None,
+            max_tokens: None,
+        };
+        let at_limit = "é".repeat(2048);
+        add_provider_at(
+            home,
+            "gateway",
+            api,
+            url,
+            key,
+            model("model-a", Some(&at_limit)),
+            None,
+        )
+        .unwrap();
+        let path = models_path_at(home).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let oversized = format!("{at_limit}x");
+        let oversized_url = format!("{url}/{oversized}");
+        for (field, provider, api, url, key, id, name) in [
+            (
+                "provider",
+                oversized.as_str(),
+                api,
+                url,
+                key,
+                "model-a",
+                None,
+            ),
+            ("protocol", "gateway", &oversized, url, key, "model-a", None),
+            (
+                "base URL",
+                "gateway",
+                api,
+                &oversized_url,
+                key,
+                "model-a",
+                None,
+            ),
+            ("API key", "gateway", api, url, &oversized, "model-a", None),
+            ("model ID", "gateway", api, url, key, &oversized, None),
+            (
+                "model name",
+                "gateway",
+                api,
+                url,
+                key,
+                "model-a",
+                Some(oversized.as_str()),
+            ),
+        ] {
+            assert_eq!(
+                update_provider_at(home, provider, api, url, Some(key), model(id, name), false),
+                Err(format!("{field} is too long")),
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+
+        // A legacy or hand-edited key can be kept during a metadata update.
+        let mut config = load_models_config_at(home).unwrap();
+        config.providers.get_mut("gateway").unwrap().api_key = Some(oversized.clone());
+        save_models_config_at(home, &config).unwrap();
+        for omitted_key in [None, Some(" \t ")] {
+            update_provider_at(
+                home,
+                "gateway",
+                api,
+                url,
+                omitted_key,
+                model("model-b", Some(&at_limit)),
+                true,
+            )
+            .unwrap();
+            let config = load_models_config_at(home).unwrap();
+            let provider = &config.providers["gateway"];
+            assert!(provider.api_key.as_deref() == Some(oversized.as_str()));
+            assert_eq!(provider.models[0].id, "model-b");
+            assert_eq!(provider.models[0].name.as_deref(), Some(at_limit.as_str()));
+        }
     }
 
     #[test]
