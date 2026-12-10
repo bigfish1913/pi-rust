@@ -261,6 +261,7 @@ async fn run_inner() -> i32 {
         Some("update") => return crate::updates::run_self_update(&argv[1..]),
         Some("updates") => return crate::updates::run_updates(&argv[1..]).await,
         Some("install") => return crate::install::run_async(&argv[1..]).await,
+        Some("import") => return crate::resource_management::run_import(&argv[1..]),
         Some("uninstall") => return crate::install::uninstall(&argv[1..]),
         Some("extension") => return crate::packages::run_extension(&argv[1..]),
         Some("resource") => return crate::resource_management::run_legacy(&argv[1..]),

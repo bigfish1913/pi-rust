@@ -1213,10 +1213,8 @@ impl Backend {
             "get_context_files" => crate::rpc::context_files::context_files(harness).await,
             "get_context_inventory" => crate::rpc::context_inventory::page(harness, msg).await,
             "get_messages" => {
-                let mut query = msg.clone();
-                query["limit"] =
-                    serde_json::json!(msg["limit"].as_u64().unwrap_or(100).clamp(1, 400));
-                crate::modes::rpc_get_messages(&lane, harness, &query).await
+                use crate::rpc::message_queries::{messages, GetMessagesRequest};
+                messages(&lane, harness, GetMessagesRequest::for_host(msg)).await
             }
             "get_message_summaries" => crate::rpc::message_queries::summaries(harness, msg).await,
             "get_message_window" => crate::rpc::message_queries::window(harness, msg).await,

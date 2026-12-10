@@ -64,6 +64,7 @@ use crate::messages::{
 };
 use crate::prompt_templates::{format_prompt_template_invocation, parse_command_args};
 use crate::result::{HarnessError, HarnessResult, OperationKind};
+use crate::runtime::{recovery, SessionRuntime};
 use crate::session::context::{
     build_session_context, build_session_context_owned, ContextEntryTransform,
     CustomEntryContextMessageProjector, SessionContextBuildOptions,
@@ -968,48 +969,22 @@ impl AgentHarness {
     /// Read-only startup gate for resource transitions. Application-level idle
     /// authorization remains the caller's responsibility.
     pub async fn validate_resource_transition_idle(session: &Session) -> HarnessResult<()> {
-        if Self::resource_session_has_pending_work(session, None).await? {
-            return Err(HarnessError::io(
-                "resource transition rejects pending native execution/queue/recovery",
-            ));
-        }
-        Ok(())
+        SessionRuntime::new(session.clone())
+            .require_resource_transition_idle()
+            .await
+            .map_err(session_to_harness_err)
     }
+
     /// Read-only pending facts, including queue/recovery/resume. No harness
     /// creation, progress pruning, recovery writes or provider registration.
     pub async fn saved_session_has_pending_work(
         session: &Session,
         deadline: std::time::Instant,
     ) -> HarnessResult<bool> {
-        Self::resource_session_has_pending_work(session, Some(deadline)).await
-    }
-    async fn resource_session_has_pending_work(
-        session: &Session,
-        deadline: Option<std::time::Instant>,
-    ) -> HarnessResult<bool> {
-        let runtime = crate::runtime::SessionRuntime::new(session.clone());
-        for lane in session.get_lanes().await.map_err(session_to_harness_err)? {
-            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-                return Err(HarnessError::io("saved read processing deadline exceeded"));
-            }
-            let recovery = runtime
-                .recover_lane(&lane.lane)
-                .await
-                .map_err(session_to_harness_err)?;
-            if !recovery.is_clean()
-                || !recovery.tool_frames.is_empty()
-                || !Self::rebuild_queues(session, &lane.lane).await?.is_empty()
-                || match deadline {
-                    Some(at) => {
-                        Self::lane_is_resumable_impl(session, &lane.lane, true, Some(at)).await?
-                    }
-                    None => Self::lane_is_resumable_checked(session, &lane.lane).await?,
-                }
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        SessionRuntime::new(session.clone())
+            .has_pending_work(Some(deadline))
+            .await
+            .map_err(session_to_harness_err)
     }
 
     /// Cancel the lane's run **and** reclaim its queues in one critical
@@ -1380,123 +1355,10 @@ impl AgentHarness {
         ))
     }
 
-    /// Whether the lane's branch ends in a state a run can continue from.
-    ///
-    /// True when the last entry is a tool result: a run that reaches its tool
-    /// results always goes on to ask the provider for the next assistant message,
-    /// so a tool result as the tip means the run died before it could. A tool that
-    /// set `terminate` legitimately ends the run there, so it is excluded.
     async fn lane_is_resumable(session: &Session, lane: &str) -> bool {
-        // Preserve legacy recovery's best-effort read behavior. Explicit
-        // transitions instead use the fallible path and fail closed.
-        Self::lane_is_resumable_impl(session, lane, false, None)
+        recovery::lane_is_resumable(session, lane, false, None)
             .await
             .unwrap_or(false)
-    }
-
-    async fn lane_is_resumable_checked(session: &Session, lane: &str) -> HarnessResult<bool> {
-        Self::lane_is_resumable_impl(session, lane, true, None).await
-    }
-
-    async fn lane_is_resumable_impl(
-        session: &Session,
-        lane: &str,
-        strict: bool,
-        deadline: Option<std::time::Instant>,
-    ) -> HarnessResult<bool> {
-        // Pin one leaf: a concurrent append/move must not change the branch
-        // between batches. Bound payload hydration even for very long histories.
-        let view = session.view(lane);
-        let leaf = match view.get_leaf_id().await {
-            Ok(Some(leaf)) => leaf,
-            Ok(None) => return Ok(false),
-            Err(error) if strict => return Err(session_to_harness_err(error)),
-            Err(_) => return Ok(false),
-        };
-        let bounds = BranchBounds {
-            start: Some(leaf),
-            ..Default::default()
-        };
-        let mut cursor = None;
-        loop {
-            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-                return Err(HarnessError::io("saved read processing deadline exceeded"));
-            }
-            let entries = match view
-                .find_entries_on_branch(
-                    &EntryQuery {
-                        exclude_tool_program_bodies: true,
-                        order: Some(EntryOrder::NewestFirst),
-                        limit: Some(16),
-                        cursor,
-                        ..Default::default()
-                    },
-                    &bounds,
-                )
-                .await
-            {
-                Ok(entries) => entries,
-                Err(error) if strict => return Err(session_to_harness_err(error)),
-                Err(_) => return Ok(false),
-            };
-            let Some(last) = entries.last() else {
-                return Ok(false);
-            };
-            cursor = Some(EntryCursor {
-                after_seq: last.base().seq,
-            });
-            for entry in &entries {
-                let message = match entry {
-                    Entry::Message(message) => message,
-                    Entry::Custom(_) => continue, // extension data is not model input
-                    _ => return Ok(false),
-                };
-                let queue = Self::queued_entry_kind_checked(session, lane, &message.base.id).await;
-                let queue = if strict {
-                    queue?
-                } else {
-                    queue.unwrap_or(None)
-                };
-                match queue {
-                    Some(QueueKind::Steer | QueueKind::FollowUp) => return Ok(true),
-                    // A silent context update doesn't request a reply. Keep
-                    // looking, including across a batch boundary.
-                    Some(QueueKind::Context) => continue,
-                    _ => {
-                        return Ok(matches!(message.message, AgentMessage::ToolResult(_))
-                            && message.terminate != Some(true))
-                    }
-                }
-            }
-        }
-    }
-
-    /// Recovery uses the accepted delivery mode, not a custom message's role,
-    /// to distinguish queued continuations from context-only updates.
-    async fn queued_entry_kind_checked(
-        session: &Session,
-        lane: &str,
-        entry_id: &str,
-    ) -> HarnessResult<Option<QueueKind>> {
-        // The old newest-first scan collected into a map, so duplicate target
-        // ids were overwritten by the OLDEST enqueue. Preserve that behavior,
-        // filtering before copying payloads and returning at most one record.
-        Ok(session
-            .find_records(&RecordQuery {
-                lane: Some(lane.to_string()),
-                record_type: Some("queue_enqueued"),
-                target_entry_id: Some(entry_id.to_string()),
-                order: Some(EntryOrder::OldestFirst),
-                limit: Some(1),
-                ..Default::default()
-            })
-            .await
-            .map_err(session_to_harness_err)?
-            .into_iter()
-            .find_map(|record| match record {
-                LaneRecord::QueueEnqueued(record) => Some(record.queue),
-                _ => None,
-            }))
     }
 
     /// The resume chain a run belongs to: `(origin run id, resumes so far)`.
@@ -2073,7 +1935,7 @@ impl AgentHarness {
             if record.queue != QueueKind::Context {
                 continue;
             }
-            let id = Self::target_entry_id(&record.target)
+            let id = recovery::queue_target_entry_id(&record.target)
                 .ok_or_else(|| HarnessError::io("context enqueue has no entry id"))?;
             if self
                 .view()
@@ -2084,7 +1946,7 @@ impl AgentHarness {
             {
                 continue;
             }
-            let message = Self::message_from_target(&record.target)
+            let message = recovery::queue_target_message(&record.target)
                 .ok_or_else(|| HarnessError::io("context enqueue has an invalid message"))?;
             if !self.notice_source_on_branch(&message).await? {
                 continue;
@@ -3387,27 +3249,6 @@ impl AgentHarness {
         crate::session::reducer::entry_provisioned_json(&placeholder)
     }
 
-    /// Recover the queued message from a recorded `target`.
-    ///
-    /// The target is the entry's flat JSON minus the storage-assigned fields, so
-    /// those three are put back with placeholders before deserializing.
-    fn message_from_target(target: &JsonValue) -> Option<AgentMessage> {
-        let mut object = target.as_object()?.clone();
-        object.insert("seq".to_string(), JsonValue::from(0));
-        object.insert("parentId".to_string(), JsonValue::Null);
-        object.insert("timestamp".to_string(), JsonValue::from(0));
-        let entry: Entry = serde_json::from_value(JsonValue::Object(object)).ok()?;
-        match crate::session::types::provisioned_from_entry(&entry).kind {
-            ProvisionedKind::Message { message, .. } => Some(message),
-            _ => None,
-        }
-    }
-
-    /// The entry id a queue record's `target` names.
-    fn target_entry_id(target: &JsonValue) -> Option<&str> {
-        target.get("id").and_then(|value| value.as_str())
-    }
-
     /// Bind manual skill reads to the host's execution environment (including
     /// remote/read routing). Sealed resources use their validated snapshot instead.
     /// No local filesystem fallback is used. Lane handles share this binding;
@@ -3640,51 +3481,27 @@ impl AgentHarness {
         messages
     }
 
-    /// Rebuild the in-memory queues from the durable records.
-    ///
-    /// An item is still queued when its enqueue has no matching cancellation.
-    /// Reconstructed in recorded order, so a restart delivers what was pending in
-    /// the order the user wrote it.
+    /// Rebuild the in-memory queues from the durable records in delivery order.
     async fn rebuild_queues(
         session: &Session,
         lane: &str,
     ) -> HarnessResult<Vec<(QueueKind, QueuedMessage)>> {
-        let diagnostics = crate::session::diagnostics::RecoveryPhase::start("queue_rebuild");
-        // Filter before cloning payloads. A single backend read also avoids
-        // merging enqueue/cancel snapshots from different points in time.
-        let records = session
-            .find_records(&RecordQuery {
-                lane: Some(lane.to_string()),
-                record_type: Some("queue_enqueued"),
-                pending_queue_only: true,
-                order: Some(EntryOrder::OldestFirst),
-                ..Default::default()
-            })
+        let pending = recovery::read_pending_queue(session, lane)
             .await
             .map_err(session_to_harness_err)?;
-        let selected = records.len();
-        let mut rebuilt = Vec::new();
-        for record in records {
-            let LaneRecord::QueueEnqueued(enqueued) = record else {
-                continue;
-            };
-            let Some(entry_id) = Self::target_entry_id(&enqueued.target) else {
-                continue;
-            };
-            let Some(message) = Self::message_from_target(&enqueued.target) else {
-                continue;
-            };
-            rebuilt.push((
-                enqueued.queue,
-                QueuedMessage {
-                    entry_id: entry_id.to_string(),
-                    lane: lane.to_string(),
-                    message,
-                },
-            ));
-        }
-        diagnostics.finish(selected, rebuilt.len());
-        Ok(rebuilt)
+        Ok(pending
+            .into_iter()
+            .map(|item| {
+                (
+                    item.kind,
+                    QueuedMessage {
+                        entry_id: item.entry_id,
+                        lane: lane.to_string(),
+                        message: item.message,
+                    },
+                )
+            })
+            .collect())
     }
 
     /// Startup repair must never bypass a host authorization hook or wait for
@@ -3973,7 +3790,7 @@ impl AgentHarness {
             return false;
         };
         matches!(message.message, AgentMessage::User(_))
-            && Self::queued_entry_kind_checked(session, lane, &message.base.id)
+            && recovery::queued_entry_kind(session, lane, &message.base.id)
                 .await
                 .unwrap_or(None)
                 != Some(QueueKind::Context)
@@ -4194,18 +4011,9 @@ impl AgentHarness {
     /// Build a borrowed asynchronous provider factory. Opening is awaited by
     /// the agent loop, without `block_in_place` or a nested runtime bridge.
     ///
-    /// B4: the closure also captures `provider_hooks`; before each
-    /// `stream_simple` it fires `before_request` and applies the returned
-    /// `SimpleStreamOptionsPatch` to a clone of `opts`, so an extension's
-    /// `before_provider_request`/`before_provider_headers` `on()` handlers can
-    /// patch the LIVE per-call options (not a run-once config-build — that
-    /// would not be equivalent to pi's `beforeRequest`, which fires before
-    /// every provider call). The request boundary is awaited, allowing a Host
-    /// to retain an owned blocking worker without parking this executor.
-    /// `after_response_async` is awaited by the agent loop
-    /// after the stream resolves and before it emits `MessageEnd`, where the
-    /// terminal assistant message is available without consuming the stream
-    /// in this bridge.
+    /// The shared stream opener applies per-request extension patches and
+    /// awaits the request hook. The agent loop awaits `after_response_async`
+    /// after the stream settles and before it emits `MessageEnd`.
     fn build_stream_fn(
         models: Vec<Arc<dyn AiProvider>>,
         provider_hooks: Option<Arc<dyn rpi_ai::ProviderHooks>>,
@@ -4220,26 +4028,16 @@ impl AgentHarness {
             let stream_options = Arc::clone(&stream_options);
             Box::pin(async move {
                 match provider {
-                    Some(p) => {
-                        // Hooks usually observe the context without replacing it.
-                        // Keep history borrowed until a real patch needs a copy.
-                        let mut ctx = std::borrow::Cow::Borrowed(ctx);
-                        // The loop's options omit pinned headers/metadata. Merge
-                        // those first, then apply per-request extension patches.
-                        let mut opts = stream_options.merge_into(opts.clone());
-                        if let Some(hooks) = &provider_hooks {
-                            if let Some(patch) = hooks.transform_context(model, &ctx) {
-                                if patch != rpi_ai::ContextPatch::default() {
-                                    patch.apply(ctx.to_mut());
-                                }
-                            }
-                            if let Some(patch) =
-                                hooks.before_request_async(model, &ctx, &opts).await
-                            {
-                                patch.apply(&mut opts);
-                            }
-                        }
-                        p.stream_simple(model, &ctx, &opts).await
+                    Some(provider) => {
+                        crate::open_provider_stream(
+                            provider.as_ref(),
+                            model,
+                            ctx,
+                            opts,
+                            &stream_options,
+                            provider_hooks.as_deref(),
+                        )
+                        .await
                     }
                     None => {
                         let (mut producer, stream) =
@@ -8196,8 +7994,16 @@ mod provider_hooks_async_tests;
 mod borrowed_context_tests {
     use super::*;
     use std::sync::Mutex;
+    use std::time::Duration;
 
-    struct Probe(Arc<Mutex<(usize, Option<String>)>>);
+    #[derive(Default)]
+    struct ObservedRequest {
+        messages_ptr: usize,
+        system_prompt: Option<String>,
+        timeout: Option<Duration>,
+    }
+
+    struct Probe(Arc<Mutex<ObservedRequest>>);
     #[async_trait::async_trait]
     impl rpi_ai::Provider for Probe {
         fn id(&self) -> &str {
@@ -8210,13 +8016,14 @@ mod borrowed_context_tests {
             &self,
             model: &Model,
             context: &rpi_ai::Context,
-            _: &rpi_ai::SimpleStreamOptions,
+            options: &rpi_ai::SimpleStreamOptions,
         ) -> rpi_ai::AssistantMessageEventStream {
             tokio::task::yield_now().await;
-            *self.0.lock().unwrap() = (
-                context.messages.as_ptr() as usize,
-                context.system_prompt.clone(),
-            );
+            *self.0.lock().unwrap() = ObservedRequest {
+                messages_ptr: context.messages.as_ptr() as usize,
+                system_prompt: context.system_prompt.clone(),
+                timeout: options.timeout,
+            };
             let (mut producer, stream) =
                 rpi_ai::event_stream::create_assistant_message_event_stream();
             producer
@@ -8242,6 +8049,25 @@ mod borrowed_context_tests {
                     system_prompt: Some("patched".into()),
                 }),
             }
+        }
+
+        fn before_request_async<'a>(
+            &'a self,
+            _: &'a Model,
+            context: &'a rpi_ai::Context,
+            options: &'a rpi_ai::SimpleStreamOptions,
+        ) -> rpi_ai::provider::ProviderHookFuture<'a, Option<rpi_ai::SimpleStreamOptionsPatch>>
+        {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                assert_eq!(options.timeout, Some(Duration::from_secs(2)));
+                let expected = if self.0 == 2 { "patched" } else { "original" };
+                assert_eq!(context.system_prompt.as_deref(), Some(expected));
+                (self.0 == 2).then(|| rpi_ai::SimpleStreamOptionsPatch {
+                    timeout: Some(Some(Duration::from_secs(3))),
+                    ..Default::default()
+                })
+            })
         }
     }
     #[tokio::test]
@@ -8270,12 +8096,15 @@ mod borrowed_context_tests {
     #[tokio::test]
     async fn observational_hooks_borrow_history_and_mutating_hooks_are_isolated() {
         for hook in [None, Some(0), Some(1), Some(2)] {
-            let observed = Arc::new(Mutex::new((0, None)));
+            let observed = Arc::new(Mutex::new(ObservedRequest::default()));
             let provider = Arc::new(Probe(Arc::clone(&observed)));
             let stream_fn = AgentHarness::build_stream_fn(
                 vec![provider],
                 hook.map(|kind| Arc::new(Hook(kind)) as Arc<dyn rpi_ai::ProviderHooks>),
-                Default::default(),
+                AgentHarnessStreamOptions {
+                    timeout: Some(Duration::from_secs(2)),
+                    ..Default::default()
+                },
             )
             .unwrap();
             let mut context =
@@ -8284,20 +8113,27 @@ mod borrowed_context_tests {
                 ]);
             context.system_prompt = Some("original".into());
             let model = Model::new("m", "M", rpi_ai::Api::Faux, "probe", "http://localhost");
-            stream_fn(&model, &context, &Default::default())
+            let options = rpi_ai::SimpleStreamOptions {
+                timeout: Some(Duration::from_secs(1)),
+                ..Default::default()
+            };
+            stream_fn(&model, &context, &options)
                 .await
                 .result()
                 .await
                 .unwrap();
-            let (pointer, prompt) = observed.lock().unwrap().clone();
+            let request = observed.lock().unwrap();
             if hook == Some(2) {
-                assert_ne!(pointer, context.messages.as_ptr() as usize);
-                assert_eq!(prompt.as_deref(), Some("patched"));
+                assert_ne!(request.messages_ptr, context.messages.as_ptr() as usize);
+                assert_eq!(request.system_prompt.as_deref(), Some("patched"));
+                assert_eq!(request.timeout, Some(Duration::from_secs(3)));
             } else {
-                assert_eq!(pointer, context.messages.as_ptr() as usize);
-                assert_eq!(prompt.as_deref(), Some("original"));
+                assert_eq!(request.messages_ptr, context.messages.as_ptr() as usize);
+                assert_eq!(request.system_prompt.as_deref(), Some("original"));
+                assert_eq!(request.timeout, Some(Duration::from_secs(2)));
             }
             assert_eq!(context.system_prompt.as_deref(), Some("original"));
+            assert_eq!(options.timeout, Some(Duration::from_secs(1)));
         }
     }
 }

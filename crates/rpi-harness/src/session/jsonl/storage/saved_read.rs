@@ -172,12 +172,10 @@ impl JsonlSessionStorage {
         serde_json::to_writer(&mut SizeLimit(2 * 1024 * 1024), &custom_entries)
             .map_err(|e| SessionError::invalid_entry(e.to_string()))?;
         deadline(query.deadline)?;
-        let native_pending = crate::agent_harness::AgentHarness::saved_session_has_pending_work(
-            &session,
-            query.deadline,
-        )
-        .await
-        .map_err(|e| SessionError::invalid_entry(e.to_string()))?;
+        let native_pending = crate::runtime::SessionRuntime::new(session)
+            .has_pending_work(Some(query.deadline))
+            .await
+            .map_err(|error| SessionError::invalid_entry(error.message))?;
         deadline(query.deadline)?;
         Ok(SavedSessionReadData {
             metadata: facts.metadata,

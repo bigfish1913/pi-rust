@@ -41,6 +41,8 @@ use crate::session::types::{
     EntryOrder, LaneRecord, OperationIntent, RecordQuery, RecoveryEntryCheck,
 };
 
+pub(crate) mod recovery;
+
 /// How many open operations constitute corruption (mirrors the TS
 /// `find_open_operations(limit: 2)` rule).
 const CORRUPTION_OPEN_OP_THRESHOLD: usize = 2;

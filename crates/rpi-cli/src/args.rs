@@ -1008,8 +1008,10 @@ pub fn print_help() {
   trust [yes|no|clear]            Set or clear trust for the current project
   events path|tail               Inspect the extension event journal (needs
                                 RPI_EVENT_LOG=1; see `rpi events --help`)
-  install <name>                 Install a published Agent package or Rust extension
+  install <name>                 Install a published extension, Agent package, or Skill
                                 (see `rpi install --help`)
+  import <kind> <name>           Copy and register a local Skill, extension, or Agent package
+                                (see `rpi import --help`)
   uninstall <crate>              Remove an installed Rust cdylib extension
   extension update [name]        Update project and global installed Rust extensions
                                 (see `rpi extension update --help`)

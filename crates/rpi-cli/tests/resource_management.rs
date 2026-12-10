@@ -264,13 +264,37 @@ async fn legacy_resource_v1_and_scoped_commands_share_the_same_snapshots() {
 #[tokio::test]
 async fn skills_install_uses_the_official_source_only_without_a_local_path() {
     let cli = Cli::new();
-    let output = cli.run(&["skills", "install", "demo", "--offline"]).await;
-    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(body["kind"], "skill");
-    assert_eq!(body["scope"], "global");
-    assert_eq!(body["error"], "Skill download is disabled in offline mode");
+    for (args, scope) in [
+        (&["skill", "install", "demo", "--offline"][..], "global"),
+        (&["skills", "install", "demo", "--offline"], "global"),
+        (
+            &["install", "demo", "--kind", "skill", "--offline"],
+            "global",
+        ),
+        (
+            &[
+                "install",
+                "demo",
+                "--kind",
+                "skills",
+                "--version",
+                "0.1.4",
+                "--scope",
+                "project",
+                "--offline",
+            ],
+            "project",
+        ),
+    ] {
+        let output = cli.run(args).await;
+        let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(body["kind"], "skill");
+        assert_eq!(body["scope"], scope);
+        assert_eq!(body["error"], "Skill download is disabled in offline mode");
+    }
     assert!(!cli.root.join("agent/skills/demo").exists());
+    assert!(!cli.native().join("skills/demo").exists());
 
     put(cli.root.join("skill/SKILL.md"), b"local skill");
     let installed = cli
@@ -294,6 +318,57 @@ async fn skills_install_uses_the_official_source_only_without_a_local_path() {
         std::fs::read(cli.native().join("skills/demo/SKILL.md")).unwrap(),
         b"local skill"
     );
+}
+
+#[tokio::test]
+async fn import_reuses_local_snapshot_installation() {
+    let cli = Cli::new();
+    put(cli.root.join("skill/SKILL.md"), b"local skill");
+    put(
+        cli.root.join("bundle/skills/demo/SKILL.md"),
+        b"bundled skill",
+    );
+    let artifact = format!("../artifact/{}", cli.artifact);
+    for (kind, canonical, path, target) in [
+        ("skills", "skill", "../skill", "skills/demo/SKILL.md".into()),
+        (
+            "extension",
+            "extension",
+            artifact.as_str(),
+            format!("extensions/demo.{}", std::env::consts::DLL_EXTENSION),
+        ),
+        (
+            "package",
+            "package",
+            "../bundle",
+            "packages/demo/skills/demo/SKILL.md".into(),
+        ),
+    ] {
+        let output = cli
+            .ok(&[
+                "import",
+                kind,
+                "demo",
+                "--path",
+                path,
+                "--scope",
+                "project",
+                "--offline",
+            ])
+            .await;
+        let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(body["operation"], "install");
+        assert_eq!(body["kind"], canonical);
+        assert_eq!(body["data"]["outcome"], "installed");
+        assert!(cli.native().join(target).is_file());
+    }
+    let missing_path = cli
+        .run(&["import", "skill", "demo", "--scope", "project", "--offline"])
+        .await;
+    let body: Value = serde_json::from_slice(&missing_path.stdout).unwrap();
+    assert!(!missing_path.status.success());
+    assert!(body["error"].as_str().unwrap().contains("require --path"));
+    assert!(!cli.root.join("cargo.log").exists());
 }
 
 #[tokio::test]
