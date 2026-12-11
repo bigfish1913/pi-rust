@@ -245,18 +245,16 @@ impl InstallOptions {
     }
 }
 
-pub(crate) fn installed_tui_available() -> bool {
-    let Ok(root) = crate::config::agent_dir() else {
-        return false;
-    };
-    let directory = root.join("extensions");
-    installed_native_packages().iter().any(|package| {
-        package.name == TUI_PACKAGE
-            && package.artifacts.iter().any(|artifact| {
-                checked_registered_artifact_path(&directory, artifact)
-                    .is_ok_and(|path| path.is_file())
-            })
-    })
+pub(crate) fn installed_tui_library() -> Option<PathBuf> {
+    let directory = crate::config::agent_dir().ok()?.join("extensions");
+    let package = installed_native_packages()
+        .into_iter()
+        .find(|package| package.name == TUI_PACKAGE)?;
+    package
+        .artifacts
+        .iter()
+        .filter_map(|artifact| checked_registered_artifact_path(&directory, artifact).ok())
+        .find(|path| path.is_file())
 }
 
 /// Resolve published items before installing. Cargo builds are explicit and

@@ -187,8 +187,11 @@ async fn run_inner() -> i32 {
     crate::args::normalize_offline_mode(&argv);
 
     #[cfg(target_os = "macos")]
-    if argv.is_empty() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        if let Some(code) = crate::host::area_entry::run_default_terminal().await {
+    if (argv.is_empty() || argv == ["--native-tui"])
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+    {
+        if let Some(code) = crate::host::area_entry::run_default_terminal(argv.is_empty()).await {
             return code;
         }
     }
@@ -556,12 +559,12 @@ async fn run_inner() -> i32 {
             std::io::stdin().is_terminal(),
             std::io::stdout().is_terminal(),
         )
-        && crate::install::installed_tui_available()
+        && crate::install::installed_tui_library().is_some()
     {
         if let Some(session_dir) = parsed.session_dir.as_deref().and_then(Path::to_str) {
             let restoring = parsed.continue_session || parsed.session.is_some();
             let session = restored_cwd.as_ref().and_then(|restored| {
-                restored.local_terminal_session_path(&launch_cwd, Path::new(session_dir))
+                restored.local_terminal_session(&launch_cwd, Path::new(session_dir))
             });
             if !restoring || session.is_some() {
                 parsed.unknown_flags.insert(
@@ -571,7 +574,8 @@ async fn run_inner() -> i32 {
                             crate::args::TuiMode::Regular => "regular",
                             crate::args::TuiMode::Fullscreen => "fullscreen",
                         },
-                        "session": session,
+                        "session": session.map(|(path, _)| path),
+                        "sessionId": session.map(|(_, id)| id),
                         "sessionDir": session_dir,
                     }),
                 );
