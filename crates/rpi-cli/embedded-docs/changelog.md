@@ -25,6 +25,7 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 - *(ai)* Keep the parsed prefix when streaming JSON ends mid-member ([#549](https://github.com/bigfish1913/pi-rust/pull/549)).
 - *(ai)* Keep one tool ID and name when a gateway resends them ([#557](https://github.com/bigfish1913/pi-rust/pull/557)).
 - *(host)* Run Unix Local Host sessions in separate workers so their native resources are reclaimed on exit ([#583](https://github.com/bigfish1913/pi-rust/pull/583)).
+- *(host)* Keep Local Host session startup working when the installed `rpi` is replaced during an upgrade or rollback ([#593](https://github.com/bigfish1913/pi-rust/pull/593)).
 - *(extensions)* Skip native library filenames superseded by an upgrade ([#563](https://github.com/bigfish1913/pi-rust/pull/563)).
 - *(rpc)* Discover OAuth providers before login ([#566](https://github.com/bigfish1913/pi-rust/pull/566)).
 - *(cli)* Apply provider field limits consistently during updates ([#571](https://github.com/bigfish1913/pi-rust/pull/571)).
