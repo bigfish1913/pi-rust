@@ -3,7 +3,7 @@
 //! sequence + `Done` with args parse; (c) abort-after → `Error`/`Aborted`;
 //! (d) usage estimate populated.
 
-use rpi_ai::frames::{reduce_frames, AssistantMessageFrameEncoder};
+use rpi_ai::frames::{reduce_stored_frames, AssistantMessageFrameEncoder};
 use rpi_ai::model::Model;
 use rpi_ai::provider::{Provider, SimpleStreamOptions};
 use rpi_ai::providers::faux::{
@@ -274,7 +274,7 @@ async fn image_block_before_text_keeps_indices_and_streams() {
         .iter()
         .flat_map(|event| encoder.encode_frames(event).unwrap())
         .collect();
-    let replayed = reduce_frames(&frames).unwrap().unwrap();
+    let replayed = reduce_stored_frames(&frames).unwrap().unwrap();
     let result = stream.result().await.unwrap();
     assert!(matches!(result.stop_reason, StopReason::Stop));
     assert!(matches!(result.content.first(), Some(Content::Image(_))));

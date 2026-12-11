@@ -439,12 +439,16 @@ async fn run_daemon(
     }
     let settings = home.settings().unwrap_or_default();
     crate::session::apply_process_proxy(settings.http_proxy.as_deref());
-    let listener = UnixListener::bind(&socket)
-        .map_err(|error| format!("could not bind local Host socket: {error}"))?;
     let max_agents = profile
         .and_then(|config| config.max_agents)
         .unwrap_or(DEFAULT_MAX_AGENTS);
     let max_agents = worker::broker_capacity(max_agents)?;
+    let executable =
+        Arc::new(worker::pin_executable(&directory).map_err(|error| {
+            format!("could not snapshot local Host worker executable: {error}")
+        })?);
+    let listener = UnixListener::bind(&socket)
+        .map_err(|error| format!("could not bind local Host socket: {error}"))?;
     let startup = Arc::new(worker::Startup {
         host_pid: std::process::id(),
         session_dir: (area != DEFAULT_AREA).then(|| directory.join("sessions")),
@@ -482,10 +486,11 @@ async fn run_daemon(
         }
         if let Ok(permit) = Arc::clone(&capacity).try_acquire_owned() {
             let startup = startup.clone();
+            let executable = Arc::clone(&executable);
             let shutdown = shutdown.clone();
             connections.spawn(async move {
                 let _permit = permit;
-                if let Err(error) = worker::serve(stream, &startup, shutdown).await {
+                if let Err(error) = worker::serve(stream, &startup, &executable, shutdown).await {
                     tracing::debug!(%error, "local Host connection ended");
                 }
             });
