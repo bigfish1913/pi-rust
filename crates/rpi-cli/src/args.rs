@@ -794,6 +794,19 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
         .errors
         .extend(fork_errors.into_iter().map(str::to_owned));
 
+    if result.native_tui
+        && result.unknown_flags.get("tui").is_some_and(|flag| {
+            flag == true
+                || flag
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case("false"))
+        })
+    {
+        result
+            .errors
+            .push("--native-tui cannot be combined with --tui".into());
+    }
+
     if result.host.is_some()
         && !result.mini
         && result.mode != Mode::Rpc
@@ -1303,6 +1316,23 @@ mod tests {
             a.unknown_flags.get("bind"),
             Some(&serde_json::Value::String("127.0.0.1".into()))
         );
+    }
+
+    #[test]
+    fn native_tui_rejects_an_enabled_rpc_frontend() {
+        for args in [
+            &["--native-tui", "--tui"][..],
+            &["--tui=help", "--native-tui"],
+        ] {
+            let parsed = parse_args(&s(args));
+            assert_eq!(
+                parsed.errors,
+                ["--native-tui cannot be combined with --tui"]
+            );
+        }
+        let parsed = parse_args(&s(&["--native-tui", "--tui=false"]));
+        assert!(parsed.native_tui);
+        assert!(parsed.errors.is_empty());
     }
 
     #[test]

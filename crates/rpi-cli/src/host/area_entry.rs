@@ -94,6 +94,7 @@ async fn run_installed_area_terminal(
         serde_json::json!({
             "name":connection.name, "host":connection.control.host_id.to_string(),
             "agent":connection.agent_id.to_string(), "session":connection.session_id,
+            "cwd":cwd.to_str(),
         }),
     )]
     .into_iter()

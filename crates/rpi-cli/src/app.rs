@@ -562,21 +562,19 @@ async fn run_inner() -> i32 {
         && crate::install::installed_tui_library().is_some()
         && !crate::interactive_tui::has_project_appearance_overrides(&cwd, project_trusted)
     {
-        if let Some(session_dir) = parsed.session_dir.as_deref().and_then(Path::to_str) {
+        if let (Some(project), Some(session_dir)) = (
+            cwd.to_str(),
+            parsed.session_dir.as_deref().and_then(Path::to_str),
+        ) {
             let restoring = parsed.continue_session || parsed.session.is_some();
             let session = restored_cwd.as_ref().and_then(|restored| {
                 restored.local_terminal_session(&launch_cwd, Path::new(session_dir))
             });
             if !restoring || session.is_some() {
-                // Only hand off restores to a frontend that can automatically
-                // continue a recovered run. Older frontends use the native TUI.
-                let flag = if restoring {
-                    "rpi-auto-tui-restore-v1"
-                } else {
-                    "rpi-auto-tui-v1"
-                };
+                // The frontend must use this frozen workspace, even if an
+                // extension changes the process cwd during registration.
                 parsed.unknown_flags.insert(
-                    flag.into(),
+                    "rpi-auto-tui-v2".into(),
                     serde_json::json!({
                         "screen": match parsed.tui_mode {
                             crate::args::TuiMode::Regular => "regular",
@@ -585,6 +583,7 @@ async fn run_inner() -> i32 {
                         "session": session.map(|(path, _)| path),
                         "sessionId": session.map(|(_, id)| id),
                         "sessionDir": session_dir,
+                        "cwd": project,
                     }),
                 );
             }
