@@ -105,8 +105,6 @@ rpi --version
 npm 安装器从 GitHub Releases 下载对应平台的二进制，并按包内固定的 SHA-256 校验值验证归档和可执行文件。
 支持 macOS（x64/ARM64）、Windows（x64）和 Linux（x64 glibc/musl、ARM64 glibc）。
 
-Shell、PowerShell 和全局 npm 安装器会在宿主支持时执行 `rpi install rpi-tui`。扩展安装后，仍然用 `rpi` 启动。`rpi --native-tui` 可在本次启动使用内置界面。Shell 加 `--without-tui`、PowerShell 加 `-WithoutTui`，或为 npm 设置 `RPI_INSTALL_TUI=0`，可跳过扩展安装。扩展下载失败时，仍可使用内置界面。通过其他渠道安装 rpi 后，可手动运行 `rpi install rpi-tui`。
-
 **通过 crates.io 安装**（需要 Rust 1.88 或更新版本）
 
 ```bash
@@ -123,6 +121,17 @@ scoop install rpi                                     # Windows
 ```
 
 在 macOS 上，Homebrew 配方目前支持 Apple 芯片。Intel Mac 可以使用提供 `x86_64-apple-darwin` 产物的版本的预编译安装脚本，也可以运行 `cargo install rpi-cli`。[winget 安装清单正在审核](https://github.com/microsoft/winget-pkgs/pull/444745)。
+
+**安装并启动终端前端**
+
+安装宿主后，运行 `rpi install --help`。如果帮助中列出了 `rpi install rpi-tui` 示例，就可以使用下面的命令。Shell、PowerShell 和全局 npm 安装器会尝试自动安装扩展。需要手动安装时，执行一次第一行；以后在项目目录运行第二行即可启动会话。
+
+```sh
+rpi install rpi-tui
+rpi
+```
+
+运行 `rpi --native-tui` 可在本次启动时使用内置界面。若要跳过自动安装，Shell 安装脚本可加 `--without-tui`，PowerShell 可加 `-WithoutTui`，全局 npm 安装可设置 `RPI_INSTALL_TUI=0`。扩展下载失败时，内置界面仍可使用。
 
 **从源码运行**
 

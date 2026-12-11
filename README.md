@@ -116,14 +116,6 @@ The npm installer downloads the matching GitHub Release binary and verifies both
 archive and executable SHA-256 checksums pinned in the package. It supports macOS
 (x64/ARM64), Windows (x64), and Linux (x64 glibc/musl and ARM64 glibc).
 
-The shell, PowerShell, and global npm installers also run `rpi install rpi-tui`
-when the installed rpi supports it. Once the extension is installed, launch
-with `rpi` as usual. Use `rpi --native-tui` for a one-launch rollback, or skip
-extension installation with `--without-tui` in the shell installer,
-`-WithoutTui` in PowerShell, or `RPI_INSTALL_TUI=0` with npm. The native binary
-remains usable if the extension download fails. For other installers, run
-`rpi install rpi-tui` after installing rpi.
-
 **From crates.io** (requires Rust 1.88+):
 
 ```bash
@@ -143,6 +135,17 @@ The Homebrew formula currently supports Apple silicon on macOS. Intel Macs can
 use the prebuilt installer for releases with an `x86_64-apple-darwin` asset, or
 `cargo install rpi-cli`. A winget manifest is [open for
 review](https://github.com/microsoft/winget-pkgs/pull/444745).
+
+**Install and launch the terminal frontend**
+
+After installing the host, check `rpi install --help` for the `rpi install rpi-tui` example. On supported hosts, the shell, PowerShell, and global npm installers already attempt this step. To install the frontend manually, run the first command once. Run the second from your project directory to start a session.
+
+```sh
+rpi install rpi-tui
+rpi
+```
+
+Use `rpi --native-tui` to select the built-in interface for one launch. To skip automatic extension installation, use `--without-tui` with the shell installer, `-WithoutTui` with PowerShell, or `RPI_INSTALL_TUI=0` with npm. If the extension download fails, the built-in interface remains available.
 
 **From source:**
 
