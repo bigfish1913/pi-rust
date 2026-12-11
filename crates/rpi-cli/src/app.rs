@@ -560,6 +560,7 @@ async fn run_inner() -> i32 {
             std::io::stdout().is_terminal(),
         )
         && crate::install::installed_tui_library().is_some()
+        && !crate::interactive_tui::has_project_appearance_overrides(&cwd, project_trusted)
     {
         if let Some(session_dir) = parsed.session_dir.as_deref().and_then(Path::to_str) {
             let restoring = parsed.continue_session || parsed.session.is_some();

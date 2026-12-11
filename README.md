@@ -145,7 +145,7 @@ rpi install rpi-tui
 rpi
 ```
 
-Use `rpi --native-tui` to select the built-in interface for one launch. To skip automatic extension installation, use `--without-tui` with the shell installer, `-WithoutTui` with PowerShell, or `RPI_INSTALL_TUI=0` with npm. If the extension download fails, the built-in interface remains available.
+Use `rpi --native-tui` to select the built-in interface for one launch. Automatic local launches also use the built-in interface when a trusted project overrides terminal appearance settings. To skip automatic extension installation, use `--without-tui` with the shell installer, `-WithoutTui` with PowerShell, or `RPI_INSTALL_TUI=0` with npm. If the extension download fails, the built-in interface remains available.
 
 **From source:**
 

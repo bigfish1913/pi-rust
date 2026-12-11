@@ -206,6 +206,7 @@ pub struct RegisteredHandler {
     /// Platforms this handler's plugin supports (empty = all). Matched against
     /// [`current_platform`].
     pub platforms: Vec<String>,
+    ephemeral_stdio_owner: bool,
     pub handler: EventHandlerFn,
     pub user_data: *mut std::ffi::c_void,
 }
@@ -673,6 +674,7 @@ impl ExtensionRegistry {
                 plugin,
                 priority: self.priority,
                 platforms: self.platforms.clone(),
+                ephemeral_stdio_owner: self.ephemeral_stdio_session,
                 handler,
                 user_data,
             });
@@ -754,7 +756,12 @@ impl ExtensionRegistry {
             });
         if value.get("ownsStdio").and_then(|v| v.as_bool()) == Some(true) {
             self.record_stdio_claim();
-            self.ephemeral_stdio_session |= value["stdioSession"].as_str() == Some("ephemeral");
+            if value["stdioSession"].as_str() == Some("ephemeral") {
+                self.ephemeral_stdio_session = true;
+                for handler in self.handlers.iter_mut().flatten() {
+                    handler.ephemeral_stdio_owner = true;
+                }
+            }
         }
         self.apply_declaration(priority, platforms);
         true
@@ -1230,6 +1237,22 @@ impl RegistrySnapshot {
         }
     }
 
+    pub(crate) fn lifecycle_handlers_for(
+        &self,
+        tag: EventTag,
+    ) -> impl Iterator<Item = &RegisteredHandler> {
+        // The launcher owns stdio and has only a temporary session. Other
+        // extensions receive these hooks from the actual session process.
+        let owner_only = self.ephemeral_stdio_session()
+            && matches!(
+                tag,
+                EventTag::BeforeTuiStart | EventTag::SessionStart | EventTag::SessionShutdown
+            );
+        self.handlers_for(tag)
+            .iter()
+            .filter(move |handler| !owner_only || handler.ephemeral_stdio_owner)
+    }
+
     /// The `resources_discover` handlers, registration order (B5b). Empty when
     /// no plugin registered a discovery handler.
     pub fn resources_discover(&self) -> &[ResourcesDiscoverHandler] {
@@ -1507,6 +1530,50 @@ mod tests {
         plain.absorb(claiming);
         assert!(plain.declared_owns_stdio());
         assert!(plain.snapshot().owns_stdio());
+    }
+
+    #[test]
+    fn ephemeral_stdio_lifecycle_only_reaches_the_launcher() {
+        let tags = [
+            EventTag::BeforeTuiStart,
+            EventTag::SessionStart,
+            EventTag::SessionShutdown,
+        ];
+        let mut session = ExtensionRegistry::new();
+        let mut launcher = ExtensionRegistry::new();
+        for tag in tags {
+            session.register_event_handler(
+                "session".into(),
+                tag,
+                noop_handler,
+                std::ptr::null_mut(),
+            );
+            assert_eq!(session.snapshot().lifecycle_handlers_for(tag).count(), 1);
+        }
+        launcher.register_event_handler(
+            "launcher".into(),
+            tags[1],
+            noop_handler,
+            std::ptr::null_mut(),
+        );
+        assert!(launcher.apply_declaration_json(r#"{"ownsStdio":true,"stdioSession":"ephemeral"}"#));
+        launcher.register_event_handler(
+            "launcher".into(),
+            tags[2],
+            noop_handler,
+            std::ptr::null_mut(),
+        );
+        session.absorb(launcher);
+
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.lifecycle_handlers_for(tags[0]).count(), 0);
+        for tag in [tags[1], tags[2]] {
+            let plugins: Vec<_> = snapshot
+                .lifecycle_handlers_for(tag)
+                .map(|handler| handler.plugin.as_str())
+                .collect();
+            assert_eq!(plugins, ["launcher"]);
+        }
     }
 
     #[test]

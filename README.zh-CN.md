@@ -131,7 +131,7 @@ rpi install rpi-tui
 rpi
 ```
 
-运行 `rpi --native-tui` 可在本次启动时使用内置界面。若要跳过自动安装，Shell 安装脚本可加 `--without-tui`，PowerShell 可加 `-WithoutTui`，全局 npm 安装可设置 `RPI_INSTALL_TUI=0`。扩展下载失败时，内置界面仍可使用。
+运行 `rpi --native-tui` 可在本次启动时使用内置界面。受信任的项目覆盖终端显示设置时，本地会话自动使用内置界面。若要跳过自动安装，Shell 安装脚本可加 `--without-tui`，PowerShell 可加 `-WithoutTui`，全局 npm 安装可设置 `RPI_INSTALL_TUI=0`。扩展下载失败时，内置界面仍可使用。
 
 **从源码运行**
 

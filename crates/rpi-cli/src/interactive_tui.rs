@@ -991,6 +991,27 @@ fn should_show_startup_listing(verbose: bool, quiet_startup: bool) -> bool {
     verbose || !quiet_startup
 }
 
+/// Keep project appearance overrides on the built-in frontend until the RPC
+/// frontend can resolve them from the session's trusted workspace.
+pub(crate) fn has_project_appearance_overrides(
+    cwd: &std::path::Path,
+    project_trusted: bool,
+) -> bool {
+    project_trusted
+        && crate::settings::load_project_settings(cwd)
+            .iter()
+            .any(|settings| {
+                settings.editor_padding_x.is_some()
+                    || settings.autocomplete_max_visible.is_some()
+                    || settings.hide_thinking_block.is_some()
+                    || settings.quiet_startup.is_some()
+                    || settings.show_terminal_progress().is_some()
+                    || settings.show_images().is_some()
+                    || settings.show_cache_miss_notices.is_some()
+                    || settings.collapse_changelog.is_some()
+            })
+}
+
 /// `project_settings` is ordered by precedence; an explicit `Some`
 /// wins even when the value is `false` or zero.
 fn resolve_tui_startup_settings(

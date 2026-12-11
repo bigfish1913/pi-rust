@@ -131,13 +131,17 @@ try {
         throw "Installed rpi could not run --version (exit code $LASTEXITCODE)."
     }
     if (-not $WithoutTui) {
-        $InstallHelp = & $Destination install --help
-        if (($InstallHelp -join "`n") -match 'rpi install rpi-tui ') {
-            & $Destination install rpi-tui
-            if ($LASTEXITCODE -ne 0) {
-                Write-Warning 'The RPC TUI could not be installed. rpi can still start with the built-in TUI.'
-                $global:LASTEXITCODE = 0
+        try {
+            $InstallHelp = & $Destination install --help
+            if ($LASTEXITCODE -ne 0) { throw "rpi install --help exited with code $LASTEXITCODE." }
+            if (($InstallHelp -join "`n") -match 'rpi install rpi-tui ') {
+                & $Destination install rpi-tui
+                if ($LASTEXITCODE -ne 0) { throw "rpi install rpi-tui exited with code $LASTEXITCODE." }
             }
+        }
+        catch {
+            Write-Warning "The RPC TUI could not be installed. rpi can still start with the built-in TUI. $($_.Exception.Message)"
+            $global:LASTEXITCODE = 0
         }
     }
 }
