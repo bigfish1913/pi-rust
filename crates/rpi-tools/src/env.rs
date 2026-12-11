@@ -711,13 +711,11 @@ mod capability_tests {
     async fn legacy_capabilities_keep_their_default_behavior() {
         let mut writer = LegacyAppender::default();
         let appender: &mut dyn AppendFile = &mut writer;
-        assert!(
-            appender
-                .append_with_receipt(b"frame\n")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(appender
+            .append_with_receipt(b"frame\n")
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(writer.0, b"frame\n");
         let reader: Arc<dyn ReadFile> = Arc::new(LegacyReader);
         assert_eq!(reader.byte_len().await.unwrap(), None);

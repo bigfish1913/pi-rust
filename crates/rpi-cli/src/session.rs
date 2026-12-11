@@ -34,11 +34,11 @@ use std::sync::{Arc, Mutex};
 use rpi_ai::Provider;
 use rpi_harness::agent_harness::AgentHarness;
 use rpi_harness::context_files::{format_project_context, load_project_context_files};
-use rpi_harness::session::Session;
 use rpi_harness::session::jsonl::{JsonlSessionMetadata, PreparedJsonlRestore};
 use rpi_harness::session::memory::{InMemorySessionStorage, SystemClock};
 use rpi_harness::session::session::DefaultIdGenerator;
 use rpi_harness::session::types::{ForkOptions, SessionMetadata};
+use rpi_harness::session::Session;
 use rpi_harness::types::{
     AgentHarnessOptions, AgentHarnessResources, AgentHarnessStreamOptions, DrivingMode,
     HarnessTool, HarnessToolExecution,
@@ -56,20 +56,20 @@ use crate::resource_dirs::{
 };
 use crate::startup_diagnostics::{Phase, StartupSpan};
 use rpi_extensions::{
-    ExtensionEmitter, ExtensionSession, PluginDiagnostics, PluginToolAdapter, TeeEmitter,
-    ToolPromptMetadata, emit_resources_discover,
+    emit_resources_discover, ExtensionEmitter, ExtensionSession, PluginDiagnostics,
+    PluginToolAdapter, TeeEmitter, ToolPromptMetadata,
 };
 
 mod discovery;
 mod prompt_sources;
 
 pub(crate) use discovery::read_session_source;
-pub use discovery::{
-    SessionFileEntry, SessionScope, SessionSummary, format_session_bytes,
-    list_session_files_in_scope_sync, list_session_files_sync, session_display_label,
-    short_session_id, summarize_session_file,
-};
 use discovery::{find_session_metadata, resolve_fork_source, resolve_restore_target};
+pub use discovery::{
+    format_session_bytes, list_session_files_in_scope_sync, list_session_files_sync,
+    session_display_label, short_session_id, summarize_session_file, SessionFileEntry,
+    SessionScope, SessionSummary,
+};
 pub(crate) use discovery::{
     list_session_metadata_in_dir, list_session_metadata_in_scope_in_dir, session_metadata_at,
 };
@@ -5149,17 +5149,13 @@ mod tests {
         let hook = extension_tool_result_hook(sessions.clone());
         let output = rpi_agent::AgentToolResult::text("exit 3: secret output");
         // No plugin, and a plugin without a transform: the result is untouched.
-        assert!(
-            invoke_test_result_hook(&hook, &output, true)
-                .await
-                .is_none()
-        );
+        assert!(invoke_test_result_hook(&hook, &output, true)
+            .await
+            .is_none());
         *sessions.lock().unwrap() = test_session(true, false);
-        assert!(
-            invoke_test_result_hook(&hook, &output, true)
-                .await
-                .is_none()
-        );
+        assert!(invoke_test_result_hook(&hook, &output, true)
+            .await
+            .is_none());
 
         // A transform added later (as by /reload) sees success and error results.
         *sessions.lock().unwrap() = test_session(false, true);
@@ -5479,15 +5475,13 @@ mod tests {
             .open(tmp.path().join("source.jsonl.lock"))
             .unwrap();
         fs2::FileExt::try_lock_exclusive(&lock).unwrap();
-        assert!(
-            import_session_file(
-                &source,
-                &tmp.path().to_string_lossy(),
-                &tmp.path().join("busy")
-            )
-            .await
-            .is_err()
-        );
+        assert!(import_session_file(
+            &source,
+            &tmp.path().to_string_lossy(),
+            &tmp.path().join("busy")
+        )
+        .await
+        .is_err());
         drop(lock);
         let mut corrupt = String::from_utf8(original.clone()).unwrap();
         corrupt = corrupt.replace(
@@ -5496,25 +5490,21 @@ mod tests {
         );
         assert_ne!(corrupt.as_bytes(), original.as_slice());
         crate::session::write_session_bytes(&progress, corrupt.as_bytes()).unwrap();
-        assert!(
-            import_session_file(
-                &source,
-                &tmp.path().to_string_lossy(),
-                &tmp.path().join("foreign")
-            )
-            .await
-            .is_err()
-        );
+        assert!(import_session_file(
+            &source,
+            &tmp.path().to_string_lossy(),
+            &tmp.path().join("foreign")
+        )
+        .await
+        .is_err());
         std::fs::remove_file(&progress).unwrap();
-        assert!(
-            import_session_file(
-                &source,
-                &tmp.path().to_string_lossy(),
-                &tmp.path().join("missing")
-            )
-            .await
-            .is_err()
-        );
+        assert!(import_session_file(
+            &source,
+            &tmp.path().to_string_lossy(),
+            &tmp.path().join("missing")
+        )
+        .await
+        .is_err());
     }
 
     /// Fork issue #13, async path: the `-r` picker's default scope must use the
@@ -5792,19 +5782,15 @@ mod tests {
 
         let trusted = validate_settings_for_reload(&args, &cwd, true);
         let untrusted = validate_settings_for_reload(&args, &cwd, false);
-        assert!(
-            trusted
-                .unwrap_err()
-                .contains("could not load project settings")
-        );
+        assert!(trusted
+            .unwrap_err()
+            .contains("could not load project settings"));
         assert!(untrusted.is_ok());
 
         std::fs::write(agent.join("settings.json"), "{ malformed").unwrap();
-        assert!(
-            validate_settings_for_reload(&args, &cwd, false)
-                .unwrap_err()
-                .contains("could not load global settings")
-        );
+        assert!(validate_settings_for_reload(&args, &cwd, false)
+            .unwrap_err()
+            .contains("could not load global settings"));
 
         let local_only = Args {
             dev_local_only: true,
@@ -6918,19 +6904,15 @@ mod tests {
                 let Err(error) = prepared else {
                     panic!("Host accepted an invalid binding from the final write");
                 };
-                assert!(
-                    error
-                        .to_string()
-                        .contains("invalid persisted resource binding")
-                );
+                assert!(error
+                    .to_string()
+                    .contains("invalid persisted resource binding"));
                 let lease_probe = repo.prepare_restore_by_jsonl_metadata(&meta).await.unwrap();
-                assert!(
-                    lease_probe
-                        .reserve_current_writer()
-                        .await
-                        .unwrap()
-                        .is_some()
-                );
+                assert!(lease_probe
+                    .reserve_current_writer()
+                    .await
+                    .unwrap()
+                    .is_some());
             } else {
                 let selection = SessionSelection::ByExactId {
                     id: meta.id.clone(),
@@ -7021,8 +7003,8 @@ mod tests {
         use rpi_ai::providers::faux::{FauxProvider, FauxScript};
         use rpi_harness::agent_harness::{AgentHarness, AgentLane, HarnessRunOutcome};
         use rpi_harness::session::jsonl::{
-            JsonlSessionCreateOptions, JsonlSessionRepo, JsonlSessionRepoOptions, JsonlV4Header,
-            encode_header,
+            encode_header, JsonlSessionCreateOptions, JsonlSessionRepo, JsonlSessionRepoOptions,
+            JsonlV4Header,
         };
         let tmp = tempfile::tempdir().unwrap();
         let sessions = tmp.path().join("sessions");

@@ -26,8 +26,8 @@
 //! - Directories are logical (`dirs` table); no real directories are created.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -3259,11 +3259,10 @@ mod tests {
         fs.rename_file(&path, &renamed, None).await.unwrap();
         assert!(!fs.exists(&path, None).await.unwrap());
         assert!(fs.exists(&renamed, None).await.unwrap());
-        assert!(
-            fs.has_file_with_suffix(&normalize(&root.join("s/--c--w--")), ".jsonl", None)
-                .await
-                .unwrap()
-        );
+        assert!(fs
+            .has_file_with_suffix(&normalize(&root.join("s/--c--w--")), ".jsonl", None)
+            .await
+            .unwrap());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3662,13 +3661,11 @@ two
         assert_eq!(reader.byte_len().await.unwrap(), Some(body.len() as u64));
         let got = reader.read_range(100, 64).await.unwrap();
         assert_eq!(got, body.as_bytes()[100..164].to_vec());
-        assert!(
-            reader
-                .read_range(body.len() as u64 + 5, 8)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(reader
+            .read_range(body.len() as u64 + 5, 8)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     /// 旧版本写的整块 BLOB 会话：首次 append 必须无损转行表（升级路径）。

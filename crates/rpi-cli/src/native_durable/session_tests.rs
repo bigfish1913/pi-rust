@@ -160,11 +160,9 @@ async fn native_durable_reload_reuses_session_binding_and_preserves_durable_stat
         crate::native_durable::COMMAND_DESCRIPTION
     );
     let initial_tools = harness.get_tools().await.unwrap();
-    assert!(
-        initial_tools
-            .iter()
-            .any(|tool| tool.tool.schema().name == "durable")
-    );
+    assert!(initial_tools
+        .iter()
+        .any(|tool| tool.tool.schema().name == "durable"));
     assert_eq!(service.snapshot().await.unwrap(), before);
     let foreign = ephemeral_session();
     foreign

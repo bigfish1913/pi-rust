@@ -116,20 +116,18 @@ async fn native_goal_outbox_smoke() {
         "Branch A"
     );
     let source = harness.view().get_leaf_id().await.unwrap().unwrap();
-    assert!(
-        harness
-            .view()
-            .find_entries_on_branch(
-                &EntryQuery {
-                    entry_type: Some("message"),
-                    ..Default::default()
-                },
-                &BranchBounds::default()
-            )
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(harness
+        .view()
+        .find_entries_on_branch(
+            &EntryQuery {
+                entry_type: Some("message"),
+                ..Default::default()
+            },
+            &BranchBounds::default()
+        )
+        .await
+        .unwrap()
+        .is_empty());
     // Neither branch navigation nor session switching dispatches a goal callback.
     harness
         .navigate_tree(None, false, None, None)
@@ -150,28 +148,22 @@ async fn native_goal_outbox_smoke() {
     );
 
     // A stale id never mutates the goal: the terminal tool rejects it.
-    assert!(
-        tool_named("goal_complete")
-            .execute(
-                "smoke",
-                json!({"goal_id": "stale", "summary": "done"}),
-                tokio_util::sync::CancellationToken::new(),
-                Arc::new(|_| {}),
-            )
-            .await
-            .is_err()
-    );
+    assert!(tool_named("goal_complete")
+        .execute(
+            "smoke",
+            json!({"goal_id": "stale", "summary": "done"}),
+            tokio_util::sync::CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .is_err());
 
-    assert!(
-        dispatch_session_event_async(&context, EventTag::TurnEnd)
-            .await
-            .is_none()
-    );
-    assert!(
-        dispatch_session_event_async(&context, EventTag::TurnEnd)
-            .await
-            .is_none()
-    );
+    assert!(dispatch_session_event_async(&context, EventTag::TurnEnd)
+        .await
+        .is_none());
+    assert!(dispatch_session_event_async(&context, EventTag::TurnEnd)
+        .await
+        .is_none());
     let shown = execute(json!({"action":"show"})).await.unwrap();
     // A maxed turn budget is its own stopped state since 0.3.0.
     assert_eq!(shown.details["goal"]["status"], "budget_limited");
@@ -193,11 +185,9 @@ async fn native_goal_outbox_smoke() {
         2,
         "one goal notice and one budget-pause notice"
     );
-    assert!(
-        dispatch_session_event_async(&context, EventTag::TurnEnd)
-            .await
-            .is_none()
-    );
+    assert!(dispatch_session_event_async(&context, EventTag::TurnEnd)
+        .await
+        .is_none());
     assert_eq!(
         harness
             .view()
