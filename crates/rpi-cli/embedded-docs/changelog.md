@@ -11,8 +11,6 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
-## [2.0.0](https://github.com/bigfish1913/pi-rust/compare/v1.1.0...v2.0.0) - 2026-12-08
-
 ### Fixed
 
 - *(ai)* keep the parsed prefix when streaming JSON is cut mid-member ([#549](https://github.com/bigfish1913/pi-rust/pull/549))

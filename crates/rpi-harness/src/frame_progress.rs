@@ -39,7 +39,9 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use rpi_agent::{AgentEmitter, AgentEvent, AgentMessage};
-use rpi_ai::frames::{reduce_frames, AssistantMessageFrame, AssistantMessageFrameEncoder};
+use rpi_ai::frames::{
+    reduce_stored_frames, AssistantMessageFrameEncoder, StoredAssistantMessageFrame,
+};
 use rpi_ai::types::{AssistantMessage, AssistantMessageEvent, StopReason, Usage};
 use tokio::sync::{mpsc, oneshot};
 
@@ -441,7 +443,7 @@ the latest committed partial; newer live output may be missing and the external 
 
 #[derive(Clone, Default)]
 pub(crate) struct VolatileStream {
-    frames: Vec<AssistantMessageFrame>,
+    frames: Vec<StoredAssistantMessageFrame>,
     committed_entries: Vec<String>,
 }
 #[derive(Default)]
@@ -764,7 +766,7 @@ pub(crate) async fn replay_run_streams(
                 }
             }
             if !committed {
-                match reduce_frames(&stream.frames) {
+                match reduce_stored_frames(&stream.frames) {
                     Ok(Some(partial)) => replayed.push(ReplayedStream {
                         stream_index,
                         entry_id: stream.committed_entries.last().cloned(),
@@ -797,7 +799,7 @@ pub(crate) async fn replay_run_streams(
             .into_iter()
             .map(LaneRecord::AssistantFrame),
     );
-    let mut streams: BTreeMap<usize, Vec<AssistantMessageFrame>> = BTreeMap::new();
+    let mut streams: BTreeMap<usize, Vec<StoredAssistantMessageFrame>> = BTreeMap::new();
     // Streams whose message is already an entry (committed mid-run by
     // commit-on-settle). Replaying one would duplicate it in the transcript.
     let mut cleared: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
@@ -830,7 +832,7 @@ pub(crate) async fn replay_run_streams(
                 let Some(value) = frame.frame else {
                     continue;
                 };
-                match serde_json::from_value::<AssistantMessageFrame>(value) {
+                match serde_json::from_value::<StoredAssistantMessageFrame>(value) {
                     Ok(decoded) => streams.entry(frame.stream_index).or_default().push(decoded),
                     Err(error) => tracing::warn!(
                         stream_index = frame.stream_index,
@@ -864,7 +866,7 @@ pub(crate) async fn replay_run_streams(
         if committed {
             continue;
         }
-        match reduce_frames(&frames) {
+        match reduce_stored_frames(&frames) {
             Ok(Some(partial)) => replayed.push(ReplayedStream {
                 stream_index: index,
                 entry_id: commits.get(&index).and_then(|ids| ids.last()).cloned(),
@@ -1066,7 +1068,10 @@ impl RecorderShared {
     fn take_frames(
         &self,
         event: &AssistantMessageEvent,
-    ) -> Option<(usize, impl Iterator<Item = AssistantMessageFrame> + use<>)> {
+    ) -> Option<(
+        usize,
+        impl Iterator<Item = StoredAssistantMessageFrame> + use<>,
+    )> {
         let mut state = self.state.lock().unwrap();
         let terminal = matches!(
             event,
@@ -1105,7 +1110,7 @@ impl RecorderShared {
     fn take_terminal_frames(
         &self,
         message: &AssistantMessage,
-    ) -> Option<(usize, Vec<AssistantMessageFrame>)> {
+    ) -> Option<(usize, Vec<StoredAssistantMessageFrame>)> {
         let (index, mut encoder) = self.state.lock().unwrap().current.take()?;
         Some((index, encoder.trailing_image_frames(message)))
     }
@@ -1218,7 +1223,7 @@ impl FrameRecordingEmitter {
     async fn record_frames(
         shared: &RecorderShared,
         index: usize,
-        frames: impl IntoIterator<Item = AssistantMessageFrame>,
+        frames: impl IntoIterator<Item = StoredAssistantMessageFrame>,
     ) {
         let mut frames = frames.into_iter().peekable();
         if frames.peek().is_none() {
