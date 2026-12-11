@@ -40,6 +40,7 @@ const COMMANDS: &[&str] = &[
     "get_context_files",
     "get_context_inventory",
     "get_messages",
+    "get_display_history",
     "get_message_summaries",
     "get_message_window",
     "get_history",
@@ -547,6 +548,16 @@ impl Session {
             _ => self.client.area_command(kind, msg).await,
         }
     }
+}
+
+pub(super) fn display_history_budget(request: &Value) -> Result<usize, String> {
+    let response = json!({
+        "type": "response", "id": request["id"], "command": "get_display_history",
+        "success": true, "data": null,
+    });
+    let envelope =
+        encode_frame(&response, MAX_FRAME_BYTES).map_err(|_| RESPONSE_TOO_LARGE.to_owned())?;
+    Ok(MAX_FRAME_BYTES - envelope.len() + b"null".len())
 }
 
 fn fit_terminal_history(response: &mut Value) -> Result<(), Failure> {

@@ -2045,7 +2045,7 @@ where
                 }
                 Ok(data)
             }
-            "get_display_history" if shell_context.is_some() => crate::rpc::message_queries::display_page(harness, &msg, shell_context.map(|ctx|&ctx.extension_session)).await,
+            "get_display_history" if shell_context.is_some() => crate::rpc::message_queries::display_page(harness, &msg, shell_context.map(|ctx|&ctx.extension_session), None).await,
             "get_tool_program_branch" => {
                 crate::rpc::tool_program_queries::branch(harness, &msg).await
             }

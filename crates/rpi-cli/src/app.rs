@@ -568,8 +568,15 @@ async fn run_inner() -> i32 {
                 restored.local_terminal_session(&launch_cwd, Path::new(session_dir))
             });
             if !restoring || session.is_some() {
+                // Only hand off restores to a frontend that can automatically
+                // continue a recovered run. Older frontends use the native TUI.
+                let flag = if restoring {
+                    "rpi-auto-tui-restore-v1"
+                } else {
+                    "rpi-auto-tui-v1"
+                };
                 parsed.unknown_flags.insert(
-                    "rpi-auto-tui-v1".into(),
+                    flag.into(),
                     serde_json::json!({
                         "screen": match parsed.tui_mode {
                             crate::args::TuiMode::Regular => "regular",

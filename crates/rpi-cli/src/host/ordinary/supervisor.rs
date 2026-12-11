@@ -1216,6 +1216,10 @@ impl Backend {
                 use crate::rpc::message_queries::{messages, GetMessagesRequest};
                 messages(&lane, harness, GetMessagesRequest::for_host(msg)).await
             }
+            "get_display_history" => {
+                let budget = super::super::area_rpc::display_history_budget(msg)?;
+                crate::rpc::message_queries::display_page(harness, msg, None, Some(budget)).await
+            }
             "get_message_summaries" => crate::rpc::message_queries::summaries(harness, msg).await,
             "get_message_window" => crate::rpc::message_queries::window(harness, msg).await,
             "get_history" => crate::modes::rpc_get_history(&lane, harness, msg).await,

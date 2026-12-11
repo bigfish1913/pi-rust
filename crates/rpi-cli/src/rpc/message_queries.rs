@@ -37,6 +37,7 @@ pub(crate) async fn display_page(
     harness: &AgentHarness,
     msg: &Value,
     session: Option<&crate::session::ExtensionSessionCell>,
+    max_bytes: Option<usize>,
 ) -> Result<Value, String> {
     use rpi_harness::session::types::{BranchBounds, EntryCursor, EntryOrder, EntryQuery};
     let limit = msg["limit"].as_u64().unwrap_or(80).clamp(1, 400) as usize;
@@ -63,9 +64,18 @@ pub(crate) async fn display_page(
             )
             .await
             .map_err(|e| e.to_string())?;
-        return Ok(
-            json!({"message":entries.first().map(|entry|display_row(entry,session)).transpose()?.flatten()}),
-        );
+        let row = entries
+            .first()
+            .map(|entry| display_row(entry, session))
+            .transpose()?
+            .flatten();
+        let row = match (row, max_bytes) {
+            (Some(row), Some(budget)) => {
+                Some(fit_display_row(row, budget.saturating_sub(b"{\"message\":}".len()))?.0)
+            }
+            (row, _) => row,
+        };
+        return Ok(json!({"message": row}));
     }
     let entries = if leaf.is_some() {
         harness
@@ -87,21 +97,67 @@ pub(crate) async fn display_page(
     } else {
         Vec::new()
     };
-    let more = entries.len() > limit;
-    let first = entries
-        .iter()
-        .take(limit)
-        .last()
-        .map(|entry| entry.seq().to_string());
+    let pending = harness.lane("main").has_pending_resume().await;
+    let mut page = json!({
+        "messages": [], "firstId": u64::MAX.to_string(), "hasMore": false,
+        "leafId": leaf, "pendingResume": pending,
+    });
+    // Reserve the longest possible cursor and one comma per accepted row.
+    let budget = max_bytes
+        .map(|max| {
+            max.checked_sub(display_json_size(&page)?)
+                .ok_or_else(|| "Display history exceeds the Host frame budget".to_owned())
+        })
+        .transpose()?;
+    let mut remaining = budget.unwrap_or(0);
     let mut rows = Vec::new();
-    for entry in entries.iter().take(limit).rev() {
+    let mut consumed: usize = 0;
+    for entry in entries.iter().take(limit) {
         if let Some(row) = display_row(entry, session)? {
+            let row = if let Some(budget) = budget {
+                let (row, size) = fit_display_row(row, budget.saturating_sub(1))?;
+                if size + 1 > remaining {
+                    break;
+                }
+                remaining -= size + 1;
+                row
+            } else {
+                row
+            };
             rows.push(row);
         }
+        consumed += 1;
     }
-    Ok(
-        json!({"messages":rows,"firstId":first,"hasMore":more,"leafId":leaf,"pendingResume":harness.lane("main").has_pending_resume().await}),
-    )
+    rows.reverse();
+    page["messages"] = Value::Array(rows);
+    page["firstId"] = json!(consumed
+        .checked_sub(1)
+        .map(|index| entries[index].seq().to_string()));
+    page["hasMore"] = json!(consumed < entries.len());
+    Ok(page)
+}
+
+fn fit_display_row(mut row: Value, budget: usize) -> Result<(Value, usize), String> {
+    let size = display_json_size(&row)?;
+    if size <= budget {
+        return Ok((row, size));
+    }
+    let omitted = json!({
+        "role": "entry",
+        "entryId": row["entryId"].take(),
+        "content": "Message exceeds the Host history frame limit.",
+    });
+    let size = display_json_size(&omitted)?;
+    if size > budget {
+        return Err("Display history row exceeds the Host frame budget".into());
+    }
+    Ok((omitted, size))
+}
+
+fn display_json_size(value: &Value) -> Result<usize, String> {
+    serde_json::to_vec(value)
+        .map(|json| json.len())
+        .map_err(|error| error.to_string())
 }
 
 fn display_row(
