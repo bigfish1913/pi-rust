@@ -478,7 +478,7 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
                             "function": {
                                 "name": tool.name,
                                 "description": tool.description,
-                                "parameters": tool.parameters.as_value(),
+                                "parameters": crate::schema::wire_parameters(tool.parameters.as_value()),
                             }
                         })
                     })
