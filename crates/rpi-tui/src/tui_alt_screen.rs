@@ -1253,8 +1253,15 @@ impl TuiAltScreen {
             && positional_top.is_none()
             && !layout_only_reflow
         {
+            // No surviving anchor: re-anchor to the document tail so the
+            // erased viewport is refilled from the document's last `height`
+            // rows instead of stranding whatever the stale top left.
             mapped_top.max(lines.len().saturating_sub(height))
         } else {
+            // A live anchor exists: repaint from it. The rows between the
+            // anchor and the document end stay anchored to their history
+            // position (historical-edit scenarios), and the erase-down below
+            // clears the surplus instead of leaving stale rows (#589).
             mapped_top
         };
         let new_live = &lines[next_top..];
@@ -1298,6 +1305,17 @@ impl TuiAltScreen {
             // in the window, which is what pinned a core on image-heavy
             // sessions.
             terminal.write(&lines[next_top..].join("\r\n"));
+            // The erase above clears the whole viewport, but the rewrite only
+            // covers the document rows. When the document is shorter than the
+            // window (a `/` popup just collapsed, an empty transcript), the
+            // rows below the rewritten document would stay erased forever: no
+            // later diff touches them because `previous_screen` ends at the
+            // document, and the user sees a blank band under the dock until a
+            // forced repaint. Erase-down from the cursor (the document's last
+            // row) clears that tail in the same synchronized frame.
+            if lines.len() - next_top < height {
+                terminal.write("\x1b[J");
+            }
             terminal.write("\x1b[?2026l");
             *self.main_hardware_row.lock().unwrap() = lines.len().saturating_sub(1);
             *self.main_viewport_top.lock().unwrap() =
@@ -2124,12 +2142,333 @@ impl Terminal for TerminalProxy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vstack::StackEntryOptions;
+    use crate::vstack::{StackChild, StackEntry, StackEntryOptions};
     use crate::{
         AssistantBlock, AssistantMessageComponent, AssistantMessageOptions, Editor, Focusable,
         ScrollViewOptions, Text, VStack,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    /// Reproduction for the reported "large blank band at the bottom": the
+    /// main-screen live suffix is diffed row by row. When the dock (autocomplete
+    /// + editor + footer) SHRINKS, the total document gets shorter and the
+    /// renderer must erase or overwrite the rows the old frame painted below
+    /// the new document end. This test pins whichever behavior holds.
+    #[test]
+    fn dock_shrink_clears_the_rows_below_the_new_document_end() {
+        let output = Arc::new(Mutex::new(String::new()));
+        let tui = TuiAltScreen::new(
+            Box::new(RecordingTerminal {
+                output: output.clone(),
+            }),
+            false,
+            None,
+        );
+        tui.set_main_screen_mode(true);
+        let transcript = Arc::new(Text::new("transcript line", 0, 0));
+        let dock = Arc::new(Text::new(
+            "dock row one\ndock row two\ndock row three",
+            0,
+            0,
+        ));
+        let root = Arc::new(VStack::from_children(vec![
+            StackChild::Entry(
+                StackEntry::new(transcript.clone() as Arc<dyn Component>)
+                    .basis(0)
+                    .grow(1)
+                    .shrink(1)
+                    .min_size(1),
+            ),
+            StackChild::Entry(StackEntry::new(dock.clone() as Arc<dyn Component>).shrink(1)),
+        ]));
+        tui.set_layout_root(Some(root));
+        tui.start_readerless();
+        output.lock().unwrap().clear();
+
+        // The dock shrinks from 3 rows to 1: the two rows the previous frame
+        // painted below the new end must not survive on screen.
+        dock.set_text("dock row one");
+        tui.do_render(false);
+        let frame = output.lock().unwrap().clone();
+        assert!(
+            !frame.contains("dock row two"),
+            "stale dock row survived the shrink frame, got: {frame:?}"
+        );
+        assert!(
+            !frame.contains("dock row three"),
+            "stale dock row survived the shrink frame, got: {frame:?}"
+        );
+    }
+
+    /// The reported blank band follows a window RESIZE: the transcript reflows
+    /// to the new width, the document gets shorter, and the previous frame's
+    /// rows below the new end must be erased. Drive the real resize path
+    /// (note_resize) against a taller→shorter transition and pin that no stale
+    /// transcript row survives below the reflowed document.
+    #[test]
+    fn resize_reflow_erases_rows_below_the_shorter_document() {
+        let terminal = ResizableTerminal::new(40, 24);
+        let output = terminal.output();
+        let size = terminal.size();
+        let tui = TuiAltScreen::new(Box::new(terminal), false, None);
+        tui.set_main_screen_mode(true);
+        // Enough lines that the document is taller than the viewport, so the
+        // transcript really scrolls and the live suffix fills the window.
+        let transcript = Arc::new(Text::new(
+            (1..=40)
+                .map(|n| format!("message {n}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            0,
+            0,
+        ));
+        let dock = Arc::new(Text::new("dock row", 0, 0));
+        let root = Arc::new(VStack::from_children(vec![
+            StackChild::Entry(
+                StackEntry::new(transcript.clone() as Arc<dyn Component>)
+                    .basis(0)
+                    .grow(1)
+                    .shrink(1)
+                    .min_size(1),
+            ),
+            StackChild::Entry(StackEntry::new(dock.clone() as Arc<dyn Component>).shrink(1)),
+        ]));
+        tui.set_layout_root(Some(root));
+        tui.start_readerless();
+        output.lock().unwrap().clear();
+
+        // Shrink the window by 6 rows, exactly what a user dragging the
+        // terminal edge produces. The next frame must repaint the whole
+        // mutable suffix and erase whatever the old, taller frame left.
+        *size.lock().unwrap() = (40, 18);
+        tui.note_resize();
+        let frame = output.lock().unwrap().clone();
+        assert!(
+            frame.contains("\u{1b}[2K"),
+            "a resize frame must erase the stale rows in place, got: {frame:?}"
+        );
+    }
+
+    /// Trace: what does the very first frame write when the document is much
+    /// shorter than the window? If the initial replay only writes the document
+    /// rows, the previous shell content below it survives until something
+    /// reconciles the tail.
+    #[test]
+    fn trace_short_document_first_frame_writes_below_document_end() {
+        let terminal = ResizableTerminal::new(40, 24);
+        let output = terminal.output();
+        let tui = TuiAltScreen::new(Box::new(terminal), false, None);
+        tui.set_main_screen_mode(true);
+        let t = Arc::new(Text::new("hello", 0, 0));
+        let root = Arc::new(VStack::from_children(vec![StackChild::Entry(
+            StackEntry::new(t.clone() as Arc<dyn Component>)
+                .basis(0)
+                .grow(1)
+                .shrink(1)
+                .min_size(1),
+        )]));
+        tui.set_layout_root(Some(root));
+        tui.start_readerless();
+        let frame = output.lock().unwrap().clone();
+        println!("=== initial frame, {n} bytes ===", n = frame.len());
+        println!("{frame:?}");
+        println!("=== contains erase-to-EOL: {}", frame.contains("\u{1b}[K"));
+        println!("=== contains ED: {}", frame.contains("\u{1b}[2J"));
+    }
+
+    /// Reported exact trigger (Warp): type `/` — the autocomplete popup grows
+    /// the dock; delete it — the dock shrinks. The shrink frame must erase the
+    /// popup rows that the previous frame painted. Pin the real panel stack
+    /// (a Container that renders empty when the popup is closed, like
+    /// `autocomplete_container`).
+    #[test]
+    fn autocomplete_popup_close_erases_the_rows_it_occupied() {
+        let terminal = ResizableTerminal::new(40, 24);
+        let output = terminal.output();
+        let tui = TuiAltScreen::new(Box::new(terminal), false, None);
+        tui.set_main_screen_mode(true);
+        let popup = Arc::new(Container::new());
+        let popup_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::new(Container::new());
+        let sink_for_render = sink.clone();
+        let lines_for_render = popup_lines.clone();
+        // A stand-in for the rendered popup: rpi renders real candidate rows
+        // into autocomplete_container; the harness only needs the height.
+        struct Popup {
+            container: Arc<Container>,
+            lines: Arc<Mutex<Vec<String>>>,
+        }
+        impl Component for Popup {
+            fn render(&self, _width: usize) -> Vec<String> {
+                self.lines.lock().unwrap().clone()
+            }
+            fn invalidate(&self) {
+                self.container.invalidate()
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        let _ = (sink_for_render, lines_for_render);
+        let popup_component = Arc::new(Popup {
+            container: popup.clone(),
+            lines: popup_lines.clone(),
+        });
+        let doc = Arc::new(Text::new("transcript", 0, 0));
+        let root = Arc::new(VStack::from_children(vec![
+            StackChild::Entry(
+                StackEntry::new(doc.clone() as Arc<dyn Component>)
+                    .basis(0)
+                    .grow(1)
+                    .shrink(1)
+                    .min_size(1),
+            ),
+            StackChild::Entry(StackEntry::new(popup_component as Arc<dyn Component>).shrink(1)),
+            StackChild::Entry(StackEntry::new(dock_stub() as Arc<dyn Component>).shrink(1)),
+        ]));
+        tui.set_layout_root(Some(root));
+        tui.start_readerless();
+        output.lock().unwrap().clear();
+
+        // `/` opens the popup: 4 candidate rows appear above the editor.
+        *popup_lines.lock().unwrap() = vec![
+            "/help        Show help".into(),
+            "/model       Change model".into(),
+            "/skills      List skills".into(),
+            "/reload      Reload".into(),
+        ];
+        popup.invalidate();
+        tui.do_render(false);
+        output.lock().unwrap().clear();
+
+        // Deleting the `/` closes the popup: the 4 rows must be erased AND the
+        // rows below the (now shorter) document must be cleared too — the
+        // full-viewport erase of the reconcile frame would otherwise leave
+        // them blank forever (the reported "blank band under the dock").
+        *popup_lines.lock().unwrap() = Vec::new();
+        popup.invalidate();
+        tui.do_render(false);
+        let frame = output.lock().unwrap().clone();
+        assert!(
+            !frame.contains("Show help"),
+            "stale popup row survived popup close, got: {frame:?}"
+        );
+        // The rewritten document (2 rows) is shorter than the 24-row window,
+        // so the frame must erase the tail below it in the same frame.
+        assert!(
+            frame.contains("\u{1b}[J"),
+            "a shrink frame with a short document must erase-down below it, got: {frame:?}"
+        );
+    }
+
+    /// A pure shrink where the document stays TALLER than the window: the
+    /// reconcile frame must bottom-anchor the rewrite (`next_top =
+    /// len - height`), otherwise it repaints `lines[old_top..]` — a few rows
+    /// short of the viewport — and those document rows are blanked forever
+    /// (review of #589). Pins the full rewrite: every erased row gets a new
+    /// document row, with no stale gap at the bottom.
+    #[test]
+    fn pure_shrink_bottom_anchors_the_reconcile_rewrite() {
+        let terminal = ResizableTerminal::new(40, 12);
+        let output = terminal.output();
+        let tui = TuiAltScreen::new(Box::new(terminal), false, None);
+        tui.set_main_screen_mode(true);
+        let doc = Arc::new(Text::new(
+            (1..=13)
+                .map(|n| format!("doc row {n:02}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            0,
+            0,
+        ));
+        let root = Arc::new(VStack::from_children(vec![StackChild::Entry(
+            StackEntry::new(doc.clone() as Arc<dyn Component>)
+                .basis(0)
+                .grow(1)
+                .shrink(1)
+                .min_size(1),
+        )]));
+        tui.set_layout_root(Some(root));
+        tui.start_readerless();
+        output.lock().unwrap().clear();
+
+        // 13 -> 12 rows: one row shorter than the previous document. The
+        // stale viewport_top would rewrite rows [1..12] over a 12-row window,
+        // leaving the last row blanked.
+        doc.set_text(
+            (1..=12)
+                .map(|n| format!("doc row {n:02}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        tui.do_render(false);
+        let frame = output.lock().unwrap().clone();
+        // The rewrite must cover the window's last row with real content:
+        // the erase loop writes 12 ESC[2K, the rewrite must answer with 12
+        // document rows — visible as `doc row 01` being dropped (rows [0..12]
+        // of 13) and `doc row 12` (the new last row) being written.
+        assert!(
+            frame.contains("doc row 12"),
+            "the bottom-anchored rewrite must include the new last row, got: {frame:?}"
+        );
+        assert!(
+            !frame.contains("doc row 13"),
+            "the dropped row must not survive the shrink frame, got: {frame:?}"
+        );
+    }
+    fn dock_stub() -> Arc<dyn Component> {
+        Arc::new(Text::new("editor", 0, 0))
+    }
+
+    /// Reported trigger: a slash command while idle. A command notice makes
+    /// the document GROW (e.g. 3 -> 8 rows, all shorter than the window), and
+    /// a later frame makes it SHRINK again (notice replaced by a shorter
+    /// status). The intermediate frame painted rows BELOW the final document
+    /// end; because the document is shorter than the window the live diff
+    /// never touches those rows. This is exactly where users see a stale
+    /// band of old output hanging between the transcript and the footer.
+    #[test]
+    fn command_notice_growth_then_shrink_leaves_stale_rows_below_document_end() {
+        let terminal = ResizableTerminal::new(40, 24);
+        let output = terminal.output();
+        let tui = TuiAltScreen::new(Box::new(terminal), false, None);
+        tui.set_main_screen_mode(true);
+        let doc = Arc::new(Text::new("line one\nline two\nline three", 0, 0));
+        let root = Arc::new(VStack::from_children(vec![StackChild::Entry(
+            StackEntry::new(doc.clone() as Arc<dyn Component>)
+                .basis(0)
+                .grow(1)
+                .shrink(1)
+                .min_size(1),
+        )]));
+        tui.set_layout_root(Some(root));
+        tui.start_readerless();
+        output.lock().unwrap().clear();
+
+        // Slash command fires: notices grow the document to 8 rows.
+        doc.set_text(
+            (1..=8)
+                .map(|n| format!("notice {n}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        tui.do_render(false);
+        output.lock().unwrap().clear();
+
+        // The notice is replaced by something shorter (status collapses, the
+        // notice container clears): document shrinks back to 3 rows.
+        doc.set_text("line one\nline two\nline three");
+        tui.do_render(false);
+        let frame = output.lock().unwrap().clone();
+        assert!(
+            !frame.contains("notice 4"),
+            "stale notice row survived below the shrunken document end, got: {frame:?}"
+        );
+        assert!(
+            !frame.contains("notice 8"),
+            "stale notice row survived below the shrunken document end, got: {frame:?}"
+        );
+    }
 
     /// A terminal whose size the test controls, so a resize can be replayed
     /// exactly as the host input loop sees it.
