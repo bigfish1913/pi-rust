@@ -211,3 +211,25 @@ async fn split_turn_turn_prefix_error_maps_to_summarization_failed() {
 
     let _ = CompactionError::summarization_failed("");
 }
+
+#[tokio::test]
+async fn split_turn_rejects_unusable_prefix_summary() {
+    let preparation = split_preparation(vec![user_message("Continue the synthetic task.")]);
+    for summary in [
+        "No conversation history was provided.",
+        "## Goal\n## Progress",
+    ] {
+        let script = FauxScript::new();
+        script.set_responses(vec![
+            FauxStep::text("## Goal\nPreserve the synthetic task."),
+            FauxStep::text(summary),
+        ]);
+        let provider = FauxProvider::new(script);
+        let model = provider.default_model().clone();
+        let err = compact(&preparation, &llm_options(provider.clone(), model))
+            .await
+            .expect_err("unusable turn-prefix summary must fail compaction");
+        assert_eq!(err.code.as_str(), "summarization_failed", "{summary:?}");
+        assert_eq!(provider.state().call_count.load(Ordering::Relaxed), 2);
+    }
+}
