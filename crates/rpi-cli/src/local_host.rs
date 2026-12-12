@@ -532,7 +532,16 @@ async fn serve_session(
     };
     let idle_timeout = (startup.profile.idle_timeout_seconds != 0)
         .then(|| Duration::from_secs(u64::from(startup.profile.idle_timeout_seconds)));
-    let plugin_images = Arc::new(rpi_extensions::SharedPluginImages::default());
+    // Workers have separate address spaces even when the Host area is reused.
+    let plugin_images = Arc::new(
+        host_directory(&home, DEFAULT_AREA)
+            .map(|root| {
+                rpi_extensions::SharedPluginImages::with_cache_directory(
+                    root.join("plugin-images-v1"),
+                )
+            })
+            .unwrap_or_default(),
+    );
     if open.version != VERSION {
         return write_json(
             &mut output,

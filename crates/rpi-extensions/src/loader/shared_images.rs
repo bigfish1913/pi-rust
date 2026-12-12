@@ -1,6 +1,8 @@
 //! Library images owned by one local Host. Each registration still owns its
 //! own loader reference, callback context, and shutdown receipt.
 
+mod disk;
+
 use super::{open_library, PluginLoadError};
 use libloading::Library;
 use std::collections::HashMap;
@@ -15,6 +17,7 @@ use tempfile::TempDir;
 /// Keeps opted-in library images warm across sessions of a local Host.
 #[derive(Default)]
 pub struct SharedPluginImages {
+    disk: Option<disk::ImageCache>,
     images: Mutex<HashMap<PathBuf, Arc<ImageSlot>>>,
 }
 
@@ -55,6 +58,31 @@ impl FileVersion {
 }
 
 impl SharedPluginImages {
+    /// Reuse verified, opted-in image files across local Host workers.
+    /// Supply a dedicated directory under a trusted, private parent.
+    /// Unavailable caches fall back to private copies.
+    pub fn with_cache_directory(root: PathBuf) -> Self {
+        Self {
+            disk: disk::ImageCache::new(root),
+            ..Self::default()
+        }
+    }
+
+    fn cached_library(
+        &self,
+        path: &Path,
+        identity: &Path,
+        version: FileVersion,
+    ) -> Option<(TempDir, PathBuf, Library)> {
+        let cache = self.disk.as_ref()?;
+        let (stage, module) = empty_stage(path).ok()?;
+        if !cache.link(identity, &module, version) {
+            return None;
+        }
+        let library = open_library(path, &module).ok()?;
+        supports_shared_sessions(&library, &module).then_some((stage, module, library))
+    }
+
     pub(super) fn open(
         &self,
         path: &Path,
@@ -87,9 +115,19 @@ impl SharedPluginImages {
             };
         }
 
-        let (stage, module) = stage_library(path, identity, version)?;
-        let library = open_library(path, &module)?;
-        let (retired, opened) = if supports_shared_sessions(&library, &module) {
+        let (stage, module, library, shared) = match self.cached_library(path, identity, version) {
+            Some((stage, module, library)) => (stage, module, library, true),
+            None => {
+                let (stage, module) = stage_library(path, identity, version)?;
+                let library = open_library(path, &module)?;
+                let shared = supports_shared_sessions(&library, &module);
+                if let (true, Some(cache)) = (shared, &self.disk) {
+                    let _ = cache.publish(identity, &module);
+                }
+                (stage, module, library, shared)
+            }
+        };
+        let (retired, opened) = if shared {
             let image = Arc::new(SharedImage {
                 module,
                 _library: library,
@@ -119,11 +157,7 @@ impl SharedPluginImages {
     }
 }
 
-fn stage_library(
-    path: &Path,
-    identity: &Path,
-    version: FileVersion,
-) -> Result<(TempDir, PathBuf), PluginLoadError> {
+fn empty_stage(path: &Path) -> Result<(TempDir, PathBuf), PluginLoadError> {
     let stage_error = |source| PluginLoadError::Stage {
         path: path.to_path_buf(),
         source,
@@ -140,6 +174,19 @@ fn stage_library(
         ))
     })?;
     let module = stage.path().join(name);
+    Ok((stage, module))
+}
+
+fn stage_library(
+    path: &Path,
+    identity: &Path,
+    version: FileVersion,
+) -> Result<(TempDir, PathBuf), PluginLoadError> {
+    let stage_error = |source| PluginLoadError::Stage {
+        path: path.to_path_buf(),
+        source,
+    };
+    let (stage, module) = empty_stage(path)?;
     fs::copy(identity, &module).map_err(stage_error)?;
     if FileVersion::read(identity).ok() != Some(version) {
         return Err(stage_error(std::io::Error::other(
