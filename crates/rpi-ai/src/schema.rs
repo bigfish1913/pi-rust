@@ -11,9 +11,9 @@
 
 use crate::error::AiError;
 use crate::types::{Tool, ToolCall};
-use jsonschema::paths::PathChunk;
 use jsonschema::JSONSchema;
-use serde_json::{json, Map, Value};
+use jsonschema::paths::PathChunk;
+use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -397,7 +397,7 @@ pub fn validate_tool_arguments(tool: &Tool, tool_call: &ToolCall) -> Result<Valu
             Err(e) => {
                 return Err(AiError::Schema {
                     message: format!("could not compile tool schema for {:?}: {e}", tool.name),
-                })
+                });
             }
         },
     };
@@ -642,54 +642,71 @@ pub fn has_top_level_combinators(schema: &Value) -> bool {
     })
 }
 
-/// The copy of a tool's parameter schema sent to the model: the schema with top-level
-/// combinators removed. Nested combinators (inside `properties`) are kept.
-///
-/// When the parameters live only inside a combinator (for example `{"oneOf":[{...object...}]}`),
-/// the object branches' `properties` are merged into a plain object schema, so the model still
-/// sees every parameter name and type. A property that branches define differently keeps every
-/// alternative as a nested `anyOf` (allowed below the top level). Requirements inside branches
-/// are dropped (they may differ per branch); the full schema still validates the call. The result
-/// is always an object schema.
+/// Build a provider-facing copy. Collect positive object branches and both
+/// conditional outcomes, leaving property schemas and the validator intact.
+/// A negative schema describes forbidden fields, so do not advertise them.
 pub fn wire_parameters(schema: &Value) -> Value {
     let mut wire = schema.clone();
+    if !has_top_level_combinators(schema) {
+        return wire;
+    }
     let Some(map) = wire.as_object_mut() else {
         return wire;
     };
-    // Each property's distinct definitions across branches, in first-seen order.
-    let mut alternatives: Vec<(String, Vec<Value>)> = Vec::new();
-    for key in ["allOf", "anyOf", "oneOf"] {
-        for branch in map.get(key).and_then(Value::as_array).into_iter().flatten() {
-            if let Some(props) = branch.get("properties").and_then(Value::as_object) {
-                for (name, prop) in props {
-                    match alternatives.iter_mut().find(|(n, _)| n == name) {
-                        Some((_, seen)) if !seen.contains(prop) => seen.push(prop.clone()),
-                        Some(_) => {}
-                        None => alternatives.push((name.clone(), vec![prop.clone()])),
-                    }
+    // Follow only local JSON Pointers. Visit each node once, including when
+    // recursive definitions or several refs point back to the same branch.
+    let mut pending = vec![(schema, false)];
+    let mut visited = HashSet::new();
+    let mut alternatives = std::collections::BTreeMap::<&str, Vec<&Value>>::new();
+    while let Some((node, predicate)) = pending.pop() {
+        if !visited.insert((std::ptr::from_ref(node), predicate)) {
+            continue;
+        }
+        if let Some(props) = node.get("properties").and_then(Value::as_object) {
+            for (name, prop) in props {
+                let seen = alternatives.entry(name).or_default();
+                // A predicate-only field may take other values in the else branch.
+                if !predicate && !seen.contains(&prop) {
+                    seen.push(prop);
                 }
             }
         }
-    }
-    let mut branch_properties = Map::new();
-    for (name, mut seen) in alternatives {
-        let merged = if seen.len() == 1 {
-            seen.remove(0)
-        } else {
-            json!({"anyOf": seen})
-        };
-        branch_properties.insert(name, merged);
+        if let Some(target) = node
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| reference.strip_prefix('#'))
+            .and_then(|pointer| schema.pointer(pointer))
+        {
+            pending.push((target, predicate));
+        }
+        for key in ["else", "then", "if"] {
+            if let Some(branch) = node.get(key) {
+                pending.push((branch, predicate || key == "if"));
+            }
+        }
+        for key in ["oneOf", "anyOf", "allOf"] {
+            if let Some(branches) = node.get(key).and_then(Value::as_array) {
+                pending.extend(branches.iter().rev().map(|branch| (branch, predicate)));
+            }
+        }
     }
     for key in TOP_LEVEL_COMBINATORS {
         map.remove(key);
     }
-    if !branch_properties.is_empty() {
+    if !alternatives.is_empty() {
         let properties = map
             .entry("properties")
             .or_insert_with(|| Value::Object(Map::new()));
         if let Some(properties) = properties.as_object_mut() {
-            for (name, prop) in branch_properties {
-                properties.entry(name).or_insert(prop);
+            for (name, definitions) in alternatives {
+                // Existing root fields retain their declared constraints.
+                properties
+                    .entry(name)
+                    .or_insert_with(|| match definitions.as_slice() {
+                        [] => json!({}),
+                        [only] => (*only).clone(),
+                        _ => json!({"anyOf": definitions}),
+                    });
             }
         }
     }
@@ -702,6 +719,34 @@ pub fn wire_parameters(schema: &Value) -> Value {
 mod wire_tests {
     use super::wire_parameters;
     use serde_json::json;
+
+    #[test]
+    fn conditional_outcomes_and_recursive_local_refs_keep_their_parameters() {
+        let schema = json!({
+            "type":"object",
+            "$defs":{"a/b":{"allOf":[{"$ref":"#/$defs/a~1b"},{"properties":{"payload":{"type":"string"}}}]}},
+            "if":{"properties":{"kind":{"const":"upload"}}},
+            "then":{"oneOf":[{"$ref":"#/$defs/a~1b"},{"properties":{"url":{"type":"string"}}}]},
+            "else":{"properties":{"path":{"type":"string"}}},
+            "not":{"properties":{"forbidden":{"type":"string"}}}
+        });
+        let wire = wire_parameters(&schema);
+        assert_eq!(
+            wire["properties"],
+            json!({
+                "kind":{}, "payload":{"type":"string"},
+                "url":{"type":"string"}, "path":{"type":"string"}
+            })
+        );
+        assert_eq!(wire["$defs"], schema["$defs"]);
+        assert!(schema.get("then").is_some());
+    }
+
+    #[test]
+    fn plain_schemas_remain_unchanged() {
+        let plain = json!({"$ref":"#/$defs/input","$defs":{"input":{"type":"object"}}});
+        assert_eq!(wire_parameters(&plain), plain);
+    }
 
     #[test]
     fn top_level_combinators_are_dropped_and_nested_ones_kept() {
