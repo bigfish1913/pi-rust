@@ -50,13 +50,70 @@ pub(super) fn configure_resource_autocomplete(
 }
 
 #[allow(dead_code)]
-pub(super) fn skill_commands_enabled(
-    global: &crate::settings::Settings,
-    project: &[crate::settings::Settings],
-) -> bool {
-    preferred_project_setting(project, |s| s.enable_skill_commands)
-        .or(global.enable_skill_commands)
-        .unwrap_or(true)
+pub(super) use crate::settings::skill_commands_enabled;
+
+/// Build the command list installed at startup and reinstalled after a
+/// successful reload: builtins/extensions first, then the session's resource
+/// commands. Skills enter the list as `/skill:<name>` entries (pi syntax) and
+/// templates as `/<name>`; duplicates keep the first (dispatch-priority) entry.
+pub(super) fn resource_slash_command_entries(
+    commands: Vec<SlashCommandEntry>,
+    resources: &rpi_harness::types::AgentHarnessResources,
+    enable_skill_commands: bool,
+) -> Vec<SlashCommandEntry> {
+    let entries = crate::resource_commands::resource_completion_entries(resources);
+    // Builtins/extensions are already in dispatch order. Deduplicate first-wins,
+    // then reserve hidden builtins and aliases against resource commands too.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut all = commands;
+    all.retain(|command| seen.insert(command.name.clone()));
+    seen.extend(super::builtin_reserved_names(false));
+    for (name, description) in entries.templates.into_iter().chain(entries.skills) {
+        if !enable_skill_commands && name.starts_with("/skill:") {
+            continue;
+        }
+        let name = if name.starts_with('/') {
+            name
+        } else {
+            format!("/{name}")
+        };
+        if seen.insert(name.clone()) {
+            all.push(SlashCommandEntry { name, description });
+        }
+    }
+    all
+}
+
+/// Assemble the live provider stack the terminal editor consults: extension
+/// argument suggestions first (they own the popup inside a command's argument
+/// region), then plugin-contributed completion, then the slash-command provider
+/// (built-ins merged with resource commands), then file paths. Startup builds
+/// it once; `/reload` rebuilds it so the skill + template lists track the
+/// refreshed resources without restarting the session.
+pub(super) fn build_resource_autocomplete(
+    commands: Vec<SlashCommandEntry>,
+    extension_session: crate::session::ExtensionSessionCell,
+    cwd: &std::path::Path,
+) -> CombinedAutocompleteProvider {
+    let mut combined = CombinedAutocompleteProvider::new();
+    // Argument suggestions first: they own the popup once the caret is
+    // inside a plugin command's argument region (`/msg a|`); the slash
+    // provider takes over only inside the command token (`/m|sg`).
+    combined.add_provider(Arc::new(ExtensionArgumentProvider::new(
+        extension_session.clone(),
+    )));
+    // Then plugin-contributed completion (pi's `addAutocompleteProvider`
+    // stacks on top of the built-in provider): their candidates are the
+    // specific ones (`#document`), and a plugin with no opinion falls
+    // through to the built-ins.
+    for provider in super::plugin_autocomplete::providers(extension_session) {
+        combined.add_provider(provider);
+    }
+    combined.add_provider(Arc::new(SlashCommandAutocompleteProvider::new(commands)));
+    combined.add_provider(Arc::new(FilePathAutocompleteProvider::with_root(
+        cwd.to_path_buf(),
+    )));
+    combined
 }
 
 /// Refresh the autocomplete suggestion list from the current editor text +
