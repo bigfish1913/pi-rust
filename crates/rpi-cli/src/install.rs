@@ -2141,6 +2141,7 @@ Examples:
   rpi install rpi-todo --build
   rpi install --path . --force
 
+Run `rpi` for the default TUI or `rpi --console` for simple line-by-line chat.
 Use `rpi package update` to update an Agent package. A missing or incompatible
 prebuilt release is an error; use --build to compile a published extension."
     );

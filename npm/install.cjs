@@ -6,13 +6,17 @@ const { dirname, join } = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { distributionFor, download, installedBinary, targetFor, verifyBinary, verifyHash } = require('./lib.cjs');
 
-function installGlobalTui(binary) {
+function showTerminalTips(binary) {
   if (process.env.npm_config_global !== 'true' || process.env.RPI_INSTALL_TUI === '0') return;
   const help = spawnSync(binary, ['install', '--help'], { encoding: 'utf8' });
-  if (help.status !== 0 || !help.stdout.includes('rpi install rpi-tui ')) return;
-  const result = spawnSync(binary, ['install', 'rpi-tui'], { stdio: 'inherit' });
-  if (result.status !== 0) {
-    console.warn('@bigfishnpm/rpi: the RPC TUI could not be installed. rpi can still start with the built-in TUI.');
+  if (help.status !== 0) return;
+  if (help.stdout.includes('rpi install rpi-tui ')) {
+    console.error('@bigfishnpm/rpi: Run "rpi" to open the TUI. To try the recommended extension, run "rpi install rpi-tui", then "rpi".');
+  } else if (help.stdout.includes('--github <owner/repo>')) {
+    console.error('@bigfishnpm/rpi: To install the recommended TUI extension, run "rpi install rpi-tui --github pi-rust/rpi-extension". Then run "rpi --tui".');
+  }
+  if (help.stdout.includes('rpi --console')) {
+    console.error('@bigfishnpm/rpi: For simple line-by-line chat, run "rpi --console".');
   }
 }
 
@@ -25,7 +29,7 @@ async function install() {
   if (existsSync(destination)) {
     try {
       verifyBinary(destination, distribution);
-      installGlobalTui(destination);
+      showTerminalTips(destination);
       return;
     } catch {
       // Replace an incomplete or outdated installation only after verification.
@@ -64,7 +68,7 @@ async function install() {
     copyFileSync(extracted, staged);
     chmodSync(staged, 0o755);
     renameSync(staged, destination);
-    installGlobalTui(destination);
+    showTerminalTips(destination);
   } finally {
     if (staged) rmSync(staged, { force: true });
     rmSync(temporary, { recursive: true, force: true });

@@ -1114,6 +1114,20 @@ fn add_user_message_renders_a_visible_user_bubble() {
 }
 
 #[test]
+fn native_tui_notice_recommends_install_or_launch() {
+    for installed in [false, true] {
+        let container = Arc::new(Container::new());
+        add_note_message(&container, &native_tui_notice(installed));
+        let text = strip_ansi(&container.render(100).join("\n"));
+        assert!(text.contains("no longer receives updates"));
+        assert!(text.contains("will be removed"));
+        assert!(text.contains("rpi --console"));
+        assert_eq!(text.contains("rpi install rpi-tui"), !installed);
+        assert_eq!(text.contains("rpi --tui"), installed);
+    }
+}
+
+#[test]
 fn verbose_overrides_quiet_startup_listing() {
     assert!(should_show_startup_listing(false, false));
     assert!(should_show_startup_listing(true, false));

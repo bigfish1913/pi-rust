@@ -108,10 +108,11 @@ PATH, then run `rpi --version`. Append `-DryRun` to preview, or use
 **From npm** (requires Node.js 20+; no Rust toolchain needed):
 
 ```bash
-npm install -g @bigfishnpm/rpi
+npm install -g --foreground-scripts @bigfishnpm/rpi
 rpi --version
 ```
 
+Use `--foreground-scripts` to see the TUI installation messages.
 The npm installer downloads the matching GitHub Release binary and verifies both
 archive and executable SHA-256 checksums pinned in the package. It supports macOS
 (x64/ARM64), Windows (x64), and Linux (x64 glibc/musl and ARM64 glibc).
@@ -136,16 +137,20 @@ use the prebuilt installer for releases with an `x86_64-apple-darwin` asset, or
 `cargo install rpi-cli`. A winget manifest is [open for
 review](https://github.com/microsoft/winget-pkgs/pull/444745).
 
-**Install and launch the terminal frontend**
+**Choose a terminal interface**
 
-After installing the host, check `rpi install --help` for the `rpi install rpi-tui` example. On supported hosts, the shell, PowerShell, and global npm installers already attempt this step. To install the frontend manually, run the first command once. Run the second from your project directory to start a session.
+Run `rpi` to open the TUI by default. The host installers show the extension command and leave installation up to you. To try the recommended `rpi-tui` extension, install it once, then run `rpi` from your project directory.
 
 ```sh
 rpi install rpi-tui
 rpi
 ```
 
-Use `rpi --native-tui` to select the built-in interface for one launch. Automatic local launches also use the built-in interface if the installed extension lacks workspace-handoff support or a trusted project overrides terminal appearance settings. To skip automatic extension installation, use `--without-tui` with the shell installer, `-WithoutTui` with PowerShell, or `RPI_INSTALL_TUI=0` with npm. If the extension download fails, the built-in interface remains available.
+For simple line-by-line chat, run `rpi --console`. Type `/exit` to quit. The console works without extensions.
+
+Without the extension, `rpi` still opens the built-in TUI. It no longer receives updates and will be removed in a future release. You can still select it for one launch with `rpi --native-tui`. Local sessions also fall back to the built-in TUI when the extension lacks workspace handoff support or a trusted project overrides terminal appearance settings.
+
+On older hosts, check `rpi install --help` and `rpi --help` for supported commands.
 
 **From source:**
 
@@ -177,7 +182,8 @@ AgentEnd observed; tool ran against OsExecutionEnv.
 
 ```bash
 export ANTHROPIC_API_KEY=...          # or OPENAI_API_KEY for OpenAI
-rpi                                   # interactive TUI
+rpi                                   # default TUI
+rpi --console                         # simple line-by-line chat
 rpi -p "summarize the README"         # one-shot
 rpi --mode json -p "list the crates"  # machine-readable event stream
 rpi --mini -p "explain this error"    # one-shot without saving the session

@@ -7,11 +7,7 @@
 //! - [`json`] — single-shot streaming: emit each harness event as a JSON line
 //!   on stdout, then the final outcome. Mirrors TS `runPrintMode`
 //!   (`mode === "json"`) + [`json_event::toJsonEvent`].
-//! - [`interactive`] — a minimal line-oriented REPL: read prompts from stdin,
-//!   run each, print the assistant text, loop until EOF / `/exit`. v1 does NOT
-//!   port the TS `InteractiveMode` TUI (`modes/interactive/*` — a full terminal
-//!   UI with Ink/React components); this is a deliberately minimal replacement,
-//!   documented in the initial port notes (retired).
+//! - [`interactive`] — TUI by default, or line-by-line chat with `--console`.
 //!
 //! All three drive the same `AgentHarness` via `AgentLane::prompt_text`.
 
@@ -3950,7 +3946,9 @@ pub(crate) async fn interactive_with_terminal(
     let force_tui = std::env::var("RPI_FORCE_TUI")
         .map(|v| v == "1")
         .unwrap_or(false);
-    let code = if terminal.is_host() || force_tui || crate::interactive_tui::is_tui_supported() {
+    let code = if terminal.is_host()
+        || (!args.console() && (force_tui || crate::interactive_tui::is_tui_supported()))
+    {
         // Use TUI-based interactive mode. The TUI future is intentionally
         // heap-allocated: its large state machine otherwise overflows the
         // default Windows main-thread stack before its body starts polling.
@@ -3965,7 +3963,8 @@ pub(crate) async fn interactive_with_terminal(
         ))
         .await
     } else {
-        // Fall back to simple REPL. No transcript container to hold notes, so
+        drop(event_rx);
+        // The console has no transcript container to hold notes, so
         // the startup notices print as plain lines instead.
         for notice in &reload_context.startup_notices {
             eprintln!("note: {notice}");
@@ -3999,7 +3998,7 @@ pub(crate) async fn interactive_with_terminal(
     code
 }
 
-/// Simple REPL-based interactive mode (fallback for non-TTY environments).
+/// Line-oriented chat selected by `--console` or used when the TUI is unavailable.
 pub async fn interactive_repl(
     harness: &AgentHarness,
     #[allow(unused_variables)] args: &Args,
@@ -4007,15 +4006,12 @@ pub async fn interactive_repl(
     extra_messages: &[String],
     initial_images: Vec<ImageContent>,
 ) -> i32 {
-    // Debug: confirm we entered REPL mode
     let lane: Arc<dyn AgentLane> = harness.lane("main");
     let stdin = std::io::stdin();
     let is_tty = stdin.is_terminal();
 
     if is_tty {
-        println!(
-            "rpi interactive (v1 minimal REPL). Type /exit to quit, /abort to cancel a run.\n"
-        );
+        println!("rpi console. Type /exit to quit.\n");
     }
 
     // Run the initial prompt + extra messages first (same as print mode).
