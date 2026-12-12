@@ -578,8 +578,8 @@ pub fn model_descriptor(model: &rpi_ai::Model) -> Value {
         "contextWindow": model.context_window,
         "maxTokens": model.max_tokens,
     });
-    if let Some(levels) = &model.supported_thinking_levels {
-        descriptor["supportedThinkingLevels"] = json!(levels);
+    if model.supported_thinking_levels.is_some() {
+        descriptor["supportedThinkingLevels"] = json!(model.supported_thinking_levels());
     }
     descriptor
 }
@@ -587,6 +587,27 @@ pub fn model_descriptor(model: &rpi_ai::Model) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descriptor_reports_only_effective_declared_levels() {
+        let mut model = rpi_ai::Model::new("a", "A", rpi_ai::Api::AnthropicMessages, "test", "");
+        assert!(model_descriptor(&model)
+            .get("supportedThinkingLevels")
+            .is_none());
+        model.supported_thinking_levels = Some(vec![
+            rpi_ai::ThinkingLevel::parse("ultra").unwrap(),
+            rpi_ai::ThinkingLevel::Low,
+        ]);
+        assert_eq!(
+            model_descriptor(&model)["supportedThinkingLevels"],
+            json!(["off"])
+        );
+        model.reasoning = true;
+        assert_eq!(
+            model_descriptor(&model)["supportedThinkingLevels"],
+            json!(["low"])
+        );
+    }
 
     #[test]
     fn advertised_commands_are_unique() {

@@ -1155,6 +1155,35 @@ pub(super) fn thinking_level_from_name(name: &str) -> Option<rpi_ai::types::Thin
     rpi_ai::ThinkingLevel::parse(name)
 }
 
+/// The model may have changed while the selector was open. Only reflect a
+/// selection (including the saved default) after the live lane accepts it.
+pub(super) async fn apply_thinking_selection(
+    state: &TuiState,
+    lane: &Arc<dyn AgentLane>,
+    level: rpi_ai::ThinkingLevel,
+    default_home: Option<crate::config::AgentHome>,
+) {
+    if let Err(error) = lane.set_thinking_level(level).await {
+        add_error_message(&state.notice_container(), &error.to_string());
+        return;
+    }
+    let name = level.as_str();
+    state.footer.set_thinking_level(Some(name));
+    let chat = state.notice_container();
+    if let Some(home) = default_home {
+        let saved = home.save_default_fields(&[("defaultThinkingLevel", serde_json::json!(name))]);
+        match saved {
+            Ok(()) => add_note_message(&chat, &format!("Default thinking set to {name} (saved).")),
+            Err(error) => add_error_message(
+                &chat,
+                &format!("Thinking set to {name}. Could not save default: {error}"),
+            ),
+        }
+    } else {
+        add_note_message(&chat, &format!("Thinking set to {name}."));
+    }
+}
+
 /// Build + open the `/thinking` selector. Items are the levels the current
 /// model supports (`Model::supported_thinking_levels`), each with a
 /// description; the current level (read beforehand via `lane.get_thinking_level`)
@@ -1213,15 +1242,12 @@ pub(super) fn open_thinking_selector(
             return;
         };
         let lane = lane_sel.clone();
-        let footer_sel = state_sel.footer.clone();
+        let state = state_sel.clone();
+        let tui = tui_sel.clone();
         state_sel.session_write_tasks.spawn(async move {
-            let _ = lane.set_thinking_level(level).await;
+            apply_thinking_selection(&state, &lane, level, None).await;
+            tui.request_render(false);
         });
-        // Reflect the chosen level in the footer's model suffix (pi parity:
-        // `model • thinking off` / `model • medium`). The shown text for the
-        // Off level is "off", matching the TS `thinkingLevel === "off"` branch.
-        footer_sel.set_thinking_level(Some(level.as_str()));
-        add_note_message(&chat_sel, &format!("Thinking set to {}.", item.label));
         close_selector(&state_sel, &ec_sel, &editor_sel, &tui_sel);
     }));
     let state_cancel = state.clone();

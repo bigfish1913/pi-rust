@@ -513,7 +513,8 @@ fn runtime_resolves_declared_native_thinking_suffix_and_keeps_catalog_order() {
     std::fs::write(
         config::models_path().unwrap(),
         r#"{"providers":{"gateway":{"api":"openai-responses","apiKey":"fixture","models":[
-            {"id":"a","reasoning":true,"supportedThinkingLevels":["persistent","low","ultra"]},
+            {"id":"a","supportedThinkingLevels":["persistent","low","ultra"]},
+            {"id":"disabled","reasoning":false,"supportedThinkingLevels":["ultra"]},
             {"id":"b","reasoning":true}
         ]}}}"#,
     )
@@ -524,6 +525,7 @@ fn runtime_resolves_declared_native_thinking_suffix_and_keeps_catalog_order() {
         serde_json::to_value(&resolved.model).unwrap()["supportedThinkingLevels"],
         serde_json::json!(["persistent", "low", "ultra"])
     );
+    assert!(resolve(None, Some("gateway/disabled:ultra"), None, None, None).is_err());
     assert!(resolve(None, Some("gateway/b:ultra"), None, None, None).is_err());
     assert!(resolve(
         None,

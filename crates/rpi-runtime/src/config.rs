@@ -254,7 +254,11 @@ pub fn provider_to_models(
             provider_id.to_string(),
             base_url,
         );
-        m.reasoning = def.reasoning.unwrap_or(false);
+        m.reasoning = def.reasoning.unwrap_or_else(|| {
+            def.supported_thinking_levels
+                .as_ref()
+                .is_some_and(|levels| levels.iter().any(|level| *level != ThinkingLevel::Off))
+        });
         m.thinking_level_map = def.thinking_level_map.clone();
         m.supported_thinking_levels = def.supported_thinking_levels.clone();
         m.context_window = def.context_window.unwrap_or(0);

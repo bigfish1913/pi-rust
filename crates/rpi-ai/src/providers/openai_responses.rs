@@ -1905,7 +1905,7 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
         body["max_output_tokens"] = Value::from(max.max(16));
     }
     if model.reasoning {
-        let level = super::openai_reasoning_level(model, opts.reasoning_level());
+        let level = super::request_reasoning_level(model, opts.reasoning_level());
         if let Some(e) = super::openai_reasoning_effort(model, level) {
             body["reasoning"] = json!({"effort":e});
         }
@@ -4011,7 +4011,8 @@ mod tests {
             let _ = socket.read(&mut request).await.unwrap();
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(), body
+                body.len(),
+                body
             );
             socket.write_all(response.as_bytes()).await.unwrap();
         });
@@ -4101,7 +4102,8 @@ mod tests {
             let _ = socket.read(&mut request).await;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(), body
+                body.len(),
+                body
             );
             socket.write_all(response.as_bytes()).await.unwrap();
         });

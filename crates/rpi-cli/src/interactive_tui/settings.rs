@@ -1807,7 +1807,9 @@ pub(super) fn remove_provider(input: &str) -> Result<String, String> {
         settings.default_model = None;
         let _ = crate::settings::save_settings(&settings);
     }
-    Ok(format!("Removed models.json configuration for provider \"{id}\" — restart rpi to apply. Installed provider packages remain available; use rpi package unlink to remove a package."))
+    Ok(format!(
+        "Removed models.json configuration for provider \"{id}\" — restart rpi to apply. Installed provider packages remain available; use rpi package unlink to remove a package."
+    ))
 }
 
 /// Write the completed form into `models.json` as a new provider with one
@@ -1947,22 +1949,18 @@ pub(super) fn open_settings_thinking_selector(
             return;
         };
         let lane = lane_sel.clone();
-        let footer_sel = state_sel.footer.clone();
+        let state = state_sel.clone();
+        let tui = tui_sel.clone();
         state_sel.session_write_tasks.spawn(async move {
-            let _ = lane.set_thinking_level(level).await;
+            apply_thinking_selection(
+                &state,
+                &lane,
+                level,
+                Some(crate::config::AgentHome::process()),
+            )
+            .await;
+            tui.request_render(false);
         });
-        footer_sel.set_thinking_level(Some(level.as_str()));
-        let mut settings = crate::settings::load_settings().unwrap_or_default();
-        settings.default_thinking_level = Some(item.value.clone());
-        let saved = crate::settings::save_settings(&settings);
-        add_note_message(
-            &chat_sel,
-            &format!(
-                "Default thinking set to {} (saved{}",
-                item.label,
-                if saved.is_ok() { ")" } else { ", not saved)" },
-            ),
-        );
         close_selector(&state_sel, &ec_sel, &editor_sel, &tui_sel);
     }));
     let state_cancel = state.clone();
