@@ -11,6 +11,27 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
+## [2.0.1](https://github.com/bigfish1913/pi-rust/compare/v1.1.1...v2.0.1)
+
+### Added
+
+- Install the official RPC terminal frontend with `rpi install rpi-tui`. New shell, PowerShell and global npm installs try to include it. Use `--native-tui` to start the built-in interface ([#586](https://github.com/bigfish1913/pi-rust/pull/586)).
+- Resume a selected session in its original workspace and recover interrupted runs in the installed frontend. The paired automatic startup protocol requires `rpi-tui` 0.23.1.
+- Discover and select provider-specific reasoning levels in the CLI, TUI and RPC. Model switches preserve the requested preference while applying the active model's capabilities ([#597](https://github.com/bigfish1913/pi-rust/pull/597), [#598](https://github.com/bigfish1913/pi-rust/pull/598)).
+
+### Fixed
+
+- Complete slash commands from the middle of a token without changing plugin-owned arguments. Rank skills by short name, show the current provider and list all registered tools ([#559](https://github.com/bigfish1913/pi-rust/pull/559), [#596](https://github.com/bigfish1913/pi-rust/pull/596)).
+- Keep conditional and locally referenced tool fields visible to providers that reject top-level schema combinators. Runtime validation still uses the registered schema ([#595](https://github.com/bigfish1913/pi-rust/pull/595)).
+- Normalize Windows verbatim drive and UNC paths for session discovery and cleanup while preserving POSIX paths ([#579](https://github.com/bigfish1913/pi-rust/pull/579)).
+- Update the thinking indicator and saved defaults only after the live session accepts a selection. Preserve native adaptive efforts and exclude unsupported labels from budget-based reasoning ([#598](https://github.com/bigfish1913/pi-rust/pull/598)).
+
+### Rust API migration from 1.x
+
+- Handle `ThinkingLevel::Provider(_)` in exhaustive matches. Use `ThinkingLevel::parse` and `as_str()` to preserve the spelling of native labels.
+- Prefer `Model::new` when constructing a model. Existing struct literals for models and provider configuration need the new capability fields. Set `supported_thinking_levels` to `None` for legacy behavior.
+- Include `source` in `AutocompleteSuggestions` literals. Choose `AutocompleteSource::Other` for argument, file and extension completions. Only slash-command names use `AutocompleteSource::SlashCommand`.
+
 ## [1.1.1](https://github.com/bigfish1913/pi-rust/compare/v1.0.1...v1.1.1)
 
 ### Added
