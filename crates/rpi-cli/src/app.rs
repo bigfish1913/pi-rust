@@ -187,8 +187,11 @@ async fn run_inner() -> i32 {
     crate::args::normalize_offline_mode(&argv);
 
     #[cfg(target_os = "macos")]
-    if argv.is_empty() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        if let Some(code) = crate::host::area_entry::run_default_terminal().await {
+    if (argv.is_empty() || argv == ["--native-tui"])
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+    {
+        if let Some(code) = crate::host::area_entry::run_default_terminal(argv.is_empty()).await {
             return code;
         }
     }
@@ -255,6 +258,7 @@ async fn run_inner() -> i32 {
             return crate::auth::run_with_extensions(&argv[1..], extension_session.snapshot_arc())
                 .await;
         }
+        Some("trust") => return set_workspace_trust(&argv[1..]),
         Some("events") => return crate::events::run(&argv[1..]).await,
         Some("session") => return crate::session_gc::run(&argv[1..]).await,
         Some("update") => return crate::updates::run_self_update(&argv[1..]),
@@ -305,6 +309,45 @@ async fn run_inner() -> i32 {
     // ---- Parsed startup stages ----
     if let Some(code) = handle_parse_short_circuits(&parsed) {
         return code;
+    }
+
+    if parsed.rpc_startup_credential {
+        if parsed.mode != crate::args::Mode::Rpc
+            || parsed.host.is_some()
+            || parsed.api_key.is_some()
+        {
+            eprintln!("private credential handoff requires owned stdio RPC");
+            return EXIT_USAGE;
+        }
+        use std::io::{Read, Write};
+        let mut stdout = std::io::stdout().lock();
+        if writeln!(
+            stdout,
+            "{{\"type\":\"startup_credential_request\",\"protocol\":\"rpi\",\"version\":1}}"
+        )
+        .and_then(|_| stdout.flush())
+        .is_err()
+        {
+            return EXIT_USAGE;
+        }
+        drop(stdout);
+        let read = || -> Option<String> {
+            let mut stdin = std::io::stdin().lock();
+            let mut length = [0u8; 4];
+            stdin.read_exact(&mut length).ok()?;
+            let length = u32::from_be_bytes(length) as usize;
+            if !(1..=65536).contains(&length) {
+                return None;
+            }
+            let mut bytes = vec![0; length];
+            stdin.read_exact(&mut bytes).ok()?;
+            String::from_utf8(bytes).ok()
+        };
+        let Some(secret) = read() else {
+            eprintln!("invalid RPC startup credential");
+            return EXIT_USAGE;
+        };
+        parsed.api_key = Some(secret);
     }
 
     if parsed.host.is_some() {
@@ -507,6 +550,45 @@ async fn run_inner() -> i32 {
         Ok(extension) => extension,
         Err(code) => return code,
     };
+    // Keep the normal mode and writer path until an installed frontend claims
+    // stdio. The RPC child never receives this launcher-only selection.
+    if dev_options.is_none()
+        && can_auto_select_tui(
+            &parsed,
+            &argv,
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+        )
+        && crate::install::installed_tui_library().is_some()
+        && !crate::interactive_tui::has_project_appearance_overrides(&cwd, project_trusted)
+    {
+        if let (Some(project), Some(session_dir)) = (
+            cwd.to_str(),
+            parsed.session_dir.as_deref().and_then(Path::to_str),
+        ) {
+            let restoring = parsed.continue_session || parsed.session.is_some();
+            let session = restored_cwd.as_ref().and_then(|restored| {
+                restored.local_terminal_session(&launch_cwd, Path::new(session_dir))
+            });
+            if !restoring || session.is_some() {
+                // The frontend must use this frozen workspace, even if an
+                // extension changes the process cwd during registration.
+                parsed.unknown_flags.insert(
+                    "rpi-auto-tui-v2".into(),
+                    serde_json::json!({
+                        "screen": match parsed.tui_mode {
+                            crate::args::TuiMode::Regular => "regular",
+                            crate::args::TuiMode::Fullscreen => "fullscreen",
+                        },
+                        "session": session.map(|(path, _)| path),
+                        "sessionId": session.map(|(_, id)| id),
+                        "sessionDir": session_dir,
+                        "cwd": project,
+                    }),
+                );
+            }
+        }
+    }
     let extension_prepare = StartupSpan::start(Phase::ExtensionPrepare);
     let prepared =
         match prepare_cli_extensions(&parsed, &cwd, project_trusted, restored_cwd.as_ref()) {
@@ -819,6 +901,7 @@ async fn run_inner() -> i32 {
                             message_updates: parsed.rpc_message_updates,
                             native_durable: parsed.native_durable,
                             home: reload_context.home.clone(),
+                            reload: Some(reload_context.clone()),
                         },
                     )
                     .await
@@ -853,6 +936,91 @@ async fn run_inner() -> i32 {
     exit_code
 }
 
+fn can_auto_select_tui(parsed: &Args, argv: &[String], stdin_tty: bool, stdout_tty: bool) -> bool {
+    if parsed.native_tui
+        || !stdin_tty
+        || !stdout_tty
+        || !matches!(
+            resolve_mode(parsed, stdin_tty, stdout_tty),
+            RunMode::Interactive
+        )
+        || !parsed.unknown_flags.is_empty()
+        || !parsed.messages.is_empty()
+        || !parsed.file_args.is_empty()
+        || !parsed.ignored.is_empty()
+        || [
+            parsed.continue_session,
+            parsed.session.is_some(),
+            parsed.no_session,
+        ]
+        .into_iter()
+        .filter(|selected| *selected)
+        .count()
+            > 1
+    {
+        return false;
+    }
+
+    // Admit only options understood by the frontend. Future native options
+    // automatically keep native behavior until the frontend supports them.
+    let mut args = argv.iter();
+    while let Some(arg) = args.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(flag, value)| (flag, Some(value)));
+        match flag {
+            "--model"
+            | "--provider"
+            | "--models"
+            | "--base-url"
+            | "--thinking"
+            | "--system-prompt"
+            | "--append-system-prompt"
+            | "--session"
+            | "--session-dir"
+            | "--tui-mode"
+            | "--tui-footer"
+            | "--tools"
+            | "-t"
+            | "--exclude-tools"
+            | "-xt" => {
+                if inline.is_none()
+                    && !args
+                        .next()
+                        .is_some_and(|value| !value.starts_with('-') || value == "-")
+                {
+                    return false;
+                }
+            }
+            "--continue"
+            | "-c"
+            | "--resume"
+            | "-r"
+            | "--offline"
+            | "--approve"
+            | "-a"
+            | "--no-approve"
+            | "-na"
+            | "--no-skills"
+            | "-ns"
+            | "--no-prompt-templates"
+            | "-np"
+            | "--no-context-files"
+            | "-nc"
+            | "--no-tools"
+            | "-nt"
+            | "--no-builtin-tools"
+            | "-nbt"
+            | "--native-durable"
+            | "--no-native-durable"
+            | "--no-session"
+                if inline.is_none() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn handle_parse_short_circuits(parsed: &Args) -> Option<i32> {
     // ---- --help / --version short-circuit (before any heavy work) ----
     if parsed.help {
@@ -882,6 +1050,37 @@ fn resolve_cwd() -> Result<std::path::PathBuf, i32> {
         eprintln!("error: could not determine the current directory: {error}");
         EXIT_USAGE
     })
+}
+
+fn set_workspace_trust(args: &[String]) -> i32 {
+    let value = match args {
+        [] => Some(true),
+        [arg] if matches!(arg.as_str(), "yes" | "y" | "true") => Some(true),
+        [arg] if matches!(arg.as_str(), "no" | "n" | "false") => Some(false),
+        [arg] if matches!(arg.as_str(), "clear" | "reset" | "none") => None,
+        [arg] if matches!(arg.as_str(), "--help" | "-h") => {
+            println!("Usage: rpi trust [yes|no|clear]");
+            return 0;
+        }
+        _ => {
+            eprintln!("Usage: rpi trust [yes|no|clear]");
+            return EXIT_USAGE;
+        }
+    };
+    let cwd = match resolve_cwd() {
+        Ok(cwd) => cwd,
+        Err(code) => return code,
+    };
+    match crate::config::set_project_trust(&cwd, value) {
+        Ok(()) => {
+            println!("{}", serde_json::json!({"trusted":value}));
+            0
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            EXIT_RUNTIME
+        }
+    }
 }
 
 fn export_if_requested(parsed: &Args) -> Option<i32> {
@@ -1281,6 +1480,41 @@ fn print_build_error(e: &BuildError) {
 mod tests {
     use super::*;
     use crate::args::Args;
+
+    #[test]
+    fn auto_tui_keeps_native_modes_and_unmapped_arguments() {
+        for args in [
+            vec![],
+            vec!["--resume", "--tui-mode=regular"],
+            vec!["--continue", "--model", "test-model", "--no-approve"],
+        ] {
+            let argv: Vec<_> = args.into_iter().map(str::to_owned).collect();
+            let parsed = parse_args(&argv);
+            assert!(can_auto_select_tui(&parsed, &argv, true, true), "{argv:?}");
+            assert!(!can_auto_select_tui(&parsed, &argv, false, true));
+            assert!(!can_auto_select_tui(&parsed, &argv, true, false));
+        }
+        for args in [
+            vec!["--native-tui"],
+            vec!["--mode", "rpc"],
+            vec!["--host=work"],
+            vec!["--tui"],
+            vec!["--web"],
+            vec!["--no-extensions"],
+            vec!["--resource-config", "resources.json"],
+            vec!["--project-only"],
+            vec!["--theme", "custom"],
+            vec!["hello"],
+            vec!["@notes.md"],
+            vec!["--fork", "saved"],
+            vec!["--session-id", "id"],
+            vec!["--continue", "--no-session"],
+        ] {
+            let argv: Vec<_> = args.into_iter().map(str::to_owned).collect();
+            let parsed = parse_args(&argv);
+            assert!(!can_auto_select_tui(&parsed, &argv, true, true), "{argv:?}");
+        }
+    }
 
     #[test]
     fn take_flag_value_supports_both_spellings() {

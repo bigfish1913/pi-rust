@@ -47,6 +47,40 @@ pub enum Command {
     Abort,
     StopRun,
     GetState,
+    GetSessionDisplay,
+    SetSessionDisplay {
+        preference: String,
+        enabled: bool,
+    },
+    GetHttpIdleTimeout,
+    SetHttpIdleTimeout {
+        millis: u64,
+    },
+    ConfigureExtensionUi {
+        status: Option<bool>,
+        draft: Option<bool>,
+    },
+    PublishEditorDraft {
+        text: String,
+        cursor: usize,
+    },
+    GetChangelog {
+        all: Option<bool>,
+        offset: Option<u64>,
+    },
+    SetSessionName {
+        name: String,
+    },
+    GetReclaimedDraft {
+        #[serde(rename = "batchId")]
+        batch_id: Option<String>,
+        index: Option<usize>,
+        offset: Option<usize>,
+    },
+    ReleaseReclaimedDrafts {
+        #[serde(rename = "batchId")]
+        batch_id: String,
+    },
     /// Versioned, bounded exact startup resource observations.
     GetResourceState {
         version: Option<u32>,
@@ -54,6 +88,32 @@ pub enum Command {
     /// Read-only prompt provenance: the files the host actually composed into
     /// this session's system prompt, in load order. Carries no payload.
     GetContextFiles,
+    GetContextInventory {
+        group: String,
+        query: Option<String>,
+        name: Option<String>,
+        revision: Option<String>,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    },
+    ReloadResources,
+    StartSessionExport {
+        format: Option<String>,
+    },
+    ReadSessionExport {
+        #[serde(rename = "exportId")]
+        export_id: String,
+        offset: u64,
+    },
+    ReleaseSessionExport {
+        #[serde(rename = "exportId")]
+        export_id: String,
+    },
+    GetSessionTree {
+        limit: Option<usize>,
+        #[serde(rename = "beforeSeq")]
+        before_seq: Option<u64>,
+    },
     /// Native durable v1 shapes; strict validation belongs to its bounded adapter.
     GetDurableState {
         version: u32,
@@ -143,6 +203,7 @@ pub enum Command {
         data: Option<Value>,
     },
     GetStats,
+    GetBranchOverview,
     GetQueue,
     QueueMessage {
         message: String,
@@ -167,6 +228,9 @@ pub enum Command {
     },
     GetAvailableModels,
     GetAuthStatus,
+    LogoutProvider {
+        provider: String,
+    },
     GetProviderModels {
         api: String,
         #[serde(rename = "baseUrl")]
@@ -237,6 +301,13 @@ pub enum Command {
         model_id: String,
     },
     GetAvailableThinkingLevels,
+    SetModelDefaults {
+        provider: Option<String>,
+        #[serde(rename = "modelId")]
+        model_id: Option<String>,
+        #[serde(rename = "thinkingLevel")]
+        thinking_level: Option<Value>,
+    },
     SetThinkingLevel {
         level: rpi_ai::types::ThinkingLevel,
     },
@@ -322,11 +393,18 @@ pub const SUPPORTED_EVENTS: &[&str] = &[
 pub const SUPPORTED_COMMANDS: &[&str] = &[
     "get_resource_state",
     "get_context_files",
+    "get_context_inventory",
     "get_durable_state",
     "durable_mutate",
     "get_durable_request",
     "get_durable_runs",
     "get_state",
+    "get_session_display",
+    "set_session_display",
+    "get_http_idle_timeout",
+    "set_http_idle_timeout",
+    "get_changelog",
+    "set_session_name",
     "get_commands",
     "list_package_commands",
     "invoke_package_command",
@@ -339,13 +417,20 @@ pub const SUPPORTED_COMMANDS: &[&str] = &[
     "get_tool_program_child_phases",
     "get_tool_program_child_body",
     "get_history",
+    "get_session_tree",
+    "start_session_export",
+    "read_session_export",
+    "release_session_export",
     "get_session_branch",
     "append_entry",
     "get_stats",
+    "get_branch_overview",
     "get_queue",
     "queue_message",
     "cancel_queued",
     "clear_queue",
+    "get_reclaimed_draft",
+    "release_reclaimed_drafts",
     "navigate",
     "prompt",
     "resume_pending",
@@ -354,6 +439,7 @@ pub const SUPPORTED_COMMANDS: &[&str] = &[
     "stop_run",
     "get_available_models",
     "get_auth_status",
+    "logout_provider",
     "get_provider_models",
     "test_provider_config",
     "oauth",
@@ -362,6 +448,7 @@ pub const SUPPORTED_COMMANDS: &[&str] = &[
     "update_provider_config",
     "delete_provider_config",
     "set_model",
+    "set_model_defaults",
     "get_available_thinking_levels",
     "set_thinking_level",
     "configure_file_io",

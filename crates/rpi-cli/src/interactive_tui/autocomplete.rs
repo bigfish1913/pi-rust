@@ -477,7 +477,7 @@ fn snap_to_char_boundary(text: &str, cursor: usize) -> usize {
 /// Return the complete path-token span around the caret. Unlike the previous
 /// basename-only implementation, this lets a candidate replace a full
 /// recursive path such as `src/main.rs` without duplicating its parent.
-fn path_token_bounds(text: &str, token_start: usize, cursor: usize) -> (usize, usize) {
+pub(crate) fn path_token_bounds(text: &str, token_start: usize, cursor: usize) -> (usize, usize) {
     let cursor = snap_to_char_boundary(text, cursor);
     let token_start = token_start.min(cursor);
     let after_cursor = &text[cursor..];

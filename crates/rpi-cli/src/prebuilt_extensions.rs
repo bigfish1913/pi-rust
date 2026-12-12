@@ -2783,6 +2783,37 @@ mod tests {
         (url, thread)
     }
 
+    /// Cross-repository PTY fixture. Accept the downloaded archive and manifest at
+    /// the normal prebuilt installer boundary, writing only to the fixture's profile.
+    #[test]
+    #[ignore = "requires the paired TUI smoke fixture's local release"]
+    fn install_terminal_smoke_release() {
+        let root = PathBuf::from(
+            std::env::var_os("RPI_TUI_TEST_RELEASE").expect("fixture release directory"),
+        );
+        let raw = std::fs::read(root.join("rpi-extension.json")).unwrap();
+        let manifest: Manifest = serde_json::from_slice(&raw).unwrap();
+        let package = ResolvedPackage {
+            name: "rpi-tui".into(),
+            version: manifest.version.clone(),
+            repository: "https://github.com/pi-rust/rpi-extension".into(),
+            custom_repository: true,
+        };
+        let archive = std::fs::read(root.join("fixture.zip")).unwrap();
+        let agent = root.join("agent");
+        assert!(!agent.join("native-packages.json").exists());
+        install_archive_at(
+            &package,
+            &manifest,
+            &raw,
+            &archive,
+            host_target().unwrap(),
+            &agent,
+            false,
+        )
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn downloaded_manifest_and_archive_install_into_an_isolated_profile() {
         let target = host_target().unwrap();
