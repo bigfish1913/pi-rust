@@ -1306,103 +1306,61 @@ pub(super) fn tools_selector_items(
         .collect()
 }
 
-/// Build + open the `/tools` selector. Lists every registered tool — the same
-/// set the startup banner counts, `durable` and `powershell` included; each
-/// visit reads the live active set via `lane.get_active_tools()` (best-effort,
-/// resolved synchronously by the opener using `tokio::runtime::Handle` block_on
-/// — the blocking key thread can't await) and selecting a row **toggles** it
-/// on/off via `lane.set_active_tools` without closing the panel, like
-/// `/scoped-models`. `[x]` marks a tool that is currently on.
-pub(super) fn open_tools_selector(
+/// Read the effective set, including the harness default for an empty override.
+fn effective_tool_names(harness: &AgentHarness) -> Result<Vec<String>, String> {
+    let context = harness
+        .execution_context()
+        .map_err(|error| error.to_string())?;
+    serde_json::from_value(context["tools"].clone()).map_err(|error| error.to_string())
+}
+
+pub(super) fn toggle_tool_name(active: &mut Vec<String>, name: &str) -> Result<(), &'static str> {
+    if let Some(index) = active.iter().position(|tool| tool == name) {
+        if active.len() == 1 {
+            return Err("Keep at least one tool enabled. An empty selection enables all tools.");
+        }
+        active.remove(index);
+    } else {
+        active.push(name.to_owned());
+    }
+    Ok(())
+}
+
+pub(super) async fn open_tools_selector(
     state: &Arc<TuiState>,
     editor_container: &Arc<Container>,
     editor: &Arc<Editor>,
     tui: &Arc<TuiAltScreen>,
-    lane: &Arc<dyn AgentLane>,
-    registered: &[(String, String)],
-) {
-    // Best-effort read of the current active set. The opener runs on the async
-    // runtime (it's called from the main loop's channel dispatch or the submit
-    // closure that lives on the blocking thread — but `handle.block_on` is safe
-    // because `get_active_tools` is std-Mutex-backed and finishes quickly).
-    let mut active = match tokio::runtime::Handle::try_current() {
-        Ok(h) => h
-            .block_on(async { lane.get_active_tools().await })
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
-    // The catalog of rows comes from the registry, not from the active set: a
-    // tool that is currently off still needs a row. `get_active_tools` alone
-    // used to be expanded with the five-name builtin constant, so the tools
-    // contributed by the CLI itself (`durable`, `powershell`) had no row and
-    // could not be toggled from the UI.
-    let registry: Vec<(String, String)> = if registered.is_empty() {
-        crate::session::BUILTIN_TOOL_NAMES
-            .iter()
-            .map(|name| ((*name).to_string(), String::new()))
-            .collect()
-    } else {
-        registered.to_vec()
-    };
-    let names: Vec<String> = registry.iter().map(|(name, _)| name.clone()).collect();
-    // An empty active set is the harness sentinel for "all registered tools".
-    // Expand it before rendering and toggling so the first `/tools` visit does
-    // not show every tool as off or reduce the active set to one item.
-    if active.is_empty() {
-        active = names.clone();
+    harness: &AgentHarness,
+    tx: &mpsc::UnboundedSender<TuiMessage>,
+) -> Result<(), String> {
+    let registry: Arc<[(String, String)]> = harness
+        .get_tools()
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|tool| {
+            let schema = tool.tool.schema();
+            (schema.name.clone(), schema.description.clone())
+        })
+        .collect::<Vec<_>>()
+        .into();
+    if registry.is_empty() {
+        return Err("No tools are registered for this session.".into());
     }
+    let active = effective_tool_names(harness)?;
     let list = Arc::new(SelectList::new(
         tools_selector_items(&registry, &active),
         10,
     ));
-    // Weak: the list owns the callback, so a strong handle would be a cycle.
-    let list_sel = Arc::downgrade(&list);
-
-    // Toggling updates this set and redraws the rows in place.
-    let current = Arc::new(std::sync::Mutex::new(active.clone()));
-    let state_sel = state.clone();
-    let tui_sel = tui.clone();
-    let chat_sel = state.notice_container();
-    let lane_sel = lane.clone();
+    let list_ref = Arc::downgrade(&list);
+    let tx = tx.clone();
     list.on_select(Arc::new(move |item| {
-        let next = {
-            let mut current = current.lock().unwrap_or_else(|error| error.into_inner());
-            match current.iter().position(|name| name == &item.value) {
-                Some(pos) => {
-                    current.remove(pos);
-                }
-                None => current.push(item.value.clone()),
-            }
-            current.clone()
-        };
-        let on = next.iter().any(|name| name == &item.value);
-        let lane = lane_sel.clone();
-        let next_clone = next.clone();
-        state_sel.session_write_tasks.spawn(async move {
-            let _ = lane.set_active_tools(next_clone).await;
+        let _ = tx.send(TuiMessage::ToggleTool {
+            name: item.value.clone(),
+            registry: registry.clone(),
+            list: list_ref.clone(),
         });
-        // Redraw the rows and keep the cursor on the row that changed.
-        if let Some(list) = list_sel.upgrade() {
-            list.set_items(tools_selector_items(&registry, &next));
-            if let Some(index) = names.iter().position(|name| name == &item.value) {
-                list.set_selected_index(index);
-            }
-        }
-        let list_str = if next.is_empty() {
-            "(none)".to_string()
-        } else {
-            next.join(", ")
-        };
-        add_note_message(
-            &chat_sel,
-            &format!(
-                "{} {} — active tools: {}",
-                item.value,
-                if on { "enabled" } else { "disabled" },
-                list_str
-            ),
-        );
-        tui_sel.request_render(false);
     }));
     let state_cancel = state.clone();
     let ec_cancel = editor_container.clone();
@@ -1411,7 +1369,6 @@ pub(super) fn open_tools_selector(
     list.on_cancel(Arc::new(move || {
         close_selector(&state_cancel, &ec_cancel, &editor_cancel, &tui_cancel);
     }));
-
     open_selector(
         state,
         editor_container,
@@ -1420,6 +1377,31 @@ pub(super) fn open_tools_selector(
         list,
         SelectorKind::Tools,
     );
+    Ok(())
+}
+
+pub(super) async fn toggle_selected_tool(
+    harness: &AgentHarness,
+    lane: &Arc<dyn AgentLane>,
+    name: &str,
+    registry: &[(String, String)],
+    list: std::sync::Weak<SelectList>,
+) -> Result<(), String> {
+    if harness.has_exact_resources() {
+        return Err("This session has fixed tool permissions.".into());
+    }
+    let mut active = effective_tool_names(harness)?;
+    toggle_tool_name(&mut active, name)?;
+    lane.set_active_tools(active.clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(list) = list.upgrade() {
+        list.set_items(tools_selector_items(registry, &active));
+        if let Some(index) = registry.iter().position(|(tool, _)| tool == name) {
+            list.set_selected_index(index);
+        }
+    }
+    Ok(())
 }
 
 /// Build + open the `/images` selector (Yes/No). Stores the choice in

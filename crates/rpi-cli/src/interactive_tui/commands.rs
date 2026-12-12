@@ -287,30 +287,7 @@ impl SlashCommand for ToolsCommand {
         "Toggle tools on/off"
     }
     fn execute(&self, ctx: &CommandContext, _args: &str) {
-        // Same registry the startup banner counts. Reading only the lane's
-        // active set hides the tools the CLI registers itself, because the
-        // lane reports the subset that is on.
-        let registered: Vec<(String, String)> = tokio::runtime::Handle::try_current()
-            .ok()
-            .and_then(|handle| handle.block_on(ctx.session.harness().get_tools()).ok())
-            .map(|tools| {
-                tools
-                    .into_iter()
-                    .map(|tool| {
-                        let schema = tool.tool.schema();
-                        (schema.name.clone(), schema.description.clone())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        open_tools_selector(
-            &ctx.state,
-            &ctx.editor_container,
-            &ctx.editor,
-            &ctx.tui,
-            &ctx.lane,
-            &registered,
-        );
+        let _ = ctx.tx.send(TuiMessage::OpenToolsSelector);
     }
 }
 

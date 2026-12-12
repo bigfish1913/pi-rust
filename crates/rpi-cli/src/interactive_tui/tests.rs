@@ -3198,6 +3198,15 @@ fn provider_switch_applies_live_and_keeps_configured_protocol_for_duplicate_mode
 }
 
 #[test]
+fn tools_selector_keeps_the_last_active_tool_enabled() {
+    let mut active = vec!["read".to_string(), "edit".to_string()];
+    toggle_tool_name(&mut active, "edit").unwrap();
+    assert_eq!(active, ["read"]);
+    assert!(toggle_tool_name(&mut active, "read").is_err());
+    assert_eq!(active, ["read"]);
+}
+
+#[test]
 fn tools_selector_lists_every_registered_tool() {
     // Registry order as the harness reports it, including the two tools the CLI
     // registers itself. The old rows came from the five-name builtin constant,

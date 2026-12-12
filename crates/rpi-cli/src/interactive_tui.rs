@@ -841,6 +841,12 @@ enum TuiMessage {
     /// Provider changes are serialized with prompts, after the current run.
     SwitchProvider(String),
     OpenProviderSelector,
+    OpenToolsSelector,
+    ToggleTool {
+        name: String,
+        registry: Arc<[(String, String)]>,
+        list: std::sync::Weak<SelectList>,
+    },
     OpenTree,
     NavigateTree(String),
     Exit,
@@ -3506,6 +3512,27 @@ pub(crate) async fn interactive_tui_with_terminal(
                     &state.notice_container(),
                     "--mini does not support saved sessions or session exports.",
                 );
+                tui.request_render(false);
+            }
+            Some(TuiMessage::OpenToolsSelector) => {
+                if let Err(error) =
+                    open_tools_selector(&state, &editor_container, &editor, &tui, harness, &ctx.tx)
+                        .await
+                {
+                    add_error_message(&state.notice_container(), &error);
+                    tui.request_render(false);
+                }
+            }
+            Some(TuiMessage::ToggleTool {
+                name,
+                registry,
+                list,
+            }) => {
+                if let Err(error) =
+                    toggle_selected_tool(harness, &lane, &name, &registry, list).await
+                {
+                    add_error_message(&state.notice_container(), &error);
+                }
                 tui.request_render(false);
             }
             Some(TuiMessage::OpenProviderSelector) => {

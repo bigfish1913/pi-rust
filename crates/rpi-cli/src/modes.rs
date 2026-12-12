@@ -3703,14 +3703,16 @@ async fn rpc_get_available_tools(
     lane: &Arc<dyn AgentLane>,
     harness: &AgentHarness,
 ) -> serde_json::Value {
-    let active: Vec<String> = if harness.has_exact_resources() {
-        harness
-            .execution_context()
-            .ok()
-            .and_then(|v| serde_json::from_value(v["tools"].clone()).ok())
-            .unwrap_or_default()
-    } else {
+    let editable = !harness.has_exact_resources();
+    let effective: Vec<String> = harness
+        .execution_context()
+        .ok()
+        .and_then(|value| serde_json::from_value(value["tools"].clone()).ok())
+        .unwrap_or_default();
+    let active = if editable {
         lane.get_active_tools().await.unwrap_or_default()
+    } else {
+        effective.clone()
     };
     let tools = harness
         .get_tools()
@@ -3722,7 +3724,12 @@ async fn rpc_get_available_tools(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_else(|_| active.clone());
-    serde_json::json!({"tools": tools, "activeTools": active})
+    serde_json::json!({
+        "tools": tools,
+        "activeTools": active,
+        "effectiveActiveTools": effective,
+        "toolsEditable": editable
+    })
 }
 
 async fn rpc_set_model(
