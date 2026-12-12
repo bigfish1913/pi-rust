@@ -15,6 +15,8 @@ pub mod administration;
 mod area;
 pub(crate) mod area_entry;
 #[cfg(unix)]
+mod area_question;
+#[cfg(unix)]
 mod area_rpc;
 #[cfg(target_os = "macos")]
 mod area_terminal;

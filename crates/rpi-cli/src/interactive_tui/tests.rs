@@ -1165,6 +1165,26 @@ fn trust_command_uses_the_session_cwd_after_process_chdir() {
 }
 
 #[test]
+fn automatic_frontend_preserves_trusted_project_appearance_overrides() {
+    let project = tempfile::tempdir().unwrap();
+    let config = project.path().join(".rpi/settings.json");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, r#"{"defaultThinkingLevel":"low"}"#).unwrap();
+    assert!(!has_project_appearance_overrides(project.path(), true));
+
+    for settings in [
+        r#"{"hideThinkingBlock":false}"#,
+        r#"{"terminal":{"showImages":false}}"#,
+        r#"{"editorPaddingX":0}"#,
+        r#"{"collapseChangelog":true}"#,
+    ] {
+        std::fs::write(&config, settings).unwrap();
+        assert!(has_project_appearance_overrides(project.path(), true));
+        assert!(!has_project_appearance_overrides(project.path(), false));
+    }
+}
+
+#[test]
 fn tui_startup_settings_prefer_rpi_project_fields_over_pi() {
     let global = crate::settings::Settings {
         editor_padding_x: Some(3),

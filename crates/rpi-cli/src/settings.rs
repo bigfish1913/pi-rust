@@ -617,30 +617,50 @@ pub fn save_project_settings(cwd: &Path, settings: &Settings) -> Result<(), Stri
     save_settings_to_path(settings, &cwd.join(".rpi/settings.json"), None)
 }
 
+impl config::AgentHome {
+    /// Update only the chosen defaults. Concurrent settings writes use the
+    /// same file lock and preserve settings added by other clients.
+    pub(crate) fn save_default_fields(
+        &self,
+        fields: &[(&str, serde_json::Value)],
+    ) -> Result<(), String> {
+        let path = self.settings_path().map_err(|error| error.to_string())?;
+        let _guard = lock_settings_file(&path)?;
+        let mut settings = read_settings_for_save(&path, None)?;
+        let object = settings
+            .as_object_mut()
+            .ok_or("settings must be a JSON object")?;
+        object.extend(
+            fields
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.clone())),
+        );
+        write_settings_value(&path, &settings)
+    }
+}
+
+fn lock_settings_file(path: &Path) -> Result<std::fs::File, String> {
+    let parent = path.parent().ok_or("invalid settings location")?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(parent.join(".settings.lock"))
+        .map_err(|error| error.to_string())?;
+    fs2::FileExt::try_lock_exclusive(&lock)
+        .map_err(|error| format!("settings file is unavailable: {error}"))?;
+    Ok(lock)
+}
+
 fn save_settings_to_path(
     settings: &Settings,
     path: &Path,
     fallback: Option<&Path>,
 ) -> Result<(), String> {
-    // Read the existing file as a raw object to preserve unknown fields.
-    let mut merged = match std::fs::read_to_string(path) {
-        Ok(text) => parse_settings_value(&text).map_err(|error| {
-            format!(
-                "cannot parse existing settings file {}: {error}",
-                path.display()
-            )
-        })?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            read_fallback_settings_value(path, fallback)?
-                .unwrap_or_else(|| serde_json::Value::Object(Default::default()))
-        }
-        Err(error) => {
-            return Err(format!(
-                "cannot read existing settings file {}: {error}",
-                path.display()
-            ));
-        }
-    };
+    let _guard = lock_settings_file(path)?;
+    let mut merged = read_settings_for_save(path, fallback)?;
     let obj = merged
         .as_object_mut()
         .ok_or_else(|| format!("settings file {} is not an object", path.display()))?;
@@ -778,10 +798,37 @@ fn save_settings_to_path(
             }
         }
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let text = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?;
+    write_settings_value(path, &merged)
+}
+
+fn read_settings_for_save(
+    path: &Path,
+    fallback: Option<&Path>,
+) -> Result<serde_json::Value, String> {
+    // Read the existing file as a raw object to preserve unknown fields.
+    let value = match std::fs::read_to_string(path) {
+        Ok(text) => parse_settings_value(&text).map_err(|error| {
+            format!(
+                "cannot parse existing settings file {}: {error}",
+                path.display()
+            )
+        })?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            read_fallback_settings_value(path, fallback)?
+                .unwrap_or_else(|| serde_json::Value::Object(Default::default()))
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot read existing settings file {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    Ok(value)
+}
+
+fn write_settings_value(path: &Path, value: &serde_json::Value) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     config::atomic_write(path, text.as_bytes()).map_err(|e| e.to_string())
 }
 

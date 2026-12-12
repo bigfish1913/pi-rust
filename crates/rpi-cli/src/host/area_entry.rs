@@ -46,9 +46,21 @@ pub(crate) async fn run(argv: &[String]) -> i32 {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) async fn run_default_terminal() -> Option<i32> {
+pub(crate) async fn run_default_terminal(prefer_extension: bool) -> Option<i32> {
     let result = match super::area::join_default_terminal().await {
-        Ok(Some(connection)) => super::area_terminal::run(connection, false).await,
+        Ok(Some(connection)) => {
+            if prefer_extension {
+                match run_installed_area_terminal(&connection).await {
+                    Ok(Some(code)) => return Some(code),
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!("area terminal: {error}");
+                        return Some(1);
+                    }
+                }
+            }
+            super::area_terminal::run(connection, false).await
+        }
         Ok(None) => return None,
         Err(error) => Err(error),
     };
@@ -59,6 +71,78 @@ pub(crate) async fn run_default_terminal() -> Option<i32> {
             1
         }
     })
+}
+
+// Load only the globally installed frontend. This launcher has no model, tool set,
+// transcript writer or local harness. The area RPC connection owns all of them.
+#[cfg(target_os = "macos")]
+async fn run_installed_area_terminal(
+    connection: &super::area::Connection,
+) -> Result<Option<i32>, String> {
+    use rpi_extensions::{ActionBridge, ToolCallContext};
+    use std::sync::Arc;
+    if crate::install::installed_tui_library().is_none() {
+        return Ok(None);
+    }
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let leases = crate::resource_management::host_leases(&cwd)?;
+    let Some(library) = crate::install::installed_tui_library() else {
+        return Ok(None);
+    };
+    let flags = [(
+        "rpi-auto-area-v1".into(),
+        serde_json::json!({
+            "name":connection.name, "host":connection.control.host_id.to_string(),
+            "agent":connection.agent_id.to_string(), "session":connection.session_id,
+            "cwd":cwd.to_str(),
+        }),
+    )]
+    .into_iter()
+    .collect();
+    let runtime = tokio::runtime::Handle::current();
+    let (actions, _) = crate::extensions_actions::HarnessActionHost::new_empty(
+        Vec::new(),
+        cwd.clone(),
+        runtime.clone(),
+        flags,
+        ToolCallContext::new(cwd.to_string_lossy()),
+    );
+    let bridge = ActionBridge::new(runtime.clone(), Arc::new(actions));
+    let ledger = super::cli_cleanup::PluginCleanupLedger::new();
+    let diagnostics = ledger.clone();
+    let code = tokio::task::spawn_blocking(move || -> Result<Option<i32>, String> {
+        let lifecycle = bridge.stdio_lifecycle();
+        let session = rpi_extensions::load_session_mixed_guarded(
+            &[],
+            &[library],
+            diagnostics,
+            Some(bridge),
+            Some(leases),
+        );
+        if !session.owns_stdio() {
+            return Ok(None);
+        }
+        lifecycle.validate()?;
+        let snapshot = session
+            .snapshot()
+            .ok_or("area frontend registration missing")?;
+        if !rpi_extensions::dispatch_empty_event(snapshot, rpi_plugin_sdk::EventTag::SessionStart) {
+            return Err("area frontend start handler missing".into());
+        }
+        let code = runtime.block_on(async {
+            tokio::select! {code=lifecycle.wait()=>code, _=tokio::signal::ctrl_c()=>0}
+        });
+        rpi_extensions::dispatch_empty_event(snapshot, rpi_plugin_sdk::EventTag::SessionShutdown);
+        session.begin_shutdown();
+        Ok(Some(code))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    ledger
+        .wait_plugins_released()
+        .await
+        .map_err(|e| e.to_string())?;
+    code
 }
 
 pub(super) fn valid_name(name: &str) -> bool {

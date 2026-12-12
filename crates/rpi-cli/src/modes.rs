@@ -384,6 +384,7 @@ pub async fn rpc(
             message_updates,
             native_durable: false,
             home: crate::config::AgentHome::process(),
+            reload: None,
         },
     )
     .await
@@ -397,6 +398,7 @@ pub struct RpcOptions {
     pub message_updates: crate::args::RpcMessageUpdates,
     pub native_durable: bool,
     pub home: crate::config::AgentHome,
+    pub reload: Option<crate::session::ReloadContext>,
 }
 
 /// [`rpc_with_durable`] with the session's explicit agent home, so RPC
@@ -416,7 +418,10 @@ pub async fn rpc_with_durable_home(
         crate::rpc::execution::lifecycle_enabled(
             std::env::var_os(crate::rpc::execution::LIFECYCLE_ENV).as_deref(),
         ),
-        RpcLifetime::default(),
+        RpcLifetime {
+            local_user_shell: crate::rpc::user_shell::enabled(),
+            ..RpcLifetime::default()
+        },
         tokio::io::BufReader::new(tokio::io::stdin()),
         std::io::stdout(),
     )
@@ -456,11 +461,13 @@ pub(crate) async fn rpc_host_session<R, W>(
             message_updates: context.args.rpc_message_updates,
             native_durable: context.args.native_durable,
             home,
+            reload: Some(context.clone()),
         },
         true,
         RpcLifetime {
             cancel_on_eof: true,
             idle_timeout,
+            ..RpcLifetime::default()
         },
         input,
         output,
@@ -596,6 +603,7 @@ where
             message_updates,
             native_durable: false,
             home: crate::config::AgentHome::process(),
+            reload: None,
         },
         true,
         RpcLifetime::default(),
@@ -607,6 +615,7 @@ where
 
 #[derive(Default)]
 struct RpcLifetime {
+    local_user_shell: bool,
     cancel_on_eof: bool,
     idle_timeout: Option<std::time::Duration>,
 }
@@ -628,7 +637,7 @@ fn child_observation_host(
 async fn rpc_with_native_durable_io<R, W>(
     harness: &AgentHarness,
     mut agent_events: Option<tokio::sync::broadcast::Receiver<AgentEvent>>,
-    model_catalog: Vec<rpi_ai::Model>,
+    mut model_catalog: Vec<rpi_ai::Model>,
     options: RpcOptions,
     correlated_execution: bool,
     lifetime: RpcLifetime,
@@ -641,11 +650,12 @@ where
 {
     let RpcOptions {
         ui_dialog,
-        oauth_snapshot,
+        mut oauth_snapshot,
         extension_session,
         message_updates,
         native_durable,
         home,
+        reload,
     } = options;
     let phase_diagnostics =
         std::env::var_os("RPI_RPC_DIAGNOSTICS").is_some_and(|value| value != "0");
@@ -663,6 +673,8 @@ where
     let external_tools =
         crate::rpc::external_tools::ExternalTools::new(stdout.clone(), Arc::downgrade(&lane));
     let mut external_names = Vec::new();
+    let mut reclaimed = crate::rpc::reclaimed_drafts::ReclaimedDrafts::default();
+    let mut exports = crate::rpc::session_export::Exports::default();
     let file_io_router = crate::session::file_io_router(harness);
     let mut owner = RpcOwner {
         harness,
@@ -678,16 +690,21 @@ where
     // Publish generic commit metadata after successful Session appends. The
     // event is intentionally not a durable-state payload: consumers reread
     // the canonical branch and use this only as an invalidation signal.
+    let reset_cache = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (commit_tx, mut commit_rx) = tokio::sync::broadcast::channel::<SessionEntryCommit>(256);
     harness
         .session()
         .set_entry_commit_publisher(Some(commit_tx.clone()));
     let commit_task = {
         let out = stdout.clone();
+        let reset_cache = reset_cache.clone();
         tokio::spawn(async move {
             while let Some(event) =
                 crate::rpc::tool_program_queries::commit_stream_event(commit_rx.recv().await)
             {
+                if event["entryType"] == "compaction" && event["lane"] == "main" {
+                    reset_cache.store(true, std::sync::atomic::Ordering::Release);
+                }
                 write_line(&out, &event).await;
             }
         })
@@ -716,7 +733,9 @@ where
         let out = stdout.clone();
         let stop = pump_stop.clone();
         let ready = events_ready.clone();
+        let reset_cache = reset_cache.clone();
         tokio::spawn(async move {
+            let mut cache = rpi_harness::cache_stats::CacheMissTracker::new();
             tokio::select! {
                 _ = ready.cancelled() => {},
                 _ = stop.cancelled() => return,
@@ -732,7 +751,14 @@ where
                     event = execution_events.recv() => event,
                 };
                 let Some(event) = received else { break };
+                if reset_cache.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    cache.reset();
+                }
+                let miss = crate::rpc::execution::cache_miss(&mut cache, &event);
                 crate::rpc::execution::forward(&out, event, correlated_execution).await;
+                if let Some(miss) = miss {
+                    write_line(&out, &miss).await;
+                }
             }
         })
     };
@@ -744,7 +770,19 @@ where
     // `{"type":"ui_dialog_response",…}` on stdin. Without this a headless run
     // leaves the mailbox detached and every `UiDialog` call fails.
     ui_dialog.attach();
+    let extension_ui = reload.as_ref().map(|context| {
+        Arc::new(crate::rpc::ui_bridge::ExtensionUi::new(
+            context.ext_status.clone(),
+            context.editor_text.clone(),
+        ))
+    });
     let dialog_task = {
+        let local_bridge = reload
+            .as_ref()
+            .filter(|_| lifetime.local_user_shell && !harness.has_exact_resources())
+            .map(|ctx| ctx.action_bridge.clone());
+        let parent_id = harness.session().storage().metadata().id.clone();
+        let extension_ui = extension_ui.clone();
         let mailbox = ui_dialog.clone();
         let out = stdout.clone();
         let ready = events_ready.clone();
@@ -756,6 +794,8 @@ where
                 _ = stop.cancelled() => return,
             }
             let mut shown = std::collections::HashSet::new();
+            let mut status_revision = None;
+            let mut side_revision = None;
             loop {
                 // A stop signalled during this drain must trigger a final drain.
                 let stopping = stop.is_cancelled();
@@ -791,6 +831,43 @@ where
                     write_line(&out, &serde_json::to_value(event).unwrap()).await;
                     shown.insert(request.request_id);
                 }
+                if let Some(ui) = &extension_ui {
+                    for event in ui.events(&mut status_revision) {
+                        write_line(&out, &event).await;
+                    }
+                    if ui.workspace_enabled() {
+                        let host = local_bridge.as_ref().and_then(|cell| {
+                            cell.lock()
+                                .ok()?
+                                .as_ref()
+                                .filter(|bridge| bridge.is_active())
+                                .map(|bridge| bridge.clone_host())
+                        });
+                        if let Some(host) = host {
+                            let revision = host.side_question_revision();
+                            let identity = Arc::as_ptr(&host) as *const () as usize;
+                            if side_revision != Some((identity, revision)) {
+                                side_revision = Some((identity, revision));
+                                let view = host
+                                    .side_question_views()
+                                    .into_iter()
+                                    .filter(|v| v["sessionId"] == parent_id && v["visible"] == true)
+                                    .max_by_key(|v| {
+                                        v["focusRevision"].as_u64().unwrap_or_default()
+                                    });
+                                write_line(&out, &serde_json::json!({"type":"side_question_view", "view":crate::rpc::ui_bridge::side_view(view)})).await;
+                            }
+                        } else if side_revision.take().is_some() {
+                            write_line(
+                                &out,
+                                &serde_json::json!({"type":"side_question_view", "view":null}),
+                            )
+                            .await;
+                        }
+                    } else {
+                        side_revision = None;
+                    }
+                }
                 let closed: Vec<String> = shown
                     .iter()
                     .filter(|id| !mailbox.is_pending(id))
@@ -819,6 +896,10 @@ where
     let submitted_prompts = Arc::new(tokio::sync::Mutex::new(
         None::<std::collections::HashSet<String>>,
     ));
+    let shell_context = reload
+        .as_ref()
+        .filter(|_| lifetime.local_user_shell && !harness.has_exact_resources());
+    let mut user_shell: Option<crate::rpc::user_shell::UserShell> = None;
     let mut run_task: Option<OwnedRpcRun> = None;
     let mut run_cancel = tokio_util::sync::CancellationToken::new();
     let mut run_stop = tokio_util::sync::CancellationToken::new();
@@ -835,6 +916,55 @@ where
     };
     let package_commands = crate::resource_selection::package_commands(harness);
     let mut ready = rpc_protocol::ready(message_updates);
+    if shell_context.is_some() {
+        ready["supportedCommands"]
+            .as_array_mut()
+            .expect("ready lists commands")
+            .extend([
+                serde_json::json!("get_display_history"),
+                serde_json::json!("run_user_shell"),
+                serde_json::json!("abort_user_shell"),
+                serde_json::json!("complete_editor"),
+                serde_json::json!("extension_key"),
+                serde_json::json!("extension_prompt"),
+                serde_json::json!("side_question_action"),
+                serde_json::json!("extension_document_frame"),
+                serde_json::json!("read_extension_panels"),
+                serde_json::json!("render_markdown"),
+            ]);
+        ready["supportedEvents"]
+            .as_array_mut()
+            .expect("ready lists events")
+            .extend([
+                serde_json::json!("user_shell_progress"),
+                serde_json::json!("user_shell_finished"),
+            ]);
+    }
+    if reload.is_some() && !harness.has_exact_resources() {
+        ready["supportedCommands"]
+            .as_array_mut()
+            .expect("ready lists commands")
+            .push(serde_json::json!("reload_resources"));
+    }
+    if extension_ui.is_some() {
+        ready["supportedCommands"]
+            .as_array_mut()
+            .expect("ready lists commands")
+            .extend([
+                serde_json::json!("configure_extension_ui"),
+                serde_json::json!("publish_editor_draft"),
+            ]);
+    }
+    if harness.has_exact_resources() {
+        ready["supportedCommands"]
+            .as_array_mut()
+            .expect("ready lists commands")
+            .retain(|command| {
+                command != "set_model_defaults"
+                    && command != "set_http_idle_timeout"
+                    && command != "get_http_idle_timeout"
+            });
+    }
     if child_observation_host(extension_session.as_ref()).is_some() {
         use crate::extensions_actions::{
             child_observation_capabilities, CHILD_OBSERVATION_COMMANDS,
@@ -1169,7 +1299,80 @@ where
                 ));
                 continue;
             }
+            "run_user_shell" | "abort_user_shell" if shell_context.is_none() => {
+                write_line(
+                    &stdout,
+                    &rpc_protocol::response(
+                        Some(id),
+                        &kind,
+                        Err("User shell is unavailable for this native connection".into()),
+                    ),
+                )
+                .await;
+                continue;
+            }
+            "run_user_shell" => {
+                let result = if user_shell
+                    .as_ref()
+                    .is_some_and(crate::rpc::user_shell::UserShell::is_active)
+                {
+                    Err("A user shell command is already running".into())
+                } else {
+                    let context = shell_context.expect("shell requests require a local connection");
+                    crate::rpc::user_shell::UserShell::start(
+                        &msg,
+                        lane.clone(),
+                        context.shell_execution_env(),
+                        context.cwd.clone(),
+                        stdout.clone(),
+                    )
+                    .map(|shell| {
+                        let receipt = serde_json::json!({"shellId":shell.id()});
+                        user_shell = Some(shell);
+                        Some(receipt)
+                    })
+                };
+                write_line(&stdout, &rpc_protocol::response(Some(id), &kind, result)).await;
+                continue;
+            }
+            "abort_user_shell" => {
+                let shell = user_shell
+                    .as_ref()
+                    .filter(|shell| shell.is_active() && msg["shellId"] == shell.id());
+                if let Some(shell) = shell {
+                    shell.cancel();
+                }
+                write_line(
+                    &stdout,
+                    &rpc_protocol::response(
+                        Some(id),
+                        &kind,
+                        Ok(Some(serde_json::json!({"aborted":shell.is_some()}))),
+                    ),
+                )
+                .await;
+                continue;
+            }
+            "navigate" | "reload_resources"
+                if user_shell
+                    .as_ref()
+                    .is_some_and(crate::rpc::user_shell::UserShell::is_active) =>
+            {
+                write_line(
+                    &stdout,
+                    &rpc_protocol::response(
+                        Some(id),
+                        &kind,
+                        Err("Wait for the user shell command before changing the session".into()),
+                    ),
+                )
+                .await;
+                continue;
+            }
             "stop" => {
+                if let Some(shell) = &user_shell {
+                    shell.cancel();
+                }
                 cancel_on_exit = true;
                 run_cancel.cancel();
                 abort_for_rpc_shutdown(&lane, native_durable).await;
@@ -1635,21 +1838,35 @@ where
                     .map(|_| serde_json::json!({"stopped": true}))
                     .map_err(|error| error.to_string())
             }
-            "abort" if run_active.load(std::sync::atomic::Ordering::Acquire) => {
-                // Keep wrapper cancellation for pre-admission aborts, but signal
-                // an admitted harness run before retiring external broker waiters.
-                run_cancel.cancel();
-                let result = lane.abort().await;
-                external_tools.abort();
-                // Hand the reclaimed queue back: the caller is a remote UI with
-                // an editor to restore into. Discarding it would silently swallow
-                // messages the user staged while the run was in flight.
-                abort_result_reply(result)
-            }
             "abort" => {
-                let result = lane.abort().await;
-                external_tools.abort();
-                abort_result_reply(result)
+                let paged = msg["reclaimDrafts"] == true;
+                if paged && reclaimed.available().is_err() {
+                    Err("read and release the previous recalled drafts first".into())
+                } else {
+                    if run_active.load(std::sync::atomic::Ordering::Acquire) {
+                        if paged {
+                            // The RPC reader owns reclamation for paged replies.
+                            // Fence admission first so the run task drives cleanup
+                            // without competing for the queue or writing its images.
+                            run_stop.cancel();
+                        }
+                        run_cancel.cancel();
+                    }
+                    let result = lane.abort().await;
+                    external_tools.abort();
+                    if paged {
+                        match result {
+                            Ok(result) => Ok(serde_json::json!({"aborted":true,
+                                "reclaimedDrafts":reclaimed.store(result.steer.into_iter().chain(result.follow_up))})),
+                            Err(rpi_harness::result::HarnessError::NoActiveRun { .. }) => {
+                                Ok(serde_json::json!({"aborted":true,"reclaimedDrafts":null}))
+                            }
+                            Err(error) => Err(error.to_string()),
+                        }
+                    } else {
+                        abort_result_reply(result)
+                    }
+                }
             }
             "configure_external_tools" => {
                 rpc_configure_external_tools(
@@ -1700,10 +1917,127 @@ where
                 }
             }
             "get_context_files" => crate::rpc::context_files::context_files(harness).await,
-            "get_state" => Ok(rpc_get_state(&lane, harness).await),
+            "get_context_inventory" => crate::rpc::context_inventory::page(harness, &msg).await,
+            "reload_resources" => {
+                if let Some(context) = &reload {
+                    if run_active.load(std::sync::atomic::Ordering::Acquire)
+                        || command_tasks.iter().any(|task| !task.is_finished())
+                        || lane
+                            .snapshot()
+                            .await
+                            .map_or(true, |state| state.active.is_some())
+                    {
+                        Err("wait for active operations before reloading resources".into())
+                    } else if !external_names.is_empty() {
+                        Err("remove configured external tools before reloading resources".into())
+                    } else {
+                        // The old snapshot can hold DLL residency through retirement.
+                        drop(oauth_snapshot.take());
+                        let outcome =
+                            crate::session::reload_extension_resources(harness, context).await;
+                        oauth_snapshot = context.extension_session.lock().unwrap().snapshot_arc();
+                        if !outcome.had_errors {
+                            model_catalog = context
+                                .catalog
+                                .read()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .clone();
+                        }
+                        Ok(serde_json::json!({"summary":outcome.summary,
+                            "details":outcome.details,"hadWarnings":outcome.had_warnings,
+                            "hadErrors":outcome.had_errors}))
+                    }
+                } else {
+                    Err("resource reload is unavailable for this RPC session".into())
+                }
+            }
+            "get_state" => {
+                let mut state = rpc_get_state(&lane, harness).await;
+                state["queue"]["draftRecovery"] = serde_json::json!(1);
+                if shell_context.is_some() {
+                    state["userShellId"] = serde_json::json!(user_shell
+                        .as_ref()
+                        .filter(|shell| shell.is_active())
+                        .map(|shell| shell.id()));
+                }
+                Ok(state)
+            }
+            "get_session_display" => rpi_harness::session::SessionValues::load(harness.session())
+                .await
+                .map(|values| serde_json::json!({
+                    "hideThinking": values.get_as::<bool>("display.hide_thinking"),
+                    "toolOutputsExpanded": values.get_as::<bool>("display.tool_outputs_expanded"),
+                }))
+                .map_err(|error| error.to_string()),
+            "set_session_display" => {
+                let key = match msg["preference"].as_str() {
+                    Some("hideThinking") => Some("display.hide_thinking"),
+                    Some("toolOutputsExpanded") => Some("display.tool_outputs_expanded"),
+                    _ => None,
+                };
+                match key {
+                    Some(key) => rpi_harness::session::SessionValueWriter::new(harness.session().clone())
+                        .set(key, msg["enabled"].clone())
+                        .await
+                        .map(|_| serde_json::json!({"enabled": msg["enabled"]}))
+                        .map_err(|error| error.to_string()),
+                    None => Err("Unknown session display preference".into()),
+                }
+            }
+            "configure_extension_ui" => extension_ui
+                .as_ref()
+                .map(|ui| {
+                    let current = extension_session.as_ref().and_then(|cell|cell.lock().ok()?.snapshot_arc());
+                    ui.configure(&msg, current.as_ref(), shell_context.is_some())
+                })
+                .ok_or_else(|| "extension UI is unavailable for this session".into()),
+            "complete_editor" | "extension_key" | "extension_prompt" | "extension_document_frame" | "read_extension_panels" | "render_markdown" => match (&extension_ui, shell_context) {
+                (Some(ui), Some(context)) => ui.input(&kind, &msg, context),
+                _ => Err("extension UI is unavailable for this session".into()),
+            },
+            "side_question_action" if shell_context.is_some() && extension_ui.as_ref().is_some_and(|ui|ui.workspace_enabled()) => {
+                let host = shell_context.and_then(|ctx|ctx.action_bridge.lock().ok()?.as_ref().filter(|bridge|bridge.is_active()).map(|bridge|bridge.clone_host()));
+                match (host, msg["owner"].as_u64(), msg["threadId"].as_str(), msg["op"].as_str()) {
+                    (Some(host),Some(owner),Some(thread),Some(op @ ("start" | "hide" | "cancel"))) => {
+                        let question = msg["question"].as_str().unwrap_or_default();
+                        if thread.len() > 256 || question.len() > 65536 { Err("side question exceeds size limit".into()) }
+                        else {host.side_question_ui(owner, thread.to_owned(), serde_json::json!({"op":op,"question":question})).await}
+                    }
+                    _ => Err("invalid or stale side question".into()),
+                }
+            }
+            "publish_editor_draft" => extension_ui
+                .as_ref()
+                .ok_or_else(|| "extension UI is unavailable for this session".to_owned())
+                .and_then(|ui| ui.draft(&msg)),
+            "get_http_idle_timeout" | "set_http_idle_timeout" if harness.has_exact_resources() => {
+                Err("HTTP idle timeout is managed by the resource profile owner".into())
+            }
+            "get_http_idle_timeout" => home
+                .settings()
+                .map(|settings| serde_json::json!({"millis":settings.http_idle_timeout_ms()}))
+                .map_err(|error| error.to_string()),
+            "set_http_idle_timeout" => match msg["millis"]
+                .as_u64()
+                .filter(|value| *value <= i64::MAX as u64)
+            {
+                Some(millis) => home
+                    .save_default_fields(&[("httpIdleTimeout", serde_json::json!(millis))])
+                    .map(|()| serde_json::json!({"millis":millis,"requiresRestart":true})),
+                None => Err("an HTTP idle timeout in milliseconds is required".into()),
+            },
+            "get_changelog" => crate::changelog::rpc_page(&msg),
+            "set_session_name" => rpc_set_session_name(harness, &msg).await,
+            "get_reclaimed_draft" => reclaimed.read(&msg),
+            "release_reclaimed_drafts" => reclaimed.release(&msg),
             "list_package_commands" => Ok(package_commands.list()),
             "get_commands" => {
-                let mut data = rpc_get_commands(oauth_snapshot.as_deref());
+                let current = extension_session.as_ref().and_then(|cell| cell.lock().ok()?.snapshot_arc());
+                let mut data = rpc_get_commands(current.as_deref().or(oauth_snapshot.as_deref()));
+                if msg["includeBuiltins"] == true {
+                    data["builtins"] = serde_json::json!(crate::interactive_tui::build_builtin_commands_for_abi(native_durable)
+                        .into_iter().map(|(name, description)| serde_json::json!({"name":name,"description":description})).collect::<Vec<_>>());
+                }
                 if native_durable {
                     data["commands"].as_array_mut().expect("command array").push(serde_json::json!({
                         "name":"durable", "description":crate::native_durable::COMMAND_DESCRIPTION
@@ -1711,6 +2045,7 @@ where
                 }
                 Ok(data)
             }
+            "get_display_history" if shell_context.is_some() => crate::rpc::message_queries::display_page(harness, &msg, shell_context.map(|ctx|&ctx.extension_session), None).await,
             "get_tool_program_branch" => {
                 crate::rpc::tool_program_queries::branch(harness, &msg).await
             }
@@ -1726,14 +2061,38 @@ where
                 crate::rpc::tool_program_queries::body(harness, &msg).await
             }
             "get_history" => rpc_get_history(&lane, harness, &msg).await,
+            "get_session_tree" => crate::rpc::session_tree::page(harness, &msg).await,
+            "start_session_export" => {
+                crate::rpc::session_export::SessionExport::prepare(harness, &msg)
+                    .await
+                    .map(|export| exports.start(export))
+            }
+            "read_session_export" => exports.read(&msg),
+            "release_session_export" => exports.release(&msg),
             "get_session_branch" => rpc_get_session_branch(harness, &msg).await,
             "append_entry" => rpc_append_entry(harness, &msg).await,
             "get_stats" => rpc_get_stats(&lane, harness).await,
+            "get_branch_overview" => rpc_get_branch_overview(&lane).await,
             "get_queue" => rpc_get_queue(&lane, harness, &msg).await,
             "queue_message" => rpc_queue_message(&lane, &msg).await,
             "cancel_queued" => rpc_cancel_queued(&lane, &msg).await,
-            "clear_queue" => rpc_clear_queue(&lane).await,
-            "navigate" => rpc_navigate(&lane, &msg, extension_session.as_ref()).await,
+            "clear_queue" => {
+                let recovery = (msg["reclaimDrafts"] == true).then_some(&mut reclaimed);
+                rpc_clear_queue(&lane, recovery).await
+            }
+            "navigate" if run_active.load(std::sync::atomic::Ordering::Acquire) => {
+                Err("cannot navigate while a run or prompt validation is active".into())
+            }
+            "navigate" => {
+                let result = rpc_navigate(&lane, &msg, extension_session.as_ref()).await;
+                if result
+                    .as_ref()
+                    .is_ok_and(|reply| reply["outcome"] == "completed")
+                {
+                    reset_cache.store(true, std::sync::atomic::Ordering::Release);
+                }
+                result
+            }
             "get_available_models" => Ok(rpc_get_available_models(&model_catalog)),
             "get_auth_status" => Ok(rpc_get_auth_status(
                 &model_catalog,
@@ -1744,6 +2103,7 @@ where
             "test_provider_config" => rpc_test_provider_config(&msg).await,
             "oauth" => rpc_oauth(&oauth_snapshot, &msg, &home),
             "set_api_key" => rpc_set_api_key(&msg, &home).await,
+            "logout_provider" => rpc_logout_provider(&oauth_snapshot, &msg, &home),
             "set_provider_config" => rpc_set_provider_config(&msg, &home),
             "update_provider_config" => rpc_update_provider_config(&msg, &home),
             "delete_provider_config" => rpc_delete_provider_config(&msg, &home),
@@ -1751,6 +2111,15 @@ where
                 Err("cannot set model while a run or prompt validation is active".into())
             }
             "set_model" => rpc_set_model(&lane, &model_catalog, &msg).await,
+            "set_model_defaults" if harness.has_exact_resources() => {
+                Err("defaults are managed by the owner of this resource profile".into())
+            }
+            "set_model_defaults" if run_active.load(std::sync::atomic::Ordering::Acquire) => {
+                Err("wait for the current run before changing model defaults".into())
+            }
+            "set_model_defaults" => {
+                rpc_set_model_defaults(&lane, &model_catalog, &msg, &home).await
+            }
             "get_available_thinking_levels" => Ok(rpc_get_available_thinking_levels(&lane).await),
             "set_thinking_level" => rpc_set_thinking_level(&lane, &msg).await,
             "get_available_tools" => Ok(rpc_get_available_tools(&lane, harness).await),
@@ -1767,6 +2136,9 @@ where
     // belongs to one TUI, so disconnect cancels that session's run.
     // Release approvals and await settlement before tearing down the session.
     ui_dialog.detach();
+    if let Some(shell) = user_shell.take() {
+        shell.shutdown().await;
+    }
     if cancel_on_exit && !(native_durable && native_shutdown_reconciled) {
         run_cancel.cancel();
         abort_for_rpc_shutdown(&lane, native_durable).await;
@@ -1911,7 +2283,9 @@ impl Drop for RpcOwner<'_> {
     }
 }
 
-fn rpc_get_commands(snapshot: Option<&rpi_extensions::RegistrySnapshot>) -> serde_json::Value {
+pub(crate) fn rpc_get_commands(
+    snapshot: Option<&rpi_extensions::RegistrySnapshot>,
+) -> serde_json::Value {
     let commands: Vec<_> = snapshot
         .into_iter()
         .flat_map(|s| s.commands())
@@ -1922,7 +2296,7 @@ fn rpc_get_commands(snapshot: Option<&rpi_extensions::RegistrySnapshot>) -> serd
     serde_json::json!({"commands": commands})
 }
 
-fn rpc_execute_command(
+pub(crate) fn rpc_execute_command(
     snapshot: Option<&rpi_extensions::RegistrySnapshot>,
     request: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
@@ -2320,6 +2694,21 @@ fn prompt_run_json(result: rpi_harness::agent_harness::RunResult) -> serde_json:
     serde_json::json!({"runId":result.run_id, "outcome": outcome, "finalText": final_text, "error": error})
 }
 
+pub(crate) async fn rpc_set_session_name(
+    harness: &AgentHarness,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let name = request["name"].as_str().unwrap_or_default().trim();
+    if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+        return Err("name must contain 1-120 non-control characters".into());
+    }
+    harness
+        .set_name(Some(name))
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(serde_json::json!({"sessionName":name}))
+}
+
 pub(crate) async fn rpc_get_state(
     lane: &Arc<dyn AgentLane>,
     harness: &AgentHarness,
@@ -2359,6 +2748,8 @@ pub(crate) async fn rpc_get_state(
         "leafId": leaf_id,
         "context": context,
         "sessionId": harness.session().storage().metadata().id,
+        "sessionName": harness.get_name().await.ok().flatten(),
+        "rpiVersion": crate::VERSION,
         "activeOperation": active_operation,
         "queue": {
             // Text-only view: these consumers render a single-line pending row.
@@ -2511,6 +2902,17 @@ async fn rpc_append_entry(
         response["scoped"] = serde_json::json!(true);
     }
     Ok(response)
+}
+
+pub(crate) async fn rpc_get_branch_overview(
+    lane: &Arc<dyn AgentLane>,
+) -> Result<serde_json::Value, String> {
+    let overview = lane
+        .session_view()
+        .branch_overview()
+        .await
+        .map_err(|error| error.to_string())?;
+    serde_json::to_value(overview).map_err(|error| error.to_string())
 }
 
 async fn rpc_get_stats(
@@ -2703,11 +3105,26 @@ fn abort_result_reply(
     }
 }
 
-async fn rpc_clear_queue(lane: &Arc<dyn AgentLane>) -> Result<serde_json::Value, String> {
+async fn rpc_clear_queue(
+    lane: &Arc<dyn AgentLane>,
+    recovery: Option<&mut crate::rpc::reclaimed_drafts::ReclaimedDrafts>,
+) -> Result<serde_json::Value, String> {
+    if let Some(batch) = recovery.as_deref() {
+        batch.available()?;
+    }
     let result = lane
         .clear_queue()
         .await
         .map_err(|error| error.to_string())?;
+    if let Some(batch) = recovery {
+        let cleared = result.steering.len() + result.follow_up.len();
+        let messages = result
+            .steering
+            .into_iter()
+            .chain(result.follow_up)
+            .map(rpi_harness::agent_harness::QueuedMessageView::into_message);
+        return Ok(serde_json::json!({"cleared":cleared,"reclaimedDrafts":batch.store(messages)}));
+    }
     Ok(serde_json::json!({
         "cleared": result.steering.len() + result.follow_up.len(),
         // Independent per-queue views; `texts()` would mix the two and
@@ -2721,7 +3138,7 @@ async fn rpc_clear_queue(lane: &Arc<dyn AgentLane>) -> Result<serde_json::Value,
     }))
 }
 
-async fn rpc_navigate(
+pub(crate) async fn rpc_navigate(
     lane: &Arc<dyn AgentLane>,
     msg: &serde_json::Value,
     extension_session: Option<&crate::session::ExtensionSessionCell>,
@@ -2900,6 +3317,7 @@ fn rpc_get_auth_status(
                 "status": state.status,
                 "oauth": oauth,
                 "oauthAvailable": oauth_available,
+                "saved": credential.is_some(),
             })
         })
         .collect::<Vec<_>>();
@@ -3135,6 +3553,20 @@ fn rpc_delete_provider_config(
     }))
 }
 
+fn rpc_logout_provider(
+    snapshot: &Option<Arc<rpi_extensions::RegistrySnapshot>>,
+    request: &serde_json::Value,
+    home: &crate::config::AgentHome,
+) -> Result<serde_json::Value, String> {
+    let requested = request["provider"]
+        .as_str()
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+        .ok_or("logout requires a provider")?;
+    let removed = crate::auth::logout_provider(home, snapshot.as_ref(), requested)?;
+    Ok(serde_json::json!({"provider":requested,"removed":removed,"requiresRestart":removed}))
+}
+
 async fn rpc_set_api_key(
     msg: &serde_json::Value,
     home: &crate::config::AgentHome,
@@ -3314,6 +3746,34 @@ async fn rpc_set_model(
         .ok_or_else(|| format!("unknown model: {id}"))?;
     lane.set_model(model).await.map_err(|e| e.to_string())?;
     Ok(serde_json::json!({"modelId": id, "provider": provider}))
+}
+
+async fn rpc_set_model_defaults(
+    lane: &Arc<dyn AgentLane>,
+    catalog: &[rpi_ai::Model],
+    request: &serde_json::Value,
+    home: &crate::config::AgentHome,
+) -> Result<serde_json::Value, String> {
+    let fields = match (
+        request["modelId"].as_str(),
+        request["thinkingLevel"].is_null(),
+    ) {
+        (Some(_), true) => {
+            rpc_set_model(lane, catalog, request).await?;
+            let model = lane.get_model().await.map_err(|error| error.to_string())?;
+            vec![
+                ("defaultProvider", serde_json::json!(model.provider)),
+                ("defaultModel", serde_json::json!(model.id)),
+            ]
+        }
+        (None, false) => {
+            let result = rpc_set_thinking_level(lane, request).await?;
+            vec![("defaultThinkingLevel", result["thinkingLevel"].clone())]
+        }
+        _ => return Err("select one default model or one default thinking level".into()),
+    };
+    let result = home.save_default_fields(&fields);
+    Ok(serde_json::json!({"saved":result.is_ok(),"saveError":result.err()}))
 }
 
 pub(crate) async fn rpc_set_thinking_level(
@@ -4516,6 +4976,7 @@ mod tests {
                     message_updates: crate::args::RpcMessageUpdates::default(),
                     native_durable: false,
                     home: crate::config::AgentHome::process(),
+                    reload: None,
                 },
                 correlated_execution,
                 RpcLifetime::default(),

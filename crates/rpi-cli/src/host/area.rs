@@ -241,6 +241,7 @@ fn profile(cwd: &Path, opts: &AreaSettings, directory: &Path) -> Result<Value> {
             &env,
         )
         .map_err(|e| e.to_string())?;
+    let available = rpi_runtime::provider::available_catalog(&resolved);
     let model = resolved.model;
     let provider = &model.provider;
     let mut config = runtime
@@ -290,33 +291,44 @@ fn profile(cwd: &Path, opts: &AreaSettings, directory: &Path) -> Result<Value> {
         .key
         .map(|key| freeze_value(&mut values, "RPI_HOST_PROFILE_KEY".into(), key));
     config.auth_header = Some(credential.bearer);
-    // Keep the selected model and its effective headers. Referencing frozen
-    // literals avoids treating a dollar sign inside a credential as a template.
+    // Keep the selected model and explicitly configured alternatives on the
+    // same provider, API and endpoint. Never reuse the frozen credential for
+    // a different endpoint. Persist each model's effective header literals.
+    let family = std::iter::once(&model).chain(available.iter().filter(|candidate| {
+        !candidate.id.eq_ignore_ascii_case(&model.id)
+            && candidate.base_url == model.base_url
+            && config.models.iter().any(|entry| entry.id == candidate.id)
+    }));
     config.headers = None;
-    let headers = model.headers.clone().map(|headers| {
-        headers
-            .into_iter()
-            .enumerate()
-            .map(|(index, (name, value))| {
-                (
-                    name,
-                    freeze_value(
-                        &mut values,
-                        format!("RPI_HOST_PROFILE_HEADER_{index}"),
-                        value,
-                    ),
-                )
-            })
-            .collect::<BTreeMap<_, _>>()
-    });
-    config.models = vec![serde_json::from_value(json!({
-        "id":model.id,"name":model.name,"baseUrl":model.base_url,
-        "reasoning":model.reasoning,"thinkingLevelMap":model.thinking_level_map,
-        "contextWindow":model.context_window,"maxTokens":model.max_tokens,
-        "cost":model.has_pricing().then_some(model.cost),"input":model.input,
-        "headers":headers,"compat":model.compat,
-    }))
-    .map_err(|_| "could not freeze selected Host model")?];
+    config.models = family
+        .enumerate()
+        .map(|(model_index, model)| {
+            let headers = model.headers.clone().map(|headers| {
+                headers
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (name, value))| {
+                        (
+                            name,
+                            freeze_value(
+                                &mut values,
+                                format!("RPI_HOST_PROFILE_HEADER_{model_index}_{index}"),
+                                value,
+                            ),
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            });
+            serde_json::from_value(json!({
+                "id":model.id,"name":model.name,"baseUrl":model.base_url,
+                "reasoning":model.reasoning,"thinkingLevelMap":model.thinking_level_map,
+                "contextWindow":model.context_window,"maxTokens":model.max_tokens,
+                "cost":model.has_pricing().then_some(&model.cost),"input":model.input,
+                "headers":headers,"compat":model.compat,
+            }))
+            .map_err(|_| "could not freeze Host model".to_owned())
+        })
+        .collect::<Result<Vec<_>>>()?;
     runtime.models.providers.clear();
     runtime.models.providers.insert(provider.clone(), config);
     let home = dirs::home_dir()
