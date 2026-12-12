@@ -49,15 +49,15 @@ mod events;
 use events::*;
 mod selectors;
 use selectors::*;
-mod autocomplete;
-mod plugin_autocomplete;
+pub(crate) mod autocomplete;
+pub(crate) mod plugin_autocomplete;
 use autocomplete::*;
-mod extension_arguments;
+pub(crate) mod extension_arguments;
 use extension_arguments::ExtensionArgumentProvider;
 mod rendering;
 use rendering::*;
 mod panels;
-mod pet;
+pub(crate) mod pet;
 mod settlement;
 mod side_questions;
 
@@ -159,7 +159,7 @@ type MarkdownTransformer = Arc<dyn Fn(&str) -> String + Send + Sync>;
 /// calling pattern mirrors `plugin_stub_smoke.rs`'s direct `RenderFn` round-
 /// trip (input `{"markdown":…}` → `render_fn` → reclaim `out` via the plugin's
 /// `free_string` → parse `{"markdown":…}`).
-fn build_markdown_transformer(
+pub(crate) fn build_markdown_transformer(
     snapshot: Option<std::sync::Arc<rpi_extensions::RegistrySnapshot>>,
 ) -> Option<MarkdownTransformer> {
     let snapshot = snapshot?;
@@ -369,6 +369,15 @@ pub(crate) fn build_builtin_commands_for_abi(native_durable: bool) -> Vec<(Strin
         .collect()
 }
 
+/// Project an extension's declarative entry/message renderer without sending
+/// its private input object over the display connection.
+pub(crate) fn rpc_render_custom(
+    session: &crate::session::ExtensionSessionCell,
+    kind: rpi_extensions::RegisteredRendererKind,
+    payload: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    sessions::invoke_extension_renderer(session, kind, payload)
+}
 /// Every name the built-in dispatch answers to: canonical names **and** aliases,
 /// including hidden commands.
 ///
@@ -980,6 +989,27 @@ fn preferred_project_setting<T>(
 
 fn should_show_startup_listing(verbose: bool, quiet_startup: bool) -> bool {
     verbose || !quiet_startup
+}
+
+/// Keep project appearance overrides on the built-in frontend until the RPC
+/// frontend can resolve them from the session's trusted workspace.
+pub(crate) fn has_project_appearance_overrides(
+    cwd: &std::path::Path,
+    project_trusted: bool,
+) -> bool {
+    project_trusted
+        && crate::settings::load_project_settings(cwd)
+            .iter()
+            .any(|settings| {
+                settings.editor_padding_x.is_some()
+                    || settings.autocomplete_max_visible.is_some()
+                    || settings.hide_thinking_block.is_some()
+                    || settings.quiet_startup.is_some()
+                    || settings.show_terminal_progress().is_some()
+                    || settings.show_images().is_some()
+                    || settings.show_cache_miss_notices.is_some()
+                    || settings.collapse_changelog.is_some()
+            })
 }
 
 /// `project_settings` is ordered by precedence; an explicit `Some`

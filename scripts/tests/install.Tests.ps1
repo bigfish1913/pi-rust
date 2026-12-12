@@ -8,7 +8,7 @@ $TestRoot = Join-Path ([IO.Path]::GetTempPath()) ("rpi-installer-tests-" + [guid
 $OnWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
 $SavedEnvironment = @{}
 $TestState = @{}
-foreach ($Name in @('PROCESSOR_ARCHITECTURE', 'PROCESSOR_ARCHITEW6432', 'LOCALAPPDATA')) {
+foreach ($Name in @('PROCESSOR_ARCHITECTURE', 'PROCESSOR_ARCHITEW6432', 'LOCALAPPDATA', 'RPI_INSTALLER_FIXTURE_TUI')) {
     $SavedEnvironment[$Name] = [Environment]::GetEnvironmentVariable($Name, 'Process')
 }
 
@@ -77,7 +77,7 @@ function Invoke-Test([string] $Name, [scriptblock] $Arrange, [scriptblock] $Chec
     & $Arrange
     try {
         $Options = $TestState.Options
-        $TestState.Output = @(& $Installer @Options 6>&1) -join "`n"
+        $TestState.Output = @(& $Installer @Options 3>&1 6>&1) -join "`n"
     }
     catch {
         $TestState.Failure = $_.Exception.Message
@@ -122,14 +122,34 @@ try {
     $Binary = Join-Path $FixtureDir 'rpi.exe'
     if ($OnWindows) {
         $Source = Join-Path $TestRoot 'fixture.cs'
-        [IO.File]::WriteAllText($Source, 'class Fixture { static void Main() { System.Console.WriteLine("rpi fixture 0.3.19"); } }')
+        [IO.File]::WriteAllText($Source, @'
+class Fixture {
+    static int Main(string[] args) {
+        if (System.Environment.GetEnvironmentVariable("RPI_INSTALLER_FIXTURE_TUI") == "1" && args.Length == 2 && args[0] == "install") {
+            if (args[1] == "--help") System.Console.WriteLine("rpi install rpi-tui    Install the official frontend");
+            if (args[1] == "rpi-tui") return 17;
+        }
+        System.Console.WriteLine("rpi fixture 0.3.19");
+        return 0;
+    }
+}
+'@)
         # .NET Framework's compiler is included in Windows, including the CI image.
         $Compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
         & $Compiler /nologo /target:exe "/out:$Binary" $Source
         if ($LASTEXITCODE -ne 0) { throw 'Could not compile the Windows test fixture.' }
     }
     else {
-        [IO.File]::WriteAllText($Binary, "#!/bin/sh`nprintf 'rpi fixture 0.3.19\n'`n")
+        [IO.File]::WriteAllText($Binary, @'
+#!/bin/sh
+if [ "$RPI_INSTALLER_FIXTURE_TUI" = 1 ] && [ "$1" = install ]; then
+    case "$2" in
+        --help) printf 'rpi install rpi-tui    Install the official frontend\n' ;;
+        rpi-tui) exit 17 ;;
+    esac
+fi
+printf 'rpi fixture 0.3.19\n'
+'@ + "`n")
     }
     $TestState.BinaryHash = (Get-FileHash -LiteralPath $Binary).Hash
     $TestState.BinaryArchive = Join-Path $TestRoot 'binary.zip'
@@ -205,6 +225,19 @@ try {
         Invoke-Test $Mode { $TestState.Mode = $Mode; $TestState.Options = @{} } {
             Assert-FailedBeforeExtraction 'pass -Version'
             Assert-True ($TestState.Downloads.Count -eq 0) 'Invalid latest release downloaded an asset.'
+        }
+    }
+    & {
+        $PSNativeCommandUseErrorActionPreference = $true
+        $env:RPI_INSTALLER_FIXTURE_TUI = '1'
+        Invoke-Test 'optional-tui-install-failure' {} {
+            Assert-Installed
+            Assert-True ($TestState.Output -match 'rpi can still start with the built-in TUI') 'Missing optional-frontend failure warning.'
+            Assert-True ($LASTEXITCODE -eq 0) 'Optional frontend failure changed the installation exit status.'
+        }
+        Invoke-Test 'without-tui' { $TestState.Options.WithoutTui = $true } {
+            Assert-Installed
+            Assert-True ($TestState.Output -notmatch 'built-in TUI') 'Installer attempted to install the optional frontend.'
         }
     }
     Write-Host 'All installer tests passed.'

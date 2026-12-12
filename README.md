@@ -136,6 +136,17 @@ use the prebuilt installer for releases with an `x86_64-apple-darwin` asset, or
 `cargo install rpi-cli`. A winget manifest is [open for
 review](https://github.com/microsoft/winget-pkgs/pull/444745).
 
+**Install and launch the terminal frontend**
+
+After installing the host, check `rpi install --help` for the `rpi install rpi-tui` example. On supported hosts, the shell, PowerShell, and global npm installers already attempt this step. To install the frontend manually, run the first command once. Run the second from your project directory to start a session.
+
+```sh
+rpi install rpi-tui
+rpi
+```
+
+Use `rpi --native-tui` to select the built-in interface for one launch. Automatic local launches also use the built-in interface if the installed extension lacks workspace-handoff support or a trusted project overrides terminal appearance settings. To skip automatic extension installation, use `--without-tui` with the shell installer, `-WithoutTui` with PowerShell, or `RPI_INSTALL_TUI=0` with npm. If the extension download fails, the built-in interface remains available.
+
 **From source:**
 
 ```bash
@@ -600,7 +611,7 @@ machine. See [`docs/remote/user-guide.md`](docs/remote/user-guide.md).
 
 | | |
 | --- | --- |
-| Current release | **[2.0.0](https://github.com/bigfish1913/pi-rust/releases)** (eleven workspace crates, one shared version) |
+| Current release | **[1.1.1](https://github.com/bigfish1913/pi-rust/releases)** (eleven workspace crates, one shared version) |
 | Stability | `rpi-ai`, `rpi-agent`, `rpi-tools`, `rpi-harness`, `rpi-plugin-sdk` are the intended stable surface |
 | MSRV | 1.88 |
 | Platforms | Linux (GNU and musl), macOS, Windows (CI runs the suite on Linux) |
@@ -679,7 +690,7 @@ Join us to ask questions, share ideas and try early builds.
 <table>
   <tr>
     <td align="center" width="50%">
-      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-10"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-10" width="230" alt="WeChat group QR code"></a><br>
+      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-11"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-11" width="230" alt="WeChat group QR code"></a><br>
       <sub><b>WeChat</b> — Scan to join</sub>
     </td>
     <td align="center" width="50%">
