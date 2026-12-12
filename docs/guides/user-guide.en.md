@@ -129,7 +129,7 @@ Frequently used global options:
 --base-url <url>        endpoint override
 --timeout <seconds>     LLM request timeout, default 600
 --stream-idle-timeout <seconds> maximum silence between streamed response bytes, default 300, 0 disables it
---thinking <level>      off/minimal/low/medium/high/xhigh/max
+--thinking <level>      standard level or a reasoning effort declared by the model
 --print, -p             run once and exit
 --mode text|json|rpc    output mode
 --continue, -c         continue the most recent session

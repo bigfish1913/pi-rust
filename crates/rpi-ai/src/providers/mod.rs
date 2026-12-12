@@ -19,6 +19,47 @@ pub mod openai_responses;
 #[cfg(feature = "providers")]
 mod request;
 
+/// Preserve legacy provider defaults for standard requests. Models with an explicit
+/// list and provider-native requests use the same clamp as runtime selection.
+#[cfg(feature = "providers")]
+fn openai_reasoning_level(
+    model: &crate::Model,
+    requested: crate::ThinkingLevel,
+) -> crate::ThinkingLevel {
+    if model.supported_thinking_levels.is_some()
+        || matches!(requested, crate::ThinkingLevel::Provider(_))
+    {
+        model.clamp_thinking_level(requested)
+    } else {
+        requested
+    }
+}
+
+#[cfg(feature = "providers")]
+fn openai_reasoning_effort(model: &crate::Model, level: crate::ThinkingLevel) -> Option<&str> {
+    use crate::ThinkingLevel::*;
+    if let Some(declared) = &model.supported_thinking_levels {
+        return declared
+            .iter()
+            .find(|&&offered| offered == level)
+            .map(crate::ThinkingLevel::as_str);
+    }
+    if let Some(mapped) = model
+        .thinking_level_map
+        .as_ref()
+        .and_then(|map| map.get(&level))
+    {
+        return mapped.as_deref();
+    }
+    match level {
+        Off | Provider(_) => None,
+        Minimal => Some("minimal"),
+        Low => Some("low"),
+        Medium => Some("medium"),
+        High | Xhigh | Max => Some("high"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Streaming delta batching (shared policy)
 // ---------------------------------------------------------------------------

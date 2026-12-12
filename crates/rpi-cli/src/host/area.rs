@@ -322,6 +322,7 @@ fn profile(cwd: &Path, opts: &AreaSettings, directory: &Path) -> Result<Value> {
             serde_json::from_value(json!({
                 "id":model.id,"name":model.name,"baseUrl":model.base_url,
                 "reasoning":model.reasoning,"thinkingLevelMap":model.thinking_level_map,
+                "supportedThinkingLevels":model.supported_thinking_levels,
                 "contextWindow":model.context_window,"maxTokens":model.max_tokens,
                 "cost":model.has_pricing().then_some(&model.cost),"input":model.input,
                 "headers":headers,"compat":model.compat,

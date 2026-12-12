@@ -270,7 +270,7 @@ pub(super) async fn apply_model_selection(
     lane.set_model(model.clone())
         .await
         .map_err(|error| format!("Could not switch model: {error}"))?;
-    state.set_current_model(&model);
+    state.set_current_model(&model, lane).await;
     dispatch_model_select(state, &model);
     let mut note = format!(
         "Model set to {}/{} — applies to the next message.",
@@ -1113,6 +1113,7 @@ pub(super) fn thinking_level_description(level: rpi_ai::types::ThinkingLevel) ->
         High => "High — Extensive reasoning (~95% of max)",
         Xhigh => "Xhigh — Near-maximal reasoning",
         Max => "Max — Maximum reasoning",
+        Provider(_) => "Provider-defined reasoning effort",
     }
 }
 
@@ -1136,7 +1137,7 @@ pub(super) fn thinking_selector_items(
     let mut items = Vec::with_capacity(levels.len());
     let mut selected_idx = None;
     for (idx, lvl) in levels.iter().enumerate() {
-        let name = thinking_level_name(*lvl);
+        let name = lvl.as_str();
         let base_desc = thinking_level_description(*lvl);
         let desc = if current == Some(*lvl) {
             selected_idx = Some(idx);
@@ -1149,35 +1150,9 @@ pub(super) fn thinking_selector_items(
     (items, selected_idx)
 }
 
-/// The lowercase serialized name of a [`ThinkingLevel`] (matches its
-/// `#[serde(rename_all = "lowercase")]` form): "off", "minimal", … "max".
-pub(super) fn thinking_level_name(level: rpi_ai::types::ThinkingLevel) -> &'static str {
-    use rpi_ai::types::ThinkingLevel::*;
-    match level {
-        Off => "off",
-        Minimal => "minimal",
-        Low => "low",
-        Medium => "medium",
-        High => "high",
-        Xhigh => "xhigh",
-        Max => "max",
-    }
-}
-
-/// Parse a thinking-level name back to the enum (case-insensitive). Returns
-/// `None` for an unknown name; used by the `/thinking` selector callback.
+/// Read the exact label exposed by the active model.
 pub(super) fn thinking_level_from_name(name: &str) -> Option<rpi_ai::types::ThinkingLevel> {
-    use rpi_ai::types::ThinkingLevel::*;
-    match name.to_ascii_lowercase().as_str() {
-        "off" => Some(Off),
-        "minimal" => Some(Minimal),
-        "low" => Some(Low),
-        "medium" => Some(Medium),
-        "high" => Some(High),
-        "xhigh" => Some(Xhigh),
-        "max" => Some(Max),
-        _ => None,
-    }
+    rpi_ai::ThinkingLevel::parse(name)
 }
 
 /// Build + open the `/thinking` selector. Items are the levels the current
@@ -1245,7 +1220,7 @@ pub(super) fn open_thinking_selector(
         // Reflect the chosen level in the footer's model suffix (pi parity:
         // `model • thinking off` / `model • medium`). The shown text for the
         // Off level is "off", matching the TS `thinkingLevel === "off"` branch.
-        footer_sel.set_thinking_level(Some(thinking_level_name(level)));
+        footer_sel.set_thinking_level(Some(level.as_str()));
         add_note_message(&chat_sel, &format!("Thinking set to {}.", item.label));
         close_selector(&state_sel, &ec_sel, &editor_sel, &tui_sel);
     }));

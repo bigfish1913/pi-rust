@@ -1414,7 +1414,7 @@ pub(crate) async fn interactive_tui_with_terminal(
     let footer = Arc::new(FooterComponent::new());
     footer.set_model(&model_name);
     if let Ok(level) = lane.get_thinking_level().await {
-        footer.set_thinking_level(Some(thinking_level_name(level)));
+        footer.set_thinking_level(Some(level.as_str()));
     }
     footer.set_cwd(&cwd.to_string_lossy());
     footer.set_git_branch(git_branch_for(&cwd).as_deref());
@@ -2943,9 +2943,7 @@ pub(crate) async fn interactive_tui_with_terminal(
                         .map(|index| levels[(index + 1) % levels.len()])
                         .unwrap_or(levels[0]);
                     if lane.set_thinking_level(next).await.is_ok() {
-                        state
-                            .footer
-                            .set_thinking_level(Some(thinking_level_name(next)));
+                        state.footer.set_thinking_level(Some(next.as_str()));
                         if let Some(tui) = state.tui.as_ref() {
                             tui.request_render(false)
                         }
@@ -3528,7 +3526,7 @@ pub(crate) async fn interactive_tui_with_terminal(
                     .clone();
                 match switch_provider(&input, &manifests, &available, &lane).await {
                     Ok((model, note)) => {
-                        state.set_current_model(&model);
+                        state.set_current_model(&model, &lane).await;
                         add_note_message(&state.notice_container(), &note);
                     }
                     Err(error) => add_error_message(&state.notice_container(), &error),

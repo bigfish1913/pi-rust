@@ -434,7 +434,8 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
     if supports_streaming_usage(model) {
         body.insert("stream_options".into(), json!({ "include_usage": true }));
     }
-    let max_tokens = resolve_max_tokens(model, opts);
+    let level = super::openai_reasoning_level(model, opts.reasoning_level());
+    let max_tokens = resolve_max_tokens(model, opts, level);
     if max_tokens > 0 {
         body.insert(max_tokens_field(model).into(), Value::from(max_tokens));
     }
@@ -446,14 +447,15 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
     {
         // An explicitly configured DeepSeek format must also disable the
         // endpoint's default thinking when the catalog marks a model non-reasoning.
-        let enabled = model.reasoning && opts.reasoning_level() != ThinkingLevel::Off;
-        let can_disable = !matches!(
-            model
-                .thinking_level_map
-                .as_ref()
-                .and_then(|map| map.get(&ThinkingLevel::Off)),
-            Some(None)
-        );
+        let enabled = model.reasoning && level != ThinkingLevel::Off;
+        let can_disable = model.supported_thinking_levels.is_some()
+            || !matches!(
+                model
+                    .thinking_level_map
+                    .as_ref()
+                    .and_then(|map| map.get(&ThinkingLevel::Off)),
+                Some(None)
+            );
         if enabled || can_disable {
             body.insert(
                 "thinking".into(),
@@ -462,8 +464,8 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
         }
     }
     if model.reasoning && supports_reasoning_effort(model) {
-        if let Some(effort) = reasoning_effort(model, opts.reasoning_level()) {
-            body.insert("reasoning_effort".into(), Value::String(effort));
+        if let Some(effort) = super::openai_reasoning_effort(model, level) {
+            body.insert("reasoning_effort".into(), Value::String(effort.into()));
         }
     }
     if !ctx.tools.is_empty() {
@@ -625,16 +627,6 @@ fn requires_thinking_as_text(model: &Model) -> bool {
         .unwrap_or(false)
 }
 
-/// The reasoning budget a request with the active thinking level should leave
-/// room for, in tokens. `0` when thinking is off.
-fn thinking_budget(model: &Model, opts: &SimpleStreamOptions) -> u64 {
-    crate::providers::anthropic::build_params::thinking_budget_for_level(
-        model,
-        opts.reasoning_level(),
-        opts.thinking_budgets.as_ref(),
-    )
-}
-
 /// Whether this model's `max_tokens` covers hidden reasoning tokens too.
 fn reasoning_counts_toward_max_tokens(model: &Model) -> bool {
     model.reasoning
@@ -657,11 +649,17 @@ fn reasoning_counts_toward_max_tokens(model: &Model) -> bool {
 ///
 /// A caller-pinned `opts.max_tokens` is sent verbatim: whoever computed it owns
 /// the reasoning headroom, so this rule never stacks a second time.
-fn resolve_max_tokens(model: &Model, opts: &SimpleStreamOptions) -> u64 {
+fn resolve_max_tokens(model: &Model, opts: &SimpleStreamOptions, level: ThinkingLevel) -> u64 {
     let Some(pinned) = opts.max_tokens else {
         let base = model.max_tokens;
         return if reasoning_counts_toward_max_tokens(model) {
-            base.saturating_add(thinking_budget(model, opts))
+            base.saturating_add(
+                crate::providers::anthropic::build_params::thinking_budget_for_level(
+                    model,
+                    level,
+                    opts.thinking_budgets.as_ref(),
+                ),
+            )
         } else {
             base
         };
@@ -675,21 +673,6 @@ fn max_tokens_field(model: &Model) -> &'static str {
         Some(MaxTokensField::MaxTokens) => "max_tokens",
         None if model.reasoning => "max_completion_tokens",
         None => "max_tokens",
-    }
-}
-
-fn reasoning_effort(model: &Model, level: ThinkingLevel) -> Option<String> {
-    if let Some(map) = &model.thinking_level_map {
-        if let Some(mapped) = map.get(&level) {
-            return mapped.clone();
-        }
-    }
-    match level {
-        ThinkingLevel::Off => None,
-        ThinkingLevel::Minimal => Some("minimal".into()),
-        ThinkingLevel::Low => Some("low".into()),
-        ThinkingLevel::Medium => Some("medium".into()),
-        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => Some("high".into()),
     }
 }
 

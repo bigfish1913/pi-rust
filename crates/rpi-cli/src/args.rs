@@ -952,7 +952,7 @@ pub fn print_help() {
   --resource-config <file>       Exact versioned startup resources (RPC only; see docs/resource-selection-rpc.md)
   --system-prompt <text|file>    Replace the default system prompt
   --append-system-prompt <text>  Append text to the system prompt (repeatable)
-  --thinking <level>             off, minimal, low, medium, high, xhigh, max
+  --thinking <level>             standard level or a reasoning effort declared by the model
   --mode <mode>                  Output mode: text (default), json, or rpc
   --rpc-message-updates <mode>   RPC updates: compact-deltas (default) or snapshot (legacy)
   --host [area]                  Run in a shared local Host area (Unix), in TUI, RPC, or --mini mode
