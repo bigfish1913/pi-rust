@@ -4,6 +4,7 @@
 #[path = "support/resource_fixture.rs"]
 mod resource_fixture;
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -266,6 +267,61 @@ async fn one_host_runs_independent_concurrent_sessions() {
     timeout(Duration::from_secs(45), probe())
         .await
         .expect("shared Host probe timed out");
+}
+
+#[tokio::test]
+async fn local_host_opens_sessions_after_the_installed_binary_is_replaced() {
+    let root = tempfile::Builder::new()
+        .prefix("rh-bin-")
+        .tempdir()
+        .unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("project");
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    write_fixture(&agent, "127.0.0.1:1".parse().unwrap());
+
+    let executable = root.path().join("rpi");
+    std::fs::copy(env!("CARGO_BIN_EXE_rpi"), &executable).unwrap();
+    let replacement = root.path().join("replacement-rpi");
+    // An older rpi exits when invoked with the private worker flag.
+    std::fs::write(&replacement, "#!/bin/sh\nexit 2\n").unwrap();
+    std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut daemon = Command::new(&executable)
+        .arg("__rpi_local_host")
+        .current_dir(root.path())
+        .env("HOME", root.path())
+        .env("RPI_CODING_AGENT_DIR", &agent)
+        .env("RPI_CODING_AGENT_SESSION_DIR", root.path().join("sessions"))
+        .env("RPI_OFFLINE", "1")
+        .env_remove("RPI_EXTENSIONS_DIR")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = daemon.id().unwrap();
+    let socket = agent.join("local-host-v1/rpc.sock");
+    timeout(Duration::from_secs(20), async {
+        let (mut first, opened) = Client::open(&socket, &workspace).await;
+        assert_eq!(opened["host_pid"].as_u64(), Some(u64::from(pid)));
+        std::fs::rename(replacement, executable).unwrap();
+
+        let (second, reopened) = Client::open(&socket, &workspace).await;
+        assert_eq!(reopened["host_pid"], opened["host_pid"]);
+        assert_ne!(reopened["session_id"], opened["session_id"]);
+        assert!(first.history().await.contains("\"success\":true"));
+        drop((first, second));
+
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid.try_into().unwrap()),
+            nix::sys::signal::Signal::SIGTERM,
+        )
+        .unwrap();
+        assert!(daemon.wait().await.unwrap().success());
+    })
+    .await
+    .expect("local Host did not survive the executable replacement");
+    assert!(!agent.join("local-host-v1/worker-rpi").exists());
 }
 
 #[tokio::test]

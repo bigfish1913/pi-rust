@@ -164,6 +164,7 @@ impl Fixture {
                     message_updates: crate::args::RpcMessageUpdates::default(),
                     native_durable: enabled,
                     home: crate::config::AgentHome::process(),
+                    reload: None,
                 },
                 true,
                 super::RpcLifetime::default(),

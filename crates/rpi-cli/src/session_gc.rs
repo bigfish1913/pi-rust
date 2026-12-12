@@ -21,6 +21,7 @@ use crate::app::{EXIT_RUNTIME, EXIT_USAGE};
 /// Dispatch `rpi session <subcommand>`.
 pub async fn run(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
+        Some("import") => import(&args[1..]).await,
         Some("gc") => {
             let rest = &args[1..];
             if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
@@ -46,8 +47,51 @@ fn print_help() {
     println!();
     println!("Commands:");
     println!("  gc [path...] [--dry-run]  Drop payloads of frames a clear_run retired");
+    println!("  import PATH [--session-dir DIR]  Import a native session into the current project");
     println!();
     println!("`gc` without a path uses the session directory for the current project.");
+}
+
+async fn import(args: &[String]) -> i32 {
+    let (source, session_dir) = match args {
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("Usage: rpi session import PATH [--session-dir DIR]");
+            return 0;
+        }
+        [source] => (source, None),
+        [source, flag, dir] if flag == "--session-dir" => (source, Some(PathBuf::from(dir))),
+        _ => {
+            eprintln!("Usage: rpi session import PATH [--session-dir DIR]");
+            return EXIT_USAGE;
+        }
+    };
+    let result = async {
+        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+        let source = cwd.join(source);
+        if !source.extension().is_some_and(|ext| ext == "jsonl") {
+            return Err("Import source must be a native .jsonl session file".into());
+        }
+        let args = crate::args::Args {
+            session_dir,
+            ..Default::default()
+        };
+        let dir = crate::session::configured_session_dir(&args, &cwd);
+        crate::session::import_session_copy(&source, &cwd.to_string_lossy(), &dir, true).await
+    }
+    .await;
+    match result {
+        Ok(session) => {
+            println!(
+                "{}",
+                serde_json::json!({"sessionId":session.storage().metadata().id})
+            );
+            0
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            EXIT_RUNTIME
+        }
+    }
 }
 
 fn print_gc_help() {

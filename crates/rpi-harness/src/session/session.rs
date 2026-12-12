@@ -184,6 +184,7 @@ pub struct SessionEntryCommit {
     pub entry_id: String,
     pub entry_type: String,
     pub custom_type: Option<String>,
+    pub message_role: Option<String>,
     pub lane: String,
     pub native_journal: Option<NativeJournalCommit>,
 }
@@ -1331,6 +1332,10 @@ impl Session {
                 entry_id: entry.base().id.clone(),
                 entry_type: entry.base().entry_type.clone(),
                 custom_type,
+                message_role: match entry {
+                    Entry::Message(message) => Some(message.message.role().as_str().to_owned()),
+                    _ => None,
+                },
                 lane: lane.to_string(),
                 native_journal: None,
             });
@@ -1347,6 +1352,7 @@ impl Session {
                 entry_id: native_journal.entry_id.clone(),
                 entry_type: "custom".to_owned(),
                 custom_type: Some(native_journal.custom_type.clone()),
+                message_role: None,
                 lane: native_journal.lane.clone(),
                 native_journal: Some(native_journal),
             });

@@ -395,6 +395,23 @@ fn complete_model_id_wins_before_parsing_a_thinking_suffix() {
 }
 
 #[test]
+fn native_model_id_suffix_survives_an_inferred_provider_with_no_such_level() {
+    let _env = TestEnv::new();
+    std::fs::write(
+        config::models_path().unwrap(),
+        r#"{"providers":{
+        "alpha":{"api":"openai-responses","apiKey":"fixture","models":[{"id":"m"}]},
+        "gateway":{"api":"openai-responses","apiKey":"fixture","models":[{"id":"alpha/m:preview"}]}
+    }}"#,
+    )
+    .unwrap();
+    let resolved = resolve(None, Some("alpha/m:preview"), None, None, None).unwrap();
+    assert_eq!(resolved.model.provider, "gateway");
+    assert_eq!(resolved.model.id, "alpha/m:preview");
+    assert_eq!(resolved.thinking_level, DEFAULT_THINKING_LEVEL);
+}
+
+#[test]
 fn authenticated_inferred_provider_beats_a_matching_raw_model_id() {
     let _env = TestEnv::new();
     std::fs::write(
@@ -491,6 +508,34 @@ fn thinking_suffix_in_model() {
 }
 
 #[test]
+fn runtime_resolves_declared_native_thinking_suffix_and_keeps_catalog_order() {
+    let _env = TestEnv::new();
+    std::fs::write(
+        config::models_path().unwrap(),
+        r#"{"providers":{"gateway":{"api":"openai-responses","apiKey":"fixture","models":[
+            {"id":"a","reasoning":true,"supportedThinkingLevels":["persistent","low","ultra"]},
+            {"id":"b","reasoning":true}
+        ]}}}"#,
+    )
+    .unwrap();
+    let resolved = resolve(None, Some("gateway/a:ultra"), None, None, None).unwrap();
+    assert_eq!(resolved.selection().effective_thinking.as_str(), "ultra");
+    assert_eq!(
+        serde_json::to_value(&resolved.model).unwrap()["supportedThinkingLevels"],
+        serde_json::json!(["persistent", "low", "ultra"])
+    );
+    assert!(resolve(None, Some("gateway/b:ultra"), None, None, None).is_err());
+    assert!(resolve(
+        None,
+        Some("gateway/b"),
+        ThinkingLevel::parse("ultra"),
+        None,
+        None
+    )
+    .is_err());
+}
+
+#[test]
 fn thinking_flag_overrides_suffix() {
     // `--thinking low` wins over a `:high` suffix.
     let r = resolve_with_key(None, Some("claude-sonnet-5:high"), Some(ThinkingLevel::Low)).unwrap();
@@ -535,7 +580,7 @@ fn colon_not_a_thinking_level_kept_in_id() {
 #[test]
 fn parse_thinking_level_roundtrip() {
     assert_eq!(parse_thinking_level("xhigh"), Some(ThinkingLevel::Xhigh));
-    assert_eq!(parse_thinking_level("bogus"), None);
+    assert_eq!(parse_thinking_level("two words"), None);
     // Sanity: the valid set matches what help advertises.
     for lvl in VALID_THINKING_LEVELS {
         assert!(parse_thinking_level(lvl).is_some(), "{lvl} should parse");

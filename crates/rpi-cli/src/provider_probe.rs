@@ -18,9 +18,39 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub struct ProviderModel {
     pub id: String,
     pub owned_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_level_map: Option<rpi_ai::types::ThinkingLevelMap>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supported_thinking_levels: Option<Vec<rpi_ai::ThinkingLevel>>,
     pub context_window: Option<u64>,
     pub max_tokens: Option<u64>,
     pub supports_images: Option<bool>,
+}
+
+impl ProviderModel {
+    fn redact_credential(&mut self, key: &str) -> bool {
+        if self.id.contains(key) {
+            return false;
+        }
+        if self
+            .owned_by
+            .as_deref()
+            .is_some_and(|owner| owner.contains(key))
+        {
+            self.owned_by = None;
+        }
+        if let Some(levels) = &mut self.supported_thinking_levels {
+            levels.retain(|level| !level.as_str().contains(key));
+        }
+        if let Some(map) = &mut self.thinking_level_map {
+            map.retain(|level, value| {
+                !level.as_str().contains(key) && !value.as_deref().is_some_and(|v| v.contains(key))
+            });
+        }
+        true
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,7 +91,13 @@ pub async fn get_models(
             return Err(format!("provider returned HTTP {}", status.as_u16()));
         }
         let body = bounded_body(response).await?;
-        return parse_models(&body);
+        let mut models = parse_models(&body)?;
+        // Provider-controlled strings can echo the credential supplied to discovery.
+        let key = api_key.trim();
+        if !key.is_empty() {
+            models.retain_mut(|model| model.redact_credential(key));
+        }
+        return Ok(models);
     }
 
     Err(format!(
@@ -210,6 +246,11 @@ fn parse_models(body: &str) -> Result<Vec<ProviderModel>, String> {
                     .get("owned_by")
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                reasoning: entry.get("reasoning").and_then(Value::as_bool),
+                supported_thinking_levels: declared_thinking_levels(entry),
+                thinking_level_map: entry
+                    .get("thinkingLevelMap")
+                    .and_then(|value| serde_json::from_value(value.clone()).ok()),
                 context_window: model_context_window(entry),
                 max_tokens: model_max_tokens(entry),
                 supports_images: model_supports_images(entry),
@@ -219,6 +260,38 @@ fn parse_models(body: &str) -> Result<Vec<ProviderModel>, String> {
     models.sort_by(|a, b| a.id.cmp(&b.id));
     models.dedup_by(|a, b| a.id == b.id);
     Ok(models)
+}
+
+fn declared_thinking_levels(entry: &Value) -> Option<Vec<rpi_ai::ThinkingLevel>> {
+    for key in [
+        "supportedThinkingLevels",
+        "supported_reasoning_levels",
+        "reasoning_levels",
+    ] {
+        let Some(values) = entry[key].as_array() else {
+            continue;
+        };
+        let mut levels = Vec::new();
+        for value in values {
+            let Some(level) = value
+                .as_str()
+                .or_else(|| value["effort"].as_str())
+                .and_then(rpi_ai::ThinkingLevel::parse)
+            else {
+                continue;
+            };
+            if !levels.contains(&level) {
+                levels.push(level);
+                if levels.len() == 32 {
+                    break;
+                }
+            }
+        }
+        if values.is_empty() || !levels.is_empty() {
+            return Some(levels);
+        }
+    }
+    None
 }
 
 fn model_context_window(entry: &Value) -> Option<u64> {
@@ -263,14 +336,19 @@ fn model_supports_images(entry: &Value) -> Option<bool> {
             return Some(value);
         }
     }
-    for key in ["input", "modalities", "input_modalities"] {
-        if let Some(values) = entry.get(key).and_then(Value::as_array) {
-            return Some(values.iter().any(|value| {
-                value
-                    .as_str()
-                    .is_some_and(|text| matches!(text, "image" | "images" | "vision"))
-            }));
-        }
+    let inputs = [
+        entry.get("input"),
+        entry.get("input_modalities"),
+        entry.pointer("/architecture/input_modalities"),
+        entry.pointer("/modalities/input"),
+        entry.get("modalities"),
+    ];
+    if let Some(values) = inputs.into_iter().flatten().find_map(Value::as_array) {
+        return Some(values.iter().filter_map(Value::as_str).any(|text| {
+            ["image", "images", "vision"]
+                .iter()
+                .any(|name| text.eq_ignore_ascii_case(name))
+        }));
     }
     entry
         .get("capabilities")
@@ -323,6 +401,63 @@ mod tests {
                 .unwrap();
         assert_eq!(models[0].id, "gemini");
         assert_eq!(models[0].context_window, Some(1000));
+    }
+
+    #[test]
+    fn discovery_distinguishes_image_input_from_output_only_and_unknown() {
+        use serde_json::json;
+        for (entry, expected) in [
+            (
+                json!({"architecture":{"input_modalities":["text","image"]}}),
+                Some(true),
+            ),
+            (
+                json!({"modalities":{"input":["text"],"output":["image"]}}),
+                Some(false),
+            ),
+            (json!({"modalities":{"output":["image"]}}), None),
+            (
+                json!({"input_modalities":["text"],"modalities":["text","image"]}),
+                Some(false),
+            ),
+            (
+                json!({"supportsImages":false,"input":["image"]}),
+                Some(false),
+            ),
+        ] {
+            assert_eq!(model_supports_images(&entry), expected);
+        }
+    }
+
+    #[test]
+    fn reflected_key_is_removed_from_discovered_capabilities() {
+        let mut models = parse_models(r#"{"data":[{"id":"model","owned_by":"fixture-token","reasoning_levels":["ultra","fixture-token"],"thinkingLevelMap":{"max":"fixture-token","fixture-token":"high"}},{"id":"model-fixture-token"}]}"#).unwrap();
+        models.retain_mut(|model| model.redact_credential("fixture-token"));
+        assert_eq!(models.len(), 1);
+        let saved = serde_json::to_value(models).unwrap();
+        assert_eq!(
+            saved[0]["supportedThinkingLevels"],
+            serde_json::json!(["ultra"])
+        );
+        assert!(!saved.to_string().contains("fixture-token"));
+    }
+
+    #[test]
+    fn discovery_preserves_declared_reasoning_capabilities() {
+        let models = parse_models(r#"{"data":[{"id":"a","reasoning":true,"supported_reasoning_levels":[{"effort":"low"},{"effort":"ultra"},{"effort":"persistent"}],"thinkingLevelMap":{"off":null,"xhigh":"extra"}},{"id":"b","reasoning":false},{"id":"c"}]}"#).unwrap();
+        let models = serde_json::to_value(models).unwrap();
+        assert_eq!(models[0]["reasoning"], true);
+        assert_eq!(
+            models[0]["supportedThinkingLevels"],
+            serde_json::json!(["low", "ultra", "persistent"])
+        );
+        assert_eq!(
+            models[0]["thinkingLevelMap"],
+            serde_json::json!({"off": null, "xhigh": "extra"})
+        );
+        assert_eq!(models[1]["reasoning"], false);
+        assert!(models[2].get("reasoning").is_none());
+        assert!(models[2].get("thinkingLevelMap").is_none());
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! `types.rs` because they are model-layer configuration, not the core message
 //! contract. Providers read them off `Model` to decide request shaping.
 
-use crate::types::{Api, InputModality, ModelCost, ProviderId, ThinkingLevelMap};
+use crate::types::{Api, InputModality, ModelCost, ProviderId, ThinkingLevel, ThinkingLevelMap};
 use serde::{Deserialize, Serialize};
 
 /// Compatibility flags for Anthropic Messages-compatible APIs.
@@ -205,6 +205,9 @@ pub struct Model {
     pub reasoning: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level_map: Option<ThinkingLevelMap>,
+    /// Provider-native effort labels in selection order. The first is the fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_thinking_levels: Option<Vec<ThinkingLevel>>,
     pub input: Vec<InputModality>,
     pub cost: ModelCost,
     /// Whether pricing was explicitly supplied, including intentionally free models.
@@ -237,6 +240,7 @@ impl Model {
             base_url: base_url.into(),
             reasoning: false,
             thinking_level_map: None,
+            supported_thinking_levels: None,
             input: vec![InputModality::Text],
             cost: ModelCost::default(),
             cost_configured: false,
@@ -253,11 +257,16 @@ impl Model {
         self.cost_configured || self.cost != ModelCost::default()
     }
 
-    /// Returns the supported thinking levels for this model. Mirrors
-    /// `getSupportedThinkingLevels`: `xhigh`/`max` are only listed when their map
-    /// entry is a non-null string; other levels are supported unless mapped to `null`.
-    pub fn supported_thinking_levels(&self) -> Vec<crate::types::ThinkingLevel> {
+    /// Non-reasoning models only offer `off`. Reasoning models use the declared
+    /// list in order. Without a declaration the legacy map controls standard levels.
+    pub fn supported_thinking_levels(&self) -> Vec<ThinkingLevel> {
         use crate::types::ThinkingLevel::*;
+        if !self.reasoning {
+            return vec![Off];
+        }
+        if let Some(declared) = &self.supported_thinking_levels {
+            return declared.clone();
+        }
         let map = self.thinking_level_map.as_ref();
         let supported = |lvl: crate::types::ThinkingLevel| -> bool {
             match map.and_then(|m| m.get(&lvl)) {
@@ -278,27 +287,92 @@ impl Model {
         levels
     }
 
-    /// Clamp a requested thinking level to a supported one. Mirrors
-    /// `clampThinkingLevel`: walks the ordered list and accepts if supported,
-    /// otherwise falls back to the nearest lower supported level.
-    pub fn clamp_thinking_level(
-        &self,
-        requested: crate::types::ThinkingLevel,
-    ) -> crate::types::ThinkingLevel {
-        use crate::types::ThinkingLevel::*;
-        let order = [Off, Minimal, Low, Medium, High, Xhigh, Max];
-        let supported: std::collections::HashSet<_> =
-            self.supported_thinking_levels().into_iter().collect();
-        let req_idx = order
-            .iter()
-            .position(|l| *l == requested)
-            .unwrap_or(order.len() - 1);
-        // Walk from requested down to find nearest supported.
-        for i in (0..=req_idx).rev() {
-            if supported.contains(&order[i]) {
-                return order[i];
-            }
+    /// An explicit list accepts an exact match and falls back to its first entry.
+    /// Legacy standard levels use the nearest lower supported level or the minimum.
+    pub fn clamp_thinking_level(&self, requested: ThinkingLevel) -> ThinkingLevel {
+        if !self.reasoning {
+            return ThinkingLevel::Off;
         }
-        Off
+        if let Some(declared) = &self.supported_thinking_levels {
+            return if declared.contains(&requested) {
+                requested
+            } else {
+                declared.first().copied().unwrap_or(ThinkingLevel::Off)
+            };
+        }
+        let supported = self.supported_thinking_levels();
+        if matches!(requested, ThinkingLevel::Provider(_)) {
+            return supported.first().copied().unwrap_or(ThinkingLevel::Off);
+        }
+        supported
+            .iter()
+            .rev()
+            .find(|&&level| level <= requested)
+            .or_else(|| supported.first())
+            .copied()
+            .unwrap_or(crate::types::ThinkingLevel::Off)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ThinkingLevel::*;
+
+    #[test]
+    fn declared_native_labels_preserve_order_and_override_legacy_map() {
+        let mut model = Model::new("model", "Model", Api::OpenaiResponses, "test", "");
+        model.reasoning = true;
+        let ultra = ThinkingLevel::parse("ultra").unwrap();
+        let persistent = ThinkingLevel::parse("persistent").unwrap();
+        assert_eq!(model.clamp_thinking_level(ultra), Off);
+        model.thinking_level_map = Some([(Low, None)].into());
+        model.supported_thinking_levels = Some(vec![persistent, Low, ultra]);
+        assert_eq!(model.supported_thinking_levels(), [persistent, Low, ultra]);
+        assert_eq!(model.clamp_thinking_level(ultra), ultra);
+        assert_eq!(model.clamp_thinking_level(Low), Low);
+        assert_eq!(model.clamp_thinking_level(Medium), persistent);
+        model.reasoning = false;
+        assert_eq!(model.supported_thinking_levels(), [Off]);
+        assert_eq!(model.clamp_thinking_level(persistent), Off);
+    }
+
+    #[test]
+    fn thinking_labels_round_trip_as_json_strings_and_map_keys() {
+        let longest = "深".repeat(21) + "!";
+        for label in ["medium", "ultra", "Persistent", &longest] {
+            let level = ThinkingLevel::parse(label).unwrap();
+            assert_eq!(level.as_str(), label);
+            let value = serde_json::json!({(label): label});
+            let map: ThinkingLevelMap = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(map[&level].as_deref(), Some(label));
+            assert_eq!(serde_json::to_value(map).unwrap(), value);
+        }
+        for invalid in ["", "two words", "off\n", "x\0y", &(longest + "!")] {
+            assert!(ThinkingLevel::parse(invalid).is_none());
+            assert!(serde_json::from_value::<ThinkingLevel>(serde_json::json!(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn thinking_levels_follow_reasoning_capability_and_model_map() {
+        let mut model = Model::new("model", "Model", Api::OpenaiResponses, "test", "");
+        assert_eq!(model.supported_thinking_levels(), [Off]);
+        model.reasoning = true;
+        assert_eq!(
+            model.supported_thinking_levels(),
+            [Off, Minimal, Low, Medium, High]
+        );
+        model.thinking_level_map =
+            Some([(Off, None), (High, None), (Xhigh, Some("xhigh".into()))].into());
+        assert_eq!(
+            model.supported_thinking_levels(),
+            [Minimal, Low, Medium, Xhigh]
+        );
+        assert_eq!(model.clamp_thinking_level(High), Medium);
+        assert_eq!(model.clamp_thinking_level(Off), Minimal);
+        model.reasoning = false;
+        assert_eq!(model.supported_thinking_levels(), [Off]);
+        assert_eq!(model.clamp_thinking_level(Xhigh), Off);
     }
 }

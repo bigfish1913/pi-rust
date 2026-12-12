@@ -137,6 +137,7 @@ pub struct Args {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
+    pub rpc_startup_credential: bool,
     /// `--base-url` — overrides `ANTHROPIC_BASE_URL` + each model's base URL,
     /// for third-party Anthropic-compatible gateways/proxies.
     pub base_url: Option<String>,
@@ -163,6 +164,8 @@ pub struct Args {
     /// buffer. macOS defaults to regular so native selection and terminal
     /// scrollback remain available together; other platforms use fullscreen.
     pub tui_mode: TuiMode,
+    /// Use the built-in TUI even when the RPC frontend is installed.
+    pub native_tui: bool,
     /// `--tui-footer full|context|hidden|auto` controls the built-in footer.
     pub tui_footer: TuiFooter,
 
@@ -485,6 +488,7 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
                     }
                 }
             }
+            "--native-tui" => result.native_tui = true,
             "--tui-mode" => {
                 if let Some(v) = take_value(&mut result, "--tui-mode") {
                     host_tui_arg_count += if inline.is_some() { 1 } else { 2 };
@@ -577,6 +581,7 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
             "--debug-system-prompt" => result.debug_system_prompt = true,
             "--provider" => result.provider = take_value(&mut result, "--provider"),
             "--model" => result.model = take_value(&mut result, "--model"),
+            "--rpc-startup-credential" => result.rpc_startup_credential = true,
             "--api-key" => result.api_key = take_value(&mut result, "--api-key"),
             "--base-url" => result.base_url = take_value(&mut result, "--base-url"),
             "--timeout" => {
@@ -789,6 +794,19 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
         .errors
         .extend(fork_errors.into_iter().map(str::to_owned));
 
+    if result.native_tui
+        && result.unknown_flags.get("tui").is_some_and(|flag| {
+            flag == true
+                || flag
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case("false"))
+        })
+    {
+        result
+            .errors
+            .push("--native-tui cannot be combined with --tui".into());
+    }
+
     if result.host.is_some()
         && !result.mini
         && result.mode != Mode::Rpc
@@ -934,7 +952,7 @@ pub fn print_help() {
   --resource-config <file>       Exact versioned startup resources (RPC only; see docs/resource-selection-rpc.md)
   --system-prompt <text|file>    Replace the default system prompt
   --append-system-prompt <text>  Append text to the system prompt (repeatable)
-  --thinking <level>             off, minimal, low, medium, high, xhigh, max
+  --thinking <level>             standard level or a reasoning effort declared by the model
   --mode <mode>                  Output mode: text (default), json, or rpc
   --rpc-message-updates <mode>   RPC updates: compact-deltas (default) or snapshot (legacy)
   --host [area]                  Run in a shared local Host area (Unix), in TUI, RPC, or --mini mode
@@ -946,6 +964,7 @@ pub fn print_help() {
                                  (no local provider/tools/session; all agent work is remote)
   --token <token>                Auth token for `--connect` (printed by `--server`; may also
                                  be provided via the RPI_SERVER_TOKEN env var)
+  --native-tui                   Use the built-in terminal frontend for this launch
   --tui-mode <mode>              TUI buffer: regular or fullscreen (macOS default: regular)
   --tui-footer <mode>            Native TUI footer: full (default), context, hidden, or auto
   --list-models [search]         List available models (with optional fuzzy search)
@@ -1003,6 +1022,7 @@ pub fn print_help() {
   updates refresh --json        Check registries, then report update state as JSON
   auth login|check|logout        Manage persisted credentials in ~/.rpi/auth.json
                                 (see `rpi auth --help`)
+  trust [yes|no|clear]            Set or clear trust for the current project
   events path|tail               Inspect the extension event journal (needs
                                 RPI_EVENT_LOG=1; see `rpi events --help`)
   install <name>                 Install a published extension, Agent package, or Skill
@@ -1296,6 +1316,23 @@ mod tests {
             a.unknown_flags.get("bind"),
             Some(&serde_json::Value::String("127.0.0.1".into()))
         );
+    }
+
+    #[test]
+    fn native_tui_rejects_an_enabled_rpc_frontend() {
+        for args in [
+            &["--native-tui", "--tui"][..],
+            &["--tui=help", "--native-tui"],
+        ] {
+            let parsed = parse_args(&s(args));
+            assert_eq!(
+                parsed.errors,
+                ["--native-tui cannot be combined with --tui"]
+            );
+        }
+        let parsed = parse_args(&s(&["--native-tui", "--tui=false"]));
+        assert!(parsed.native_tui);
+        assert!(parsed.errors.is_empty());
     }
 
     #[test]

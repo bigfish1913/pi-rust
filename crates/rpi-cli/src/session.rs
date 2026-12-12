@@ -278,7 +278,7 @@ fn extension_tool_prompt_metadata(
 }
 
 /// One-line prompt descriptions of the tools rpi itself registers.
-fn builtin_tool_snippet(name: &str) -> Option<&'static str> {
+pub(crate) fn builtin_tool_snippet(name: &str) -> Option<&'static str> {
     if name == "powershell" {
         return Some("Execute PowerShell commands on Windows");
     }
@@ -1063,7 +1063,18 @@ pub async fn build_prepared(
     // same root, so the caller pins it into `args` before either runs.
     build_tools.finish();
     let writer_restore = StartupSpan::start(Phase::WriterRestore);
+    // A stdio launcher that drives its own child needs no durable writer in
+    // this process. Keep preflight and trust resolution before plugin load.
+    let ephemeral_owner = !shared_host
+        && resource_selection.is_none()
+        && extension_session
+            .snapshot()
+            .is_some_and(|s| s.ephemeral_stdio_session());
     let session = match transition_session {
+        None if ephemeral_owner => {
+            drop(prepared_restore);
+            ephemeral_session()
+        }
         Some(session) => session,
         None => {
             build_session(
@@ -1531,6 +1542,7 @@ pub async fn build_prepared(
         None => AgentHarness::create(options).await,
     }
     .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
+    harness.set_skill_execution_env(env_dyn);
     harness.set_compaction_model_overrides(saved_settings.compaction_model_overrides());
     harness_create.finish();
 
@@ -2733,6 +2745,7 @@ where
     ctx.tool_context
         .set_project_resources_allowed(project_trusted);
     if harness.set_tools(tools, Some(active)).await.is_ok() {
+        harness.set_skill_execution_env(env.clone());
         *ctx.execution_env.lock().unwrap() = env;
     }
 
@@ -3518,6 +3531,19 @@ pub(crate) struct RestoredSessionCwd {
 }
 
 impl RestoredSessionCwd {
+    pub(crate) fn local_terminal_session(
+        &self,
+        launch_cwd: &Path,
+        root: &Path,
+    ) -> Option<(&Path, &str)> {
+        let adopted = self.adopted.as_deref()?;
+        let root = launch_cwd.join(root).canonicalize().ok()?;
+        (crate::session_cwd::is_same_directory(adopted, launch_cwd)
+            && self.path.starts_with(root)
+            && self.path.to_str().is_some())
+        .then_some((self.path.as_path(), self.id.as_str()))
+    }
+
     /// Verify the file whose cwd was used before trust and resource discovery.
     fn metadata_for_restore(
         &self,
@@ -3827,6 +3853,15 @@ pub(crate) async fn import_session_file(
     cwd: &str,
     dir: &Path,
 ) -> Result<Session, String> {
+    import_session_copy(source, cwd, dir, false).await
+}
+
+pub(crate) async fn import_session_copy(
+    source: &Path,
+    cwd: &str,
+    dir: &Path,
+    adopt_current_workspace: bool,
+) -> Result<Session, String> {
     use rpi_harness::session::jsonl::{
         JsonlSessionCreateOptions, JsonlSessionRepo, JsonlSessionRepoOptions, JsonlSessionStorage,
     };
@@ -3905,6 +3940,12 @@ pub(crate) async fn import_session_file(
         rpi_harness::session::jsonl::codec::parse_header(first).map_err(|e| e.to_string())?;
     if has_progress && header.progress_format.is_none() {
         return Err("history-only artifact has an undeclared recovery companion".into());
+    }
+    // The CLI import can adopt a workspace before reopening the copied session.
+    // The native interactive import retains the recorded project in its log.
+    if adopt_current_workspace {
+        header.cwd = cwd.to_owned();
+        metadata.cwd = cwd.to_owned();
     }
     // An imported history-only artifact receives the destination's empty store.
     // Imports of live-format sessions retain their validated companion instead.

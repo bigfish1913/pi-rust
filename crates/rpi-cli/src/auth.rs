@@ -22,9 +22,7 @@
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use crate::config::{
-    self, delete_credential, read_auth, upsert_credential, Credential, DEFAULT_PROVIDER_ID,
-};
+use crate::config::{self, read_auth, upsert_credential, Credential, DEFAULT_PROVIDER_ID};
 use crate::credentials::CredentialSource;
 use rpi_runtime::credentials::{oauth_needs_refresh, OAuthRefresher, RefreshedOAuth};
 /// Exit code for a missing-credential `auth check` (mirrors upstream's
@@ -346,45 +344,7 @@ async fn run_logout(
     snapshot: Option<&Arc<rpi_extensions::RegistrySnapshot>>,
 ) -> i32 {
     let provider = parse_provider(args).unwrap_or(DEFAULT_PROVIDER_ID);
-    if let Ok(Some(Credential::Oauth {
-        access, refresh, ..
-    })) = config::read_oauth_token(provider)
-    {
-        let Some(snapshot) = snapshot else {
-            eprintln!("error: cannot revoke OAuth credentials: no OAuth extensions are loaded");
-            return EXIT_ERROR;
-        };
-        let response = match rpi_extensions::request_oauth(
-            snapshot,
-            provider,
-            "revoke",
-            serde_json::json!({"credential": {"access": access, "refresh": refresh}}),
-        ) {
-            Ok(response) => response,
-            Err(error) => {
-                eprintln!("error: OAuth revoke failed; local credentials were kept: {error}");
-                return EXIT_ERROR;
-            }
-        };
-        match rpi_extensions::OAuthActionResponse::parse(response) {
-            Ok(response) if response.kind == rpi_extensions::OAuthResponseKind::Success => {}
-            Ok(_) => {
-                eprintln!(
-                    "error: OAuth revoke did not return success; local credentials were kept"
-                );
-                return EXIT_ERROR;
-            }
-            Err(error) => {
-                eprintln!(
-                    "error: invalid OAuth revoke response; local credentials were kept: {error}"
-                );
-                return EXIT_ERROR;
-            }
-        }
-        /*
-         */
-    }
-    match delete_credential(provider) {
+    match logout_provider(&config::AgentHome::process(), snapshot, provider) {
         Ok(true) => {
             println!("Removed stored credentials for \"{provider}\".");
             0
@@ -393,11 +353,46 @@ async fn run_logout(
             println!("No stored credential for \"{provider}\" (nothing to do).");
             0
         }
-        Err(e) => {
-            eprintln!("error: could not remove credentials: {e}");
+        Err(error) => {
+            eprintln!("error: {error}");
             EXIT_ERROR
         }
     }
+}
+
+pub(crate) fn logout_provider(
+    home: &config::AgentHome,
+    snapshot: Option<&Arc<rpi_extensions::RegistrySnapshot>>,
+    requested: &str,
+) -> Result<bool, String> {
+    let store = home.read_auth().map_err(|error| error.to_string())?;
+    let Some((provider, credential)) = store
+        .iter()
+        .find(|(provider, _)| provider.eq_ignore_ascii_case(requested))
+    else {
+        return Ok(false);
+    };
+    if let Credential::Oauth {
+        access, refresh, ..
+    } = credential
+    {
+        let registry = snapshot.ok_or("OAuth provider unavailable; saved credentials were kept")?;
+        let response = rpi_extensions::request_oauth(
+            registry,
+            provider,
+            "revoke",
+            serde_json::json!({"credential":{"access":access,"refresh":refresh}}),
+        )
+        .ok()
+        .and_then(|value| rpi_extensions::OAuthActionResponse::parse(value).ok());
+        if response
+            .is_none_or(|response| response.kind != rpi_extensions::OAuthResponseKind::Success)
+        {
+            return Err("OAuth revoke failed; saved credentials were kept".into());
+        }
+    }
+    home.delete_credential(provider)
+        .map_err(|error| error.to_string())
 }
 
 /// Pull the `--provider <id>` value from a subcommand's args (defaults to
