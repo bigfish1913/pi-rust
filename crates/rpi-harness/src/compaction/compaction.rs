@@ -494,9 +494,95 @@ where
     }
 }
 
+// Read one JSON value; a gateway may append a cooldown notice.
+fn provider_error_json(text: &str) -> Option<serde_json::Value> {
+    serde_json::Deserializer::from_str(text)
+        .into_iter()
+        .next()?
+        .ok()
+}
+
+const TERMINAL_PROVIDER_CODES: &[&str] = &[
+    "authentication_error",
+    "invalid_api_key",
+    "invalid_token",
+    "permission_error",
+    "model_not_found",
+];
+
+fn is_terminal_provider_code(code: &str) -> bool {
+    TERMINAL_PROVIDER_CODES
+        .iter()
+        .any(|terminal| code.eq_ignore_ascii_case(terminal))
+}
+
+fn has_terminal_provider_code(error: &serde_json::Value) -> bool {
+    let error = error.get("error").unwrap_or(error);
+    ["code", "type"].iter().any(|field| {
+        error[*field]
+            .as_str()
+            .is_some_and(is_terminal_provider_code)
+    })
+}
+
+fn wrapped_provider_error_json(text: &str) -> Option<serde_json::Value> {
+    // The envelope locates the JSON; its bracketed status is not a retry signal.
+    let (tag, rest) = text.strip_prefix('[')?.split_once("] [")?;
+    let (provider, model) = tag.split_once('/')?;
+    if provider.is_empty()
+        || model.is_empty()
+        || model.contains('/')
+        || tag.contains(['[', ']'])
+        || tag.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let (status, payload) = rest.split_once("]:")?;
+    status.parse::<u16>().ok()?;
+    provider_error_json(payload)
+}
+
+fn is_terminal_provider_error(message: &str) -> bool {
+    let body = if let Some((code, body)) = message
+        .strip_prefix("provider error [")
+        .and_then(|rest| rest.split_once("]: "))
+    {
+        if is_terminal_provider_code(code) {
+            return true;
+        }
+        body
+    } else if let Some(rest) = message.strip_prefix("http error ") {
+        let Some((status, body)) = rest.split_once(": ") else {
+            return false;
+        };
+        if status.parse::<u16>().is_err() {
+            return false;
+        }
+        body
+    } else {
+        message.strip_prefix("sse error: ").unwrap_or(message)
+    };
+    let json = provider_error_json(body);
+    if json.as_ref().is_some_and(has_terminal_provider_code) {
+        return true;
+    }
+    let inner = json
+        .as_ref()
+        .and_then(|error| {
+            error
+                .pointer("/error/message")
+                .or_else(|| error.get("message"))
+        })
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(body);
+    wrapped_provider_error_json(inner)
+        .as_ref()
+        .is_some_and(has_terminal_provider_code)
+}
+
 /// Classify provider HTTP statuses and typed SSE body read failures. Use
-/// transient text heuristics for unstructured errors. Quota and billing
-/// errors are terminal.
+/// transient text heuristics for unstructured errors. Quota, billing, and
+/// explicit terminal provider errors take precedence over retryable statuses.
 pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
     if message.stop_reason != StopReason::Error {
         return false;
@@ -514,8 +600,11 @@ pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
         "out of budget",
         "quota exceeded",
         "billing",
+        "oauth access token has expired",
+        "re-authenticate",
+        "invalid x-api-key",
     ];
-    if NON_RETRYABLE.iter().any(|p| lower.contains(p)) {
+    if NON_RETRYABLE.iter().any(|p| lower.contains(p)) || is_terminal_provider_error(msg) {
         return false;
     }
     if let Some(retryable) = rpi_ai::AiError::http_status_retryability(msg)
@@ -1074,6 +1163,72 @@ mod tests {
             ("http error 501: gateway temporarily unavailable", true),
             ("http error 529: gateway refused the request", true),
             ("503 service unavailable", true),
+        ] {
+            message.error_message = Some(text.into());
+            assert_eq!(is_retryable_assistant_error(&message), retryable, "{text}");
+        }
+    }
+
+    #[test]
+    fn terminal_provider_errors_override_retryability() {
+        let mut message = AssistantMessage::empty(rpi_ai::types::Api::Faux, "p", "m", 0);
+        message.stop_reason = StopReason::Error;
+        for (text, retryable) in [
+            (
+                r#"http error 503: {"error":{"code":"invalid_api_key"}}"#,
+                false,
+            ),
+            (
+                r#"http error 503: {"error":{"type":"permission_error"}}"#,
+                false,
+            ),
+            (
+                r#"http error 503: {"code":"INVALID_TOKEN"} (reset after 10s)"#,
+                false,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[provider/model] [400]: {\"error\":{\"code\":\"model_not_found\"}} (reset after 10m)"}}"#,
+                false,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[provider/model] [401]: {\"error\":{\"type\":\"authentication_error\"}}"}}"#,
+                false,
+            ),
+            ("provider error [authentication_error]: server error", false),
+            (
+                r#"provider error [sse_error]: {"error":{"type":"authentication_error","message":"server error"}}"#,
+                false,
+            ),
+            (
+                r#"sse error: {"error":{"type":"authentication_error","message":"server error"}}"#,
+                false,
+            ),
+            ("http error 503: OAuth access token has expired", false),
+            ("http error 503: Re-authenticate to continue", false),
+            ("http error 503: Invalid x-api-key", false),
+            ("http error 503: service unavailable", true),
+            ("http error 529: overloaded", true),
+            ("http error 429: rate limit", true),
+            (
+                "http error 503: upstream unavailable; failed worker IDs [401]",
+                true,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[provider/model] [403]: upstream error"}}"#,
+                true,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[provider/model] [404]: model_not_found in diagnostics"}}"#,
+                true,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"invalid_token in upstream logs","code":"not_invalid_api_key"}}"#,
+                true,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[provider/model] [429]: {\"error\":{\"type\":\"rate_limit_error\"}}"}}"#,
+                true,
+            ),
         ] {
             message.error_message = Some(text.into());
             assert_eq!(is_retryable_assistant_error(&message), retryable, "{text}");
