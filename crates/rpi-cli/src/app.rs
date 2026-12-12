@@ -66,6 +66,37 @@ fn resolve_connect_token(argv: &[String]) -> Option<String> {
     })
 }
 
+// A stdio owner must reach SessionShutdown on a normal process termination,
+// not just when it finishes its protocol or gets Ctrl+C.
+fn stdio_termination_signal() -> impl std::future::Future<Output = ()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, Signal, SignalKind};
+
+        async fn recv(stream: Option<Signal>) {
+            if let Some(mut stream) = stream {
+                if stream.recv().await.is_some() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        }
+
+        // Install both handlers before entering the wait. A failed registration
+        // must not suppress an otherwise working handler.
+        let term = signal(SignalKind::terminate()).ok();
+        let hup = signal(SignalKind::hangup()).ok();
+        async move {
+            tokio::select! {
+                _ = recv(term) => {},
+                _ = recv(hup) => {},
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    std::future::pending()
+}
+
 /// The v1 CLI entry point. Mirrors TS `export async function main(args)`.
 ///
 /// Returns the process exit code (0 = success). The binary wrapper
@@ -860,19 +891,20 @@ async fn run_inner() -> i32 {
                 session_start.finish();
 
                 let code = if parsed.unknown_flags.contains_key("server") || stdio_claimed {
-                    // Server mode OR a plugin-claimed stdio server: the extension
-                    // owns the process's I/O. Wait for its completion or Ctrl+C,
-                    // then dispatch SessionShutdown before unloading plugins.
+                    // The extension owns the process's I/O. Dispatch
+                    // SessionShutdown before unloading it on exit.
+                    let termination = stdio_claimed.then(stdio_termination_signal);
                     eprintln!(
                         "[rpi] running in headless mode (no TUI); extension owns stdio; Ctrl+C to stop"
                     );
-                    if stdio_claimed {
+                    if let Some(termination) = termination {
                         let lifecycle = stdio_lifecycle
                             .as_ref()
                             .expect("stdio owner requires an action bridge");
                         tokio::select! {
                             code = lifecycle.wait() => code,
                             _ = tokio::signal::ctrl_c() => 0,
+                            _ = termination => 0,
                         }
                     } else {
                         let _ = tokio::signal::ctrl_c().await;
@@ -1480,6 +1512,61 @@ fn print_build_error(e: &BuildError) {
 mod tests {
     use super::*;
     use crate::args::Args;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_owner_observes_unix_termination_signals() {
+        use nix::sys::signal::{kill, Signal};
+        use nix::unistd::Pid;
+        use std::process::Stdio;
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::time::timeout;
+
+        const CHILD: &str = "RPI_TEST_STDIO_TERMINATION_CHILD";
+        const READY: &str = "stdio termination handlers installed";
+        if std::env::var_os(CHILD).is_some() {
+            let signal = stdio_termination_signal();
+            println!("{READY}");
+            signal.await;
+            return;
+        }
+
+        // Send real signals to an isolated test process, not the test runner.
+        for signal in [Signal::SIGTERM, Signal::SIGHUP] {
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::tests::stdio_owner_observes_unix_termination_signals",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+            timeout(Duration::from_secs(10), async {
+                loop {
+                    let line = output
+                        .next_line()
+                        .await
+                        .unwrap()
+                        .expect("missing signal listener");
+                    if line.ends_with(READY) {
+                        break;
+                    }
+                }
+                kill(Pid::from_raw(child.id().unwrap() as i32), signal).unwrap();
+                assert!(
+                    child.wait().await.unwrap().success(),
+                    "{signal} must permit shutdown"
+                );
+            })
+            .await
+            .unwrap_or_else(|_| panic!("stdio owner did not respond to {signal}"));
+        }
+    }
 
     #[test]
     fn auto_tui_keeps_native_modes_and_unmapped_arguments() {

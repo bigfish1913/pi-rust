@@ -410,6 +410,14 @@ pub async fn rpc_with_durable_home(
     model_catalog: Vec<rpi_ai::Model>,
     options: RpcOptions,
 ) -> i32 {
+    let controller = RPC_CONTROLLER.get();
+    #[cfg(unix)]
+    if let Some(controller) = controller.filter(|controller| controller.owned) {
+        if let Err(error) = controller.watch_parent() {
+            eprintln!("[rpi] could not watch the RPC controller: {error}");
+            return 1;
+        }
+    }
     rpc_with_native_durable_io(
         harness,
         agent_events.take(),
@@ -420,7 +428,7 @@ pub async fn rpc_with_durable_home(
         ),
         RpcLifetime {
             local_user_shell: crate::rpc::user_shell::enabled(),
-            ..RpcLifetime::default()
+            ..RpcLifetime::stdio(controller)
         },
         tokio::io::BufReader::new(tokio::io::stdin()),
         std::io::stdout(),
@@ -465,6 +473,8 @@ pub(crate) async fn rpc_host_session<R, W>(
         },
         true,
         RpcLifetime {
+            // The socket owns this session, not the daemon. Disconnecting
+            // cancels the run without binding the daemon to its first client.
             cancel_on_eof: true,
             idle_timeout,
             ..RpcLifetime::default()
@@ -613,11 +623,80 @@ where
     .await
 }
 
+static RPC_CONTROLLER: std::sync::OnceLock<RpcController> = std::sync::OnceLock::new();
+
+struct RpcController {
+    owned: bool,
+    #[cfg(unix)]
+    parent: nix::unistd::Pid,
+    gone: tokio_util::sync::CancellationToken,
+}
+
+/// Record the CLI's private stdio RPC policy and the original parent at
+/// process startup. The returned token is cancelled on Unix parent exit,
+/// and only if the binary actually enters controller-owned stdio RPC.
+#[doc(hidden)]
+pub fn capture_rpc_controller(
+    value: Option<&std::ffi::OsStr>,
+) -> tokio_util::sync::CancellationToken {
+    RPC_CONTROLLER
+        .get_or_init(|| RpcController::new(value))
+        .gone
+        .clone()
+}
+
+impl RpcController {
+    fn new(value: Option<&std::ffi::OsStr>) -> Self {
+        Self {
+            owned: value == Some(std::ffi::OsStr::new("1")),
+            #[cfg(unix)]
+            parent: nix::unistd::getppid(),
+            gone: tokio_util::sync::CancellationToken::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn watch_parent(&self) -> std::io::Result<()> {
+        use std::time::Duration;
+
+        let parent = self.parent;
+        let gone = self.gone.clone();
+        std::thread::Builder::new()
+            .name("rpi-rpc-parent".into())
+            .spawn(move || {
+                while nix::unistd::getppid() == parent {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                gone.cancel();
+                // A stalled extension or writer can prevent orderly teardown.
+                // Give it time to finish, then bound the lifetime of the orphan.
+                std::thread::sleep(Duration::from_secs(10));
+                // SAFETY: Only this controller-owned process is terminated.
+                unsafe { nix::libc::_exit(1) };
+            })?;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct RpcLifetime {
     local_user_shell: bool,
     cancel_on_eof: bool,
+    controller_gone: tokio_util::sync::CancellationToken,
     idle_timeout: Option<std::time::Duration>,
+}
+
+impl RpcLifetime {
+    fn stdio(controller: Option<&RpcController>) -> Self {
+        match controller.filter(|controller| controller.owned) {
+            Some(controller) => Self {
+                cancel_on_eof: true,
+                controller_gone: controller.gone.clone(),
+                ..Self::default()
+            },
+            None => Self::default(),
+        }
+    }
 }
 
 fn child_observation_host(
@@ -1033,6 +1112,10 @@ where
             let idle = run_task.is_none() && command_tasks.is_empty();
             tokio::select! {
                 biased;
+                _ = lifetime.controller_gone.cancelled() => {
+                    cancel_on_exit = true;
+                    break 'requests;
+                }
                 _ = writer_failed.cancelled() => {
                     cancel_on_exit = true;
                     break 'requests;
@@ -2147,8 +2230,8 @@ where
         write_line(&stdout, &response).await;
     }
 
-    // Stdio supports draining an accepted prompt after EOF. A Host socket
-    // belongs to one TUI, so disconnect cancels that session's run.
+    // Plain stdio drains an accepted prompt after EOF. Controller-owned
+    // stdio and a disconnected Host session instead cancel that run.
     // Release approvals and await settlement before tearing down the session.
     ui_dialog.detach();
     if let Some(shell) = user_shell.take() {
@@ -5709,6 +5792,80 @@ mod tests {
         assert!(records.iter().any(|record| matches!(record,
             rpi_harness::session::types::LaneRecord::OperationFinished(finished)
                 if finished.run_id == run_id)));
+    }
+
+    #[test]
+    fn stdio_controller_lifetime_requires_an_opt_in() {
+        use std::ffi::OsStr;
+
+        assert!(!RpcLifetime::stdio(None).cancel_on_eof);
+        for value in ["", "0", "false"] {
+            let ctl = RpcController::new(Some(OsStr::new(value)));
+            assert!(!RpcLifetime::stdio(Some(&ctl)).cancel_on_eof);
+        }
+        let ctl = RpcController::new(Some(OsStr::new("1")));
+        assert!(RpcLifetime::stdio(Some(&ctl)).cancel_on_eof);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_eof_cancels_accepted_controller_prompt() {
+        use tokio::io::AsyncWriteExt;
+
+        let controller = RpcController::new(Some(std::ffi::OsStr::new("1")));
+        let (harness, provider) = rpc_test_harness(&"word ".repeat(3000), 50.0).await;
+        let lifetime = RpcLifetime::stdio(Some(&controller));
+        let (mut client, input) = tokio::io::duplex(4096);
+        let output = RpcOutput::default();
+        let captured = output.clone();
+        let task = tokio::spawn(async move {
+            rpc_with_native_durable_io(
+                &harness,
+                None,
+                vec![],
+                RpcOptions {
+                    ui_dialog: rpi_extensions::UiDialogMailbox::new(),
+                    oauth_snapshot: None,
+                    extension_session: None,
+                    message_updates: crate::args::RpcMessageUpdates::default(),
+                    native_durable: false,
+                    home: crate::config::AgentHome::process(),
+                    reload: None,
+                },
+                true,
+                lifetime,
+                tokio::io::BufReader::new(input),
+                captured,
+            )
+            .await
+        });
+        client
+            .write_all(b"{\"type\":\"prompt\",\"id\":1,\"message\":\"test\"}\n")
+            .await
+            .unwrap();
+        let accepted = output.wait_for(|frame| frame["id"] == 1).await;
+        assert_eq!(accepted["data"]["accepted"], true, "{accepted}");
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while provider
+                .state()
+                .call_count
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the accepted prompt must start streaming");
+        client.shutdown().await.unwrap();
+        let code = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("RPC must settle promptly after EOF")
+            .unwrap();
+        assert_eq!(code, 0);
+        let settled = output
+            .wait_for(|frame| frame["type"] == "agent_settled")
+            .await;
+        assert_eq!(settled["outcome"], "aborted", "{settled}");
     }
 
     #[tokio::test]
