@@ -11,9 +11,9 @@
 
 use crate::error::AiError;
 use crate::types::{Tool, ToolCall};
-use jsonschema::JSONSchema;
 use jsonschema::paths::PathChunk;
-use serde_json::{Map, Value, json};
+use jsonschema::JSONSchema;
+use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
