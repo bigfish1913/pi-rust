@@ -5,9 +5,9 @@
 //! `prepare_arguments` folds legacy top-level `oldText`/`newText` into the
 //! `edits[]` array and parses a JSON-string `edits`, mirroring
 //! `prepareEditArguments`. The execute path runs:
-//! `fileInfo` → `readTextFile` → `stripBom` → `detectLineEnding` →
-//! `normalizeToLF` → `applyEditsToNormalizedContent` → `restoreLineEndings` →
-//! `writeFile`, with `generateDiffString` + `generateUnifiedPatch` in the
+//! `fileInfo` → `readTextFile` → `stripBom` → match in normalized views →
+//! splice original spans → restore the BOM → `writeFile`,
+//! with `generateDiffString` + `generateUnifiedPatch` in the
 //! details.
 
 use std::sync::Arc;
@@ -31,8 +31,8 @@ use crate::file_io::{
 use crate::file_mutation_queue::MutatingEnv;
 use crate::path_utils::resolve_tool_path;
 use crate::tools::edit_diff::{
-    apply_edits_with_cancel, detect_line_ending, diff_skipped, mutation_diff_details,
-    normalize_to_lf, restore_line_endings, strip_bom, ReplaceEdit, MAX_DIFF_INPUT_BYTES,
+    apply_edits_with_cancel, diff_skipped, mutation_diff_details, strip_bom, ReplaceEdit,
+    MAX_DIFF_INPUT_BYTES,
 };
 use crate::tools::tool_context::ExecutionToolContext;
 
@@ -260,11 +260,8 @@ async fn prepare_replacement(
     let mut worker = tokio::task::spawn_blocking(move || {
         check_cancel_file(Some(&worker_cancel), Some(&worker_path))?;
         let bom_res = strip_bom(&read);
-        let ending = detect_line_ending(bom_res.text);
-        let normalized = normalize_to_lf(bom_res.text);
-        let (new_content, _) =
-            apply_edits_with_cancel(&normalized, &edits, &worker_path, Some(&worker_cancel))?;
-        let mut final_content = restore_line_endings(&new_content, ending);
+        let (mut final_content, _) =
+            apply_edits_with_cancel(bom_res.text, &edits, &worker_path, Some(&worker_cancel))?;
         if !bom_res.bom.is_empty() {
             final_content.insert_str(0, bom_res.bom);
         }
