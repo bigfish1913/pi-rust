@@ -408,3 +408,235 @@ fn cancelled_edit_waiting_for_match_worker_does_not_write() {
         assert!(error.contains("aborted"), "{error}");
     });
 }
+
+// Deterministic edit-recovery fixtures. All cases go through the real native
+// tool, and check the complete resulting bytes rather than just the diff.
+#[tokio::test]
+async fn edit_recovery_fixtures() {
+    use serde_json::json;
+    let large = format!("{}unique=1\n", "# line\n".repeat(300_000));
+    let large_expected = large.replace("unique=1", "unique=2");
+    let cases = [
+        (
+            "stale",
+            Some("flag = false # changed\n"),
+            json!([{"oldText":"flag = true","newText":"flag = enabled"}]),
+            None,
+            &[
+                "lines 1-1",
+                "flag = false # changed",
+                "- oldText",
+                "+ file",
+                "| flag = false # changed",
+            ][..],
+        ),
+        (
+            "indent",
+            Some("\tstart()\n"),
+            json!([{"oldText":"    start()","newText":"stop()"}]),
+            None,
+            &["whitespace/indentation", "| \tstart()"],
+        ),
+        (
+            "trailing_whitespace",
+            Some("key = 1   \nother = 2   \n"),
+            json!([{"oldText":"key = 1\n","newText":"key = 3\n"}]),
+            Some("key = 3\nother = 2   \n"),
+            &[],
+        ),
+        (
+            "duplicate",
+            Some("a=1\nx\na=1\n"),
+            json!([{"oldText":"a=1","newText":"a=2"}]),
+            None,
+            &[
+                "2 occurrences",
+                "Match 1 at line 1",
+                "Match 2 at line 3",
+                "2: x",
+            ],
+        ),
+        (
+            "multi_failure",
+            Some("a=1\nb=2\n"),
+            json!([{"oldText":"a=1","newText":"a=4"},{"oldText":"b=0","newText":"b=3"},{"oldText":"c=0","newText":"c=3"}]),
+            None,
+            &["Could not find edits[1]", "Could not find edits[2]"],
+        ),
+        (
+            "overlap",
+            Some("one\ntwo\nthree\n"),
+            json!([{"oldText":"one\ntwo","newText":"first"},{"oldText":"two\nthree","newText":"last"}]),
+            None,
+            &["edits[0] and edits[1] overlap"],
+        ),
+        (
+            "bom_crlf",
+            Some("\u{feff}a=1\r\nb=2\r\n"),
+            json!([{"oldText":"a=1\nb=2","newText":"a=3\nb=4"}]),
+            Some("\u{feff}a=3\r\nb=4\r\n"),
+            &[],
+        ),
+        (
+            "unicode",
+            Some("x=“café”\ny=“unchanged”\n"),
+            json!([{"oldText":"x=\"café\"","newText":"x=\"tea\""}]),
+            Some("x=\"tea\"\ny=“unchanged”\n"),
+            &[],
+        ),
+        (
+            "large",
+            Some(large.as_str()),
+            json!([{"oldText":"unique=1","newText":"unique=2"}]),
+            Some(large_expected.as_str()),
+            &[],
+        ),
+        (
+            "missing_file",
+            None,
+            json!([{"oldText":"a","newText":"b"}]),
+            None,
+            &["not_found"],
+        ),
+        (
+            "noop",
+            Some("a=1"),
+            json!([{"oldText":"a=1","newText":"a=1"}]),
+            None,
+            &["No changes"],
+        ),
+        (
+            "mixed_noop",
+            Some("a=1\nb=2\n"),
+            json!([{"oldText":"a=1","newText":"a=1"},{"oldText":"b=2","newText":"b=3"}]),
+            Some("a=1\nb=3\n"),
+            &[],
+        ),
+        // v1.1.1 has no replaceAll field; preserve its duplicate refusal.
+        (
+            "replace_all",
+            Some("a=1\na=1\n"),
+            json!([{"oldText":"a=1","newText":"a=2","replaceAll":true}]),
+            None,
+            &["2 occurrences"],
+        ),
+        (
+            "stale_after_write",
+            Some("counter=7\n"),
+            json!([{"oldText":"counter=7","newText":"counter=9"}]),
+            None,
+            &["| counter=8"],
+        ),
+        (
+            "normalized_ambiguity_replace_all",
+            Some("x=“a”\nx=\"a\"\n"),
+            json!([{"oldText":"x=\"a\"","newText":"x=\"b\"","replaceAll":true}]),
+            None,
+            &["2 occurrences"],
+        ),
+        (
+            "normalized_ambiguity",
+            Some("x=“a”\nx=\"a\"\n"),
+            json!([{"oldText":"x=\"a\"","newText":"x=\"b\""}]),
+            None,
+            &["2 occurrences"],
+        ),
+        (
+            "same_line_collateral",
+            Some("x=“a”; y=“b”   \n"),
+            json!([{"oldText":"x=\"a\"","newText":"x=\"c\""}]),
+            Some("x=\"c\"; y=“b”   \n"),
+            &[],
+        ),
+        (
+            "multi_success",
+            Some("a=1\nb=2\n"),
+            json!([{"oldText":"b=2","newText":"b=3"},{"oldText":"a=1","newText":"a=4"}]),
+            Some("a=4\nb=3\n"),
+            &[],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, initial, edits, expected, hints) in cases {
+        let (env, ctx) = fresh_context();
+        if let Some(initial) = initial {
+            seed(&env, "fixture.txt", initial.as_bytes().to_vec()).await;
+        }
+        let initial = if name == "stale_after_write" {
+            // A native write completes before the stale edit is dispatched.
+            run_edit(
+                rpi_tools::create_write_tool(&ctx),
+                json!({"path":"fixture.txt","content":"counter=8\n"}),
+            )
+            .await
+            .unwrap();
+            Some("counter=8\n")
+        } else {
+            initial
+        };
+        let result = run_edit(
+            rpi_tools::create_edit_tool(&ctx),
+            json!({"path":"fixture.txt","edits":edits}),
+        )
+        .await;
+        let correct_result = match (&result, expected) {
+            (Ok(result), Some(_)) => {
+                text_output(result).contains("Successfully replaced")
+                    && (name != "large" || result.details["diff_skipped"] == "content_too_large")
+            }
+            (Err(error), None) => hints
+                .iter()
+                .all(|needle| error.to_string().contains(needle)),
+            _ => false,
+        };
+        let abs = env.absolute_path("fixture.txt", None).await.unwrap();
+        let actual = env.read_text_file(&abs.to_string_lossy(), None).await.ok();
+        let correct_bytes = actual.as_deref() == expected.or(initial);
+        eprintln!(
+            "fixture {name}: status={}, bytes={}, diagnostic={}",
+            if result.is_ok() { "OK" } else { "E" },
+            correct_bytes,
+            correct_result
+        );
+        if !correct_result || !correct_bytes {
+            failures.push(name);
+        }
+    }
+    assert!(failures.is_empty(), "failed fixtures: {failures:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_edit_recovery_fixture() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("readonly.txt");
+    std::fs::write(&path, "a=1\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    // Privileged accounts can write read-only files. The test checks ordinary
+    // OS permission semantics, not an extra policy enforced by the edit engine.
+    if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+        eprintln!("skipping permission assertion: account can write 0444 files");
+        return;
+    }
+    let env = Arc::new(rpi_tools::OsExecutionEnv::with_cwd(
+        dir.path().to_path_buf(),
+    ));
+    let ctx = ExecutionToolContext::new(env.clone(), Some(env));
+    let result = run_edit(
+        rpi_tools::create_edit_tool(&ctx),
+        serde_json::json!({
+            "path":"readonly.txt", "edits":[{"oldText":"a=1","newText":"a=2"}]
+        }),
+    )
+    .await;
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("permission_denied"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"a=1\n");
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+}
