@@ -1928,7 +1928,12 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
             } else {
                 // Responses can normalize schemas to strict mode if `strict` is omitted.
                 let mut tool = json!({"type":"function","name":t.name,"description":t.description,"parameters":crate::schema::wire_parameters(t.parameters.as_value()),"strict":false});
-                // Only advertise strict mode after a successful schema transform.
+                // OpenAI rejects `strict: true` unless every object node carries
+                // `additionalProperties: false`, which `schemars` does not emit for
+                // the built-in tools. Transform first and only advertise strict
+                // when the transform succeeds, otherwise the request is a hard
+                // 400 (`'additionalProperties' is required to be supplied and to
+                // be false`).
                 if supports_strict_mode(model) {
                     if let Some(strict_parameters) = strict_tool_parameters(t) {
                         tool["parameters"] = strict_parameters;
