@@ -863,6 +863,10 @@ jobs:
             echo "preview_version must be an X.Y.Z version" >&2
             exit 1
           fi
+          if [[ "$preview_base" != 1.* ]]; then
+            echo "Host previews must stay on 1.x" >&2
+            exit 1
+          fi
           version="${preview_base}-preview.${GITHUB_RUN_NUMBER}"
           tag="v${version}"
           if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" >/dev/null 2>&1; then

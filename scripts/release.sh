@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # One-command release for the rpi-* crate family.
 #
-#   task release RELEASE_VERSION=0.3.4
-#   bash scripts/release.sh 0.3.4 --dry-run
+#   task release RELEASE_VERSION=1.1.2
+#   bash scripts/release.sh 1.1.2 --dry-run
 #
 # The pipeline: bump -> changelog -> docs -> tag -> push -> wait for the
 # release binaries -> refresh the install channels (brew/scoop/winget + site)
@@ -277,6 +277,7 @@ main() {
 
   [[ -n "$release_version" ]] || { usage; exit 1; }
   [[ "$release_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "version must be X.Y.Z"
+  [[ "$release_version" == 1.* ]] || die "host releases must stay on 1.x"
   release_tag="v$release_version"
   [[ -n "$RELEASE_DATE" ]] || RELEASE_DATE="$(date -u +%Y-%m-%d)"
 

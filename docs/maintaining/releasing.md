@@ -27,11 +27,12 @@ still depends on that run passing. Without the App, scheduled Release PRs and
 image PRs request ordinary GitHub Auto-merge. Draft Release PRs defer full CI
 until preparation finishes in either mode.
 
-Automatic releases use the version proposed by release-plz without pinning a
-minor series or rewriting it to a patch release. Versions such as `0.9.0` and
-`1.0.0` may proceed through the same Release PR workflow. The publish gate still
-requires a stable version newer than existing release tags, or an identical-commit
-retry. API compatibility findings remain visible in the Release PR.
+Host releases and previews stay on **1.x**. Keep public Rust APIs compatible
+with existing 1.x callers, including exhaustive enum matches and struct literals.
+If release-plz requests a major bump, stop and restore compatibility before
+retrying. Never relabel a breaking change as a minor or patch release. The
+release gate checks the series before allowing an identical-commit retry.
+Independent extension packages keep their own versions.
 
 An ordinary merge runs CI. To prepare a Release PR outside the three-day
 schedule, use **Actions → CI → Run workflow**, select
@@ -333,8 +334,8 @@ The local publication entry point also remains available:
 ```bash
 task publish                 # auto-increments the version (patch)
 task publish RELEASE_BUMP=minor
-task publish RELEASE_VERSION=0.4.0
-task release RELEASE_VERSION=0.4.0   # identical, explicit-version spelling
+task publish RELEASE_VERSION=1.2.0
+task release RELEASE_VERSION=1.2.0   # identical, explicit-version spelling
 ```
 
 `task publish` resolves the version with [`scripts/next-version.sh`](../../scripts/next-version.sh)
@@ -344,14 +345,14 @@ and then runs `scripts/release.sh`, which walks the pipeline in order,
 ```bash
 task publish -- --dry-run
 # or directly:
-bash scripts/release.sh 0.4.0 --dry-run
+bash scripts/release.sh 1.2.0 --dry-run
 ```
 
 ### Which version does `task publish` pick?
 
 `RELEASE_VERSION` wins when you pass it. Otherwise the version is derived from
 the highest released `vX.Y.Z` git tag, incremented per `RELEASE_BUMP`
-(`patch` by default, or `minor` / `major`).
+(`patch` by default, or `minor`).
 
 One exception: if the workspace version in `Cargo.toml` is **already ahead** of
 every tag, it is reused verbatim. That state means a bump was prepared but has
@@ -359,10 +360,10 @@ not shipped, so incrementing again would skip a version. This is also how you
 resume an interrupted release:
 
 ```bash
-# 0.3.8 was bumped/tagged but the push failed — keep 0.3.8, do not go to 0.3.9
+# 1.1.2 was bumped/tagged but the push failed — keep 1.1.2, do not go to 1.1.3
 task publish RELEASE_BUMP=none -- --from push --yes
 # equivalently
-task publish RELEASE_VERSION=0.3.8 -- --from push --yes
+task publish RELEASE_VERSION=1.1.2 -- --from push --yes
 ```
 
 Anything after `--` is forwarded to `scripts/release.sh`, so the phase flags
@@ -406,7 +407,7 @@ existing tag again:
 # CI needed longer than the poll window:
 task publish RELEASE_BUMP=none -- --from channels
 # channels are live; only crates.io + site left:
-task publish RELEASE_VERSION=0.3.4 -- --only crates,site
+task publish RELEASE_VERSION=1.1.2 -- --only crates,site
 ```
 
 Crates.io only, no bump/tag/push — for republishing a version whose tree is
@@ -414,7 +415,7 @@ already prepared (it defaults to the `Cargo.toml` version):
 
 ```bash
 task publish:crates
-task publish:crates RELEASE_VERSION=0.3.4
+task publish:crates RELEASE_VERSION=1.1.2
 ```
 
 ## Credentials

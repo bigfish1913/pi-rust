@@ -19,17 +19,17 @@
 # Usage:
 #   task              # list targets
 #   task publish      # 发布下一个版本：自动递增 + 跑完整流水线
-#   task publish RELEASE_VERSION=0.4.0
+#   task publish RELEASE_VERSION=1.2.0
 #                     # 指定版本发布
 #   task publish RELEASE_BUMP=minor
-#                     # 递增 minor（默认 patch；也可 major / none）
+#                     # 递增 minor（默认 patch；可用 none 续跑）
 #   task publish -- --from push --yes
 #                     # 续跑中断的发布，额外参数原样传给 scripts/release.sh
 #   task publish:crates
 #                     # 只发 crates.io，用 Cargo.toml 里已准备好的版本
-#   task publish:fast RELEASE_VERSION=0.1.12
+#   task publish:fast RELEASE_VERSION=1.1.2
 #                     # 只发 crates.io，跳过 test/check（仍校验发布状态）
-#   task dry-run RELEASE_VERSION=0.1.12
+#   task dry-run RELEASE_VERSION=1.1.2
 #                     # package all crates without uploading
 #   task test         # cargo test --workspace --locked
 #
@@ -51,7 +51,7 @@ vars:
   RPI_RELEASE_HELPER:
     sh: git rev-parse --git-path rpi-release-helper.exe
 
-  # 自动版本递增的默认部分（patch|minor|major|none）。CLI 传 RELEASE_BUMP 覆盖。
+  # 自动版本递增的默认部分（patch|minor|none）。CLI 传 RELEASE_BUMP 覆盖。
   RELEASE_BUMP: patch
 
 tasks:
