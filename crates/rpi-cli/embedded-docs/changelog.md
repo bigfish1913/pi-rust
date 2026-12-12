@@ -11,17 +11,25 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
-## [2.0.0](https://github.com/bigfish1913/pi-rust/compare/v1.1.0...v2.0.0) - 2026-12-08
+## [1.1.1](https://github.com/bigfish1913/pi-rust/compare/v1.0.1...v1.1.1)
+
+### Added
+
+- *(install)* Install official Skills with `rpi install --kind skill` or `--kind skills`. Use `rpi import` to register local resources ([#573](https://github.com/bigfish1913/pi-rust/pull/573)).
+- *(install)* Support a GitHub archive accelerator for native installs ([#553](https://github.com/bigfish1913/pi-rust/pull/553)).
+- *(tui)* Emit OSC 7501 program status reports ([#560](https://github.com/bigfish1913/pi-rust/pull/560)).
 
 ### Fixed
 
-- *(ai)* keep the parsed prefix when streaming JSON is cut mid-member ([#549](https://github.com/bigfish1913/pi-rust/pull/549))
-- *(ai)* stop the faux provider from panicking on scripted image blocks ([#547](https://github.com/bigfish1913/pi-rust/pull/547))
-- *(tools)* report truncated PowerShell output instead of a silent tail ([#548](https://github.com/bigfish1913/pi-rust/pull/548))
-
-### Other
-
-- Support a GitHub archive accelerator for native installs ([#553](https://github.com/bigfish1913/pi-rust/pull/553))
+- *(ai)* Preserve scripted images in durable recovery and retain the public `AssistantMessageFrame` API ([#547](https://github.com/bigfish1913/pi-rust/pull/547), [#590](https://github.com/bigfish1913/pi-rust/pull/590)).
+- *(ai)* Keep the parsed prefix when streaming JSON ends mid-member ([#549](https://github.com/bigfish1913/pi-rust/pull/549)).
+- *(ai)* Keep one tool ID and name when a gateway resends them ([#557](https://github.com/bigfish1913/pi-rust/pull/557)).
+- *(host)* Run Unix Local Host sessions in separate workers so their native resources are reclaimed on exit ([#583](https://github.com/bigfish1913/pi-rust/pull/583)).
+- *(host)* Keep Local Host session startup working when the installed `rpi` is replaced during an upgrade or rollback ([#593](https://github.com/bigfish1913/pi-rust/pull/593)).
+- *(extensions)* Skip native library filenames superseded by an upgrade ([#563](https://github.com/bigfish1913/pi-rust/pull/563)).
+- *(rpc)* Discover OAuth providers before login ([#566](https://github.com/bigfish1913/pi-rust/pull/566)).
+- *(cli)* Apply provider field limits consistently during updates ([#571](https://github.com/bigfish1913/pi-rust/pull/571)).
+- *(tools)* Report truncated PowerShell output ([#548](https://github.com/bigfish1913/pi-rust/pull/548)).
 
 ## [1.1.0](https://github.com/bigfish1913/pi-rust/compare/v1.0.0...v1.1.0) - 2026-12-06
 

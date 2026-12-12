@@ -122,6 +122,17 @@ scoop install rpi                                     # Windows
 
 在 macOS 上，Homebrew 配方目前支持 Apple 芯片。Intel Mac 可以使用提供 `x86_64-apple-darwin` 产物的版本的预编译安装脚本，也可以运行 `cargo install rpi-cli`。[winget 安装清单正在审核](https://github.com/microsoft/winget-pkgs/pull/444745)。
 
+**安装并启动终端前端**
+
+安装宿主后，运行 `rpi install --help`。如果帮助中列出了 `rpi install rpi-tui` 示例，就可以使用下面的命令。Shell、PowerShell 和全局 npm 安装器会尝试自动安装扩展。需要手动安装时，执行一次第一行；以后在项目目录运行第二行即可启动会话。
+
+```sh
+rpi install rpi-tui
+rpi
+```
+
+运行 `rpi --native-tui` 可在本次启动时使用内置界面。已安装的扩展版本缺少工作区交接支持，或受信任的项目覆盖了终端显示设置时，本地会话自动使用内置界面。若要跳过自动安装，Shell 安装脚本可加 `--without-tui`，PowerShell 可加 `-WithoutTui`，全局 npm 安装可设置 `RPI_INSTALL_TUI=0`。扩展下载失败时，内置界面仍可使用。
+
 **从源码运行**
 
 ```bash
@@ -469,7 +480,7 @@ rpi --connect host:port --token T   # 通过终端界面连接远程服务
 
 | 项目 | 状态 |
 | --- | --- |
-| 当前版本 | **[2.0.0](https://github.com/bigfish1913/pi-rust/releases)**（11 个工作区 crate 共用版本号） |
+| 当前版本 | **[1.1.1](https://github.com/bigfish1913/pi-rust/releases)**（11 个工作区 crate 共用版本号） |
 | 稳定接口 | 计划保持 `rpi-ai`、`rpi-agent`、`rpi-tools`、`rpi-harness` 和 `rpi-plugin-sdk` 的接口稳定 |
 | 最低 Rust 版本（MSRV） | 1.88 |
 | 支持的平台 | Linux（GNU 和 musl）、macOS、Windows（CI 在 Linux 上运行测试套件） |
@@ -535,7 +546,7 @@ MIT，详见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。
 <table>
   <tr>
     <td align="center" width="50%">
-      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-10"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-10" width="230" alt="微信交流群二维码"></a><br>
+      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-11"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-11" width="230" alt="微信交流群二维码"></a><br>
       <sub><b>微信交流群</b> — 扫码加入</sub>
     </td>
     <td align="center" width="50%">

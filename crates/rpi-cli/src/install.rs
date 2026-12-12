@@ -19,6 +19,8 @@ use crate::prebuilt_extensions::{asset_paths_conflict, validate_asset_path};
 
 const INSTALLER_MANIFEST: &str = "rpi-extension-installer";
 const NATIVE_PACKAGES_FILE: &str = "native-packages.json";
+const TUI_PACKAGE: &str = "rpi-tui";
+const TUI_REPOSITORY: &str = "pi-rust/rpi-extension";
 const NATIVE_PACKAGES_LOCK_FILE: &str = "native-packages.lock";
 const CDYLIB_EXTENSION_HINT: &str = "hint: the crate must declare `crate-type = [\"cdylib\"]` and export `rpi_plugin_register` (the unified ABI; legacy `rpi_plugin_register_v2` and `rpi_plugin_register_v3` remain supported for migration)";
 
@@ -228,6 +230,33 @@ struct InstallOptions {
     kind: InstallKind,
 }
 
+impl InstallOptions {
+    fn with_official_source(mut self) -> Self {
+        if self.package == TUI_PACKAGE
+            && matches!(self.kind, InstallKind::Auto | InstallKind::Extension)
+            && self.repository.is_none()
+            && !self.build
+            && self.path.is_none()
+        {
+            self.repository = Some(TUI_REPOSITORY.into());
+            self.kind = InstallKind::Extension;
+        }
+        self
+    }
+}
+
+pub(crate) fn installed_tui_library() -> Option<PathBuf> {
+    let directory = crate::config::agent_dir().ok()?.join("extensions");
+    let package = installed_native_packages()
+        .into_iter()
+        .find(|package| package.name == TUI_PACKAGE)?;
+    package
+        .artifacts
+        .iter()
+        .filter_map(|artifact| checked_registered_artifact_path(&directory, artifact).ok())
+        .find(|path| path.is_file())
+}
+
 /// Resolve published items before installing. Cargo builds are explicit and
 /// run off the async worker.
 pub async fn run_async(args: &[String]) -> i32 {
@@ -236,7 +265,7 @@ pub async fn run_async(args: &[String]) -> i32 {
         return 0;
     }
     let options = match parse_args(args) {
-        Ok(options) => options,
+        Ok(options) => options.with_official_source(),
         Err(error) => {
             eprintln!("error: {error}");
             print_help();
@@ -2104,6 +2133,7 @@ Rust extension options:
   --help, -h            Show this help
 
 Examples:
+  rpi install rpi-tui    Install the official RPC terminal frontend
   rpi install rpi-todo
   rpi install my-agent --kind package
   rpi install rust-borrow-triage --kind skill --scope project
@@ -2635,6 +2665,31 @@ mod tests {
                 None => std::env::remove_var(crate::config::CONFIG_DIR_ENV),
             }
         }
+    }
+
+    #[test]
+    fn bare_rpi_tui_installs_the_official_prebuilt_extension() {
+        let parse = |args: &[&str]| {
+            parse_args(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+                .unwrap()
+                .with_official_source()
+        };
+        let official = parse(&["rpi-tui", "--version", "0.1.0"]);
+        assert_eq!(official.package, TUI_PACKAGE);
+        assert_eq!(official.repository.as_deref(), Some(TUI_REPOSITORY));
+        assert_eq!(official.kind, InstallKind::Extension);
+        assert_eq!(official.version.as_deref(), Some("0.1.0"));
+        assert_eq!(parse(&["rpi-tui", "--build"]).package, "rpi-tui");
+        assert_eq!(
+            parse(&["rpi-tui", "--kind", "package"]).kind,
+            InstallKind::Package
+        );
+        assert_eq!(
+            parse(&["rpi-tui", "--github", "example/repo"])
+                .repository
+                .as_deref(),
+            Some("example/repo")
+        );
     }
 
     #[test]
