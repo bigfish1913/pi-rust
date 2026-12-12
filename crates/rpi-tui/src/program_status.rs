@@ -9,7 +9,9 @@ use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 pub const QUERY: &str = "\x1b]7501;?\x1b\\";
 pub const CLEAR: &str = "\x1b]7501;state=clear\x1b\\";
 const REPLY_PREFIX: &[u8] = b"\x1b]7501;?";
-const REPLY_WINDOW: Duration = Duration::from_millis(150);
+// Allow a late first byte without holding an ambiguous Esc for the entire probe.
+const PROBE_WINDOW: Duration = Duration::from_secs(5);
+const REPLY_IDLE: Duration = Duration::from_millis(150);
 const MAX_SEQUENCE: usize = 4096;
 const MAX_MESSAGE_BYTES: usize = 2048;
 
@@ -89,6 +91,7 @@ impl ProgramStatus<'_> {
 #[derive(Default)]
 pub struct ReplyFilter {
     armed_at: Option<Instant>,
+    last_byte_at: Option<Instant>,
     held: VecDeque<Event>,
     ready: VecDeque<Event>,
     bytes: Vec<u8>,
@@ -123,9 +126,30 @@ impl ReplyFilter {
             self.ready.push_back(event);
             return false;
         }
+        // A Windows console may report a key-up for each reply byte. Keep
+        // matching pairs together so a failed match replays both in order.
+        // At most one release can be held per press. Unrelated releases pass
+        // through without interrupting a response or extending its deadline.
+        if let Event::Key(up) = &event {
+            if up.kind == KeyEventKind::Release {
+                if matches!(self.held.back(), Some(Event::Key(down))
+                    if down.kind == KeyEventKind::Press && down.code == up.code)
+                {
+                    self.held.push_back(event);
+                } else {
+                    self.ready.push_back(event);
+                }
+                return false;
+            }
+        }
         let bytes = key_bytes(&event, self.bytes.starts_with(REPLY_PREFIX));
+        // A real Esc (or a truncated prefix) can precede the OSC introducer.
+        if !self.bytes.is_empty() && matches!(bytes, Some([Some(27), Some(b']')])) {
+            self.release();
+        }
         self.held.push_back(event);
         if let Some(bytes) = bytes {
+            self.last_byte_at = Some(now);
             self.bytes.extend(bytes.into_iter().flatten());
             if REPLY_PREFIX.starts_with(&self.bytes) {
                 return false;
@@ -138,6 +162,7 @@ impl ReplyFilter {
                     if let Some(rest) = rest {
                         if rest.iter().all(u8::is_ascii_graphic) {
                             self.armed_at = None;
+                            self.last_byte_at = None;
                             self.bytes.clear();
                             self.held.clear();
                             return true;
@@ -159,15 +184,23 @@ impl ReplyFilter {
 
     fn expire(&mut self, now: Instant) {
         if self
-            .armed_at
-            .is_some_and(|armed| now.saturating_duration_since(armed) >= REPLY_WINDOW)
+            .last_byte_at
+            .is_some_and(|last| now.saturating_duration_since(last) >= REPLY_IDLE)
+        {
+            self.release();
+        }
+        // A response that has already started may finish across the deadline.
+        if self.held.is_empty()
+            && self
+                .armed_at
+                .is_some_and(|start| now.saturating_duration_since(start) >= PROBE_WINDOW)
         {
             self.armed_at = None;
-            self.release();
         }
     }
 
     fn release(&mut self) {
+        self.last_byte_at = None;
         self.bytes.clear();
         self.ready.append(&mut self.held);
     }
@@ -222,7 +255,7 @@ mod tests {
         let mut filter = ReplyFilter::armed(now);
         assert!(!filter.feed(escape.clone(), now));
         assert_eq!(filter.pop_ready(now), None);
-        assert_eq!(filter.pop_ready(now + REPLY_WINDOW), Some(escape.clone()));
+        assert_eq!(filter.pop_ready(now + REPLY_IDLE), Some(escape.clone()));
         let mut filter = ReplyFilter::default();
         assert!(!filter.feed(escape.clone(), now));
         assert_eq!(filter.pop_ready(now), Some(escape));
@@ -243,6 +276,101 @@ mod tests {
             assert!(filter.feed(ending, now));
             assert_eq!(filter.pop_ready(now), None);
         }
+    }
+
+    fn release_of(event: &Event) -> Event {
+        let Event::Key(mut key) = event.clone() else {
+            unreachable!()
+        };
+        key.kind = KeyEventKind::Release;
+        Event::Key(key)
+    }
+
+    #[test]
+    fn late_capability_reply_survives_polling_and_key_releases() {
+        let start = Instant::now();
+        let mut filter = ReplyFilter::armed(start);
+        let now = start + Duration::from_millis(400);
+        assert_eq!(filter.pop_ready(now), None);
+        let prefix = key(KeyCode::Char(']'), KeyModifiers::ALT);
+        let body = "7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth";
+        for event in std::iter::once(prefix).chain(
+            body.chars()
+                .map(|ch| key(KeyCode::Char(ch), KeyModifiers::NONE)),
+        ) {
+            let up = release_of(&event);
+            assert!(!filter.feed(event, now));
+            assert!(!filter.feed(up, now));
+            assert_eq!(filter.pop_ready(now), None);
+        }
+        assert!(filter.feed(key(KeyCode::Char('\\'), KeyModifiers::ALT), now));
+        assert_eq!(filter.pop_ready(now), None);
+        let esc = key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!filter.feed(esc.clone(), now));
+        assert_eq!(filter.pop_ready(now), Some(esc));
+    }
+
+    #[test]
+    fn split_escape_reply_can_cross_the_original_probe_deadline() {
+        let start = Instant::now();
+        let mut filter = ReplyFilter::armed(start);
+        let before = start + Duration::from_millis(149);
+        let after = before + Duration::from_millis(4);
+        assert!(!filter.feed(key(KeyCode::Esc, KeyModifiers::NONE), before));
+        for ch in "]7501;?:states=idle".chars() {
+            assert!(!filter.feed(key(KeyCode::Char(ch), KeyModifiers::NONE), after));
+        }
+        assert!(filter.feed(key(KeyCode::Char('g'), KeyModifiers::CONTROL), after));
+        assert_eq!(filter.pop_ready(after), None);
+    }
+
+    #[test]
+    fn incomplete_candidate_restores_keys_and_paste_in_order() {
+        let now = Instant::now();
+        let mut filter = ReplyFilter::armed(now);
+        let alt = key(KeyCode::Char(']'), KeyModifiers::ALT);
+        let events = [
+            alt.clone(),
+            release_of(&alt),
+            key(KeyCode::Char('7'), KeyModifiers::NONE),
+            Event::Paste("\x1b]7501;?:states=idle\x07".into()),
+        ];
+        for event in &events {
+            assert!(!filter.feed(event.clone(), now));
+        }
+        for event in events {
+            assert_eq!(filter.pop_ready(now), Some(event));
+        }
+        assert_eq!(filter.pop_ready(now), None);
+    }
+
+    #[test]
+    fn late_escape_times_out_and_probe_does_not_delay_future_keys() {
+        let now = Instant::now();
+        let mut filter = ReplyFilter::armed(now);
+        let esc = key(KeyCode::Esc, KeyModifiers::NONE);
+        let late = now + Duration::from_millis(400);
+        filter.feed(esc.clone(), late);
+        assert_eq!(filter.pop_ready(late + REPLY_IDLE), Some(esc.clone()));
+        filter.feed(esc.clone(), now + PROBE_WINDOW);
+        assert_eq!(filter.pop_ready(now + PROBE_WINDOW), Some(esc));
+    }
+
+    #[test]
+    fn prior_escape_is_preserved_when_a_reply_arrives_near_timeout() {
+        let now = Instant::now();
+        let mut filter = ReplyFilter::armed(now);
+        let esc = key(KeyCode::Esc, KeyModifiers::NONE);
+        let start = now + PROBE_WINDOW - Duration::from_millis(1);
+        filter.feed(esc.clone(), start);
+        filter.feed(key(KeyCode::Char(']'), KeyModifiers::ALT), start);
+        assert_eq!(filter.pop_ready(start), Some(esc));
+        let end = now + PROBE_WINDOW;
+        for ch in "7501;?:states=idle".chars() {
+            assert!(!filter.feed(key(KeyCode::Char(ch), KeyModifiers::NONE), end));
+        }
+        assert!(filter.feed(key(KeyCode::Char('\\'), KeyModifiers::ALT), end));
+        assert_eq!(filter.pop_ready(end), None);
     }
 
     #[test]
