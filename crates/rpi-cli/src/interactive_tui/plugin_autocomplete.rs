@@ -22,7 +22,9 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use rpi_plugin_sdk::{FreeStringFn, StbString, StbStringRef};
-use rpi_tui::{AutocompleteItem, AutocompleteProvider, AutocompleteSuggestions};
+use rpi_tui::{
+    AutocompleteItem, AutocompleteProvider, AutocompleteSource, AutocompleteSuggestions,
+};
 
 use rpi_extensions::{RegisteredAutocompleteProvider, RegisteredCommand};
 
@@ -149,6 +151,7 @@ pub(super) fn draft_suggestions(
             start,
             end: cursor,
             is_path: false,
+            source: AutocompleteSource::Other,
         });
     }
     None
@@ -197,6 +200,7 @@ pub(super) fn command_argument_suggestions(
         start: arguments_start,
         end: cursor,
         is_path: false,
+        source: AutocompleteSource::Other,
     })
 }
 
