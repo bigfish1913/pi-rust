@@ -1016,6 +1016,15 @@ where
             ready["resourceState"]["enabled"] = serde_json::json!(false);
         }
     }
+    // Exact resource profiles are restart-only. Other RPC sessions service
+    // the same plugin mailbox as the TUI, without blocking the calling plugin.
+    let plugin_reload = reload.as_ref().filter(|_| !harness.has_exact_resources());
+    let (reload_tx, mut reload_rx) = tokio::sync::mpsc::unbounded_channel();
+    let reload_mailbox = plugin_reload.map(|context| {
+        context.mailbox.install(reload_tx);
+        RpcReloadMailbox(context.mailbox.clone())
+    });
+    let mut reload_pending = false;
     write_line(&stdout, &ready).await;
     for event in startup_events {
         write_agent_event(&stdout, &event).await;
@@ -1028,33 +1037,76 @@ where
         // already consumed bytes and must survive a settlement notification.
         let incoming = crate::rpc::framing::read_frame(&mut input);
         tokio::pin!(incoming);
-        let idle_timeout = lifetime.idle_timeout;
+        let mut idle_deadline = None;
         let line = loop {
             let idle = run_task.is_none() && command_tasks.is_empty();
+            let deadline = if idle {
+                lifetime.idle_timeout.map(|timeout| {
+                    *idle_deadline.get_or_insert_with(|| tokio::time::Instant::now() + timeout)
+                })
+            } else {
+                idle_deadline = None;
+                None
+            };
+            // Keep reading frames (including aborts and UI replies) while the
+            // plugin that requested the reload is still running. As with the
+            // explicit reload_resources command, don't replace external tools.
+            let can_reload = reload_pending
+                && external_names.is_empty()
+                && !run_active.load(std::sync::atomic::Ordering::Acquire)
+                && command_tasks.iter().all(|task| task.is_finished())
+                && !user_shell
+                    .as_ref()
+                    .is_some_and(crate::rpc::user_shell::UserShell::is_active);
+            if can_reload
+                && !writer_failed.is_cancelled()
+                && lane
+                    .snapshot()
+                    .await
+                    .is_ok_and(|state| state.active.is_none())
+            {
+                reload_pending = false;
+                let outcome = rpc_reload_resources(
+                    harness,
+                    plugin_reload.expect("pending plugin reload has a context"),
+                    &mut oauth_snapshot,
+                    &mut model_catalog,
+                )
+                .await;
+                eprintln!("[rpi] reload: {}", outcome.summary);
+                for detail in outcome.details {
+                    eprintln!("[rpi] reload: {detail}");
+                }
+            }
             tokio::select! {
                 biased;
                 _ = writer_failed.cancelled() => {
                     cancel_on_exit = true;
                     break 'requests;
                 }
+                Some(()) = reload_rx.recv(), if plugin_reload.is_some() && !reload_pending => {
+                    reload_pending = true;
+                }
                 line = &mut incoming => break line,
-                result = async { run_task.as_mut().unwrap().await }, if idle_timeout.is_some() && run_task.is_some() => {
+                result = async { run_task.as_mut().unwrap().await }, if (lifetime.idle_timeout.is_some() || reload_pending) && run_task.is_some() => {
                     run_task = None;
                     if let Err(error) = result {
                         eprintln!("[rpi] rpc prompt task failed: {error}");
                         exit_code = 1;
                     }
                 }
-                _ = async { command_tasks.last_mut().unwrap().await }, if idle_timeout.is_some() && !command_tasks.is_empty() => {
+                _ = async { command_tasks.last_mut().unwrap().await }, if (lifetime.idle_timeout.is_some() || reload_pending) && !command_tasks.is_empty() => {
                     command_tasks.pop();
                 }
-                _ = async { tokio::time::sleep(idle_timeout.unwrap()).await }, if idle_timeout.is_some() && idle => {
+                _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
                     write_line(&stdout, &serde_json::json!({
                         "type": "host_idle_timeout",
-                        "idleTimeoutSeconds": idle_timeout.unwrap().as_secs(),
+                        "idleTimeoutSeconds": lifetime.idle_timeout.unwrap().as_secs(),
                     })).await;
                     break 'requests;
                 }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)),
+                    if reload_pending && external_names.is_empty() && idle => {}
             }
         };
         let line = match line {
@@ -1946,18 +1998,9 @@ where
                     } else if !external_names.is_empty() {
                         Err("remove configured external tools before reloading resources".into())
                     } else {
-                        // The old snapshot can hold DLL residency through retirement.
-                        drop(oauth_snapshot.take());
-                        let outcome =
-                            crate::session::reload_extension_resources(harness, context).await;
-                        oauth_snapshot = context.extension_session.lock().unwrap().snapshot_arc();
-                        if !outcome.had_errors {
-                            model_catalog = context
-                                .catalog
-                                .read()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .clone();
-                        }
+                        let outcome = rpc_reload_resources(
+                            harness, context, &mut oauth_snapshot, &mut model_catalog,
+                        ).await;
                         Ok(serde_json::json!({"summary":outcome.summary,
                             "details":outcome.details,"hadWarnings":outcome.had_warnings,
                             "hadErrors":outcome.had_errors}))
@@ -2147,6 +2190,8 @@ where
         write_line(&stdout, &response).await;
     }
 
+    drop(reload_mailbox);
+
     // Stdio supports draining an accepted prompt after EOF. A Host socket
     // belongs to one TUI, so disconnect cancels that session's run.
     // Release approvals and await settlement before tearing down the session.
@@ -2215,6 +2260,35 @@ where
     }
     owner.armed = false;
     exit_code
+}
+
+// Clear before draining RPC work on normal shutdown, and on future drop.
+struct RpcReloadMailbox(rpi_extensions::ReloadMailbox);
+
+impl Drop for RpcReloadMailbox {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
+async fn rpc_reload_resources(
+    harness: &AgentHarness,
+    context: &crate::session::ReloadContext,
+    oauth_snapshot: &mut Option<Arc<rpi_extensions::RegistrySnapshot>>,
+    model_catalog: &mut Vec<rpi_ai::Model>,
+) -> crate::session::ReloadOutcome {
+    // The old snapshot can hold DLL residency through retirement.
+    drop(oauth_snapshot.take());
+    let outcome = crate::session::reload_extension_resources(harness, context).await;
+    *oauth_snapshot = context.extension_session.lock().unwrap().snapshot_arc();
+    if !outcome.had_errors {
+        *model_catalog = context
+            .catalog
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+    }
+    outcome
 }
 
 // All dispatcher-created tasks have a retained join, including writer/pumps
@@ -4138,6 +4212,113 @@ mod tests {
         AssistantMessage, Content, StopReason, TextContent, TextContentType, Usage,
     };
     use rpi_harness::session::types::OperationError;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_plugin_reload_replaces_resources_and_clears_mailbox() {
+        use tokio::io::AsyncWriteExt;
+        let temp = tempfile::tempdir().unwrap();
+        let agent = temp.path().join("agent");
+        std::fs::create_dir(&agent).unwrap();
+        let home = crate::config::AgentHome::from_option(Some(agent)).unwrap();
+        let args = crate::args::Args {
+            trust_override: Some(false),
+            no_session: true,
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_context_files: true,
+            ..crate::args::Args::default()
+        };
+        let resolved = crate::provider::resolve(
+            &home,
+            Some("anthropic"),
+            Some(crate::provider::DEFAULT_MODEL_ID),
+            None,
+            Some("test-key"),
+            None,
+        )
+        .unwrap();
+        let (harness, _, context) =
+            crate::session::build(&home, &resolved, &args, temp.path(), false)
+                .await
+                .unwrap();
+        let mailbox = context.mailbox.clone();
+        // A completed reload swaps in a fresh action bridge and invalidates the old one.
+        let bridge_cell = context.action_bridge.clone();
+        let original_bridge = bridge_cell.lock().unwrap().clone().expect("startup bridge");
+        assert_eq!(
+            mailbox.signal(),
+            Err(()),
+            "no receiver before the loop starts"
+        );
+
+        let (mut client, output, task) = {
+            let (client, input) = tokio::io::duplex(4096);
+            let output = RpcOutput::default();
+            let captured = output.clone();
+            let ui = context.ui_dialog.clone();
+            let session = context.extension_session.clone();
+            let task = tokio::spawn(async move {
+                rpc_with_native_durable_io(
+                    &harness,
+                    None,
+                    vec![],
+                    RpcOptions {
+                        ui_dialog: ui,
+                        oauth_snapshot: None,
+                        extension_session: Some(session),
+                        message_updates: crate::args::RpcMessageUpdates::default(),
+                        native_durable: false,
+                        home: home,
+                        reload: Some(context),
+                    },
+                    true,
+                    RpcLifetime::default(),
+                    tokio::io::BufReader::new(input),
+                    captured,
+                )
+                .await
+            });
+            (client, output, task)
+        };
+        client
+            .write_all(b"{\"type\":\"ping\",\"id\":\"before\"}\n")
+            .await
+            .unwrap();
+        output.wait_for(|m| m["id"] == "before").await;
+        assert_eq!(
+            mailbox.signal(),
+            Ok(()),
+            "RPC accepts the same reload signal as the TUI"
+        );
+        client
+            .write_all(b"{\"type\":\"ping\",\"id\":\"after\"}\n")
+            .await
+            .unwrap();
+        output.wait_for(|m| m["id"] == "after").await;
+        // When idle, the queued reload is applied before reading the next frame.
+        let current_bridge = bridge_cell
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("bridge after reload");
+        assert!(
+            !Arc::ptr_eq(&original_bridge, &current_bridge),
+            "reload replaced the bridge"
+        );
+        assert!(
+            !original_bridge.is_active(),
+            "reload invalidated the old bridge"
+        );
+        assert!(current_bridge.is_active());
+        drop(client);
+        assert_eq!(task.await.unwrap(), 0);
+        assert_eq!(
+            mailbox.signal(),
+            Err(()),
+            "receiver cleared when the loop ends"
+        );
+    }
 
     #[test]
     fn provider_update_preserves_image_input_unless_changed_or_replaced() {
