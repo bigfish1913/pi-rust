@@ -4168,6 +4168,138 @@ fn autocomplete_navigation_reaches_beyond_visible_window() {
 }
 
 #[test]
+fn tab_completion_mid_command_replaces_the_whole_token() {
+    let state = autocomplete_test_state(5);
+    state
+        .autocomplete
+        .set_provider(Arc::new(SlashCommandAutocompleteProvider::new(vec![
+            rpi_tui::SlashCommand {
+                name: "/clear".to_string(),
+                description: "Clear the conversation".to_string(),
+            },
+        ])));
+    let editor = Arc::new(Editor::simple());
+    editor.set_text("/clear");
+    editor.set_cursor(0, 4); // `/cle|ar`
+    refresh_autocomplete(&state, &editor);
+    assert!(accept_top_suggestion(&state, &editor));
+    assert_eq!(
+        editor.get_text(),
+        "/clear",
+        "the typed suffix must be replaced"
+    );
+    assert_eq!(editor_cursor_offset(&editor, &editor.get_text()), 6);
+}
+
+/// A provider-owned span that stops at the caret, like a plugin's draft
+/// completion (`#bud|get-tail`): its `end` is NOT the end of the token.
+struct DraftSpanProvider;
+
+impl rpi_tui::AutocompleteProvider for DraftSpanProvider {
+    fn get_suggestions(&self, input: &str, cursor: usize) -> Option<AutocompleteSuggestions> {
+        let before = input.get(..cursor)?;
+        let start = before
+            .rfind(char::is_whitespace)
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        if !before[start..].starts_with("#bud") {
+            return None;
+        }
+        Some(AutocompleteSuggestions {
+            items: vec![AutocompleteItem::new("#budget")],
+            start,
+            end: cursor,
+            is_path: false,
+            source: AutocompleteSource::Other,
+        })
+    }
+
+    fn name(&self) -> &str {
+        "draft-span"
+    }
+}
+
+#[test]
+fn tab_completion_keeps_text_after_the_caret_outside_the_draft_span() {
+    let state = autocomplete_test_state(5);
+    state.autocomplete.set_provider(Arc::new(DraftSpanProvider));
+    let editor = Arc::new(Editor::simple());
+    editor.set_text("#budget-tail");
+    editor.set_cursor(0, 4); // `#bud|get-tail`
+    refresh_autocomplete(&state, &editor);
+    assert!(accept_top_suggestion(&state, &editor));
+    let text = editor.get_text();
+    assert!(
+        text.starts_with("#budget"),
+        "the typed prefix must be completed, got {text:?}"
+    );
+    assert!(
+        text.contains("get-tail"),
+        "text after the caret was outside the provider's span and must survive, got {text:?}"
+    );
+}
+
+/// A plugin draft candidate may itself start with `/` (`/do|报告 keep` +
+/// `/docs/`). The shape mimics a slash-command name, so Tab must go by the
+/// provider that produced the list, not by the leading slash.
+struct SlashLookingDraftProvider;
+
+impl rpi_tui::AutocompleteProvider for SlashLookingDraftProvider {
+    fn get_suggestions(&self, input: &str, cursor: usize) -> Option<AutocompleteSuggestions> {
+        if !input.get(..cursor)?.starts_with("/do") {
+            return None;
+        }
+        Some(AutocompleteSuggestions {
+            items: vec![AutocompleteItem::new("/docs/").with_insert_space(false)],
+            start: 0,
+            end: cursor,
+            is_path: false,
+            source: AutocompleteSource::Other,
+        })
+    }
+
+    fn name(&self) -> &str {
+        "slash-looking-draft"
+    }
+}
+
+#[test]
+fn plugin_draft_tab_keeps_text_after_the_caret_outside_the_provided_span() {
+    let state = autocomplete_test_state(5);
+    state
+        .autocomplete
+        .set_provider(Arc::new(SlashLookingDraftProvider));
+    let editor = Arc::new(Editor::simple());
+    editor.set_text("/do报告 keep");
+    editor.set_cursor(0, 3); // `/do|报告 keep`
+    refresh_autocomplete(&state, &editor);
+    assert!(accept_top_suggestion(&state, &editor));
+    assert_eq!(
+        editor.get_text(),
+        "/docs/报告 keep",
+        "a `/`-prefixed draft candidate owns only the provider's span"
+    );
+}
+
+#[test]
+fn plugin_draft_enter_keeps_text_after_the_caret_outside_the_provided_span() {
+    let state = autocomplete_test_state(5);
+    state
+        .autocomplete
+        .set_provider(Arc::new(SlashLookingDraftProvider));
+    let editor = Arc::new(Editor::simple());
+    editor.set_text("/do报告 keep");
+    editor.set_cursor(0, 3); // `/do|报告 keep`
+    let completion = resolve_enter_completion(&state, &editor).expect("a decision");
+    assert!(completion.apply(&state, &editor));
+    assert_eq!(
+        editor.get_text(),
+        "/docs/报告 keep",
+        "Enter must not widen past the provider's span either"
+    );
+}
+
+#[test]
 fn autocomplete_navigation_does_not_swallow_plain_draft_arrows() {
     let state = autocomplete_test_state(5);
     let tmp = tempfile::tempdir().unwrap();
