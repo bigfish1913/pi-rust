@@ -1442,20 +1442,16 @@ fn test_layout_renders_welcome_message() {
         StackChild::Entry(StackEntry::new(footer)),
     ]);
 
-    // The badge and welcome hints need a taller viewport.
-    let frame = rpi_tui::render_layout_frame(Arc::new(root), 80, 48);
+    let frame = rpi_tui::render_layout_frame(Arc::new(root), 80, 24);
 
-    let all: String = frame.lines.join("\n");
-    let logo_rows = all
-        .lines()
-        .take(crate::brand::render::ROWS)
-        .filter(|l| !l.trim().is_empty())
-        .count();
-    assert!(
-        logo_rows >= 8,
-        "Welcome logo not found (only {logo_rows} inked rows). Rendered: {}",
-        all
-    );
+    let all = strip_ansi(&frame.lines.join("\n"));
+    let mut lines = all.lines();
+    for row in crate::brand::render::lockup(80) {
+        assert_eq!(
+            lines.next().unwrap().trim_end(),
+            strip_ansi(&row).trim_end()
+        );
+    }
     assert!(
         all.contains("Enter send · Shift+Enter newline"),
         "Help text not found. Rendered: {}",
@@ -1478,11 +1474,9 @@ fn test_chat_container_has_welcome_content() {
 
     let lines = chat.render(80);
     let all: String = lines.join("\n");
-    // Welcome title is "rpi" (accent bold) + "interactive TUI" (muted),
-    // joined by an ANSI reset — strip ANSI before checking the substring.
     let plain = strip_ansi(&all);
     assert!(
-        plain.contains("rpi"),
+        plain.contains("interactive TUI"),
         "Welcome message not in chat container: {:?}",
         lines
     );
@@ -1560,8 +1554,7 @@ fn welcome_header_renders_the_brand_mark() {
     let lines: Vec<String> = chat.render(80).iter().map(|l| strip_ansi(l)).collect();
     let all = lines.join("\n");
 
-    // The fixed-width lockup is rendered with single-cell half blocks and spans
-    // the first rows of the welcome header.
+    // The full lockup uses single-cell half blocks above the welcome hints.
     let logo: Vec<&String> = lines.iter().take(crate::brand::render::ROWS).collect();
     assert!(
         logo.iter().filter(|l| !l.trim().is_empty()).count() >= 8,
@@ -1579,8 +1572,7 @@ fn welcome_header_renders_the_brand_mark() {
     // Regression guard for the layout bug this replaced: `π` is East-Asian
     // Ambiguous — width 1 normally, width 2 under a CJK locale — which
     // walked the old box borders out of alignment depending on the user's
-    // system. The crab is deliberately wide but unambiguous, and `crate::brand`
-    // tests pin its width so the padding cannot silently drift.
+    // system.
     assert!(
         !all.contains('π'),
         "the header must not use east-asian-ambiguous glyphs: {all}"

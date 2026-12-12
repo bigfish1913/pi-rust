@@ -74,8 +74,7 @@ pub(super) fn add_welcome_message_with_capabilities(
     context_files: &[String],
 ) -> Arc<Container> {
     let c = current_theme().colors;
-    // The mark, wordmark and language mark live in `crate::brand`. See that
-    // module for why the layout is built from single-width characters only.
+    // The brand component adapts the gear and wordmark to the available width.
     container.add_child(Arc::new(crate::brand::BrandLockup::new()));
     // The mark carries the product name, so the line under it is the tagline
     // rather than a second logotype.
