@@ -273,6 +273,11 @@ pub enum Command {
         max_output_tokens: Option<u64>,
         #[serde(rename = "supportsImages")]
         supports_images: Option<bool>,
+        reasoning: Option<bool>,
+        #[serde(rename = "supportedThinkingLevels")]
+        supported_thinking_levels: Option<Vec<rpi_ai::ThinkingLevel>>,
+        #[serde(rename = "thinkingLevelMap")]
+        thinking_level_map: Option<rpi_ai::ThinkingLevelMap>,
     },
     UpdateProviderConfig {
         provider: String,
@@ -291,6 +296,11 @@ pub enum Command {
         max_output_tokens: Option<u64>,
         #[serde(rename = "supportsImages")]
         supports_images: Option<bool>,
+        reasoning: Option<bool>,
+        #[serde(rename = "supportedThinkingLevels")]
+        supported_thinking_levels: Option<Vec<rpi_ai::ThinkingLevel>>,
+        #[serde(rename = "thinkingLevelMap")]
+        thinking_level_map: Option<rpi_ai::ThinkingLevelMap>,
     },
     DeleteProviderConfig {
         provider: String,
@@ -557,7 +567,7 @@ pub fn ready(mode: crate::args::RpcMessageUpdates) -> Value {
 
 /// Only expose capability metadata, never provider credentials or headers.
 pub fn model_descriptor(model: &rpi_ai::Model) -> Value {
-    json!({
+    let mut descriptor = json!({
         "id": model.id,
         "name": model.name,
         "api": model.api,
@@ -567,7 +577,11 @@ pub fn model_descriptor(model: &rpi_ai::Model) -> Value {
         "input": model.input,
         "contextWindow": model.context_window,
         "maxTokens": model.max_tokens,
-    })
+    });
+    if let Some(levels) = &model.supported_thinking_levels {
+        descriptor["supportedThinkingLevels"] = json!(levels);
+    }
+    descriptor
 }
 
 #[cfg(test)]

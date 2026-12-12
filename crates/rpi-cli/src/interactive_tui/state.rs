@@ -2137,8 +2137,7 @@ impl TuiState {
     /// cycle). Called from the `/model` on_select and the Ctrl+P handler.
     pub(super) async fn set_current_model(&self, model: &rpi_ai::Model, lane: &Arc<dyn AgentLane>) {
         if let Ok(level) = lane.get_thinking_level().await {
-            self.footer
-                .set_thinking_level(Some(thinking_level_name(level)));
+            self.footer.set_thinking_level(Some(level.as_str()));
         }
         *self.current_model_key.lock().unwrap() = model_selector_key(model);
         self.footer.set_model(&format!(

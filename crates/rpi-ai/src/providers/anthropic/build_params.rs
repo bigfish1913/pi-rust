@@ -1574,7 +1574,7 @@ pub fn thinking_budget_for_level(
         other => other,
     };
     match level {
-        ThinkingLevel::Off => None,
+        ThinkingLevel::Off | ThinkingLevel::Provider(_) => None,
         ThinkingLevel::Minimal => custom.minimal.or(defaults.minimal),
         ThinkingLevel::Low => custom.low.or(defaults.low),
         ThinkingLevel::Medium => custom.medium.or(defaults.medium),

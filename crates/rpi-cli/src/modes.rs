@@ -3440,6 +3440,12 @@ async fn rpc_test_provider_config(msg: &serde_json::Value) -> Result<serde_json:
     serde_json::to_value(result).map_err(|error| error.to_string())
 }
 
+fn provider_model_capabilities(
+    msg: &serde_json::Value,
+) -> Result<crate::config::ProviderModelCapabilities, String> {
+    serde::Deserialize::deserialize(msg).map_err(|error: serde_json::Error| error.to_string())
+}
+
 fn rpc_set_provider_config(
     msg: &serde_json::Value,
     home: &crate::config::AgentHome,
@@ -3467,10 +3473,8 @@ fn rpc_set_provider_config(
     };
     let context_window = positive_integer("contextWindow")?;
     let max_tokens = positive_integer("maxOutputTokens")?;
-    let supports_images = msg
-        .get("supportsImages")
-        .and_then(serde_json::Value::as_bool);
-    home.add_provider(
+    crate::config::add_provider_at(
+        home.explicit_path(),
         provider,
         api,
         base_url,
@@ -3481,7 +3485,7 @@ fn rpc_set_provider_config(
             context_window,
             max_tokens,
         },
-        supports_images,
+        provider_model_capabilities(msg)?,
     )?;
     Ok(serde_json::json!({
         "provider": provider,
@@ -3514,7 +3518,8 @@ fn rpc_update_provider_config(
     let api = required("api")?;
     let base_url = required("baseUrl")?;
     let model_id = required("modelId")?;
-    home.update_provider(
+    crate::config::update_provider_at(
+        home.explicit_path(),
         provider,
         api,
         base_url,
@@ -3525,8 +3530,7 @@ fn rpc_update_provider_config(
             context_window: positive_integer("contextWindow")?,
             max_tokens: positive_integer("maxOutputTokens")?,
         },
-        msg.get("supportsImages")
-            .and_then(serde_json::Value::as_bool),
+        provider_model_capabilities(msg)?,
     )?;
     Ok(serde_json::json!({
         "provider": provider,
@@ -3783,10 +3787,8 @@ pub(crate) async fn rpc_set_thinking_level(
         .get("level")
         .or_else(|| msg.get("thinkingLevel"))
         .ok_or("set_thinking_level requires `level`")?;
-    let level: rpi_ai::types::ThinkingLevel =
-        serde_json::from_value(value.clone()).map_err(|_| {
-            "invalid thinking level (off|minimal|low|medium|high|xhigh|max)".to_string()
-        })?;
+    let level: rpi_ai::types::ThinkingLevel = serde_json::from_value(value.clone())
+        .map_err(|_| "invalid thinking level label".to_string())?;
     lane.set_thinking_level(level)
         .await
         .map_err(|e| e.to_string())?;
@@ -4138,6 +4140,48 @@ mod tests {
         request["modelId"] = json!("another-model");
         rpc_update_provider_config(&request, &home).unwrap();
         assert_eq!(saved_input(), None);
+    }
+
+    #[test]
+    fn native_provider_rpc_round_trips_declared_model_capabilities() {
+        use serde_json::json;
+        let temp = tempfile::tempdir().unwrap();
+        let home = crate::config::AgentHome::from_option(Some(temp.path().to_owned())).unwrap();
+        let levels = json!([
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent"
+        ]);
+        let mut request = json!({
+            "provider": "gateway", "modelId": "reasoner", "api": "openai-responses",
+            "baseUrl": "https://example.test/v1", "apiKey": "fixture", "reasoning": true,
+            "supportsImages": true, "contextWindow": 272000, "supportedThinkingLevels": levels
+        });
+        rpc_set_provider_config(&request, &home).unwrap();
+        request
+            .as_object_mut()
+            .unwrap()
+            .remove("supportedThinkingLevels");
+        request.as_object_mut().unwrap().remove("reasoning");
+        rpc_update_provider_config(&request, &home).unwrap();
+        let config = home.models_config().unwrap();
+        let models =
+            crate::config::provider_to_models("gateway", &config.providers["gateway"]).unwrap();
+        assert_eq!(
+            rpc_protocol::model_descriptor(&models[0])["supportedThinkingLevels"],
+            levels
+        );
+        assert_eq!(
+            serde_json::to_value(models[0].supported_thinking_levels()).unwrap(),
+            levels
+        );
+        assert!(models[0].input.contains(&rpi_ai::InputModality::Image));
+        request["supportedThinkingLevels"] = json!(["invalid label"]);
+        assert!(rpc_update_provider_config(&request, &home).is_err());
     }
 
     #[tokio::test]

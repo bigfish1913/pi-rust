@@ -22,6 +22,8 @@ pub struct ProviderModel {
     pub reasoning: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_level_map: Option<rpi_ai::types::ThinkingLevelMap>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supported_thinking_levels: Option<Vec<rpi_ai::ThinkingLevel>>,
     pub context_window: Option<u64>,
     pub max_tokens: Option<u64>,
     pub supports_images: Option<bool>,
@@ -215,6 +217,7 @@ fn parse_models(body: &str) -> Result<Vec<ProviderModel>, String> {
                     .and_then(Value::as_str)
                     .map(str::to_string),
                 reasoning: entry.get("reasoning").and_then(Value::as_bool),
+                supported_thinking_levels: declared_thinking_levels(entry),
                 thinking_level_map: entry
                     .get("thinkingLevelMap")
                     .and_then(|value| serde_json::from_value(value.clone()).ok()),
@@ -227,6 +230,35 @@ fn parse_models(body: &str) -> Result<Vec<ProviderModel>, String> {
     models.sort_by(|a, b| a.id.cmp(&b.id));
     models.dedup_by(|a, b| a.id == b.id);
     Ok(models)
+}
+
+fn declared_thinking_levels(entry: &Value) -> Option<Vec<rpi_ai::ThinkingLevel>> {
+    for key in [
+        "supportedThinkingLevels",
+        "supported_reasoning_levels",
+        "reasoning_levels",
+    ] {
+        let Some(values) = entry[key].as_array() else {
+            continue;
+        };
+        let mut levels = Vec::new();
+        for value in values {
+            let Some(level) = value
+                .as_str()
+                .or_else(|| value["effort"].as_str())
+                .and_then(rpi_ai::ThinkingLevel::parse)
+            else {
+                continue;
+            };
+            if !levels.contains(&level) {
+                levels.push(level);
+            }
+        }
+        if values.is_empty() || !levels.is_empty() {
+            return Some(levels);
+        }
+    }
+    None
 }
 
 fn model_context_window(entry: &Value) -> Option<u64> {
@@ -366,9 +398,13 @@ mod tests {
 
     #[test]
     fn discovery_preserves_declared_reasoning_capabilities() {
-        let models = parse_models(r#"{"data":[{"id":"a","reasoning":true,"thinkingLevelMap":{"off":null,"xhigh":"extra"}},{"id":"b","reasoning":false},{"id":"c"}]}"#).unwrap();
+        let models = parse_models(r#"{"data":[{"id":"a","reasoning":true,"supported_reasoning_levels":[{"effort":"low"},{"effort":"ultra"},{"effort":"persistent"}],"thinkingLevelMap":{"off":null,"xhigh":"extra"}},{"id":"b","reasoning":false},{"id":"c"}]}"#).unwrap();
         let models = serde_json::to_value(models).unwrap();
         assert_eq!(models[0]["reasoning"], true);
+        assert_eq!(
+            models[0]["supportedThinkingLevels"],
+            serde_json::json!(["low", "ultra", "persistent"])
+        );
         assert_eq!(
             models[0]["thinkingLevelMap"],
             serde_json::json!({"off": null, "xhigh": "extra"})

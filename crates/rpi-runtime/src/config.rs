@@ -1,5 +1,7 @@
 //! Host-supplied configuration and provider-scoped credentials. No file access.
-use rpi_ai::{Api, InputModality, Model, ModelCost, StreamingProtocolCompat, ThinkingLevelMap};
+use rpi_ai::{
+    Api, InputModality, Model, ModelCost, StreamingProtocolCompat, ThinkingLevel, ThinkingLevelMap,
+};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 pub const DEFAULT_PROVIDER_ID: &str = "anthropic";
@@ -108,6 +110,8 @@ pub struct ModelDefinition {
     pub reasoning: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level_map: Option<ThinkingLevelMap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_thinking_levels: Option<Vec<ThinkingLevel>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -252,6 +256,7 @@ pub fn provider_to_models(
         );
         m.reasoning = def.reasoning.unwrap_or(false);
         m.thinking_level_map = def.thinking_level_map.clone();
+        m.supported_thinking_levels = def.supported_thinking_levels.clone();
         m.context_window = def.context_window.unwrap_or(0);
         m.max_tokens = def.max_tokens.unwrap_or(0);
         if let Some(cost) = &def.cost {
