@@ -29,6 +29,30 @@ pub struct ProviderModel {
     pub supports_images: Option<bool>,
 }
 
+impl ProviderModel {
+    fn redact_credential(&mut self, key: &str) -> bool {
+        if self.id.contains(key) {
+            return false;
+        }
+        if self
+            .owned_by
+            .as_deref()
+            .is_some_and(|owner| owner.contains(key))
+        {
+            self.owned_by = None;
+        }
+        if let Some(levels) = &mut self.supported_thinking_levels {
+            levels.retain(|level| !level.as_str().contains(key));
+        }
+        if let Some(map) = &mut self.thinking_level_map {
+            map.retain(|level, value| {
+                !level.as_str().contains(key) && !value.as_deref().is_some_and(|v| v.contains(key))
+            });
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderProbeResult {
@@ -67,7 +91,13 @@ pub async fn get_models(
             return Err(format!("provider returned HTTP {}", status.as_u16()));
         }
         let body = bounded_body(response).await?;
-        return parse_models(&body);
+        let mut models = parse_models(&body)?;
+        // Provider-controlled strings can echo the credential supplied to discovery.
+        let key = api_key.trim();
+        if !key.is_empty() {
+            models.retain_mut(|model| model.redact_credential(key));
+        }
+        return Ok(models);
     }
 
     Err(format!(
@@ -252,6 +282,9 @@ fn declared_thinking_levels(entry: &Value) -> Option<Vec<rpi_ai::ThinkingLevel>>
             };
             if !levels.contains(&level) {
                 levels.push(level);
+                if levels.len() == 32 {
+                    break;
+                }
             }
         }
         if values.is_empty() || !levels.is_empty() {
@@ -394,6 +427,19 @@ mod tests {
         ] {
             assert_eq!(model_supports_images(&entry), expected);
         }
+    }
+
+    #[test]
+    fn reflected_key_is_removed_from_discovered_capabilities() {
+        let mut models = parse_models(r#"{"data":[{"id":"model","owned_by":"fixture-token","reasoning_levels":["ultra","fixture-token"],"thinkingLevelMap":{"max":"fixture-token","fixture-token":"high"}},{"id":"model-fixture-token"}]}"#).unwrap();
+        models.retain_mut(|model| model.redact_credential("fixture-token"));
+        assert_eq!(models.len(), 1);
+        let saved = serde_json::to_value(models).unwrap();
+        assert_eq!(
+            saved[0]["supportedThinkingLevels"],
+            serde_json::json!(["ultra"])
+        );
+        assert!(!saved.to_string().contains("fixture-token"));
     }
 
     #[test]
