@@ -50,13 +50,70 @@ pub(super) fn configure_resource_autocomplete(
 }
 
 #[allow(dead_code)]
-pub(super) fn skill_commands_enabled(
-    global: &crate::settings::Settings,
-    project: &[crate::settings::Settings],
-) -> bool {
-    preferred_project_setting(project, |s| s.enable_skill_commands)
-        .or(global.enable_skill_commands)
-        .unwrap_or(true)
+pub(super) use crate::settings::skill_commands_enabled;
+
+/// Build the command list installed at startup and reinstalled after a
+/// successful reload: builtins/extensions first, then the session's resource
+/// commands. Skills enter the list as `/skill:<name>` entries (pi syntax) and
+/// templates as `/<name>`; duplicates keep the first (dispatch-priority) entry.
+pub(super) fn resource_slash_command_entries(
+    commands: Vec<SlashCommandEntry>,
+    resources: &rpi_harness::types::AgentHarnessResources,
+    enable_skill_commands: bool,
+) -> Vec<SlashCommandEntry> {
+    let entries = crate::resource_commands::resource_completion_entries(resources);
+    // Builtins/extensions are already in dispatch order. Deduplicate first-wins,
+    // then reserve hidden builtins and aliases against resource commands too.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut all = commands;
+    all.retain(|command| seen.insert(command.name.clone()));
+    seen.extend(super::builtin_reserved_names(false));
+    for (name, description) in entries.templates.into_iter().chain(entries.skills) {
+        if !enable_skill_commands && name.starts_with("/skill:") {
+            continue;
+        }
+        let name = if name.starts_with('/') {
+            name
+        } else {
+            format!("/{name}")
+        };
+        if seen.insert(name.clone()) {
+            all.push(SlashCommandEntry { name, description });
+        }
+    }
+    all
+}
+
+/// Assemble the live provider stack the terminal editor consults: extension
+/// argument suggestions first (they own the popup inside a command's argument
+/// region), then plugin-contributed completion, then the slash-command provider
+/// (built-ins merged with resource commands), then file paths. Startup builds
+/// it once; `/reload` rebuilds it so the skill + template lists track the
+/// refreshed resources without restarting the session.
+pub(super) fn build_resource_autocomplete(
+    commands: Vec<SlashCommandEntry>,
+    extension_session: crate::session::ExtensionSessionCell,
+    cwd: &std::path::Path,
+) -> CombinedAutocompleteProvider {
+    let mut combined = CombinedAutocompleteProvider::new();
+    // Argument suggestions first: they own the popup once the caret is
+    // inside a plugin command's argument region (`/msg a|`); the slash
+    // provider takes over only inside the command token (`/m|sg`).
+    combined.add_provider(Arc::new(ExtensionArgumentProvider::new(
+        extension_session.clone(),
+    )));
+    // Then plugin-contributed completion (pi's `addAutocompleteProvider`
+    // stacks on top of the built-in provider): their candidates are the
+    // specific ones (`#document`), and a plugin with no opinion falls
+    // through to the built-ins.
+    for provider in super::plugin_autocomplete::providers(extension_session) {
+        combined.add_provider(provider);
+    }
+    combined.add_provider(Arc::new(SlashCommandAutocompleteProvider::new(commands)));
+    combined.add_provider(Arc::new(FilePathAutocompleteProvider::with_root(
+        cwd.to_path_buf(),
+    )));
+    combined
 }
 
 /// Refresh the autocomplete suggestion list from the current editor text +
@@ -363,7 +420,6 @@ pub(super) fn accept_top_suggestion(state: &Arc<TuiState>, editor: &Arc<Editor>)
         return false;
     };
     let start = sugg.start.min(text.len());
-    let end = sugg.end.min(text.len());
     if sugg.is_path {
         // Path items now contain the complete display path, like native Pi.
         // Replace the whole path token so recursive candidates such as
@@ -382,6 +438,23 @@ pub(super) fn accept_top_suggestion(state: &Arc<TuiState>, editor: &Arc<Editor>)
         }
         return apply_suggestion(state, editor, token_start, token_end, top, false);
     }
+    // Only the slash-command NAME provider may widen its span to the whole
+    // command token: replacing only up to the caret left the typed suffix
+    // behind (`/cle|ar` + `/clear` became `/clearar`). Extension arguments
+    // and plugin drafts supply the exact span they own, so widening theirs
+    // would delete text after the caret that the provider never offered to
+    // replace (`/msg ap|发给他 keep` must keep `发给他`). The answering
+    // provider is the only reliable signal: a plugin draft may also return
+    // `/`-prefixed text (`/do|报告 keep` + `/docs/`), and widening there
+    // deleted the `报告` the provider never owned.
+    let command_end = text.find(char::is_whitespace).unwrap_or(text.len());
+    let is_command_name =
+        sugg.source == AutocompleteSource::SlashCommand && sugg.start == 0 && cursor <= command_end;
+    let end = if is_command_name {
+        command_token_end(&text, cursor).min(text.len())
+    } else {
+        sugg.end.min(text.len())
+    };
     apply_suggestion(state, editor, start, end, top, true)
 }
 
@@ -676,7 +749,7 @@ pub(super) fn resolve_enter_completion(
         let whole = whole_suggestions
             .is_some_and(|whole| whole.items.iter().any(|item| item.text == top.text));
         (token_start, token_end, whole)
-    } else {
+    } else if popup.source == AutocompleteSource::SlashCommand && popup.start == 0 {
         // The replacement must cover the WHOLE command token the caret sits
         // in: the text after the caret that belongs to the same token is part
         // of it, not a separate word. `/cle|ar` is the token `/clear`, so the
@@ -687,8 +760,16 @@ pub(super) fn resolve_enter_completion(
         let whole = state
             .autocomplete
             .get_suggestions(&text, token_end)
-            .is_some_and(|whole| whole.items.iter().any(|item| item.text == top.text));
+            .is_some_and(|whole| {
+                whole.source == AutocompleteSource::SlashCommand
+                    && whole.items.iter().any(|item| item.text == top.text)
+            });
         (start, token_end, whole)
+    } else {
+        // Arguments and plugin drafts own exactly `[start, end)`: widening
+        // past it deletes text after the caret the provider never offered to
+        // replace (`/msg ap|发给他 keep`, `/do|报告 keep` + `/docs/`).
+        (start, popup.end.min(text.len()), true)
     };
     if !completes_whole && !explicit_selection {
         return Some(EnterCompletion {

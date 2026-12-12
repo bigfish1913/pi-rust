@@ -13,7 +13,14 @@ struct Row<'a> {
     path: Option<&'a str>,
 }
 
-pub(crate) async fn page(harness: &AgentHarness, request: &Value) -> Result<Value, String> {
+pub(crate) async fn page(
+    harness: &AgentHarness,
+    request: &Value,
+    skill_commands_enabled: bool,
+) -> Result<Value, String> {
+    if request["group"] == "skills" && request["forCompletion"] == true && !skill_commands_enabled {
+        return inventory_page(Vec::new(), request);
+    }
     let loaded = harness
         .get_resources()
         .await
@@ -55,15 +62,39 @@ pub(crate) async fn page(harness: &AgentHarness, request: &Value) -> Result<Valu
 
 fn inventory_page(mut rows: Vec<Row<'_>>, request: &Value) -> Result<Value, String> {
     let query = request["query"].as_str().map(str::to_lowercase);
-    rows.retain(|row| {
-        request["name"].as_str().is_none_or(|name| name == row.name)
-            && query.as_ref().is_none_or(|query| {
+    rows.retain(|row| request["name"].as_str().is_none_or(|name| name == row.name));
+    if request["forCompletion"] == true
+        && matches!(request["group"].as_str(), Some("skills" | "templates"))
+    {
+        // Rank before paging. Description-only hits must not hide a skill on
+        // a later page. Ordinary inventory search still includes descriptions.
+        let query = query.as_deref().unwrap_or_default();
+        let skills = request["group"] == "skills";
+        let mut ranked: Vec<_> = rows
+            .into_iter()
+            .filter_map(|row| {
+                let qualified;
+                let command = if skills {
+                    qualified = format!("skill:{}", row.name);
+                    &qualified
+                } else {
+                    row.name
+                };
+                rpi_tui::autocomplete::slash_command_rank(query, command).map(|rank| (rank, row))
+            })
+            .collect();
+        ranked.sort_by_key(|(rank, _)| *rank);
+        rows = ranked.into_iter().map(|(_, row)| row).collect();
+    } else {
+        rows.retain(|row| {
+            query.as_ref().is_none_or(|query| {
                 row.name.to_lowercase().contains(query)
                     || row
                         .description
                         .is_some_and(|description| description.to_lowercase().contains(query))
             })
-    });
+        });
+    }
     let mut digest = Sha256::new();
     for row in &rows {
         for field in [Some(row.name), row.description, row.path] {
@@ -127,6 +158,21 @@ mod tests {
                 path: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn skill_completion_ranks_names_before_paging_without_changing_inventory_search() {
+        let mut request = json!({"group":"skills","query":"fxr","limit":1,"forCompletion":true});
+        let page = inventory_page(rows(&["another", "fixture"]), &request).unwrap();
+        assert_eq!(page["items"][0]["name"], "fixture");
+        request["query"] = json!("fixture");
+        let page = inventory_page(rows(&["another", "fixture"]), &request).unwrap();
+        assert_eq!(page["total"], 1);
+        request["forCompletion"] = json!(false);
+        assert_eq!(
+            inventory_page(rows(&["another", "fixture"]), &request).unwrap()["total"],
+            2
+        );
     }
 
     #[test]

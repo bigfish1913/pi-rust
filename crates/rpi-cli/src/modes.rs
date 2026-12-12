@@ -661,6 +661,7 @@ where
         std::env::var_os("RPI_RPC_DIAGNOSTICS").is_some_and(|value| value != "0");
     let setup_timing = RpcPhaseTiming::start(phase_diagnostics, "setup_to_ready_enqueue");
     let mut command_tasks: Vec<RetainedRpcTask<()>> = Vec::new();
+    let skill_completion = std::sync::OnceLock::new();
     let durable_capacity = Arc::new(tokio::sync::Semaphore::new(
         crate::native_durable::MAX_IN_FLIGHT,
     ));
@@ -1917,7 +1918,21 @@ where
                 }
             }
             "get_context_files" => crate::rpc::context_files::context_files(harness).await,
-            "get_context_inventory" => crate::rpc::context_inventory::page(harness, &msg).await,
+            "get_context_inventory" => {
+                let allow_skill_completion = msg["group"] != "skills"
+                    || msg["forCompletion"] != true
+                    || *skill_completion.get_or_init(|| {
+                        let global = crate::settings::load_settings_at(home.explicit_path())
+                            .unwrap_or_default();
+                        let project = reload
+                            .as_ref()
+                            .filter(|context| context.project_trusted)
+                            .map(|context| crate::settings::load_project_settings(&context.cwd))
+                            .unwrap_or_default();
+                        crate::settings::skill_commands_enabled(&global, &project)
+                    });
+                crate::rpc::context_inventory::page(harness, &msg, allow_skill_completion).await
+            }
             "reload_resources" => {
                 if let Some(context) = &reload {
                     if run_active.load(std::sync::atomic::Ordering::Acquire)
@@ -2122,7 +2137,7 @@ where
             }
             "get_available_thinking_levels" => Ok(rpc_get_available_thinking_levels(&lane).await),
             "set_thinking_level" => rpc_set_thinking_level(&lane, &msg).await,
-            "get_available_tools" => Ok(rpc_get_available_tools(&lane, harness).await),
+            "get_available_tools" => rpc_get_available_tools(&lane, harness).await,
             "set_active_tools" => rpc_set_active_tools(&lane, &msg).await,
             "ping" => Ok(serde_json::json!({"pong": true})),
             other => Err(format!("unknown command type: {other}")),
@@ -3705,27 +3720,35 @@ async fn rpc_configure_external_tools(
 async fn rpc_get_available_tools(
     lane: &Arc<dyn AgentLane>,
     harness: &AgentHarness,
-) -> serde_json::Value {
-    let active: Vec<String> = if harness.has_exact_resources() {
-        harness
-            .execution_context()
-            .ok()
-            .and_then(|v| serde_json::from_value(v["tools"].clone()).ok())
-            .unwrap_or_default()
+) -> Result<serde_json::Value, String> {
+    let editable = !harness.has_exact_resources();
+    // An empty list has policy-dependent meaning. A failed read must never
+    // appear as a valid empty selection in an editable picker.
+    let context = harness
+        .execution_context()
+        .map_err(|error| error.to_string())?;
+    let effective: Vec<String> =
+        serde_json::from_value(context["tools"].clone()).map_err(|error| error.to_string())?;
+    let active = if editable {
+        lane.get_active_tools()
+            .await
+            .map_err(|error| error.to_string())?
     } else {
-        lane.get_active_tools().await.unwrap_or_default()
+        effective.clone()
     };
     let tools = harness
         .get_tools()
         .await
-        .map(|tools| {
-            tools
-                .iter()
-                .map(|tool| tool.tool.schema().name.clone())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_else(|_| active.clone());
-    serde_json::json!({"tools": tools, "activeTools": active})
+        .map_err(|error| error.to_string())?
+        .iter()
+        .map(|tool| tool.tool.schema().name.clone())
+        .collect::<Vec<_>>();
+    Ok(serde_json::json!({
+        "tools": tools,
+        "activeTools": active,
+        "effectiveActiveTools": effective,
+        "toolsEditable": editable
+    }))
 }
 
 async fn rpc_set_model(
