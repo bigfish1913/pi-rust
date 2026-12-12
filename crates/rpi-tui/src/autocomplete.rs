@@ -167,6 +167,21 @@ impl AutocompleteItem {
     }
 }
 
+/// Provider that owns a suggestion list.
+///
+/// Consumers that rewrite more text than the reported span need to know where
+/// the list came from: only slash-command NAME completion owns the whole
+/// command token. A plugin draft may also return `/`-prefixed candidates
+/// (`/do|报告 keep` + `/docs/`), which the shape alone cannot tell apart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AutocompleteSource {
+    /// Slash-command name completion (`/cle|ar`).
+    SlashCommand,
+    /// Any other provider: paths, arguments, plugin drafts.
+    #[default]
+    Other,
+}
+
 /// Autocomplete suggestions result.
 #[derive(Debug, Clone)]
 pub struct AutocompleteSuggestions {
@@ -178,6 +193,8 @@ pub struct AutocompleteSuggestions {
     pub end: usize,
     /// Whether this is a path completion.
     pub is_path: bool,
+    /// Provider that produced the list.
+    pub source: AutocompleteSource,
 }
 
 /// Autocomplete provider trait.
@@ -626,6 +643,7 @@ impl AutocompleteProvider for FilePathAutocompleteProvider {
             start,
             end: cursor,
             is_path: true,
+            source: AutocompleteSource::Other,
         })
     }
 
@@ -720,6 +738,7 @@ impl AutocompleteProvider for SlashCommandAutocompleteProvider {
             start: 0,
             end: cursor,
             is_path: false,
+            source: AutocompleteSource::SlashCommand,
         })
     }
 

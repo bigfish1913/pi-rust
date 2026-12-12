@@ -363,7 +363,6 @@ pub(super) fn accept_top_suggestion(state: &Arc<TuiState>, editor: &Arc<Editor>)
         return false;
     };
     let start = sugg.start.min(text.len());
-    let end = sugg.end.min(text.len());
     if sugg.is_path {
         // Path items now contain the complete display path, like native Pi.
         // Replace the whole path token so recursive candidates such as
@@ -382,6 +381,23 @@ pub(super) fn accept_top_suggestion(state: &Arc<TuiState>, editor: &Arc<Editor>)
         }
         return apply_suggestion(state, editor, token_start, token_end, top, false);
     }
+    // Only the slash-command NAME provider may widen its span to the whole
+    // command token: replacing only up to the caret left the typed suffix
+    // behind (`/cle|ar` + `/clear` became `/clearar`). Extension arguments
+    // and plugin drafts supply the exact span they own, so widening theirs
+    // would delete text after the caret that the provider never offered to
+    // replace (`/msg ap|发给他 keep` must keep `发给他`). The answering
+    // provider is the only reliable signal: a plugin draft may also return
+    // `/`-prefixed text (`/do|报告 keep` + `/docs/`), and widening there
+    // deleted the `报告` the provider never owned.
+    let command_end = text.find(char::is_whitespace).unwrap_or(text.len());
+    let is_command_name =
+        sugg.source == AutocompleteSource::SlashCommand && sugg.start == 0 && cursor <= command_end;
+    let end = if is_command_name {
+        command_token_end(&text, cursor).min(text.len())
+    } else {
+        sugg.end.min(text.len())
+    };
     apply_suggestion(state, editor, start, end, top, true)
 }
 
@@ -676,7 +692,7 @@ pub(super) fn resolve_enter_completion(
         let whole = whole_suggestions
             .is_some_and(|whole| whole.items.iter().any(|item| item.text == top.text));
         (token_start, token_end, whole)
-    } else {
+    } else if popup.source == AutocompleteSource::SlashCommand && popup.start == 0 {
         // The replacement must cover the WHOLE command token the caret sits
         // in: the text after the caret that belongs to the same token is part
         // of it, not a separate word. `/cle|ar` is the token `/clear`, so the
@@ -687,8 +703,16 @@ pub(super) fn resolve_enter_completion(
         let whole = state
             .autocomplete
             .get_suggestions(&text, token_end)
-            .is_some_and(|whole| whole.items.iter().any(|item| item.text == top.text));
+            .is_some_and(|whole| {
+                whole.source == AutocompleteSource::SlashCommand
+                    && whole.items.iter().any(|item| item.text == top.text)
+            });
         (start, token_end, whole)
+    } else {
+        // Arguments and plugin drafts own exactly `[start, end)`: widening
+        // past it deletes text after the caret the provider never offered to
+        // replace (`/msg ap|发给他 keep`, `/do|报告 keep` + `/docs/`).
+        (start, popup.end.min(text.len()), true)
     };
     if !completes_whole && !explicit_selection {
         return Some(EnterCompletion {

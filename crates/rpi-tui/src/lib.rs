@@ -81,9 +81,9 @@ pub use alt_screen_search::{AltScreenSearch, SearchMatch, SearchState};
 pub use ansi::{bold, strip_ansi, visible_width, CURSOR_MARKER};
 pub use assistant_message::{AssistantBlock, AssistantMessageComponent, AssistantMessageOptions};
 pub use autocomplete::{
-    AutocompleteItem, AutocompleteManager, AutocompleteProvider, AutocompleteSuggestions,
-    CombinedAutocompleteProvider, FilePathAutocompleteProvider, SlashCommand,
-    SlashCommandAutocompleteProvider,
+    AutocompleteItem, AutocompleteManager, AutocompleteProvider, AutocompleteSource,
+    AutocompleteSuggestions, CombinedAutocompleteProvider, FilePathAutocompleteProvider,
+    SlashCommand, SlashCommandAutocompleteProvider,
 };
 pub use bash_execution::{BashExecutionComponent, BashStatus, BashTruncation};
 pub use bordered_loader::{BorderedLoader, BorderedLoaderInner};
