@@ -478,6 +478,12 @@ async fn concurrent_native_hosts_exact_model_input_invocation_none_and_restart()
                 .unwrap()
                 .contains(&json!("echo")));
         }
+        let picker = host.request("get_available_tools", json!({})).await;
+        assert_eq!(picker["data"]["toolsEditable"], false);
+        assert_eq!(
+            picker["data"]["effectiveActiveTools"],
+            state["modelEffectiveTools"]
+        );
         if name != "default" {
             assert_eq!(state["modelEffectiveTools"], json!([]));
             assert!(state["registeredTools"].as_array().unwrap().len() >= 5);
@@ -522,10 +528,14 @@ async fn concurrent_native_hosts_exact_model_input_invocation_none_and_restart()
     );
     let actual = legacy.request("get_state", json!({})).await;
     assert_eq!(actual["data"]["activeTools"], json!([]));
+    let picker = legacy.request("get_available_tools", json!({})).await;
+    assert_eq!(picker["data"]["activeTools"], json!([]));
+    assert_eq!(picker["data"]["toolsEditable"], true);
     assert_eq!(
-        legacy.request("get_available_tools", json!({})).await["data"]["activeTools"],
-        json!([])
+        picker["data"]["effectiveActiveTools"],
+        picker["data"]["tools"]
     );
+    assert!(!picker["data"]["tools"].as_array().unwrap().is_empty());
     legacy.prompt("run-legacy").await;
     legacy.stop().await;
     let requests = tokio::time::timeout(Duration::from_secs(10), server)

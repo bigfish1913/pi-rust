@@ -841,6 +841,12 @@ enum TuiMessage {
     /// Provider changes are serialized with prompts, after the current run.
     SwitchProvider(String),
     OpenProviderSelector,
+    OpenToolsSelector,
+    ToggleTool {
+        name: String,
+        registry: Arc<[(String, String)]>,
+        list: std::sync::Weak<SelectList>,
+    },
     OpenTree,
     NavigateTree(String),
     Exit,
@@ -1437,65 +1443,37 @@ pub(crate) async fn interactive_tui_with_terminal(
     let loader = Arc::new(Loader::with_text("Working…"));
 
     // ---- Autocomplete (slash commands + @file paths, rooted at cwd) ----
-    // Prompt templates discovered at session build (Part A2) are surfaced as
+    // Prompt templates discovered at session build (Part A2) surface as
     // `/`-prefixed entries alongside the built-in slash commands: typing
     // `/<name>` in the editor expands the template (mirrors pi
-    // `expandPromptTemplate`, `agent-session.ts:1124`). The description carries
-    // the template's frontmatter description (or a fallback) so the autocomplete
-    // popover shows what each template does.
+    // `expandPromptTemplate`, `agent-session.ts:1124`). Skills surface as pi's
+    // `/skill:<name>` so the interactive picker completes exactly what the
+    // harness expands (agent_harness.rs::expand_skill_input).
     //
-    // Build autocomplete from the initial templates. /context shares a resource
+    // Build autocomplete from the initial resources. /context shares a resource
     // snapshot that the async reload handler refreshes, so its blocking command
     // can list the current files without awaiting the harness accessor.
-    let template_slash_commands: Vec<SlashCommandEntry> = resources_snapshot
-        .prompt_templates
-        .clone()
-        .unwrap_or_default()
-        .iter()
-        .map(|t| SlashCommandEntry {
-            name: format!("/{}", t.name),
-            description: t
-                .description
-                .clone()
-                .unwrap_or_else(|| "Expand prompt template".to_string()),
-        })
-        .collect();
-    let resources_arc = Arc::new(Mutex::new(resources_snapshot));
+    let resources_arc = Arc::new(Mutex::new(resources_snapshot.clone()));
     // Build the built-in command registry once — the single source of truth for
-    // both dispatch and the built-in autocomplete entries. The discovered
-    // prompt-template commands are merged into the autocomplete list separately
-    // (they dispatch via template expansion, not the registry); built-ins come
-    // first so they win on a fuzzy tie.
+    // both dispatch and the built-in autocomplete entries. Resource-backed
+    // commands (prompt templates as `/<name>` and skills as `/skill:<name>`)
+    // merge into the autocomplete list here; `/reload` rebuilds the same stack
+    // so the lists track refreshed resources without a session restart.
     let registry = Arc::new(build_active_command_registry(
         reload_context.args.native_durable,
         reload_context.extension_session.clone(),
     ));
-    let mut all_slash_commands = registry.visible_entries();
-    all_slash_commands.extend(template_slash_commands);
     let autocomplete = AutocompleteManager::new();
-    {
-        let mut combined = CombinedAutocompleteProvider::new();
-        // Argument suggestions first: they own the popup once the caret is
-        // inside a plugin command's argument region (`/msg a|`); the slash
-        // provider takes over only inside the command token (`/m|sg`).
-        combined.add_provider(Arc::new(ExtensionArgumentProvider::new(
-            reload_context.extension_session.clone(),
-        )));
-        // Then plugin-contributed completion (pi's `addAutocompleteProvider`
-        // stacks on top of the built-in provider): their candidates are the
-        // specific ones (`#document`), and a plugin with no opinion falls
-        // through to the built-ins.
-        for provider in plugin_autocomplete::providers(reload_context.extension_session.clone()) {
-            combined.add_provider(provider);
-        }
-        combined.add_provider(Arc::new(SlashCommandAutocompleteProvider::new(
-            all_slash_commands,
-        )));
-        combined.add_provider(Arc::new(FilePathAutocompleteProvider::with_root(
-            cwd.clone(),
-        )));
-        autocomplete.set_provider(Arc::new(combined));
-    }
+    let all_slash_commands = resource_slash_command_entries(
+        registry.visible_entries(),
+        &resources_snapshot,
+        skill_commands_enabled(&saved_settings, &project_settings),
+    );
+    autocomplete.set_provider(Arc::new(build_resource_autocomplete(
+        all_slash_commands,
+        reload_context.extension_session.clone(),
+        &cwd,
+    )));
     let autocomplete_container = Arc::new(Container::new());
 
     let tool_outputs_expanded = session_values
@@ -3508,6 +3486,27 @@ pub(crate) async fn interactive_tui_with_terminal(
                 );
                 tui.request_render(false);
             }
+            Some(TuiMessage::OpenToolsSelector) => {
+                if let Err(error) =
+                    open_tools_selector(&state, &editor_container, &editor, &tui, harness, &ctx.tx)
+                        .await
+                {
+                    add_error_message(&state.notice_container(), &error);
+                    tui.request_render(false);
+                }
+            }
+            Some(TuiMessage::ToggleTool {
+                name,
+                registry,
+                list,
+            }) => {
+                if let Err(error) =
+                    toggle_selected_tool(harness, &lane, &name, &registry, list).await
+                {
+                    add_error_message(&state.notice_container(), &error);
+                }
+                tui.request_render(false);
+            }
             Some(TuiMessage::OpenProviderSelector) => {
                 let current = lane.get_model().await.ok();
                 open_provider_selector(
@@ -4015,6 +4014,29 @@ pub(crate) async fn interactive_tui_with_terminal(
                     crate::session::reload_extension_resources(harness, &reload_ctx).await;
                 if !outcome.had_errors {
                     if let Ok(resources) = harness.get_resources().await {
+                        // Reinstall the resource-backed completion list from the
+                        // fresh snapshot so `/skill:<name>` candidates track the
+                        // reloaded skills (added/removed/renamed) without a
+                        // session restart. Skills and templates dispatch via
+                        // the harness (template expansion + `expand_skill_input`),
+                        // so only the list needs refreshing. The command registry
+                        // is intentionally NOT rebuilt: slash dispatch holds the
+                        // startup registry (`registry_for_cb`), and suggesting a
+                        // command dispatch does not know would be a regression.
+                        let commands = resource_slash_command_entries(
+                            registry.visible_entries(),
+                            &resources,
+                            skill_commands_enabled(&saved_settings, &project_settings),
+                        );
+                        state
+                            .autocomplete
+                            .set_provider(Arc::new(build_resource_autocomplete(
+                                commands,
+                                reload_ctx.extension_session.clone(),
+                                &reload_ctx.cwd,
+                            )));
+                        refresh_autocomplete(&state, &editor);
+                        tui.request_render_reusing_scroll_content();
                         update_resource_listing(
                             &ctx.resources,
                             ctx.startup_context.as_ref(),

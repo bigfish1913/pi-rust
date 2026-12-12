@@ -287,13 +287,7 @@ impl SlashCommand for ToolsCommand {
         "Toggle tools on/off"
     }
     fn execute(&self, ctx: &CommandContext, _args: &str) {
-        open_tools_selector(
-            &ctx.state,
-            &ctx.editor_container,
-            &ctx.editor,
-            &ctx.tui,
-            &ctx.lane,
-        );
+        let _ = ctx.tx.send(TuiMessage::OpenToolsSelector);
     }
 }
 

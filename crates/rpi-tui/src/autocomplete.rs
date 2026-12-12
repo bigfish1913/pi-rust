@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use super::fuzzy::fuzzy_filter;
+use super::fuzzy::fuzzy_match;
 
 /// Path delimiters for parsing.
 const PATH_DELIMITERS: &[char] = &[' ', '\t', '"', '\'', '='];
@@ -709,6 +709,20 @@ impl SlashCommandAutocompleteProvider {
     }
 }
 
+/// Pi ranks bare skill names with ordinary commands, then offers matches
+/// that only matched the qualified name. The caller preserves dispatch order
+/// for ties. Both the query and command omit the leading slash.
+pub fn slash_command_rank(query: &str, command: &str) -> Option<(bool, i32)> {
+    let bare = command.strip_prefix("skill:");
+    let result = fuzzy_match(query, bare.unwrap_or(command));
+    if result.matches {
+        return Some((false, result.score));
+    }
+    bare?;
+    let qualified = fuzzy_match(query, command);
+    qualified.matches.then_some((true, qualified.score))
+}
+
 impl AutocompleteProvider for SlashCommandAutocompleteProvider {
     fn get_suggestions(&self, input: &str, cursor: usize) -> Option<AutocompleteSuggestions> {
         let cursor = snap_cursor(input, cursor);
@@ -720,9 +734,20 @@ impl AutocompleteProvider for SlashCommandAutocompleteProvider {
         }
 
         let query = &before_cursor[1..];
-        let items: Vec<AutocompleteItem> = fuzzy_filter(&self.commands, query, |cmd| &cmd.name)
+        if query.contains(char::is_whitespace) {
+            return None;
+        }
+        let mut matches: Vec<_> = self
+            .commands
+            .iter()
+            .filter_map(|cmd| {
+                slash_command_rank(query, cmd.name.trim_start_matches('/')).map(|rank| (rank, cmd))
+            })
+            .collect();
+        matches.sort_by_key(|(rank, _)| *rank);
+        let items: Vec<AutocompleteItem> = matches
             .into_iter()
-            .map(|cmd| {
+            .map(|(_, cmd)| {
                 AutocompleteItem::new(&cmd.name)
                     .with_description(&cmd.description)
                     .with_insert_space(false)
@@ -887,6 +912,32 @@ mod tests {
         let s = suggestions.unwrap();
         assert!(!s.items.is_empty());
         assert!(s.items[0].text.starts_with("/help"));
+    }
+
+    #[test]
+    fn slash_skills_rank_by_bare_name_before_qualified_only_matches() {
+        let provider = SlashCommandAutocompleteProvider::with_commands(
+            ["/skill:manual", "/skill:help", "/skill:sketch"]
+                .map(|name| SlashCommand {
+                    name: name.into(),
+                    description: String::new(),
+                })
+                .to_vec(),
+        );
+        let names = |input: &str| {
+            provider
+                .get_suggestions(input, input.len())
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|item| item.text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("/help"), ["/help", "/skill:help"]);
+        assert_eq!(names("/sk")[0], "/skill:sketch");
+        assert_eq!(names("/mnl"), ["/skill:manual"]);
+        assert_eq!(names("/skill:man"), ["/skill:manual"]);
+        assert!(provider.get_suggestions("/help ", 6).is_none());
     }
 
     #[test]

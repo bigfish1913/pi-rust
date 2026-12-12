@@ -1211,7 +1211,10 @@ impl Backend {
             }
             "get_branch_overview" => crate::modes::rpc_get_branch_overview(&lane).await,
             "get_context_files" => crate::rpc::context_files::context_files(harness).await,
-            "get_context_inventory" => crate::rpc::context_inventory::page(harness, msg).await,
+            // Frozen Host areas do not load interactive project settings.
+            "get_context_inventory" => {
+                crate::rpc::context_inventory::page(harness, msg, true).await
+            }
             "get_messages" => {
                 use crate::rpc::message_queries::{messages, GetMessagesRequest};
                 messages(&lane, harness, GetMessagesRequest::for_host(msg)).await
