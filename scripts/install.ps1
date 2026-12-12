@@ -131,16 +131,23 @@ try {
         throw "Installed rpi could not run --version (exit code $LASTEXITCODE)."
     }
     if (-not $WithoutTui) {
+        $RetryHint = ''
         try {
             $InstallHelp = & $Destination install --help
             if ($LASTEXITCODE -ne 0) { throw "rpi install --help exited with code $LASTEXITCODE." }
-            if (($InstallHelp -join "`n") -match 'rpi install rpi-tui ') {
+            $InstallHelp = $InstallHelp -join "`n"
+            if ($InstallHelp -match 'rpi install rpi-tui ') {
+                $RetryHint = ' Run "rpi install rpi-tui" to retry.'
+                Write-Host 'Installing the recommended rpi-tui extension with "rpi install rpi-tui".'
                 & $Destination install rpi-tui
                 if ($LASTEXITCODE -ne 0) { throw "rpi install rpi-tui exited with code $LASTEXITCODE." }
             }
+            elseif ($InstallHelp -match '--github <owner/repo>') {
+                Write-Host 'To install the recommended TUI extension, run "rpi install rpi-tui --github pi-rust/rpi-extension". Then run "rpi --tui".'
+            }
         }
         catch {
-            Write-Warning "The RPC TUI could not be installed. rpi can still start with the built-in TUI. $($_.Exception.Message)"
+            Write-Warning "The RPC TUI could not be installed. rpi can still start with the built-in TUI.$RetryHint $($_.Exception.Message)"
             $global:LASTEXITCODE = 0
         }
     }

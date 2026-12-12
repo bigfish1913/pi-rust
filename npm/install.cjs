@@ -9,10 +9,17 @@ const { distributionFor, download, installedBinary, targetFor, verifyBinary, ver
 function installGlobalTui(binary) {
   if (process.env.npm_config_global !== 'true' || process.env.RPI_INSTALL_TUI === '0') return;
   const help = spawnSync(binary, ['install', '--help'], { encoding: 'utf8' });
-  if (help.status !== 0 || !help.stdout.includes('rpi install rpi-tui ')) return;
+  if (help.status !== 0) return;
+  if (!help.stdout.includes('rpi install rpi-tui ')) {
+    if (help.stdout.includes('--github <owner/repo>')) {
+      console.error('@bigfishnpm/rpi: To install the recommended TUI extension, run "rpi install rpi-tui --github pi-rust/rpi-extension". Then run "rpi --tui".');
+    }
+    return;
+  }
+  console.error('@bigfishnpm/rpi: Installing the recommended rpi-tui extension with "rpi install rpi-tui".');
   const result = spawnSync(binary, ['install', 'rpi-tui'], { stdio: 'inherit' });
   if (result.status !== 0) {
-    console.warn('@bigfishnpm/rpi: the RPC TUI could not be installed. rpi can still start with the built-in TUI.');
+    console.warn('@bigfishnpm/rpi: the RPC TUI could not be installed. rpi can still start with the built-in TUI. Run "rpi install rpi-tui" to retry.');
   }
 }
 

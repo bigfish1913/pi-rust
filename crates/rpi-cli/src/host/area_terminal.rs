@@ -98,6 +98,11 @@ pub(super) async fn run(connection: Connection, rpc: bool) -> Result<(), String>
     let (tx, rx) = mpsc::unbounded_channel();
     let mut status = status(&ready["state"]);
     let _ = tx.send(DriverEvent::Status(status.clone()));
+    let _ = tx.send(DriverEvent::Notice(
+        crate::interactive_tui::native_tui_notice(
+            crate::install::installed_tui_library().is_some(),
+        ),
+    ));
     let reader = tokio::spawn(async move {
         let mut warned_oversized = false;
         while let Ok(frame) = read_frame::<_, Value>(&mut read, MAX_FRAME_BYTES).await {

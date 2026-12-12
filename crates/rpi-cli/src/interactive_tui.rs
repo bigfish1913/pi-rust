@@ -993,6 +993,15 @@ fn preferred_project_setting<T>(
     project_settings.iter().find_map(field)
 }
 
+pub(crate) fn native_tui_notice(installed: bool) -> String {
+    let action = if installed {
+        "Run `rpi --tui` to use the installed rpi-tui extension for a local session."
+    } else {
+        "Run `rpi install rpi-tui` to install the recommended TUI extension."
+    };
+    format!("The built-in TUI no longer receives updates and will be removed in a future release.\n{action}")
+}
+
 fn should_show_startup_listing(verbose: bool, quiet_startup: bool) -> bool {
     verbose || !quiet_startup
 }
@@ -1568,6 +1577,12 @@ pub(crate) async fn interactive_tui_with_terminal(
         // durable state. This read-only component also respects --no-tools.
         history::refresh_native_durable_notice(harness, &state, &chat_container).await;
     }
+
+    // Put this launch-only note below any restored transcript, outside model history.
+    add_note_message(
+        &state.notice_container(),
+        &native_tui_notice(crate::install::installed_tui_library().is_some()),
+    );
 
     let _compaction_watcher = harness.watch({
         let state = Arc::clone(&state);

@@ -108,10 +108,11 @@ PATH, then run `rpi --version`. Append `-DryRun` to preview, or use
 **From npm** (requires Node.js 20+; no Rust toolchain needed):
 
 ```bash
-npm install -g @bigfishnpm/rpi
+npm install -g --foreground-scripts @bigfishnpm/rpi
 rpi --version
 ```
 
+Use `--foreground-scripts` to see the TUI installation messages.
 The npm installer downloads the matching GitHub Release binary and verifies both
 archive and executable SHA-256 checksums pinned in the package. It supports macOS
 (x64/ARM64), Windows (x64), and Linux (x64 glibc/musl and ARM64 glibc).
@@ -138,14 +139,20 @@ review](https://github.com/microsoft/winget-pkgs/pull/444745).
 
 **Install and launch the terminal frontend**
 
-After installing the host, check `rpi install --help` for the `rpi install rpi-tui` example. On supported hosts, the shell, PowerShell, and global npm installers already attempt this step. To install the frontend manually, run the first command once. Run the second from your project directory to start a session.
+After installing the host, check `rpi install --help` for the `rpi install rpi-tui` example. On supported hosts, the shell, PowerShell, and global npm installers announce and automatically install the recommended `rpi-tui` extension. If installation fails, they show the retry command. Older hosts that support `--github` show manual installation instructions instead.
+
+For a manual installation on a host with the shortcut, run the first command once. Run the second from your project directory to start a session.
 
 ```sh
 rpi install rpi-tui
 rpi
 ```
 
-Use `rpi --native-tui` to select the built-in interface for one launch. Automatic local launches also use the built-in interface if the installed extension lacks workspace-handoff support or a trusted project overrides terminal appearance settings. To skip automatic extension installation, use `--without-tui` with the shell installer, `-WithoutTui` with PowerShell, or `RPI_INSTALL_TUI=0` with npm. If the extension download fails, the built-in interface remains available.
+The built-in TUI no longer receives updates and will be removed in a future release. You can still select it for one launch with `rpi --native-tui`. On startup it shows how to install the extension or launch it with `rpi --tui` if already installed.
+
+Automatic local launches also use the built-in interface if the installed extension lacks workspace-handoff support or a trusted project overrides terminal appearance settings. If the extension download fails, the built-in interface remains available.
+
+To skip automatic extension installation, use `--without-tui` with the shell installer, `-WithoutTui` with PowerShell, or `RPI_INSTALL_TUI=0` with npm.
 
 **From source:**
 

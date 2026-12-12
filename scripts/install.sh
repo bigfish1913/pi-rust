@@ -271,6 +271,14 @@ esac
 "${dest}" --version >&2 2>/dev/null || true
 
 # Older releases do not reserve the official alias. Keep pinned installs safe.
-if [ "$WITH_TUI" -eq 1 ] && "${dest}" install --help 2>/dev/null | grep -Fq 'rpi install rpi-tui '; then
-  "${dest}" install rpi-tui || log 'The RPC TUI could not be installed. rpi can still start with the built-in TUI.'
+if [ "$WITH_TUI" -eq 1 ] && install_help=$("${dest}" install --help 2>/dev/null); then
+  case "$install_help" in
+    *'rpi install rpi-tui '*)
+      log 'Installing the recommended rpi-tui extension with "rpi install rpi-tui".'
+      "${dest}" install rpi-tui || log 'The RPC TUI could not be installed. rpi can still start with the built-in TUI. Run "rpi install rpi-tui" to retry.'
+      ;;
+    *'--github <owner/repo>'*)
+      log 'To install the recommended TUI extension, run "rpi install rpi-tui --github pi-rust/rpi-extension". Then run "rpi --tui".'
+      ;;
+  esac
 fi

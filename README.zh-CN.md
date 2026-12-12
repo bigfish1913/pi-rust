@@ -98,10 +98,11 @@ rpi 最初是 Mario Zechner 的 [Pi TypeScript SDK](https://github.com/earendil-
 **通过 npm 安装**（需要 Node.js 20 或更新版本，无需 Rust 工具链）
 
 ```bash
-npm install -g @bigfishnpm/rpi
+npm install -g --foreground-scripts @bigfishnpm/rpi
 rpi --version
 ```
 
+加上 `--foreground-scripts` 可查看 TUI 扩展的安装提示。
 npm 安装器从 GitHub Releases 下载对应平台的二进制，并按包内固定的 SHA-256 校验值验证归档和可执行文件。
 支持 macOS（x64/ARM64）、Windows（x64）和 Linux（x64 glibc/musl、ARM64 glibc）。
 
@@ -124,14 +125,20 @@ scoop install rpi                                     # Windows
 
 **安装并启动终端前端**
 
-安装宿主后，运行 `rpi install --help`。如果帮助中列出了 `rpi install rpi-tui` 示例，就可以使用下面的命令。Shell、PowerShell 和全局 npm 安装器会尝试自动安装扩展。需要手动安装时，执行一次第一行；以后在项目目录运行第二行即可启动会话。
+安装宿主后，运行 `rpi install --help`。如果帮助中列出了 `rpi install rpi-tui` 示例，就可以使用下面的命令。Shell、PowerShell 和全局 npm 安装器会先提示，再自动安装推荐的 `rpi-tui` 扩展。安装失败时会显示重试命令。只支持 `--github` 的旧版宿主会显示手动安装说明。
+
+如果宿主支持简写，手动安装只需执行一次第一行。以后在项目目录运行第二行即可启动会话。
 
 ```sh
 rpi install rpi-tui
 rpi
 ```
 
-运行 `rpi --native-tui` 可在本次启动时使用内置界面。已安装的扩展版本缺少工作区交接支持，或受信任的项目覆盖了终端显示设置时，本地会话自动使用内置界面。若要跳过自动安装，Shell 安装脚本可加 `--without-tui`，PowerShell 可加 `-WithoutTui`，全局 npm 安装可设置 `RPI_INSTALL_TUI=0`。扩展下载失败时，内置界面仍可使用。
+内置 TUI 已停止更新，将在后续版本移除。暂时仍可用 `rpi --native-tui` 启动内置界面。进入时会提示安装推荐的扩展，已安装时则提示用 `rpi --tui` 启动。
+
+已安装的扩展版本缺少工作区交接支持，或受信任的项目覆盖了终端显示设置时，本地会话自动使用内置界面。扩展下载失败时，内置界面仍可使用。
+
+若要跳过自动安装，Shell 安装脚本可加 `--without-tui`，PowerShell 可加 `-WithoutTui`，全局 npm 安装可设置 `RPI_INSTALL_TUI=0`。
 
 **从源码运行**
 
