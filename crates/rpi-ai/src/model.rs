@@ -265,7 +265,22 @@ impl Model {
             return vec![Off];
         }
         if let Some(declared) = &self.supported_thinking_levels {
-            return declared.clone();
+            // A token budget has no representation for native effort strings.
+            let budget_only = self.api == Api::AnthropicMessages
+                && !matches!(&self.compat, Some(StreamingProtocolCompat::AnthropicMessages(c)) if c.adaptive_thinking());
+            let mut levels = Vec::new();
+            for &level in declared {
+                if budget_only && matches!(level, Provider(_)) {
+                    continue;
+                }
+                if !levels.contains(&level) {
+                    levels.push(level);
+                }
+            }
+            if levels.is_empty() {
+                levels.push(Off);
+            }
+            return levels;
         }
         let map = self.thinking_level_map.as_ref();
         let supported = |lvl: crate::types::ThinkingLevel| -> bool {
@@ -290,17 +305,14 @@ impl Model {
     /// An explicit list accepts an exact match and falls back to its first entry.
     /// Legacy standard levels use the nearest lower supported level or the minimum.
     pub fn clamp_thinking_level(&self, requested: ThinkingLevel) -> ThinkingLevel {
-        if !self.reasoning {
-            return ThinkingLevel::Off;
-        }
-        if let Some(declared) = &self.supported_thinking_levels {
-            return if declared.contains(&requested) {
+        let supported = self.supported_thinking_levels();
+        if self.supported_thinking_levels.is_some() {
+            return if supported.contains(&requested) {
                 requested
             } else {
-                declared.first().copied().unwrap_or(ThinkingLevel::Off)
+                supported[0]
             };
         }
-        let supported = self.supported_thinking_levels();
         if matches!(requested, ThinkingLevel::Provider(_)) {
             return supported.first().copied().unwrap_or(ThinkingLevel::Off);
         }
@@ -332,6 +344,12 @@ mod tests {
         assert_eq!(model.clamp_thinking_level(ultra), ultra);
         assert_eq!(model.clamp_thinking_level(Low), Low);
         assert_eq!(model.clamp_thinking_level(Medium), persistent);
+        model.supported_thinking_levels = Some(vec![ultra, Low, ultra]);
+        assert_eq!(model.supported_thinking_levels(), [ultra, Low]);
+        model.supported_thinking_levels = Some(vec![]);
+        assert_eq!(model.supported_thinking_levels(), [Off]);
+        assert_eq!(model.clamp_thinking_level(High), Off);
+        model.supported_thinking_levels = Some(vec![persistent]);
         model.reasoning = false;
         assert_eq!(model.supported_thinking_levels(), [Off]);
         assert_eq!(model.clamp_thinking_level(persistent), Off);

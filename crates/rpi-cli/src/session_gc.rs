@@ -198,7 +198,9 @@ fn collect_targets(targets: &[&String]) -> Result<Vec<PathBuf>, String> {
     if targets.is_empty() {
         let cwd = std::env::current_dir().map_err(|e| format!("could not read cwd: {e}"))?;
         let root = crate::session::default_session_dir(&cwd);
-        let project = root.join(project_session_dir_name(&cwd));
+        let project = root.join(rpi_harness::session::jsonl::jsonl_session_directory_name(
+            &cwd.to_string_lossy(),
+        ));
         if !project.is_dir() {
             return Err(format!(
                 "no session directory for this project at {}",
@@ -257,25 +259,6 @@ impl GcSessionLock {
         }
         Ok(GcSessionLock { _file: file })
     }
-}
-
-/// `--<cwd-with-leading-/or-\\-stripped-and-/\\-:-replaced-by-->--`, mirroring the
-/// repo's `jsonlSessionDirectoryName`. Kept local because the harness export
-/// lands in a separate PR; the shape is asserted by the repo's own unit test.
-fn project_session_dir_name(cwd: &Path) -> String {
-    let text = cwd.to_string_lossy();
-    let stripped = text
-        .strip_prefix('/')
-        .or_else(|| text.strip_prefix('\\'))
-        .unwrap_or(&text);
-    let replaced: String = stripped
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' => '-',
-            other => other,
-        })
-        .collect();
-    format!("--{replaced}--")
 }
 
 fn jsonl_files_in(dir: &Path) -> Vec<PathBuf> {
@@ -352,16 +335,6 @@ mod tests {
         let mut sorted = files.clone();
         sorted.sort();
         assert_eq!(files, sorted);
-    }
-
-    #[test]
-    fn review_issue14_cli_project_dir_name_matches_the_repo_encoding() {
-        // Same cases as the harness's own `directory_name_encoding` test.
-        assert_eq!(
-            project_session_dir_name(Path::new("/home/user/proj")),
-            "--home-user-proj--"
-        );
-        assert_eq!(project_session_dir_name(Path::new("/a/b:c")), "--a-b-c--");
     }
 
     #[tokio::test]

@@ -1055,7 +1055,10 @@ fn resolve_strict(tool: &Tool, supports_strict_tools: bool) -> Option<bool> {
 /// full strict schema (parameters merged over `{type:object, properties, required}`);
 /// non-strict emits only the legacy `{type:object, properties, required}` shape.
 fn tool_input_schema(tool: &Tool, strict: Option<bool>) -> Value {
-    let params = tool.parameters.as_value();
+    // Read the model-facing projection (top-level combinators removed, branch parameters made
+    // visible). Strict eligibility and runtime validation still use the full schema.
+    let projected = crate::schema::wire_parameters(tool.parameters.as_value());
+    let params = &projected;
     let properties = params
         .get("properties")
         .cloned()
@@ -1612,7 +1615,19 @@ pub fn adjust_max_tokens_for_thinking(
     (max_tokens, final_budget)
 }
 
-/// Map a pi thinking level to an Anthropic adaptive-thinking effort string.
+/// An explicit list supplies native efforts and overrides legacy mapping.
+fn adaptive_effort(model: &Model, level: ThinkingLevel) -> &str {
+    if let Some(native) = model
+        .supported_thinking_levels
+        .as_ref()
+        .and_then(|levels| levels.iter().find(|&&candidate| candidate == level))
+    {
+        return native.as_str();
+    }
+    map_thinking_level_to_effort(model, level)
+}
+
+/// Map a legacy pi thinking level to an Anthropic adaptive-thinking effort string.
 /// Mirrors `mapThinkingLevelToEffort`. The per-model `thinking_level_map` wins
 /// when it carries a non-null string for the level; otherwise minimal/low→low,
 /// medium→medium, high/xhigh/max→high.
@@ -1896,47 +1911,45 @@ fn build_params_internal(
         clamp_max_tokens_to_context_with_estimate(model, context_tokens, base_max_tokens);
 
     // Thinking config.
-    let thinking_enabled = opts.reasoning.is_some() && opts.reasoning != Some(ThinkingLevel::Off);
+    let level = opts
+        .reasoning
+        .map(|level| crate::providers::request_reasoning_level(model, level));
     let mut thinking: Option<AnthropicThinking> = None;
     let mut output_config: Option<Value> = None;
 
     if model.reasoning {
-        if thinking_enabled {
+        if let Some(level) = level.filter(|&level| level != ThinkingLevel::Off) {
             let display = "summarized".to_string();
             if compat.adaptive_thinking() {
                 thinking = Some(AnthropicThinking::Adaptive { display });
-                if let Some(level) = opts.reasoning {
-                    let effort = map_thinking_level_to_effort(model, level);
-                    if effort == "xhigh" {
-                        // The Anthropic SDK types lag "xhigh"; emit it as a raw object.
-                        output_config = Some(json!({ "effort": "xhigh" }));
-                    } else {
-                        output_config = Some(json!({ "effort": effort }));
-                    }
-                }
+                output_config = Some(json!({ "effort": adaptive_effort(model, level) }));
             } else {
-                // Budget-based thinking.
-                let reasoning_level = opts.reasoning.unwrap_or(ThinkingLevel::High);
                 let (adjusted_max, budget) = adjust_max_tokens_for_thinking(
                     opts.max_tokens,
                     model,
-                    reasoning_level,
+                    level,
                     opts.thinking_budgets.as_ref(),
                 );
-                // Re-clamp the adjusted max to the context window.
                 max_tokens =
                     clamp_max_tokens_to_context_with_estimate(model, context_tokens, adjusted_max);
                 let budget = std::cmp::min(budget, max_tokens.saturating_sub(MIN_ANSWER_TOKENS));
-                thinking = Some(AnthropicThinking::Enabled {
-                    budget_tokens: budget,
-                    display,
-                });
+                if budget > 0 {
+                    thinking = Some(AnthropicThinking::Enabled {
+                        budget_tokens: budget,
+                        display,
+                    });
+                }
             }
-        } else if opts.reasoning == Some(ThinkingLevel::Off) && !off_mapped_to_null(model) {
-            // off is supported (not mapped to null) → explicit disabled.
+        } else if level == Some(ThinkingLevel::Off)
+            && (model.supported_thinking_levels.is_some() || !off_mapped_to_null(model))
+        {
             thinking = Some(AnthropicThinking::Disabled);
         }
     }
+    let thinking_enabled = matches!(
+        thinking,
+        Some(AnthropicThinking::Adaptive { .. } | AnthropicThinking::Enabled { .. })
+    );
 
     // System prompt. OAuth (TODO) prepends the Claude Code identity block; v1
     // emits the caller's system_prompt as a single text block.
@@ -2402,6 +2415,39 @@ mod tests {
     }
 
     #[test]
+    fn strict_anthropic_tool_never_sends_a_top_level_combinator() {
+        let tool = Tool {
+            name: "pick".into(),
+            description: String::new(),
+            parameters: Schema::new(json!({
+                "type": "object",
+                "properties": {"x": {"type": "string"}},
+                "anyOf": [{"required": ["x"]}, {}]
+            })),
+            constrained_sampling: Some(crate::types::ConstrainedSamplingConfig::JsonSchema {
+                strict: crate::types::ConstrainedStrictness::Prefer,
+            }),
+        };
+        assert_eq!(resolve_strict(&tool, true), None, "strict is declined");
+        let only_branches = Tool {
+            name: "pick".into(),
+            description: String::new(),
+            parameters: Schema::new(json!({"oneOf":[
+                {"type":"object","properties":{"name":{"type":"string"}},"required":["name"]},
+                {"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}
+            ]})),
+            constrained_sampling: None,
+        };
+        let schema = tool_input_schema(&only_branches, None);
+        assert_eq!(schema["properties"]["name"]["type"], "string", "{schema}");
+        assert_eq!(schema["properties"]["id"]["type"], "integer", "{schema}");
+        for strict in [Some(true), None] {
+            let schema = tool_input_schema(&tool, strict);
+            assert!(schema.get("anyOf").is_none(), "{schema}");
+        }
+    }
+
+    #[test]
     fn split_deferred_when_disabled() {
         let tools = vec![sample_tool("a"), sample_tool("b")];
         let placement = split_deferred_tools(&[], &tools, false, &|n| n.to_string());
@@ -2511,6 +2557,40 @@ mod tests {
         assert_eq!(
             built.request.output_config,
             Some(json!({ "effort": "high" }))
+        );
+    }
+
+    #[test]
+    fn declared_effort_is_native_only_on_adaptive_models() {
+        let ultra = ThinkingLevel::parse("ultra").unwrap();
+        let opts = SimpleStreamOptions {
+            reasoning: Some(ultra),
+            ..Default::default()
+        };
+        let mut model = model_with_compat(AnthropicMessagesCompat {
+            force_adaptive_thinking: Some(true),
+            ..Default::default()
+        });
+        model.reasoning = true;
+        model.supported_thinking_levels = Some(vec![ultra]);
+        model.thinking_level_map = Some([(ultra, Some("high".to_owned()))].into());
+        let ctx = crate::types::Context::default();
+        let request = build_params(&model, &ctx, false, &opts).request;
+        assert_eq!(request.output_config, Some(json!({"effort":"ultra"})));
+        model.compat = None;
+        assert_eq!(model.supported_thinking_levels(), [ThinkingLevel::Off]);
+        assert_eq!(model.clamp_thinking_level(ultra), ThinkingLevel::Off);
+        let request = build_params(&model, &ctx, false, &opts).request;
+        assert!(matches!(
+            request.thinking,
+            Some(AnthropicThinking::Disabled)
+        ));
+        assert!(request.output_config.is_none());
+        model.supported_thinking_levels = Some(vec![ultra, ThinkingLevel::Low]);
+        assert_eq!(model.supported_thinking_levels(), [ThinkingLevel::Low]);
+        let request = build_params(&model, &ctx, false, &opts).request;
+        assert!(
+            matches!(request.thinking, Some(AnthropicThinking::Enabled { budget_tokens, .. }) if budget_tokens > 0)
         );
     }
 

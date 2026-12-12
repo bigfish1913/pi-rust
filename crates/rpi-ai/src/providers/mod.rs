@@ -22,7 +22,7 @@ mod request;
 /// Preserve legacy provider defaults for standard requests. Models with an explicit
 /// list and provider-native requests use the same clamp as runtime selection.
 #[cfg(feature = "providers")]
-fn openai_reasoning_level(
+fn request_reasoning_level(
     model: &crate::Model,
     requested: crate::ThinkingLevel,
 ) -> crate::ThinkingLevel {

@@ -434,7 +434,7 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
     if supports_streaming_usage(model) {
         body.insert("stream_options".into(), json!({ "include_usage": true }));
     }
-    let level = super::openai_reasoning_level(model, opts.reasoning_level());
+    let level = super::request_reasoning_level(model, opts.reasoning_level());
     let max_tokens = resolve_max_tokens(model, opts, level);
     if max_tokens > 0 {
         body.insert(max_tokens_field(model).into(), Value::from(max_tokens));
@@ -480,7 +480,7 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
                             "function": {
                                 "name": tool.name,
                                 "description": tool.description,
-                                "parameters": tool.parameters.as_value(),
+                                "parameters": crate::schema::wire_parameters(tool.parameters.as_value()),
                             }
                         })
                     })

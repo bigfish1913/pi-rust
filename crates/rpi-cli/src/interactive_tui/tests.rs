@@ -694,6 +694,41 @@ fn dequeue_places_the_caret_at_the_end_of_the_last_line_in_bytes() {
 }
 
 #[tokio::test]
+async fn rejected_thinking_selection_preserves_footer_and_reports_failure() {
+    let harness = AgentHarness::create(Default::default()).await.unwrap();
+    let lane: Arc<dyn AgentLane> = harness.lane("main");
+    let state = test_tui_state();
+    state.footer.set_model("fixture");
+    state.footer.set_thinking_level(Some("low"));
+    let current = lane.get_thinking_level().await.unwrap();
+    let unsupported = rpi_ai::ThinkingLevel::parse("undeclared").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = crate::config::AgentHome::from_option(Some(tmp.path().to_owned())).unwrap();
+    let path = home.settings_path().unwrap();
+    let original = r#"{"defaultThinkingLevel":"low","other":42}"#;
+    std::fs::write(&path, original).unwrap();
+    apply_thinking_selection(&state, &lane, unsupported, Some(home.clone())).await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    assert_eq!(lane.get_thinking_level().await.unwrap(), current);
+    let footer = strip_ansi(&state.footer.render(120).join("\n"));
+    assert!(footer.contains("fixture • low"), "{footer}");
+    let messages = strip_ansi(&state.notice_container().render(120).join("\n"));
+    assert!(messages.contains("unsupported"), "{messages}");
+    assert!(!messages.contains("Thinking set"), "{messages}");
+
+    let valid = lane.get_model().await.unwrap().supported_thinking_levels()[0];
+    apply_thinking_selection(&state, &lane, valid, Some(home.clone())).await;
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["defaultThinkingLevel"], valid.as_str());
+    assert_eq!(saved["other"], 42);
+    std::fs::write(&path, "{invalid").unwrap();
+    apply_thinking_selection(&state, &lane, valid, Some(home)).await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{invalid");
+    let messages = strip_ansi(&state.notice_container().render(120).join("\n"));
+    assert!(messages.contains("Could not save default"), "{messages}");
+}
+
+#[tokio::test]
 async fn dequeue_restores_both_queues_images_and_folded_draft_without_aborting() {
     let harness = AgentHarness::create(Default::default()).await.unwrap();
     let lane: Arc<dyn AgentLane> = harness.lane("main");

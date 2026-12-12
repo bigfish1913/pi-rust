@@ -1905,7 +1905,7 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
         body["max_output_tokens"] = Value::from(max.max(16));
     }
     if model.reasoning {
-        let level = super::openai_reasoning_level(model, opts.reasoning_level());
+        let level = super::request_reasoning_level(model, opts.reasoning_level());
         if let Some(e) = super::openai_reasoning_effort(model, level) {
             body["reasoning"] = json!({"effort":e});
         }
@@ -1926,7 +1926,12 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
                     },
                 })
             } else {
-                let mut tool = json!({"type":"function","name":t.name,"description":t.description,"parameters":t.parameters.as_value()});
+                let mut tool = json!({"type":"function","name":t.name,"description":t.description,"parameters":crate::schema::wire_parameters(t.parameters.as_value())});
+                // A root combinator is projected away above, so the sent schema is
+                // less strict than the registered one: say so explicitly.
+                if crate::schema::has_top_level_combinators(t.parameters.as_value()) {
+                    tool["strict"] = Value::Bool(false);
+                }
                 // OpenAI rejects `strict: true` unless every object node carries
                 // `additionalProperties: false`, which `schemars` does not emit for
                 // the built-in tools. Transform first and only advertise strict
@@ -2751,6 +2756,32 @@ mod tests {
             tools[1]
         );
         assert!(tools[1]["parameters"].get("additionalProperties").is_none());
+    }
+
+    #[test]
+    fn strict_tool_with_top_level_combinator_is_sent_sanitized_and_non_strict() {
+        let tool = Tool {
+            name: "pick".into(),
+            description: String::new(),
+            parameters: Schema::new(json!({
+                "type": "object",
+                "properties": {"x": {"type": "string"}},
+                "anyOf": [{"required": ["x"]}, {}]
+            })),
+            constrained_sampling: Some(crate::types::ConstrainedSamplingConfig::JsonSchema {
+                strict: crate::types::ConstrainedStrictness::Prefer,
+            }),
+        };
+        let context = Context {
+            system_prompt: None,
+            messages: Vec::new(),
+            tools: vec![tool],
+        };
+        let body = build_request(&strict_model(), &context, &SimpleStreamOptions::default());
+        let sent = &body["tools"][0];
+        assert_eq!(sent["strict"], false, "{sent}");
+        assert!(sent["parameters"].get("anyOf").is_none(), "{sent}");
+        assert_eq!(sent["parameters"]["properties"]["x"]["type"], "string");
     }
 
     #[test]
@@ -4011,7 +4042,8 @@ mod tests {
             let _ = socket.read(&mut request).await.unwrap();
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(), body
+                body.len(),
+                body
             );
             socket.write_all(response.as_bytes()).await.unwrap();
         });
@@ -4101,7 +4133,8 @@ mod tests {
             let _ = socket.read(&mut request).await;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(), body
+                body.len(),
+                body
             );
             socket.write_all(response.as_bytes()).await.unwrap();
         });
