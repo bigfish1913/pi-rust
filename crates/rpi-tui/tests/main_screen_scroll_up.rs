@@ -267,6 +267,39 @@ impl VirtualTerminal {
                                         st.viewport_top = 0;
                                         continue;
                                     }
+                                    // A bare ESC[J has no parameters and means
+                                    // ED(0) (erase from cursor to screen end),
+                                    // exactly like an explicit ESC[0J. Note the
+                                    // shared nums parse maps an empty parameter to
+                                    // 1, so the emptiness has to come from the raw
+                                    // params string.
+                                    let ed_param = if params.is_empty() {
+                                        0
+                                    } else {
+                                        nums.first().copied().unwrap_or(0)
+                                    };
+                                    if ed_param == 0 {
+                                        // ED(0): erase from the cursor to the end of
+                                        // the screen — the cursor row is only blanked
+                                        // from the cursor column onward, rows below are
+                                        // blanked entirely. Rows above the cursor stay.
+                                        let top = st.viewport_top;
+                                        let row = top + st.cursor_row.min(st.rows - 1);
+                                        let col = st.cursor_col.min(st.columns - 1);
+                                        self.ensure_row(&mut st, row);
+                                        for c in col..st.columns {
+                                            st.document[row][c] = ' ';
+                                            st.italics[row][c] = false;
+                                            st.inverses[row][c] = false;
+                                        }
+                                        for r in row + 1..top + st.rows {
+                                            self.ensure_row(&mut st, r);
+                                            st.document[r] = vec![' '; st.columns];
+                                            st.italics[r] = vec![false; st.columns];
+                                            st.inverses[r] = vec![false; st.columns];
+                                        }
+                                        continue;
+                                    }
                                     if nums.first() == Some(&2) && st.save_screen_on_display_erase {
                                         // iTerm2's eraseInDisplayBeforeCursor:afterCursor:
                                         // calls scrollScreenIntoHistory before clearing ED(2).
