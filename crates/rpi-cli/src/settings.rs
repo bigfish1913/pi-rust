@@ -421,6 +421,14 @@ fn parse_non_negative_token_count(value: &serde_json::Value) -> Option<i64> {
     value.as_i64().filter(|&n| n >= 0)
 }
 
+pub(crate) fn skill_commands_enabled(global: &Settings, project: &[Settings]) -> bool {
+    project
+        .iter()
+        .find_map(|settings| settings.enable_skill_commands)
+        .or(global.enable_skill_commands)
+        .unwrap_or(true)
+}
+
 /// Load `~/.rpi/agent/settings.json`. Missing file ⇒ `Settings::default()`
 /// (not an error). Malformed JSON ⇒ `ConfigError::Json`. Tolerates `//` line
 /// comments (a copied pi settings.json may contain them).

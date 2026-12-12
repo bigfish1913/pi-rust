@@ -13,7 +13,14 @@ struct Row<'a> {
     path: Option<&'a str>,
 }
 
-pub(crate) async fn page(harness: &AgentHarness, request: &Value) -> Result<Value, String> {
+pub(crate) async fn page(
+    harness: &AgentHarness,
+    request: &Value,
+    skill_commands_enabled: bool,
+) -> Result<Value, String> {
+    if request["group"] == "skills" && request["forCompletion"] == true && !skill_commands_enabled {
+        return inventory_page(Vec::new(), request);
+    }
     let loaded = harness
         .get_resources()
         .await

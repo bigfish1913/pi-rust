@@ -50,14 +50,7 @@ pub(super) fn configure_resource_autocomplete(
 }
 
 #[allow(dead_code)]
-pub(super) fn skill_commands_enabled(
-    global: &crate::settings::Settings,
-    project: &[crate::settings::Settings],
-) -> bool {
-    preferred_project_setting(project, |s| s.enable_skill_commands)
-        .or(global.enable_skill_commands)
-        .unwrap_or(true)
-}
+pub(super) use crate::settings::skill_commands_enabled;
 
 /// Build the command list installed at startup and reinstalled after a
 /// successful reload: builtins/extensions first, then the session's resource

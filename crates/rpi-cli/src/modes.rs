@@ -661,6 +661,7 @@ where
         std::env::var_os("RPI_RPC_DIAGNOSTICS").is_some_and(|value| value != "0");
     let setup_timing = RpcPhaseTiming::start(phase_diagnostics, "setup_to_ready_enqueue");
     let mut command_tasks: Vec<RetainedRpcTask<()>> = Vec::new();
+    let skill_completion = std::sync::OnceLock::new();
     let durable_capacity = Arc::new(tokio::sync::Semaphore::new(
         crate::native_durable::MAX_IN_FLIGHT,
     ));
@@ -1917,7 +1918,21 @@ where
                 }
             }
             "get_context_files" => crate::rpc::context_files::context_files(harness).await,
-            "get_context_inventory" => crate::rpc::context_inventory::page(harness, &msg).await,
+            "get_context_inventory" => {
+                let allow_skill_completion = msg["group"] != "skills"
+                    || msg["forCompletion"] != true
+                    || *skill_completion.get_or_init(|| {
+                        let global = crate::settings::load_settings_at(home.explicit_path())
+                            .unwrap_or_default();
+                        let project = reload
+                            .as_ref()
+                            .filter(|context| context.project_trusted)
+                            .map(|context| crate::settings::load_project_settings(&context.cwd))
+                            .unwrap_or_default();
+                        crate::settings::skill_commands_enabled(&global, &project)
+                    });
+                crate::rpc::context_inventory::page(harness, &msg, allow_skill_completion).await
+            }
             "reload_resources" => {
                 if let Some(context) = &reload {
                     if run_active.load(std::sync::atomic::Ordering::Acquire)
