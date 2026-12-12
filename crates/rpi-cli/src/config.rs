@@ -249,7 +249,7 @@ impl AgentHome {
         base_url: &str,
         api_key: Option<&str>,
         model: ProviderModelConfig<'_>,
-        supports_images: bool,
+        supports_images: impl Into<Option<bool>>,
     ) -> Result<(), String> {
         update_provider_at(
             self.explicit_path(),
@@ -258,7 +258,7 @@ impl AgentHome {
             base_url,
             api_key,
             model,
-            supports_images,
+            supports_images.into(),
         )
     }
 
@@ -864,7 +864,7 @@ pub fn update_provider(
         base_url,
         api_key,
         model,
-        supports_images,
+        Some(supports_images),
     )
 }
 
@@ -877,7 +877,7 @@ pub(crate) fn update_provider_at(
     base_url: &str,
     api_key: Option<&str>,
     model: ProviderModelConfig<'_>,
-    supports_images: bool,
+    supports_images: Option<bool>,
 ) -> Result<(), String> {
     let input = ProviderConfigInput::validate_fields(
         provider_id,
@@ -910,15 +910,19 @@ pub(crate) fn update_provider_at(
         .models
         .first_mut()
         .ok_or_else(|| format!("provider {provider_id:?} has no model to update"))?;
+    if let Some(supports) = supports_images {
+        saved_model.input = Some(if supports {
+            vec!["text".to_string(), "image".to_string()]
+        } else {
+            vec!["text".to_string()]
+        });
+    } else if saved_model.id != model.id {
+        saved_model.input = None;
+    }
     saved_model.id = model.id.to_owned();
     saved_model.name = model.name.map(str::to_owned);
     saved_model.context_window = model.context_window;
     saved_model.max_tokens = model.max_tokens;
-    saved_model.input = Some(if supports_images {
-        vec!["text".to_string(), "image".to_string()]
-    } else {
-        vec!["text".to_string()]
-    });
     save_models_config_at(agent_dir, &config).map_err(|error| error.to_string())
 }
 
@@ -1628,7 +1632,15 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                update_provider_at(home, provider, api, url, Some(key), model(id, name), false),
+                update_provider_at(
+                    home,
+                    provider,
+                    api,
+                    url,
+                    Some(key),
+                    model(id, name),
+                    Some(false)
+                ),
                 Err(format!("{field} is too long")),
             );
             assert_eq!(std::fs::read(&path).unwrap(), original);
@@ -1646,7 +1658,7 @@ mod tests {
                 url,
                 omitted_key,
                 model("model-b", Some(&at_limit)),
-                true,
+                Some(true),
             )
             .unwrap();
             let config = load_models_config_at(home).unwrap();

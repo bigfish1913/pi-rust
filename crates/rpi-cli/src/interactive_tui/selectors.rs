@@ -270,7 +270,7 @@ pub(super) async fn apply_model_selection(
     lane.set_model(model.clone())
         .await
         .map_err(|error| format!("Could not switch model: {error}"))?;
-    state.set_current_model(&model);
+    state.set_current_model(&model, lane).await;
     dispatch_model_select(state, &model);
     let mut note = format!(
         "Model set to {}/{} — applies to the next message.",

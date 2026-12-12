@@ -253,11 +253,14 @@ impl Model {
         self.cost_configured || self.cost != ModelCost::default()
     }
 
-    /// Returns the supported thinking levels for this model. Mirrors
+    /// Non-reasoning models only offer `off`. Reasoning models follow
     /// `getSupportedThinkingLevels`: `xhigh`/`max` are only listed when their map
     /// entry is a non-null string; other levels are supported unless mapped to `null`.
     pub fn supported_thinking_levels(&self) -> Vec<crate::types::ThinkingLevel> {
         use crate::types::ThinkingLevel::*;
+        if !self.reasoning {
+            return vec![Off];
+        }
         let map = self.thinking_level_map.as_ref();
         let supported = |lvl: crate::types::ThinkingLevel| -> bool {
             match map.and_then(|m| m.get(&lvl)) {
@@ -280,25 +283,46 @@ impl Model {
 
     /// Clamp a requested thinking level to a supported one. Mirrors
     /// `clampThinkingLevel`: walks the ordered list and accepts if supported,
-    /// otherwise falls back to the nearest lower supported level.
+    /// otherwise uses the nearest lower supported level, or the minimum available.
     pub fn clamp_thinking_level(
         &self,
         requested: crate::types::ThinkingLevel,
     ) -> crate::types::ThinkingLevel {
-        use crate::types::ThinkingLevel::*;
-        let order = [Off, Minimal, Low, Medium, High, Xhigh, Max];
-        let supported: std::collections::HashSet<_> =
-            self.supported_thinking_levels().into_iter().collect();
-        let req_idx = order
+        let supported = self.supported_thinking_levels();
+        supported
             .iter()
-            .position(|l| *l == requested)
-            .unwrap_or(order.len() - 1);
-        // Walk from requested down to find nearest supported.
-        for i in (0..=req_idx).rev() {
-            if supported.contains(&order[i]) {
-                return order[i];
-            }
-        }
-        Off
+            .rev()
+            .find(|&&level| level <= requested)
+            .or_else(|| supported.first())
+            .copied()
+            .unwrap_or(crate::types::ThinkingLevel::Off)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ThinkingLevel::*;
+
+    #[test]
+    fn thinking_levels_follow_reasoning_capability_and_model_map() {
+        let mut model = Model::new("model", "Model", Api::OpenaiResponses, "test", "");
+        assert_eq!(model.supported_thinking_levels(), [Off]);
+        model.reasoning = true;
+        assert_eq!(
+            model.supported_thinking_levels(),
+            [Off, Minimal, Low, Medium, High]
+        );
+        model.thinking_level_map =
+            Some([(Off, None), (High, None), (Xhigh, Some("xhigh".into()))].into());
+        assert_eq!(
+            model.supported_thinking_levels(),
+            [Minimal, Low, Medium, Xhigh]
+        );
+        assert_eq!(model.clamp_thinking_level(High), Medium);
+        assert_eq!(model.clamp_thinking_level(Off), Minimal);
+        model.reasoning = false;
+        assert_eq!(model.supported_thinking_levels(), [Off]);
+        assert_eq!(model.clamp_thinking_level(Xhigh), Off);
     }
 }

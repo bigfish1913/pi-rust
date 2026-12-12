@@ -18,6 +18,10 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub struct ProviderModel {
     pub id: String,
     pub owned_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_level_map: Option<rpi_ai::types::ThinkingLevelMap>,
     pub context_window: Option<u64>,
     pub max_tokens: Option<u64>,
     pub supports_images: Option<bool>,
@@ -210,6 +214,10 @@ fn parse_models(body: &str) -> Result<Vec<ProviderModel>, String> {
                     .get("owned_by")
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                reasoning: entry.get("reasoning").and_then(Value::as_bool),
+                thinking_level_map: entry
+                    .get("thinkingLevelMap")
+                    .and_then(|value| serde_json::from_value(value.clone()).ok()),
                 context_window: model_context_window(entry),
                 max_tokens: model_max_tokens(entry),
                 supports_images: model_supports_images(entry),
@@ -263,14 +271,19 @@ fn model_supports_images(entry: &Value) -> Option<bool> {
             return Some(value);
         }
     }
-    for key in ["input", "modalities", "input_modalities"] {
-        if let Some(values) = entry.get(key).and_then(Value::as_array) {
-            return Some(values.iter().any(|value| {
-                value
-                    .as_str()
-                    .is_some_and(|text| matches!(text, "image" | "images" | "vision"))
-            }));
-        }
+    let inputs = [
+        entry.get("input"),
+        entry.get("input_modalities"),
+        entry.pointer("/architecture/input_modalities"),
+        entry.pointer("/modalities/input"),
+        entry.get("modalities"),
+    ];
+    if let Some(values) = inputs.into_iter().flatten().find_map(Value::as_array) {
+        return Some(values.iter().filter_map(Value::as_str).any(|text| {
+            ["image", "images", "vision"]
+                .iter()
+                .any(|name| text.eq_ignore_ascii_case(name))
+        }));
     }
     entry
         .get("capabilities")
@@ -323,6 +336,46 @@ mod tests {
                 .unwrap();
         assert_eq!(models[0].id, "gemini");
         assert_eq!(models[0].context_window, Some(1000));
+    }
+
+    #[test]
+    fn discovery_distinguishes_image_input_from_output_only_and_unknown() {
+        use serde_json::json;
+        for (entry, expected) in [
+            (
+                json!({"architecture":{"input_modalities":["text","image"]}}),
+                Some(true),
+            ),
+            (
+                json!({"modalities":{"input":["text"],"output":["image"]}}),
+                Some(false),
+            ),
+            (json!({"modalities":{"output":["image"]}}), None),
+            (
+                json!({"input_modalities":["text"],"modalities":["text","image"]}),
+                Some(false),
+            ),
+            (
+                json!({"supportsImages":false,"input":["image"]}),
+                Some(false),
+            ),
+        ] {
+            assert_eq!(model_supports_images(&entry), expected);
+        }
+    }
+
+    #[test]
+    fn discovery_preserves_declared_reasoning_capabilities() {
+        let models = parse_models(r#"{"data":[{"id":"a","reasoning":true,"thinkingLevelMap":{"off":null,"xhigh":"extra"}},{"id":"b","reasoning":false},{"id":"c"}]}"#).unwrap();
+        let models = serde_json::to_value(models).unwrap();
+        assert_eq!(models[0]["reasoning"], true);
+        assert_eq!(
+            models[0]["thinkingLevelMap"],
+            serde_json::json!({"off": null, "xhigh": "extra"})
+        );
+        assert_eq!(models[1]["reasoning"], false);
+        assert!(models[2].get("reasoning").is_none());
+        assert!(models[2].get("thinkingLevelMap").is_none());
     }
 
     #[test]

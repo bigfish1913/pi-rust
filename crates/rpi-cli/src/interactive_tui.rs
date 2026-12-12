@@ -3529,7 +3529,7 @@ pub(crate) async fn interactive_tui_with_terminal(
                     .clone();
                 match switch_provider(&input, &manifests, &available, &lane).await {
                     Ok((model, note)) => {
-                        state.set_current_model(&model);
+                        state.set_current_model(&model, &lane).await;
                         add_note_message(&state.notice_container(), &note);
                     }
                     Err(error) => add_error_message(&state.notice_container(), &error),

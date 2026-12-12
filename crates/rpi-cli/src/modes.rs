@@ -3526,8 +3526,7 @@ fn rpc_update_provider_config(
             max_tokens: positive_integer("maxOutputTokens")?,
         },
         msg.get("supportsImages")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
+            .and_then(serde_json::Value::as_bool),
     )?;
     Ok(serde_json::json!({
         "provider": provider,
@@ -4114,6 +4113,32 @@ mod tests {
         AssistantMessage, Content, StopReason, TextContent, TextContentType, Usage,
     };
     use rpi_harness::session::types::OperationError;
+
+    #[test]
+    fn provider_update_preserves_image_input_unless_changed_or_replaced() {
+        use serde_json::json;
+        let temp = tempfile::tempdir().unwrap();
+        let home = crate::config::AgentHome::from_option(Some(temp.path().to_owned())).unwrap();
+        let mut request = json!({"provider":"gateway", "modelId":"vision-model", "api":"openai-responses",
+            "baseUrl":"https://example.test/v1", "apiKey":"fixture-key", "supportsImages":true});
+        rpc_set_provider_config(&request, &home).unwrap();
+        let saved_input = || {
+            home.models_config().unwrap().providers["gateway"].models[0]
+                .input
+                .clone()
+        };
+        request.as_object_mut().unwrap().remove("supportsImages");
+        request["modelName"] = json!("Updated name");
+        rpc_update_provider_config(&request, &home).unwrap();
+        assert_eq!(saved_input(), Some(vec!["text".into(), "image".into()]));
+        request["supportsImages"] = json!(false);
+        rpc_update_provider_config(&request, &home).unwrap();
+        assert_eq!(saved_input(), Some(vec!["text".into()]));
+        request.as_object_mut().unwrap().remove("supportsImages");
+        request["modelId"] = json!("another-model");
+        rpc_update_provider_config(&request, &home).unwrap();
+        assert_eq!(saved_input(), None);
+    }
 
     #[tokio::test]
     async fn json_batch_releases_subscriptions_between_invocations() {

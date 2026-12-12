@@ -830,6 +830,17 @@ struct HarnessInner {
 }
 
 impl HarnessInner {
+    fn set_thinking_level(&mut self, level: ThinkingLevel) -> HarnessResult<()> {
+        if !self.model.supported_thinking_levels().contains(&level) {
+            return Err(HarnessError::agent(format!(
+                "thinking level {level:?} is unsupported for {}/{}",
+                self.model.provider, self.model.id
+            )));
+        }
+        self.thinking_level = level;
+        Ok(())
+    }
+
     /// Resolve effective compaction settings for `self.model` by applying any
     /// exact `"provider/modelId"` override onto `self.compaction`.
     fn effective_compaction_settings(&self) -> CompactionSettings {
@@ -4171,7 +4182,7 @@ impl AgentHarness {
             ),
             parent_signal: inner.active_run.as_ref().map(|run| run.signal.clone()),
             model: inner.model.clone(),
-            thinking_level: inner.thinking_level,
+            thinking_level: inner.model.clamp_thinking_level(inner.thinking_level),
             active_tool_names: if !inner.exact_resources && inner.active_tool_names.is_empty() {
                 inner
                     .tools
@@ -6437,7 +6448,7 @@ impl AgentLane for AgentHarness {
         if inner.closed {
             return Err(HarnessError::closed());
         }
-        Ok(inner.thinking_level)
+        Ok(inner.model.clamp_thinking_level(inner.thinking_level))
     }
 
     async fn set_thinking_level(&self, level: ThinkingLevel) -> HarnessResult<()> {
@@ -6445,8 +6456,7 @@ impl AgentLane for AgentHarness {
         if inner.closed {
             return Err(HarnessError::closed());
         }
-        inner.thinking_level = level;
-        Ok(())
+        inner.set_thinking_level(level)
     }
 
     async fn get_active_tools(&self) -> HarnessResult<Vec<String>> {
@@ -6802,7 +6812,7 @@ impl AgentLane for LaneHandle {
         if inner.closed {
             return Err(HarnessError::closed());
         }
-        Ok(inner.thinking_level)
+        Ok(inner.model.clamp_thinking_level(inner.thinking_level))
     }
 
     async fn set_thinking_level(&self, level: ThinkingLevel) -> HarnessResult<()> {
@@ -6810,8 +6820,7 @@ impl AgentLane for LaneHandle {
         if inner.closed {
             return Err(HarnessError::closed());
         }
-        inner.thinking_level = level;
-        Ok(())
+        inner.set_thinking_level(level)
     }
 
     async fn get_active_tools(&self) -> HarnessResult<Vec<String>> {

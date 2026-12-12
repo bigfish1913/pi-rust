@@ -251,16 +251,22 @@ impl SlashCommand for ThinkingCommand {
                 return;
             };
             let lane = ctx.lane.clone();
-            let footer = ctx.state.footer.clone();
+            let state = ctx.state.clone();
+            let tui = ctx.tui.clone();
             ctx.state.session_write_tasks.spawn(async move {
-                let _ = lane.set_thinking_level(level).await;
+                match lane.set_thinking_level(level).await {
+                    Ok(()) => {
+                        let name = thinking_level_name(level);
+                        state.footer.set_thinking_level(Some(name));
+                        add_note_message(
+                            &state.notice_container(),
+                            &format!("Thinking set to {name}."),
+                        );
+                    }
+                    Err(error) => add_error_message(&state.notice_container(), &error.to_string()),
+                }
+                tui.request_render(false);
             });
-            footer.set_thinking_level(Some(thinking_level_name(level)));
-            add_note_message(
-                &ctx.state.notice_container(),
-                &format!("Thinking set to {level_name}."),
-            );
-            ctx.tui.request_render(false);
             return;
         }
         let current_id = ctx.state.current_model_key();
