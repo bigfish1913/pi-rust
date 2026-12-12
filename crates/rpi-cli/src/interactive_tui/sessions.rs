@@ -849,7 +849,7 @@ pub(super) async fn restore_session_model(
         return;
     };
     if lane.set_model(model.clone()).await.is_ok() {
-        state.set_current_model(&model);
+        state.set_current_model(&model, lane).await;
     }
 }
 

@@ -14,8 +14,8 @@ use crate::providers::{DELTA_FLUSH_BYTES, DELTA_FLUSH_INTERVAL};
 use crate::strict_schema::strict_tool_parameters;
 use crate::types::{
     Api, AssistantMessage, AssistantMessageEvent, ConstrainedSamplingConfig, Content, Context,
-    DoneReason, ErrorReason, ImageContent, InputModality, Message, StopReason, ThinkingLevel, Tool,
-    ToolCall, ToolCallType, Usage, UserContent,
+    DoneReason, ErrorReason, ImageContent, InputModality, Message, StopReason, Tool, ToolCall,
+    ToolCallType, Usage, UserContent,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -1905,7 +1905,8 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
         body["max_output_tokens"] = Value::from(max.max(16));
     }
     if model.reasoning {
-        if let Some(e) = reasoning_effort(model, opts.reasoning_level()) {
+        let level = super::openai_reasoning_level(model, opts.reasoning_level());
+        if let Some(e) = super::openai_reasoning_effort(model, level) {
             body["reasoning"] = json!({"effort":e});
         }
     }
@@ -2360,20 +2361,6 @@ fn responses_url(base: &str) -> String {
         format!("{b}/responses")
     } else {
         format!("{b}/v1/responses")
-    }
-}
-fn reasoning_effort(model: &Model, l: ThinkingLevel) -> Option<String> {
-    if let Some(map) = &model.thinking_level_map {
-        if let Some(mapped) = map.get(&l) {
-            return mapped.clone();
-        }
-    }
-    match l {
-        ThinkingLevel::Off => None,
-        ThinkingLevel::Minimal => Some("minimal".into()),
-        ThinkingLevel::Low => Some("low".into()),
-        ThinkingLevel::Medium => Some("medium".into()),
-        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => Some("high".into()),
     }
 }
 fn supports_strict_mode(model: &Model) -> bool {

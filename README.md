@@ -136,6 +136,17 @@ use the prebuilt installer for releases with an `x86_64-apple-darwin` asset, or
 `cargo install rpi-cli`. A winget manifest is [open for
 review](https://github.com/microsoft/winget-pkgs/pull/444745).
 
+**Install and launch the terminal frontend**
+
+After installing the host, check `rpi install --help` for the `rpi install rpi-tui` example. On supported hosts, the shell, PowerShell, and global npm installers already attempt this step. To install the frontend manually, run the first command once. Run the second from your project directory to start a session.
+
+```sh
+rpi install rpi-tui
+rpi
+```
+
+Use `rpi --native-tui` to select the built-in interface for one launch. Automatic local launches also use the built-in interface if the installed extension lacks workspace-handoff support or a trusted project overrides terminal appearance settings. To skip automatic extension installation, use `--without-tui` with the shell installer, `-WithoutTui` with PowerShell, or `RPI_INSTALL_TUI=0` with npm. If the extension download fails, the built-in interface remains available.
+
 **From source:**
 
 ```bash

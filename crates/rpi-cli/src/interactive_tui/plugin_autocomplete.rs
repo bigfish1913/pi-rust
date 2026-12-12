@@ -22,7 +22,9 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use rpi_plugin_sdk::{FreeStringFn, StbString, StbStringRef};
-use rpi_tui::{AutocompleteItem, AutocompleteProvider, AutocompleteSuggestions};
+use rpi_tui::{
+    AutocompleteItem, AutocompleteProvider, AutocompleteSource, AutocompleteSuggestions,
+};
 
 use rpi_extensions::{RegisteredAutocompleteProvider, RegisteredCommand};
 
@@ -149,6 +151,7 @@ pub(super) fn draft_suggestions(
             start,
             end: cursor,
             is_path: false,
+            source: AutocompleteSource::Other,
         });
     }
     None
@@ -197,6 +200,7 @@ pub(super) fn command_argument_suggestions(
         start: arguments_start,
         end: cursor,
         is_path: false,
+        source: AutocompleteSource::Other,
     })
 }
 
@@ -305,7 +309,7 @@ fn line_prefix(input: &str, cursor: usize) -> &str {
 /// Providers to install, in the order the TUI should consult them: command
 /// arguments first (`/office con`), then draft candidates (`#Bud`), then the
 /// built-in slash/file providers.
-pub(super) fn providers(session: ExtensionSessionCell) -> Vec<Arc<dyn AutocompleteProvider>> {
+pub(crate) fn providers(session: ExtensionSessionCell) -> Vec<Arc<dyn AutocompleteProvider>> {
     vec![
         Arc::new(PluginCommandArguments::new(session.clone())),
         Arc::new(PluginDraftAutocomplete::new(session)),

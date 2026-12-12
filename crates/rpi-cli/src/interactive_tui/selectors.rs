@@ -270,7 +270,7 @@ pub(super) async fn apply_model_selection(
     lane.set_model(model.clone())
         .await
         .map_err(|error| format!("Could not switch model: {error}"))?;
-    state.set_current_model(&model);
+    state.set_current_model(&model, lane).await;
     dispatch_model_select(state, &model);
     let mut note = format!(
         "Model set to {}/{} — applies to the next message.",
@@ -874,7 +874,11 @@ pub(super) fn open_provider_selector(
     }
     // The trailing actions turn the picker into a small management surface.
     items.extend(provider_action_items());
+    let selected = provider_selector_current_index(&items, current_provider);
     let mut list = SelectList::new(items, 10);
+    if let Some(index) = selected {
+        list.set_selected_index(index);
+    }
     list.set_layout(provider_selector_layout());
     let list = Arc::new(list);
 
@@ -919,6 +923,20 @@ pub(super) fn open_provider_selector(
         list,
         SelectorKind::Provider,
     );
+}
+
+/// Row the provider picker opens on: the provider the session is already
+/// using, when the catalog lists it. `/model` and `/theme` already open on the
+/// current item; `/provider` opened on the first catalog row instead, so Enter
+/// switched providers rather than confirming the current one.
+pub(super) fn provider_selector_current_index(
+    items: &[SelectItem],
+    current: Option<&str>,
+) -> Option<usize> {
+    let current = current?;
+    items
+        .iter()
+        .position(|item| item.value.eq_ignore_ascii_case(current))
 }
 
 /// Pick a provider for `/login`, then run its OAuth or API-key flow.
@@ -1095,6 +1113,7 @@ pub(super) fn thinking_level_description(level: rpi_ai::types::ThinkingLevel) ->
         High => "High — Extensive reasoning (~95% of max)",
         Xhigh => "Xhigh — Near-maximal reasoning",
         Max => "Max — Maximum reasoning",
+        Provider(_) => "Provider-defined reasoning effort",
     }
 }
 
@@ -1118,7 +1137,7 @@ pub(super) fn thinking_selector_items(
     let mut items = Vec::with_capacity(levels.len());
     let mut selected_idx = None;
     for (idx, lvl) in levels.iter().enumerate() {
-        let name = thinking_level_name(*lvl);
+        let name = lvl.as_str();
         let base_desc = thinking_level_description(*lvl);
         let desc = if current == Some(*lvl) {
             selected_idx = Some(idx);
@@ -1131,35 +1150,9 @@ pub(super) fn thinking_selector_items(
     (items, selected_idx)
 }
 
-/// The lowercase serialized name of a [`ThinkingLevel`] (matches its
-/// `#[serde(rename_all = "lowercase")]` form): "off", "minimal", … "max".
-pub(super) fn thinking_level_name(level: rpi_ai::types::ThinkingLevel) -> &'static str {
-    use rpi_ai::types::ThinkingLevel::*;
-    match level {
-        Off => "off",
-        Minimal => "minimal",
-        Low => "low",
-        Medium => "medium",
-        High => "high",
-        Xhigh => "xhigh",
-        Max => "max",
-    }
-}
-
-/// Parse a thinking-level name back to the enum (case-insensitive). Returns
-/// `None` for an unknown name; used by the `/thinking` selector callback.
+/// Read the exact label exposed by the active model.
 pub(super) fn thinking_level_from_name(name: &str) -> Option<rpi_ai::types::ThinkingLevel> {
-    use rpi_ai::types::ThinkingLevel::*;
-    match name.to_ascii_lowercase().as_str() {
-        "off" => Some(Off),
-        "minimal" => Some(Minimal),
-        "low" => Some(Low),
-        "medium" => Some(Medium),
-        "high" => Some(High),
-        "xhigh" => Some(Xhigh),
-        "max" => Some(Max),
-        _ => None,
-    }
+    rpi_ai::ThinkingLevel::parse(name)
 }
 
 /// Build + open the `/thinking` selector. Items are the levels the current
@@ -1227,7 +1220,7 @@ pub(super) fn open_thinking_selector(
         // Reflect the chosen level in the footer's model suffix (pi parity:
         // `model • thinking off` / `model • medium`). The shown text for the
         // Off level is "off", matching the TS `thinkingLevel === "off"` branch.
-        footer_sel.set_thinking_level(Some(thinking_level_name(level)));
+        footer_sel.set_thinking_level(Some(level.as_str()));
         add_note_message(&chat_sel, &format!("Thinking set to {}.", item.label));
         close_selector(&state_sel, &ec_sel, &editor_sel, &tui_sel);
     }));
@@ -1249,86 +1242,100 @@ pub(super) fn open_thinking_selector(
     );
 }
 
-/// Build + open the `/tools` selector. Lists the 7 builtin tool names; each
-/// visit reads the live active set via `lane.get_active_tools()` (best-effort,
-/// resolved synchronously by the opener using `tokio::runtime::Handle` block_on
-/// — the blocking key thread can't await) and selecting a tool **toggles** it
-/// on/off via `lane.set_active_tools`. Active tools are marked `(on)`.
-pub(super) fn open_tools_selector(
+/// Row text: the curated one-line snippet when the CLI has one, else the first
+/// sentence of the tool's own schema description (extension tools included),
+/// else the placeholder the selector used before.
+fn tool_row_description(name: &str, registered: &str) -> String {
+    if let Some(snippet) = crate::session::builtin_tool_snippet(name) {
+        return snippet.to_string();
+    }
+    let sentence = registered
+        .split_once(". ")
+        .map(|(first, _)| first)
+        .unwrap_or(registered);
+    let sentence = sentence.split_whitespace().collect::<Vec<_>>().join(" ");
+    let sentence = sentence.trim_end_matches('.').trim();
+    if sentence.is_empty() {
+        "Toggle tool on/off".to_string()
+    } else {
+        sentence.to_string()
+    }
+}
+
+/// One row per registered tool: `[x]`/`[ ]` mirrors the live active set and the
+/// description says what the tool does, so a row is not a repeated
+/// "Toggle tool on/off". `registered` is `(name, schema description)` in
+/// registry order.
+pub(super) fn tools_selector_items(
+    registered: &[(String, String)],
+    active: &[String],
+) -> Vec<SelectItem> {
+    registered
+        .iter()
+        .map(|(name, description)| {
+            let on = active.iter().any(|active| active == name);
+            let checkbox = if on { "[x]" } else { "[ ]" };
+            SelectItem::new(name, &format!("{checkbox} {name}"))
+                .with_description(&tool_row_description(name, description))
+        })
+        .collect()
+}
+
+/// Read the effective set, including the harness default for an empty override.
+fn effective_tool_names(harness: &AgentHarness) -> Result<Vec<String>, String> {
+    let context = harness
+        .execution_context()
+        .map_err(|error| error.to_string())?;
+    serde_json::from_value(context["tools"].clone()).map_err(|error| error.to_string())
+}
+
+pub(super) fn toggle_tool_name(active: &mut Vec<String>, name: &str) -> Result<(), &'static str> {
+    if let Some(index) = active.iter().position(|tool| tool == name) {
+        if active.len() == 1 {
+            return Err("Keep at least one tool enabled. An empty selection enables all tools.");
+        }
+        active.remove(index);
+    } else {
+        active.push(name.to_owned());
+    }
+    Ok(())
+}
+
+pub(super) async fn open_tools_selector(
     state: &Arc<TuiState>,
     editor_container: &Arc<Container>,
     editor: &Arc<Editor>,
     tui: &Arc<TuiAltScreen>,
-    lane: &Arc<dyn AgentLane>,
-) {
-    // Best-effort read of the current active set. The opener runs on the async
-    // runtime (it's called from the main loop's channel dispatch or the submit
-    // closure that lives on the blocking thread — but `handle.block_on` is safe
-    // because `get_active_tools` is std-Mutex-backed and finishes quickly).
-    let mut active = match tokio::runtime::Handle::try_current() {
-        Ok(h) => h
-            .block_on(async { lane.get_active_tools().await })
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
-    // An empty active set is the harness sentinel for "all registered tools"
-    // (the selector only exposes built-ins). Expand it before rendering and
-    // toggling so the first `/tools` visit does not show every tool as off or
-    // accidentally reduce the active set to the one item selected.
-    if active.is_empty() {
-        active = crate::session::BUILTIN_TOOL_NAMES
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect();
+    harness: &AgentHarness,
+    tx: &mpsc::UnboundedSender<TuiMessage>,
+) -> Result<(), String> {
+    let registry: Arc<[(String, String)]> = harness
+        .get_tools()
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|tool| {
+            let schema = tool.tool.schema();
+            (schema.name.clone(), schema.description.clone())
+        })
+        .collect::<Vec<_>>()
+        .into();
+    if registry.is_empty() {
+        return Err("No tools are registered for this session.".into());
     }
-    let mut items: Vec<SelectItem> = Vec::new();
-    for name in crate::session::BUILTIN_TOOL_NAMES {
-        let on = active.iter().any(|a| a == name);
-        let label = if on {
-            format!("{name} (on)")
-        } else {
-            (*name).to_string()
-        };
-        items.push(SelectItem::new(name, &label).with_description("Toggle tool on/off"));
-    }
-    let list = Arc::new(SelectList::new(items, 10));
-
-    // Capture the active set so on_select can toggle without re-reading.
-    let active_captured = active.clone();
-    let state_sel = state.clone();
-    let ec_sel = editor_container.clone();
-    let editor_sel = editor.clone();
-    let tui_sel = tui.clone();
-    let chat_sel = state.notice_container();
-    let lane_sel = lane.clone();
+    let active = effective_tool_names(harness)?;
+    let list = Arc::new(SelectList::new(
+        tools_selector_items(&registry, &active),
+        10,
+    ));
+    let list_ref = Arc::downgrade(&list);
+    let tx = tx.clone();
     list.on_select(Arc::new(move |item| {
-        let mut next = active_captured.clone();
-        if let Some(pos) = next.iter().position(|a| a == &item.value) {
-            next.remove(pos);
-        } else {
-            next.push(item.value.clone());
-        }
-        let on = next.iter().any(|a| a == &item.value);
-        let lane = lane_sel.clone();
-        let next_clone = next.clone();
-        state_sel.session_write_tasks.spawn(async move {
-            let _ = lane.set_active_tools(next_clone).await;
+        let _ = tx.send(TuiMessage::ToggleTool {
+            name: item.value.clone(),
+            registry: registry.clone(),
+            list: list_ref.clone(),
         });
-        let list_str = if next.is_empty() {
-            "(none)".to_string()
-        } else {
-            next.join(", ")
-        };
-        add_note_message(
-            &chat_sel,
-            &format!(
-                "{} {} — active tools: {}",
-                item.value,
-                if on { "enabled" } else { "disabled" },
-                list_str
-            ),
-        );
-        close_selector(&state_sel, &ec_sel, &editor_sel, &tui_sel);
     }));
     let state_cancel = state.clone();
     let ec_cancel = editor_container.clone();
@@ -1337,7 +1344,6 @@ pub(super) fn open_tools_selector(
     list.on_cancel(Arc::new(move || {
         close_selector(&state_cancel, &ec_cancel, &editor_cancel, &tui_cancel);
     }));
-
     open_selector(
         state,
         editor_container,
@@ -1346,6 +1352,31 @@ pub(super) fn open_tools_selector(
         list,
         SelectorKind::Tools,
     );
+    Ok(())
+}
+
+pub(super) async fn toggle_selected_tool(
+    harness: &AgentHarness,
+    lane: &Arc<dyn AgentLane>,
+    name: &str,
+    registry: &[(String, String)],
+    list: std::sync::Weak<SelectList>,
+) -> Result<(), String> {
+    if harness.has_exact_resources() {
+        return Err("This session has fixed tool permissions.".into());
+    }
+    let mut active = effective_tool_names(harness)?;
+    toggle_tool_name(&mut active, name)?;
+    lane.set_active_tools(active.clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(list) = list.upgrade() {
+        list.set_items(tools_selector_items(registry, &active));
+        if let Some(index) = registry.iter().position(|(tool, _)| tool == name) {
+            list.set_selected_index(index);
+        }
+    }
+    Ok(())
 }
 
 /// Build + open the `/images` selector (Yes/No). Stores the choice in

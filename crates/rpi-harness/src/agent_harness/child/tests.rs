@@ -51,12 +51,44 @@ async fn parent(
     (parent, provider, env)
 }
 
+#[tokio::test]
+async fn model_switch_preserves_the_requested_thinking_level() {
+    let (parent, provider, _) = parent(FauxScript::new()).await;
+    let plain = provider.default_model().clone();
+    let mut reasoning = plain.clone();
+    reasoning.reasoning = true;
+    let lane = parent.lane("main");
+    parent.set_model(reasoning.clone()).await.unwrap();
+    lane.set_thinking_level(rpi_ai::ThinkingLevel::High)
+        .await
+        .unwrap();
+    parent.set_model(plain).await.unwrap();
+    assert_eq!(
+        lane.get_thinking_level().await.unwrap(),
+        rpi_ai::ThinkingLevel::Off
+    );
+    assert!(lane
+        .set_thinking_level(rpi_ai::ThinkingLevel::High)
+        .await
+        .is_err());
+    assert_eq!(
+        parent.snapshot_config().unwrap().thinking_level,
+        rpi_ai::ThinkingLevel::Off
+    );
+    lane.set_model(reasoning).await.unwrap();
+    assert_eq!(
+        parent.get_thinking_level().await.unwrap(),
+        rpi_ai::ThinkingLevel::High
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshots_live_binding_and_runs_during_an_active_parent_without_touching_its_transcript() {
     let script = FauxScript::new().with_text("child report");
     let (parent, provider, _) = parent(script).await;
     let mut model = provider.default_model().clone();
     model.id = "live-model".into();
+    model.reasoning = true;
     model.base_url = "https://secret-endpoint.test/?token=secret".into();
     model.headers = Some(std::collections::BTreeMap::from([(
         "Authorization".into(),

@@ -7,6 +7,7 @@
 #   --version <v>     Install a specific version, e.g. --version 0.3.0 (default: latest)
 #   --dir <path>      Install into <path> instead of ~/.local/bin or /usr/local/bin
 #   --cdn <url>       Download from a trusted HTTPS release mirror (requires curl)
+#   --without-tui     Install only the rpi binary
 #   --dry-run         Print what would be downloaded, then exit
 #
 # If you would rather build from source, use `cargo install rpi-cli`.
@@ -19,6 +20,7 @@ VERSION=""
 INSTALL_DIR=""
 CDN=""
 DRY_RUN=0
+WITH_TUI=1
 
 log() { printf '%s\n' "$*" >&2; }
 die() { log "error: $*"; exit 1; }
@@ -33,6 +35,7 @@ while [ $# -gt 0 ]; do
       [ -n "${2:-}" ] || die "--cdn requires a URL"
       CDN="$2"; shift 2 ;;
     --cdn=*) CDN="${1#*=}"; [ -n "${CDN}" ] || die "--cdn requires a URL"; shift ;;
+    --without-tui) WITH_TUI=0; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help)
       sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
@@ -266,3 +269,8 @@ case ":${PATH}:" in
 esac
 
 "${dest}" --version >&2 2>/dev/null || true
+
+# Older releases do not reserve the official alias. Keep pinned installs safe.
+if [ "$WITH_TUI" -eq 1 ] && "${dest}" install --help 2>/dev/null | grep -Fq 'rpi install rpi-tui '; then
+  "${dest}" install rpi-tui || log 'The RPC TUI could not be installed. rpi can still start with the built-in TUI.'
+fi

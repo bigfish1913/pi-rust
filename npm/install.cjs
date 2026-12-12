@@ -6,6 +6,16 @@ const { dirname, join } = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { distributionFor, download, installedBinary, targetFor, verifyBinary, verifyHash } = require('./lib.cjs');
 
+function installGlobalTui(binary) {
+  if (process.env.npm_config_global !== 'true' || process.env.RPI_INSTALL_TUI === '0') return;
+  const help = spawnSync(binary, ['install', '--help'], { encoding: 'utf8' });
+  if (help.status !== 0 || !help.stdout.includes('rpi install rpi-tui ')) return;
+  const result = spawnSync(binary, ['install', 'rpi-tui'], { stdio: 'inherit' });
+  if (result.status !== 0) {
+    console.warn('@bigfishnpm/rpi: the RPC TUI could not be installed. rpi can still start with the built-in TUI.');
+  }
+}
+
 async function install() {
   const { version } = require('../package.json');
   const manifest = JSON.parse(readFileSync(join(__dirname, 'release.json'), 'utf8'));
@@ -15,6 +25,7 @@ async function install() {
   if (existsSync(destination)) {
     try {
       verifyBinary(destination, distribution);
+      installGlobalTui(destination);
       return;
     } catch {
       // Replace an incomplete or outdated installation only after verification.
@@ -53,6 +64,7 @@ async function install() {
     copyFileSync(extracted, staged);
     chmodSync(staged, 0o755);
     renameSync(staged, destination);
+    installGlobalTui(destination);
   } finally {
     if (staged) rmSync(staged, { force: true });
     rmSync(temporary, { recursive: true, force: true });

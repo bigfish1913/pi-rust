@@ -1577,7 +1577,7 @@ pub fn thinking_budget_for_level(
         other => other,
     };
     match level {
-        ThinkingLevel::Off => None,
+        ThinkingLevel::Off | ThinkingLevel::Provider(_) => None,
         ThinkingLevel::Minimal => custom.minimal.or(defaults.minimal),
         ThinkingLevel::Low => custom.low.or(defaults.low),
         ThinkingLevel::Medium => custom.medium.or(defaults.medium),
@@ -2642,6 +2642,7 @@ mod tests {
     #[test]
     fn xhigh_and_max_budgets_apply_only_to_models_that_offer_them() {
         let mut model = model_with_compat(Default::default());
+        model.reasoning = true;
         model.max_tokens = 128_000;
         let budget = |model: &Model, level, custom| {
             adjust_max_tokens_for_thinking(Some(4096), model, level, custom).1

@@ -1882,8 +1882,12 @@ pub(super) fn canonicalize_provider_input(
 fn settings_thinking_current_level(
     saved: Option<&str>,
     live: Option<rpi_ai::types::ThinkingLevel>,
+    levels: &[rpi_ai::ThinkingLevel],
 ) -> Option<rpi_ai::types::ThinkingLevel> {
-    saved.and_then(thinking_level_from_name).or(live)
+    saved
+        .and_then(thinking_level_from_name)
+        .filter(|level| levels.contains(level))
+        .or(live)
 }
 
 /// Choose the default thinking level AND persist it (`/settings` → Default
@@ -1908,8 +1912,11 @@ pub(super) fn open_settings_thinking_selector(
     let saved_default = crate::settings::load_settings()
         .ok()
         .and_then(|s| s.default_thinking_level);
-    let current =
-        settings_thinking_current_level(saved_default.as_deref(), current_thinking_level(lane));
+    let current = settings_thinking_current_level(
+        saved_default.as_deref(),
+        current_thinking_level(lane),
+        &levels,
+    );
     let (items, selected_idx) = thinking_selector_items(&levels, current);
     if items.is_empty() {
         add_note_message(
@@ -1944,7 +1951,7 @@ pub(super) fn open_settings_thinking_selector(
         state_sel.session_write_tasks.spawn(async move {
             let _ = lane.set_thinking_level(level).await;
         });
-        footer_sel.set_thinking_level(Some(thinking_level_name(level)));
+        footer_sel.set_thinking_level(Some(level.as_str()));
         let mut settings = crate::settings::load_settings().unwrap_or_default();
         settings.default_thinking_level = Some(item.value.clone());
         let saved = crate::settings::save_settings(&settings);
@@ -2239,15 +2246,23 @@ mod tests {
     #[test]
     fn settings_thinking_current_level_prefers_saved_then_live() {
         assert_eq!(
-            settings_thinking_current_level(Some("high"), Some(ThinkingLevel::Medium)),
+            settings_thinking_current_level(
+                Some("high"),
+                Some(ThinkingLevel::Medium),
+                &[ThinkingLevel::High]
+            ),
             Some(ThinkingLevel::High)
         );
         assert_eq!(
-            settings_thinking_current_level(None, Some(ThinkingLevel::Medium)),
+            settings_thinking_current_level(None, Some(ThinkingLevel::Medium), &[]),
             Some(ThinkingLevel::Medium)
         );
         assert_eq!(
-            settings_thinking_current_level(Some("bogus"), Some(ThinkingLevel::Low)),
+            settings_thinking_current_level(
+                Some("bogus"),
+                Some(ThinkingLevel::Low),
+                &[ThinkingLevel::Low]
+            ),
             Some(ThinkingLevel::Low)
         );
     }
