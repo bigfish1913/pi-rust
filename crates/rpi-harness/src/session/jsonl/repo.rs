@@ -42,6 +42,7 @@
 //! takes `JsonlSessionCreateOptions` / `JsonlSessionListOptions`) while still
 //! satisfying the crate-wide [`SessionRepo`] trait the `Session` facade consumes.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -105,16 +106,18 @@ fn validate_session_id(id: &str) -> SessionResult<()> {
 
 /// `--<cwd-with-leading-/-or-\-stripped-and-/-\-:-replaced-by-->--`.
 /// Mirrors TS `jsonlSessionDirectoryName`. Strips one leading `/` or `\`, then
-/// replaces every `/`, `\`, and `:` with `-`.
+/// replaces every `/`, `\`, and `:` with `-`. A Windows verbatim prefix
+/// (`\\?\`) is normalized away first, so its `?` never reaches the name.
 ///
 /// Public so callers that enumerate session files synchronously (the CLI's
 /// `/session` picker) can resolve the same per-cwd directory the repo writes
 /// into, instead of duplicating the encoding and drifting from the open path.
 pub fn jsonl_session_directory_name(cwd: &str) -> String {
+    let cwd = strip_verbatim_windows_prefix(cwd);
     let stripped = cwd
         .strip_prefix('/')
         .or_else(|| cwd.strip_prefix('\\'))
-        .unwrap_or(cwd);
+        .unwrap_or(cwd.as_ref());
     let replaced: String = stripped
         .chars()
         .map(|c| match c {
@@ -123,6 +126,32 @@ pub fn jsonl_session_directory_name(cwd: &str) -> String {
         })
         .collect();
     format!("--{replaced}--")
+}
+
+/// Rust's `canonicalize` returns Windows verbatim paths (`\\?\C:\...`,
+/// `\\?\UNC\server\share`) while Node's `realpath` returns the plain form.
+/// Encoding the prefix verbatim puts its `?` in the directory name, which
+/// Windows rejects with ERROR_INVALID_NAME. Normalize to the plain form the TS
+/// encoder sees; `UNC\` becomes a leading `\\`.
+///
+/// Only the Win32 spelling counts: `\\?\` with backslashes. Off Windows, `/`
+/// is the separator and `\`, `?` are ordinary name characters, so a real POSIX
+/// path such as `/\?/tmp` must keep its `?` and stay distinct from `/tmp`.
+/// The prefix's `?` is the only thing dropped; the rest is left untouched.
+fn strip_verbatim_windows_prefix(cwd: &str) -> Cow<'_, str> {
+    if !cwd.starts_with(r"\\?\") {
+        return Cow::Borrowed(cwd);
+    }
+    let rest = &cwd[4..];
+    let rest_bytes = rest.as_bytes();
+    let is_unc = rest_bytes.len() >= 4
+        && rest_bytes[..3].eq_ignore_ascii_case(b"UNC")
+        && rest_bytes[3] == b'\\';
+    if is_unc {
+        Cow::Owned(format!(r"\\{}", &rest[4..]))
+    } else {
+        Cow::Owned(rest.to_owned())
+    }
 }
 
 /// `<ISO-timestamp-with-:-and-.-replaced-by-->_<id>.jsonl`. Mirrors TS
@@ -989,6 +1018,91 @@ mod tests {
         // `C:\dev` (in TS/literal form): leading char is `C` (not a slash, no
         // strip), then `:` and `\` both → `-`, giving `C--dev`.
         assert_eq!(jsonl_session_directory_name("C:\\dev"), "--C--dev--");
+        // Windows `canonicalize` emits verbatim paths; `?` cannot appear in a
+        // directory name, so the prefix is removed before encoding.
+        assert_eq!(
+            jsonl_session_directory_name(r"\\?\C:\Users\bob"),
+            "--C--Users-bob--"
+        );
+        assert_eq!(
+            jsonl_session_directory_name(r"\\?\UNC\server\share\proj"),
+            "---server-share-proj--"
+        );
+        // The `UNC` designator is case-insensitive.
+        assert_eq!(
+            jsonl_session_directory_name(r"\\?\unc\server\share\proj"),
+            "---server-share-proj--"
+        );
+    }
+
+    /// `\` and `?` are legal POSIX name characters, so `/\?/tmp` is a real
+    /// absolute path. Normalizing it would collide with `/tmp` and hide the
+    /// project's existing sessions.
+    #[test]
+    fn posix_paths_keep_the_lookalike_prefix() {
+        assert_eq!(jsonl_session_directory_name("/tmp"), "--tmp--");
+        assert_eq!(jsonl_session_directory_name("/\\?/tmp"), "---?-tmp--");
+        assert_eq!(jsonl_session_directory_name("//?/tmp"), "---?-tmp--");
+        assert_ne!(
+            jsonl_session_directory_name("/\\?/tmp"),
+            jsonl_session_directory_name("/tmp")
+        );
+        assert_ne!(
+            jsonl_session_directory_name("//?/tmp"),
+            jsonl_session_directory_name("/tmp")
+        );
+    }
+
+    /// End-to-end guard for the verbatim-cwd failure: `create_dir` rejected the
+    /// `?` in `--?-C--...--` with ERROR_INVALID_NAME. A session created under
+    /// the verbatim spelling must land in the plain directory and be listable
+    /// under the plain spelling.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn verbatim_cwd_creates_and_lists_the_plain_session_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let verbatim = std::fs::canonicalize(&project)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            verbatim.starts_with(r"\\?\"),
+            "canonicalize should return a verbatim path: {verbatim}"
+        );
+        let plain = verbatim.strip_prefix(r"\\?\").unwrap().to_owned();
+        let root = temp.path().join("sessions");
+        let fs: Arc<dyn FileSystem> = Arc::new(rpi_tools::OsExecutionEnv::with_cwd(project));
+        let repo = JsonlSessionRepo::with_env_cwd(JsonlSessionRepoOptions {
+            fs,
+            sessions_root: root.to_string_lossy().into_owned(),
+            clock: Arc::new(FakeClock::new()),
+            ids: Arc::new(CounterIdGenerator::new()),
+        });
+
+        repo.create_typed(&JsonlSessionCreateOptions {
+            id: Some("verbatim-session".into()),
+            parent_session_id: None,
+            cwd: verbatim.clone(),
+            metadata: None,
+        })
+        .await
+        .unwrap();
+
+        let directory = root.join(jsonl_session_directory_name(&verbatim));
+        assert!(directory.is_dir(), "missing {}", directory.display());
+        assert!(!directory
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains('?'));
+        let listed = repo
+            .list_typed(&JsonlSessionListOptions { cwd: Some(plain) })
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "verbatim-session");
     }
 
     #[test]
