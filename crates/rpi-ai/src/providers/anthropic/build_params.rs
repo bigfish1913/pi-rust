@@ -1055,7 +1055,10 @@ fn resolve_strict(tool: &Tool, supports_strict_tools: bool) -> Option<bool> {
 /// full strict schema (parameters merged over `{type:object, properties, required}`);
 /// non-strict emits only the legacy `{type:object, properties, required}` shape.
 fn tool_input_schema(tool: &Tool, strict: Option<bool>) -> Value {
-    let params = tool.parameters.as_value();
+    // Read the model-facing projection (top-level combinators removed, branch parameters made
+    // visible). Strict eligibility and runtime validation still use the full schema.
+    let projected = crate::schema::wire_parameters(tool.parameters.as_value());
+    let params = &projected;
     let properties = params
         .get("properties")
         .cloned()
@@ -2409,6 +2412,39 @@ mod tests {
             schema["definitions"]["ReplaceEditJson"]["type"], "object",
             "definitions must accompany the $ref: {schema}"
         );
+    }
+
+    #[test]
+    fn strict_anthropic_tool_never_sends_a_top_level_combinator() {
+        let tool = Tool {
+            name: "pick".into(),
+            description: String::new(),
+            parameters: Schema::new(json!({
+                "type": "object",
+                "properties": {"x": {"type": "string"}},
+                "anyOf": [{"required": ["x"]}, {}]
+            })),
+            constrained_sampling: Some(crate::types::ConstrainedSamplingConfig::JsonSchema {
+                strict: crate::types::ConstrainedStrictness::Prefer,
+            }),
+        };
+        assert_eq!(resolve_strict(&tool, true), None, "strict is declined");
+        let only_branches = Tool {
+            name: "pick".into(),
+            description: String::new(),
+            parameters: Schema::new(json!({"oneOf":[
+                {"type":"object","properties":{"name":{"type":"string"}},"required":["name"]},
+                {"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}
+            ]})),
+            constrained_sampling: None,
+        };
+        let schema = tool_input_schema(&only_branches, None);
+        assert_eq!(schema["properties"]["name"]["type"], "string", "{schema}");
+        assert_eq!(schema["properties"]["id"]["type"], "integer", "{schema}");
+        for strict in [Some(true), None] {
+            let schema = tool_input_schema(&tool, strict);
+            assert!(schema.get("anyOf").is_none(), "{schema}");
+        }
     }
 
     #[test]
