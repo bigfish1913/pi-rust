@@ -999,7 +999,7 @@ pub(crate) fn native_tui_notice(installed: bool) -> String {
     } else {
         "Run `rpi install rpi-tui` to install the recommended TUI extension."
     };
-    format!("The built-in TUI no longer receives updates and will be removed in a future release.\n{action}")
+    format!("The built-in TUI no longer receives updates and will be removed in a future release.\n{action}\nFor simple line-by-line chat, run `rpi --console`.")
 }
 
 fn should_show_startup_listing(verbose: bool, quiet_startup: bool) -> bool {

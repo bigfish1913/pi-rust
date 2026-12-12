@@ -123,22 +123,20 @@ scoop install rpi                                     # Windows
 
 在 macOS 上，Homebrew 配方目前支持 Apple 芯片。Intel Mac 可以使用提供 `x86_64-apple-darwin` 产物的版本的预编译安装脚本，也可以运行 `cargo install rpi-cli`。[winget 安装清单正在审核](https://github.com/microsoft/winget-pkgs/pull/444745)。
 
-**安装并启动终端前端**
+**选择终端界面**
 
-安装宿主后，运行 `rpi install --help`。如果帮助中列出了 `rpi install rpi-tui` 示例，就可以使用下面的命令。Shell、PowerShell 和全局 npm 安装器会先提示，再自动安装推荐的 `rpi-tui` 扩展。安装失败时会显示重试命令。只支持 `--github` 的旧版宿主会显示手动安装说明。
-
-如果宿主支持简写，手动安装只需执行一次第一行。以后在项目目录运行第二行即可启动会话。
+直接运行 `rpi` 默认进入 TUI。安装宿主时只显示扩展安装命令，不会自动安装扩展。想体验推荐的 `rpi-tui`，执行一次安装命令，之后在项目目录运行 `rpi` 即可。
 
 ```sh
 rpi install rpi-tui
 rpi
 ```
 
-内置 TUI 已停止更新，将在后续版本移除。暂时仍可用 `rpi --native-tui` 启动内置界面。进入时会提示安装推荐的扩展，已安装时则提示用 `rpi --tui` 启动。
+如果只需要简单的逐行对话，直接运行 `rpi --console`，输入 `/exit` 退出。控制台无需安装扩展。
 
-已安装的扩展版本缺少工作区交接支持，或受信任的项目覆盖了终端显示设置时，本地会话自动使用内置界面。扩展下载失败时，内置界面仍可使用。
+未安装扩展时，`rpi` 仍会打开内置 TUI。内置 TUI 已停止更新，将在后续版本移除。暂时可用 `rpi --native-tui` 指定本次使用内置界面。扩展缺少工作区交接支持，或受信任的项目覆盖了终端显示设置时，本地会话也会回退到内置界面。
 
-若要跳过自动安装，Shell 安装脚本可加 `--without-tui`，PowerShell 可加 `-WithoutTui`，全局 npm 安装可设置 `RPI_INSTALL_TUI=0`。
+旧版宿主请以 `rpi install --help` 和 `rpi --help` 列出的命令为准。
 
 **从源码运行**
 
@@ -169,7 +167,8 @@ AgentEnd observed; tool ran against OsExecutionEnv.
 
 ```bash
 export ANTHROPIC_API_KEY=...          # 使用 OpenAI 时设置 OPENAI_API_KEY
-rpi                                   # 交互式终端界面
+rpi                                   # 默认进入 TUI
+rpi --console                         # 简单的逐行对话
 rpi -p "总结这份 README"               # 单次运行
 rpi --mode json -p "列出所有 crate"    # 机器可读的事件流
 rpi --mini -p "解释这个错误"           # 单次运行，结束后不保存会话

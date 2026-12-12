@@ -25,6 +25,12 @@ cargo install --path crates/rpi-cli --force
 
 `cargo install` 安装的是可执行文件；它不等同于 `rpi install`。后者用于安装由 `rpi-plugin-sdk` 构建的 Rust 动态库扩展。
 
+### 选择交互界面
+
+在终端运行 `rpi` 默认进入 TUI。宿主不会自动安装扩展。想体验推荐的终端界面，运行一次 `rpi install rpi-tui`，之后直接运行 `rpi`。未安装扩展时仍使用内置 TUI，该界面已停止更新，将在后续版本移除。
+
+简单对话可以使用 `rpi --console`，每行发送一条消息，输入 `/exit` 退出。即使已安装 TUI 扩展，也可以这样启动控制台。
+
 ### 从源码启动与构建
 
 本项目是 Rust Cargo workspace，不是 Node/npm 项目，根目录没有 `package.json`。在仓库根目录执行：
@@ -154,6 +160,7 @@ ANTHROPIC_AUTH_TOKEN=token
 --timeout <seconds>     LLM API 请求超时（默认 600）
 --stream-idle-timeout <seconds> 流式响应空闲超时（默认 300；0 禁用；独立于总超时）
 --thinking <level>      标准档位或当前模型声明的原生档位
+--console               逐行对话，无需 TUI 扩展
 --print, -p             单次运行并退出
 --mode text|json|rpc    输出模式
 --continue, -c          继续最近会话

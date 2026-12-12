@@ -1121,6 +1121,7 @@ fn native_tui_notice_recommends_install_or_launch() {
         let text = strip_ansi(&container.render(100).join("\n"));
         assert!(text.contains("no longer receives updates"));
         assert!(text.contains("will be removed"));
+        assert!(text.contains("rpi --console"));
         assert_eq!(text.contains("rpi install rpi-tui"), !installed);
         assert_eq!(text.contains("rpi --tui"), installed);
     }

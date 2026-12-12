@@ -129,8 +129,8 @@ class Fixture {
         if (mode == "legacy" && args.Length == 2 && args[0] == "install" && args[1] == "--help")
             System.Console.WriteLine("--github <owner/repo>");
         if (mode == "1" && args.Length == 2 && args[0] == "install") {
-            if (args[1] == "--help") System.Console.WriteLine("rpi install rpi-tui    Install the official frontend");
-            if (args[1] == "rpi-tui") return 17;
+            if (args[1] == "--help") System.Console.WriteLine("rpi install rpi-tui    Install the official frontend or run rpi --console");
+            if (args[1] == "rpi-tui") System.Console.WriteLine("unexpected installation");
         }
         System.Console.WriteLine("rpi fixture 0.3.19");
         return 0;
@@ -149,8 +149,8 @@ if [ "$RPI_INSTALLER_FIXTURE_TUI" = legacy ] && [ "$*" = "install --help" ]; the
     echo '--github <owner/repo>'
 elif [ "$RPI_INSTALLER_FIXTURE_TUI" = 1 ] && [ "$1" = install ]; then
     case "$2" in
-        --help) printf 'rpi install rpi-tui    Install the official frontend\n' ;;
-        rpi-tui) exit 17 ;;
+        --help) printf 'rpi install rpi-tui    Install the official frontend or run rpi --console\n' ;;
+        rpi-tui) echo "unexpected installation" ;;
     esac
 fi
 printf 'rpi fixture 0.3.19\n'
@@ -238,19 +238,18 @@ printf 'rpi fixture 0.3.19\n'
         Invoke-Test 'manual-tui-install' {} {
             Assert-Installed
             Assert-True ($TestState.Output -match 'rpi install rpi-tui --github pi-rust/rpi-extension') 'Missing manual install command.'
-            Assert-True ($TestState.Output -notmatch 'Installing the recommended') 'Legacy host attempted automatic installation.'
+            Assert-True ($TestState.Output -notmatch 'rpi --console') 'Legacy host advertised an unavailable console.'
         }
         $env:RPI_INSTALLER_FIXTURE_TUI = '1'
-        Invoke-Test 'optional-tui-install-failure' {} {
+        Invoke-Test 'tui-install-hint-only' {} {
             Assert-Installed
-            Assert-True ($TestState.Output -match 'Installing the recommended rpi-tui extension') 'Missing TUI installation notice.'
-            Assert-True ($TestState.Output -match 'Run "rpi install rpi-tui" to retry') 'Missing TUI retry command.'
-            Assert-True ($TestState.Output -match 'rpi can still start with the built-in TUI') 'Missing optional-frontend failure warning.'
-            Assert-True ($LASTEXITCODE -eq 0) 'Optional frontend failure changed the installation exit status.'
+            Assert-True ($TestState.Output -match 'rpi install rpi-tui') 'Missing optional extension command.'
+            Assert-True ($TestState.Output -match 'rpi --console') 'Missing console command.'
+            Assert-True ($TestState.Output -notmatch 'unexpected installation') 'Installer installed the extension without consent.'
         }
         Invoke-Test 'without-tui' { $TestState.Options.WithoutTui = $true } {
             Assert-Installed
-            Assert-True ($TestState.Output -notmatch 'built-in TUI|rpi-tui') 'Installer attempted to install the optional frontend.'
+            Assert-True ($TestState.Output -notmatch 'rpi --console|rpi-tui|unexpected installation') 'Installer attempted to install the optional frontend.'
         }
     }
     Write-Host 'All installer tests passed.'
