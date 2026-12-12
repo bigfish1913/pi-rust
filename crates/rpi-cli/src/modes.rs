@@ -2122,7 +2122,7 @@ where
             }
             "get_available_thinking_levels" => Ok(rpc_get_available_thinking_levels(&lane).await),
             "set_thinking_level" => rpc_set_thinking_level(&lane, &msg).await,
-            "get_available_tools" => Ok(rpc_get_available_tools(&lane, harness).await),
+            "get_available_tools" => rpc_get_available_tools(&lane, harness).await,
             "set_active_tools" => rpc_set_active_tools(&lane, &msg).await,
             "ping" => Ok(serde_json::json!({"pong": true})),
             other => Err(format!("unknown command type: {other}")),
@@ -3702,34 +3702,35 @@ async fn rpc_configure_external_tools(
 async fn rpc_get_available_tools(
     lane: &Arc<dyn AgentLane>,
     harness: &AgentHarness,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, String> {
     let editable = !harness.has_exact_resources();
-    let effective: Vec<String> = harness
+    // An empty list has policy-dependent meaning. A failed read must never
+    // appear as a valid empty selection in an editable picker.
+    let context = harness
         .execution_context()
-        .ok()
-        .and_then(|value| serde_json::from_value(value["tools"].clone()).ok())
-        .unwrap_or_default();
+        .map_err(|error| error.to_string())?;
+    let effective: Vec<String> =
+        serde_json::from_value(context["tools"].clone()).map_err(|error| error.to_string())?;
     let active = if editable {
-        lane.get_active_tools().await.unwrap_or_default()
+        lane.get_active_tools()
+            .await
+            .map_err(|error| error.to_string())?
     } else {
         effective.clone()
     };
     let tools = harness
         .get_tools()
         .await
-        .map(|tools| {
-            tools
-                .iter()
-                .map(|tool| tool.tool.schema().name.clone())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_else(|_| active.clone());
-    serde_json::json!({
+        .map_err(|error| error.to_string())?
+        .iter()
+        .map(|tool| tool.tool.schema().name.clone())
+        .collect::<Vec<_>>();
+    Ok(serde_json::json!({
         "tools": tools,
         "activeTools": active,
         "effectiveActiveTools": effective,
         "toolsEditable": editable
-    })
+    }))
 }
 
 async fn rpc_set_model(
