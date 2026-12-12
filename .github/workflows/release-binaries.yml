@@ -239,14 +239,21 @@ jobs:
       - name: Resolve version
         id: version
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          version="${{ inputs.version }}"
+          version="$REQUESTED_VERSION"
           if [[ -z "${version}" ]]; then
             version="$(cargo metadata --no-deps --format-version 1 --locked \
               | jq -r '.packages[] | select(.name == "rpi-cli") | .version' | head -n 1)"
           fi
           if [[ -z "${version}" || "${version}" == "null" ]]; then
             echo "Could not determine the rpi-cli workspace version." >&2
+            exit 1
+          fi
+          if [[ "$version" != 1.* || "$RELEASE_TAG" != "v$version" ]]; then
+            echo "Host binary releases require a matching 1.x tag and version" >&2
             exit 1
           fi
           echo "version=${version}" >> "${GITHUB_OUTPUT}"

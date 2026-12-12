@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Compute the next release version for the rpi-* crate family.
 #
-#   bash scripts/next-version.sh [patch|minor|major|none]
+#   bash scripts/next-version.sh [patch|minor|none]
 #
-# `patch` (the default), `minor` and `major` increment the highest released
+# `patch` (the default) and `minor` increment the highest released
 # `vX.Y.Z` git tag. The workspace version in Cargo.toml wins whenever it is
 # already ahead of every tag: that means a bump was prepared (or a release was
 # interrupted before its tag shipped) and must not be incremented twice.
@@ -20,8 +20,9 @@ set -euo pipefail
 
 kind="${1:-patch}"
 case "$kind" in
-  patch|minor|major|none) ;;
-  *) echo "error: unknown bump '$kind' (expected patch|minor|major|none)" >&2; exit 1 ;;
+  patch|minor|none) ;;
+  major) echo "error: host releases must stay on 1.x" >&2; exit 1 ;;
+  *) echo "error: unknown bump '$kind' (expected patch|minor|none)" >&2; exit 1 ;;
 esac
 
 workspace="$(grep -m1 -oE '^version = "[0-9]+\.[0-9]+\.[0-9]+"' Cargo.toml \
@@ -45,6 +46,7 @@ is_newer() {
 # A prepared-but-unreleased workspace version is reused verbatim: the tree may
 # already be bumped, committed and even tagged locally by an interrupted run.
 if is_newer "$workspace" "$tagged" || [[ "$kind" == "none" ]]; then
+  [[ "$workspace" == 1.* ]] || { echo "error: host releases must stay on 1.x" >&2; exit 1; }
   echo "$workspace"
   exit 0
 fi
@@ -54,6 +56,6 @@ major="${major:-0}"; minor="${minor:-0}"; patch="${patch:-0}"
 case "$kind" in
   patch) patch=$((patch + 1)) ;;
   minor) minor=$((minor + 1)); patch=0 ;;
-  major) major=$((major + 1)); minor=0; patch=0 ;;
 esac
+[[ "$major" == 1 ]] || { echo "error: host releases must stay on 1.x" >&2; exit 1; }
 echo "$major.$minor.$patch"
