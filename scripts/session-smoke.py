@@ -344,14 +344,16 @@ def console_scenario(binary, root):
     try:
         env = environment(root, model)
 
-        def run(*args, data=None, stdin=None):
-            return subprocess.run(
-                [str(binary), "--console", "--no-session", "--no-extensions", "--no-approve",
-                 "--no-context-files", "--no-skills", "--no-prompt-templates", *args],
-                env=env, cwd=root / "workspace", input=data, stdin=stdin,
-                capture_output=True, timeout=TIMEOUT)
+        command = [str(binary), "--console", "--no-session", "--no-extensions", "--no-approve",
+                   "--no-context-files", "--no-skills", "--no-prompt-templates"]
+        options = dict(env=env, cwd=root / "workspace", stderr=subprocess.PIPE)
 
-        for flag in ("--web", "--webserver", "--webserver=help", "--native-host=work"):
+        def run(*args, data=None, stdin=None, stdout=subprocess.PIPE):
+            return subprocess.run([*command, *args], input=data, stdin=stdin, stdout=stdout,
+                                  timeout=TIMEOUT, **options)
+
+        for flag in ("--web", "--webserver", "--webserver=help", "--native-host=work",
+                     "--acp", "--mcp", "--http", "--webui=openwebui"):
             result = run(flag, data=b"unused\n")
             assert result.returncode == 2 and b"--console" in result.stderr, result
 
@@ -378,6 +380,35 @@ def console_scenario(binary, root):
         assert result.returncode == 0, result
         assert result.stdout.splitlines() == [b"COMPLETED:FIRST", b"COMPLETED:SECOND"], result
         assert len(model.calls) == 3, model.calls
+
+        # Losing stdout must neither panic nor submit the next piped prompt.
+        for data, calls in [(b"/help\n", 0), (b"FIRST\nUNUSED\n", 1)]:
+            before = len(model.calls)
+            reader, writer = os.pipe()
+            os.close(reader)
+            try:
+                result = run(data=data, stdout=writer)
+                assert result.returncode == 1 and b"panic" not in result.stderr, result
+                assert len(model.calls) == before + calls, model.calls
+            finally:
+                os.close(writer)
+
+        # Hold the provider response AND the input pipe open. The process must
+        # cancel the active turn and exit without waiting for either EOF.
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **options)
+        try:
+            proc.stdin.write(b"CRASH_PENDING\n")
+            proc.stdin.flush()
+            assert model.entered.wait(TIMEOUT), "console prompt did not start"
+            proc.stdin.write(b"/abort\n")
+            proc.stdin.flush()
+            assert proc.wait(timeout=10) == 1
+            assert b"aborted" in proc.stderr.read() and not proc.stdout.read()
+        finally:
+            model.release.set()
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=TIMEOUT)
     finally:
         model.close()
 

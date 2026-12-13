@@ -993,11 +993,31 @@ fn preferred_project_setting<T>(
     project_settings.iter().find_map(field)
 }
 
-pub(crate) fn native_tui_notice(installed: bool) -> String {
-    let action = if installed {
-        "Run `rpi --tui` to use the installed rpi-tui extension for a local session."
-    } else {
-        "Run `rpi install rpi-tui` to install the recommended TUI extension."
+pub(crate) enum TuiExtension {
+    Missing,
+    Skipped,
+    Inactive,
+    Ready,
+}
+
+impl TuiExtension {
+    pub(crate) fn unavailable(skipped: bool) -> Self {
+        if !crate::install::tui_package_registered() {
+            Self::Missing
+        } else if skipped {
+            Self::Skipped
+        } else {
+            Self::Inactive
+        }
+    }
+}
+
+pub(crate) fn native_tui_notice(extension: TuiExtension) -> String {
+    let action = match extension {
+        TuiExtension::Ready => "Run `rpi --tui` to use the installed rpi-tui extension for a local session.",
+        TuiExtension::Missing => "Run `rpi install rpi-tui` to install the recommended TUI extension.",
+        TuiExtension::Skipped => "This launch skips the installed rpi-tui extension. Run `rpi` to enable automatic selection.",
+        TuiExtension::Inactive => "rpi-tui is installed but inactive. Check extension settings and startup warnings.\nIf the installation is damaged, run `rpi install rpi-tui --force`.",
     };
     format!("The built-in TUI no longer receives updates and will be removed in a future release.\n{action}\nFor simple line-by-line chat, run `rpi --console`.")
 }
@@ -1347,13 +1367,18 @@ pub(crate) async fn interactive_tui_with_terminal(
     // session — render its prior user/assistant transcript so the user sees
     // where they left off (tool executions are skipped: their live display
     // belongs to the current run, and replaying old results would be noise).
-    let initial_transformer = build_markdown_transformer(
-        reload_context
-            .extension_session
-            .lock()
-            .unwrap()
-            .snapshot_arc(),
-    );
+    let snapshot = reload_context
+        .extension_session
+        .lock()
+        .unwrap()
+        .snapshot_arc();
+    // A file in the package registry does not establish that registration
+    // succeeded. Never point a failed explicit --tui launch back at itself.
+    let tui_ready = !args.unknown_flags.contains_key("tui")
+        && snapshot
+            .as_ref()
+            .is_some_and(|registry| registry.flags().iter().any(|flag| flag.name == "tui"));
+    let initial_transformer = build_markdown_transformer(snapshot);
     // A normal launch creates a fresh session and must not replay records from
     // another/project harness. Only explicit restore/fork modes render prior
     // conversation history. This fixes stale prompts appearing every startup.
@@ -1579,10 +1604,12 @@ pub(crate) async fn interactive_tui_with_terminal(
     }
 
     // Put this launch-only note below any restored transcript, outside model history.
-    add_note_message(
-        &state.notice_container(),
-        &native_tui_notice(crate::install::installed_tui_library().is_some()),
-    );
+    let frontend = if tui_ready {
+        TuiExtension::Ready
+    } else {
+        TuiExtension::unavailable(args.no_extensions || args.dev_local_only || args.project_only)
+    };
+    add_note_message(&state.notice_container(), &native_tui_notice(frontend));
 
     let _compaction_watcher = harness.watch({
         let state = Arc::clone(&state);

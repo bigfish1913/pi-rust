@@ -11,7 +11,7 @@
 //!
 //! All three drive the same `AgentHarness` via `AgentLane::prompt_text`.
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::Write;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
@@ -173,11 +173,11 @@ async fn print_to(
             }
             _ => {
                 let text = assistant_text(m);
-                let _ = out.write_all(text.as_bytes());
-                if !text.ends_with('\n') {
-                    let _ = out.write_all(b"\n");
+                let newline = if text.ends_with('\n') { "" } else { "\n" };
+                if let Err(error) = write!(out, "{text}{newline}").and_then(|_| out.flush()) {
+                    eprintln!("error writing output: {error}");
+                    return crate::app::EXIT_RUNTIME;
                 }
-                let _ = out.flush();
             }
         }
     }
@@ -3998,80 +3998,8 @@ pub(crate) async fn interactive_with_terminal(
     code
 }
 
-/// Line-oriented chat selected by `--console` or used when the TUI is unavailable.
-pub async fn interactive_repl(
-    harness: &AgentHarness,
-    args: &Args,
-    initial: Option<String>,
-    extra_messages: &[String],
-    initial_images: Vec<ImageContent>,
-) -> i32 {
-    let stdin = std::io::stdin();
-    let interactive = stdin.is_terminal() && std::io::stdout().is_terminal();
-    if interactive {
-        println!("rpi console. Type /help for commands or /exit to quit.\n");
-    }
-
-    let mut prompts = initial.into_iter().chain(extra_messages.iter().cloned());
-    let mut images = initial_images;
-    // Expanded @file contents are prompt data, even when they look like commands.
-    let mut has_attachments = !args.file_args.is_empty() || !images.is_empty();
-    let mut status = 0;
-    loop {
-        let prompt = if let Some(prompt) = prompts.next() {
-            prompt
-        } else {
-            if interactive {
-                print!("> ");
-                let _ = std::io::stdout().flush();
-            }
-            let mut line = String::new();
-            match stdin.lock().read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(error) => {
-                    eprintln!("error reading console input: {error}");
-                    return crate::app::EXIT_RUNTIME;
-                }
-            }
-            if line.trim().is_empty() {
-                continue;
-            }
-            line.trim().to_owned()
-        };
-
-        if !std::mem::take(&mut has_attachments) {
-            match prompt.trim() {
-                "/exit" | "/quit" => break,
-                "/abort" => {
-                    let _ = harness.lane("main").abort().await;
-                    eprintln!("(aborted)");
-                    continue;
-                }
-                command if command.split_whitespace().next() == Some("/help") => {
-                    println!("Enter one message per line. /help shows this help. /exit or /quit closes the console.");
-                    continue;
-                }
-                _ => {}
-            }
-        }
-
-        // Share print mode's error, cancellation and persistence handling, but
-        // emit every reply. Never consume the next piped command after a failure.
-        status = print(
-            harness,
-            args,
-            Some(prompt),
-            &[],
-            std::mem::take(&mut images),
-        )
-        .await;
-        if status != 0 && !interactive {
-            break;
-        }
-    }
-    status
-}
+mod console;
+pub use console::interactive_repl;
 
 /// Neither print mode nor the console has a transcript export command.
 fn session_storage_notice(message: &str) -> String {

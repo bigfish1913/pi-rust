@@ -245,6 +245,12 @@ impl InstallOptions {
     }
 }
 
+pub(crate) fn tui_package_registered() -> bool {
+    installed_native_packages()
+        .iter()
+        .any(|package| package.name == TUI_PACKAGE)
+}
+
 pub(crate) fn installed_tui_library() -> Option<PathBuf> {
     let directory = crate::config::agent_dir().ok()?.join("extensions");
     let package = installed_native_packages()

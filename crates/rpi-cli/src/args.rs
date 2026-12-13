@@ -814,11 +814,17 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
         })
     };
     if result.console() {
+        // Reject competing stdio owners even when their extensions are absent.
+        // Otherwise the console could forward protocol frames to the model.
+        for name in ["tui", "web", "webserver", "acp", "mcp", "http", "webui"] {
+            if enabled(name) {
+                result
+                    .errors
+                    .push(format!("--console cannot be combined with --{name}"));
+            }
+        }
         for (present, flag) in [
             (result.native_tui, "--native-tui"),
-            (enabled("tui"), "--tui"),
-            (enabled("web"), "--web"),
-            (enabled("webserver"), "--webserver"),
             (
                 result.unknown_flags.contains_key("native-host"),
                 "--native-host",
@@ -1381,6 +1387,10 @@ mod tests {
             "--web",
             "--webserver",
             "--webserver=help",
+            "--acp",
+            "--mcp",
+            "--http",
+            "--webui=openwebui",
             "--native-host=work",
             "--server",
             "-p",
