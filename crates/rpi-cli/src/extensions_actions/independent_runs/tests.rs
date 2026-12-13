@@ -49,6 +49,7 @@ fn job(owner: u64) -> Arc<Job> {
         cancel: CancellationToken::new(),
         invocation_signal: None,
         state: Mutex::new(State::default()),
+        settled: Condvar::new(),
         observation: Arc::new(ObservedChild::new(
             "child".into(),
             "parent".into(),
@@ -618,3 +619,105 @@ async fn independent_run_with_zero_max_turns_completes_35_turns() {
 
 mod invocation;
 mod security;
+
+#[test]
+fn watchdog_settles_a_child_that_is_never_polled() {
+    let job = job(1);
+    let submitted_at = Instant::now();
+    let mut limits = WatchdogLimits::new(10);
+    limits.startup = Duration::ZERO;
+    let worker = job.clone();
+    std::thread::spawn(move || worker.watch(submitted_at, limits))
+        .join()
+        .unwrap();
+
+    assert!(job.cancel.is_cancelled());
+    let state = job.state.lock().unwrap();
+    assert!(state.finished_ms.is_some());
+    assert!(state.error.as_deref().unwrap().contains("did not start"));
+}
+
+#[test]
+fn watchdog_first_model_window_starts_at_agent_start_and_accepts_retries() {
+    let job = job(1);
+    let submitted_at = Instant::now();
+    job.observe(AgentEvent::TurnStart);
+    let limits = WatchdogLimits::new(1800);
+    {
+        let state = job.state.lock().unwrap();
+        assert_eq!(
+            limits.next_deadline(submitted_at, &state).0,
+            submitted_at + limits.startup
+        );
+    }
+    job.observe(AgentEvent::AgentStart);
+    {
+        let state = job.state.lock().unwrap();
+        let (deadline, failure) = limits.next_deadline(submitted_at, &state);
+        assert_eq!(
+            deadline,
+            state.agent_started_at.unwrap() + limits.first_model
+        );
+        assert!(failure.contains("no model progress"));
+    }
+    job.observe(AgentEvent::RetryScheduled {
+        attempt: 1,
+        max_retries: 3,
+        delay_ms: 1000,
+        error: "fixture".into(),
+    });
+    let state = job.state.lock().unwrap();
+    assert_eq!(
+        limits.next_deadline(submitted_at, &state).0,
+        submitted_at + limits.run_timeout + limits.timeout_grace
+    );
+}
+
+#[test]
+fn watchdog_settles_a_started_child_without_model_progress() {
+    let job = job(1);
+    let submitted_at = Instant::now();
+    job.observe(AgentEvent::AgentStart);
+    let mut limits = WatchdogLimits::new(10);
+    limits.first_model = Duration::ZERO;
+    job.watch(submitted_at, limits);
+    assert!(job.cancel.is_cancelled());
+    assert!(job
+        .state
+        .lock()
+        .unwrap()
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("no model progress"));
+}
+
+#[test]
+fn watchdog_honors_overall_bound_and_preserves_terminal_state() {
+    let job = job(1);
+    let mut limits = WatchdogLimits::new(0);
+    limits.timeout_grace = Duration::ZERO;
+    job.observe(AgentEvent::AgentStart);
+    job.watch(Instant::now(), limits);
+    assert!(job.cancel.is_cancelled());
+    assert!(!job.fail("later failure"));
+    assert!(job
+        .state
+        .lock()
+        .unwrap()
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("(watchdog)"));
+}
+
+#[test]
+fn watchdog_does_not_cancel_an_already_completed_child() {
+    let job = job(1);
+    job.complete(completed_outcome(), 1);
+    job.watch(Instant::now(), WatchdogLimits::new(10));
+    assert!(!job.cancel.is_cancelled());
+    let state = job.state.lock().unwrap();
+    assert!(state.result.is_some());
+    assert!(state.error.is_none());
+}
