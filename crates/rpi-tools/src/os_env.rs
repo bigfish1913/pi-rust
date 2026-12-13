@@ -1884,8 +1884,8 @@ mod stdin_transport_tests {
     /// The script body must exceed the OS pipe buffer (64 KiB on Linux and
     /// Windows) so a shell that stops reading stdin blocks the writer. ~264 KiB
     /// is four times that; the 2 MiB this replaced made the upload itself take
-    /// ~3.4 s on Windows (Cygwin reads a pipe 4 KiB at a time), longer than the
-    /// deadline some callers used to assert against.
+    /// ~3.4 s on Windows (measured ~630 KiB/s through a Cygwin pipe), longer
+    /// than the deadline the test used to assert against.
     fn long_script(first: &str, last: &str) -> String {
         format!(
             "{first}\n{}{last}\n",
@@ -1906,6 +1906,14 @@ mod stdin_transport_tests {
         let timeout = resolve_timeout(options.timeout)?;
         env.exec_configured(script, options, None, config, timeout, env.cwd.clone())
             .await
+    }
+
+    #[test]
+    fn the_fixture_exceeds_the_stdin_pipe_buffer() {
+        // The peer tests need a writer that cannot finish before the shell
+        // reads stdin; keep the script body above the 64 KiB pipe buffer even
+        // if the fixture is trimmed again.
+        assert!(long_script("", "").len() > 64 * 1024);
     }
 
     #[tokio::test]
