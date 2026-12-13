@@ -68,7 +68,23 @@ pub fn create_powershell_tool(context: &ExecutionToolContext) -> Arc<dyn AgentTo
 /// silently ran 5.1: CLIXML/progress-stream noise, ANSI-GBK output and
 /// `NativeCommandError` wrapping. Pure function so the resolution order is
 /// testable on every host OS.
-fn resolve_powershell_program(program_files: Option<&str>, path: Option<&str>) -> PathBuf {
+///
+/// `RPI_POWERSHELL_PATH` pins the interpreter when the search picks the wrong
+/// one. It is used verbatim (a path or a program name), so a host with a
+/// shadowing `pwsh` and a user who needs 5.1 do not have to edit `PATH`.
+const PROGRAM_OVERRIDE_ENV: &str = "RPI_POWERSHELL_PATH";
+
+fn resolve_powershell_program(
+    program_override: Option<&str>,
+    program_files: Option<&str>,
+    path: Option<&str>,
+) -> PathBuf {
+    if let Some(program) = program_override
+        .map(str::trim)
+        .filter(|program| !program.is_empty())
+    {
+        return PathBuf::from(program);
+    }
     if let Some(path) = path {
         for dir in std::env::split_paths(path) {
             let candidate = dir.join("pwsh.exe");
@@ -171,6 +187,7 @@ impl AgentTool for PowerShellTool {
         let command = encoded;
         let program = if cfg!(windows) {
             resolve_powershell_program(
+                std::env::var(PROGRAM_OVERRIDE_ENV).ok().as_deref(),
                 std::env::var("ProgramFiles").ok().as_deref(),
                 std::env::var("PATH").ok().as_deref(),
             )
@@ -399,21 +416,45 @@ mod tests {
         let fixed = touch(&program_files.join("PowerShell").join("7"), "pwsh.exe");
         let path = on_path.to_string_lossy().into_owned();
         let pf = program_files.to_string_lossy().into_owned();
-        assert_eq!(resolve_powershell_program(Some(&pf), Some(&path)), pwsh);
+        assert_eq!(
+            resolve_powershell_program(None, Some(&pf), Some(&path)),
+            pwsh
+        );
         // Without a PATH hit the fixed install still beats 5.1.
-        assert_eq!(resolve_powershell_program(Some(&pf), None), fixed);
+        assert_eq!(resolve_powershell_program(None, Some(&pf), None), fixed);
         // An empty PATH still falls through to the fixed install when present.
-        assert_eq!(resolve_powershell_program(Some(&pf), Some("")), fixed);
+        assert_eq!(resolve_powershell_program(None, Some(&pf), Some("")), fixed);
         // With neither a PATH hit nor a fixed install, 5.1 remains
         // (resolved by CreateProcess). A stale ProgramFiles path must not be
         // treated as a hit.
         let missing_pf = tmp.path().join("no-such-program-files");
         assert_eq!(
-            resolve_powershell_program(Some(&missing_pf.to_string_lossy()), None),
+            resolve_powershell_program(None, Some(&missing_pf.to_string_lossy()), None),
             PathBuf::from("powershell.exe")
         );
         assert_eq!(
-            resolve_powershell_program(None, None),
+            resolve_powershell_program(None, None, None),
+            PathBuf::from("powershell.exe")
+        );
+    }
+
+    /// Regression for #622: the encoding fix only reaches a host that resolves
+    /// Windows PowerShell 5.1, and CI resolves `pwsh` 7 first. The override
+    /// lets the encoded-command test pin 5.1 on those hosts.
+    #[test]
+    fn program_override_wins_over_path_and_fixed_install() {
+        let pinned = PathBuf::from("C:\\Program Files\\WindowsPowerShell\\v1.0\\powershell.exe");
+        assert_eq!(
+            resolve_powershell_program(
+                Some(&pinned.to_string_lossy()),
+                Some("C:\\PF"),
+                Some("C:\\bin")
+            ),
+            pinned
+        );
+        // Blank overrides are not a pin: resolution keeps its normal order.
+        assert_eq!(
+            resolve_powershell_program(Some("   "), Some("C:\\PF"), Some("C:\\bin")),
             PathBuf::from("powershell.exe")
         );
     }
@@ -426,7 +467,7 @@ mod tests {
         std::fs::create_dir_all(&empty).unwrap();
         let path = empty.to_string_lossy().into_owned();
         assert_eq!(
-            resolve_powershell_program(None, Some(&path)),
+            resolve_powershell_program(None, Some(&path), None),
             PathBuf::from("powershell.exe")
         );
     }
@@ -474,7 +515,7 @@ mod review_probes {
     }
 
     #[test]
-    fn review270_wrapper_requests_utf8_before_the_script_runs() {
+    fn console_encoding_wrapper_requests_utf8_before_the_script_runs() {
         // Windows PowerShell 5.1 encodes its own text with the console code
         // page, so characters outside it are already `?` before the pipe.
         let wrapper = wrapper_for("C:\\temp\\x.ps1");

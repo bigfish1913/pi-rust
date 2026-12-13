@@ -274,7 +274,7 @@ rpi --connect 127.0.0.1:9899
 
 ## 4. 内置工具
 
-默认工具包含 Pi 的 `read`、`bash`、`edit`、`write`，以及 rpi 自带的只读 `docs` 文档查询工具。Windows 上还会默认注册 `powershell`。`docs` 可以查询使用手册、扩展开发、Agent 项目结构、Rust 调试和架构说明。
+默认工具包含 Pi 的 `read`、`bash`、`edit`、`write`，以及 rpi 自带的只读 `docs` 文档查询工具。Windows 上还会默认注册 `powershell`，它优先使用 `PATH` 里的 `pwsh`，其次是 `%ProgramFiles%\PowerShell\7\pwsh.exe`，最后回退到 Windows PowerShell 5.1；需要固定解释器时把 `RPI_POWERSHELL_PATH` 设为可执行文件路径。`docs` 可以查询使用手册、扩展开发、Agent 项目结构、Rust 调试和架构说明。
 
 `read` 可用 `offset` 和 `limit` 分页，预览最多返回 2,000 行或 50 KiB。本地大文本按块扫描来计算准确的行数和续读位置，内存只保留有限的预览。可识别的图片仍作为附件读取。
 
