@@ -64,6 +64,9 @@ class Model:
                     messages = body["messages"]
                     last_user = max(i for i, m in enumerate(messages) if m["role"] == "user")
                     prompt = text(messages[last_user].get("content"))
+                    if prompt == "CONSOLE_DENIED":
+                        self.send_error(401, "simulated console authentication failure")
+                        return
                     # runResume is a custom transcript notice projected as a
                     # provider user message, not a duplicated user prompt.
                     if prompt == "Continuing the run that was interrupted (resume 1 of 3).":
@@ -335,6 +338,84 @@ def message_view(messages):
             for m in messages]
 
 
+def console_scenario(binary, root):
+    root.mkdir()
+    model = Model(root)
+    try:
+        env = environment(root, model)
+
+        command = [str(binary), "--console", "--no-session", "--no-extensions", "--no-approve",
+                   "--no-context-files", "--no-skills", "--no-prompt-templates"]
+        options = dict(env=env, cwd=root / "workspace", stderr=subprocess.PIPE)
+
+        def run(*args, data=None, stdin=None, stdout=subprocess.PIPE):
+            return subprocess.run([*command, *args], input=data, stdin=stdin, stdout=stdout,
+                                  timeout=TIMEOUT, **options)
+
+        for flag in ("--web", "--webserver", "--webserver=help", "--native-host=work",
+                     "--acp", "--mcp", "--http", "--webui=openwebui"):
+            result = run(flag, data=b"unused\n")
+            assert result.returncode == 2 and b"--console" in result.stderr, result
+
+        result = run(data=b"/help\n/exit\n")
+        assert result.returncode == 0 and b"/exit" in result.stdout, result
+        result = run(data=b"\xff\nunused\n")
+        assert result.returncode == 1 and b"error reading console input" in result.stderr, result
+        assert not model.calls, model.calls
+
+        if os.name == "posix":
+            master, slave = os.openpty()
+            try:
+                os.write(master, b"/exit\n")
+                result = run(stdin=slave)
+                assert result.returncode == 0 and not result.stdout, result
+            finally:
+                os.close(slave)
+                os.close(master)
+
+        result = run(data=b"CONSOLE_DENIED\nunused\n")
+        assert result.returncode == 1 and b"401" in result.stderr, result
+        assert len(model.calls) == 1, model.calls
+        result = run("FIRST", data=b"SECOND\n/quit\nUNUSED\n")
+        assert result.returncode == 0, result
+        assert result.stdout.splitlines() == [b"COMPLETED:FIRST", b"COMPLETED:SECOND"], result
+        assert len(model.calls) == 3, model.calls
+
+        # Losing stdout must neither panic nor submit the next piped prompt.
+        for data, calls in [(b"/help\n", 0), (b"FIRST\nUNUSED\n", 1)]:
+            before = len(model.calls)
+            reader, writer = os.pipe()
+            os.close(reader)
+            try:
+                result = run(data=data, stdout=writer)
+                assert result.returncode == 1 and b"panic" not in result.stderr, result
+                assert len(model.calls) == before + calls, model.calls
+            finally:
+                os.close(writer)
+
+        # Hold the provider response AND the input pipe open. The process must
+        # cancel the active turn and exit without waiting for either EOF.
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **options)
+        try:
+            proc.stdin.write(b"CRASH_PENDING\n")
+            proc.stdin.flush()
+            assert model.entered.wait(TIMEOUT), "console prompt did not start"
+            # A short burst of queued lines must not mask the control command.
+            before = len(model.calls)
+            proc.stdin.write(b"\n" * 16 + b"QUEUED\n" * 64 + b"/abort\n")
+            proc.stdin.flush()
+            assert proc.wait(timeout=10) == 1
+            assert b"aborted" in proc.stderr.read() and not proc.stdout.read()
+            assert len(model.calls) == before, model.calls
+        finally:
+            model.release.set()
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=TIMEOUT)
+    finally:
+        model.close()
+
+
 def scenario(binary, root, encoding, extensions):
     model, hosts = Model(root), []
     try:
@@ -474,6 +555,8 @@ def main():
     results = []
     dump(diagnostics / "inputs.json", {"rpi": str(binary), "extensions": list(map(str, extensions))})
     encodings = ("compact-deltas", "snapshot") if args.encoding == "both" else (args.encoding,)
+    console_scenario(binary, diagnostics / "console")
+    print("PASS console", flush=True)
     for encoding in encodings:
         root = diagnostics / encoding
         root.mkdir()

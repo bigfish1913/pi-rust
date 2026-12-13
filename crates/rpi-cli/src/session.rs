@@ -745,11 +745,13 @@ fn prepare_extensions_inner(
         BuildError::HarnessCreate(format!("no tokio runtime for action bridge: {e}"))
     })?;
     let catalog = Vec::new();
+    let mut extension_flags = args.unknown_flags.clone();
+    extension_flags.remove("console");
     let (action_host, harness_cell) = crate::extensions_actions::HarnessActionHost::new_empty(
         catalog.clone(),
         cwd.to_path_buf(),
         runtime.clone(),
-        args.unknown_flags.clone(),
+        extension_flags,
         tool_context.clone(),
     );
     let action_host = Arc::new(
