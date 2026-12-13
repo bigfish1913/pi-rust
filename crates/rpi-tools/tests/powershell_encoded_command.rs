@@ -17,6 +17,11 @@
 
 use std::sync::{Arc, Once};
 
+use rpi_agent::error::AgentError;
+use rpi_agent::types::{AgentToolResult, TextContentOrImage, ToolResultPartial};
+use rpi_tools::{ExecutionToolContext, OsExecutionEnv};
+use tokio_util::sync::CancellationToken;
+
 /// Pin the interpreter once per test process: the tool reads the override on
 /// every call, so later probes inherit it without touching the environment
 /// again.
@@ -25,29 +30,34 @@ fn pin_windows_powershell_51() {
     PIN.call_once(|| std::env::set_var("RPI_POWERSHELL_PATH", "powershell.exe"));
 }
 
-use rpi_agent::types::{TextContentOrImage, ToolResultPartial};
-use rpi_tools::{ExecutionToolContext, OsExecutionEnv};
-use tokio_util::sync::CancellationToken;
-
-async fn run(command: &str) -> String {
+/// Run one command through the real tool and return its terminal result.
+async fn run_result(command: &str) -> Result<AgentToolResult, AgentError> {
     pin_windows_powershell_51();
     let tmp = tempfile::tempdir().unwrap();
     let env = Arc::new(OsExecutionEnv::with_cwd(tmp.path().to_path_buf()));
     let context = ExecutionToolContext::new(env, None);
     let tool = rpi_tools::create_powershell_tool(&context);
-    let result = tool
-        .execute(
-            "review270",
-            serde_json::json!({ "command": command, "timeout": 30.0 }),
-            CancellationToken::new(),
-            Arc::new(|_update: ToolResultPartial| {}),
-        )
-        .await
-        .expect("PowerShell tool must not report a parser/command error");
+    tool.execute(
+        "probe",
+        serde_json::json!({ "command": command, "timeout": 30.0 }),
+        CancellationToken::new(),
+        Arc::new(|_update: ToolResultPartial| {}),
+    )
+    .await
+}
+
+fn text(result: &AgentToolResult) -> String {
     match &result.content[0] {
         TextContentOrImage::Text(text) => text.text.clone(),
         other => panic!("expected text output, got {other:?}"),
     }
+}
+
+async fn run(command: &str) -> String {
+    let result = run_result(command)
+        .await
+        .expect("PowerShell tool must not report a parser/command error");
+    text(&result)
 }
 
 async fn assert_real_stdout_and_empty_stderr(command: &str, expected_stdout: &str) -> String {
@@ -111,4 +121,74 @@ async fn console_output_keeps_characters_outside_the_ansi_code_page() {
         output.contains("中文") && output.contains("错误"),
         "CJK text must survive both streams: {output:?}"
     );
+}
+
+/// The staged script is dot-sourced, so the wrapper used to report the
+/// dot-source call's success and turn every one of these failures into
+/// `isError: false`. Keep the check on `details`, not just the message: a
+/// transcript could contain an error record while the tool still claimed
+/// success.
+#[tokio::test]
+async fn failed_commands_report_a_failing_exit_code() {
+    for command in [
+        "cmd /c exit 7",
+        "Get-Item C:\\rpi-missing-exit-status",
+        "Write-Error 'failed'",
+        // Windows PowerShell 5.1 turns redirected native stderr into error
+        // records; a real exit 7 must still fail.
+        "cmd /c \"echo progress 1>&2 & exit 7\" 2>&1 | Select-Object -Last 3",
+        // Unfinished statements are parse errors: nothing may run. Without the
+        // suffix's lone `;` line, the suffix would be read as a continuation of
+        // the pipeline and the first statement could execute.
+        "Get-ChildItem |",
+        "Write-Output ('ran-' + 'marker'); Get-ChildItem |",
+    ] {
+        let Err(error) = run_result(command).await else {
+            panic!("{command:?} must report a failing command");
+        };
+        let AgentError::StructuredTool(result) = error else {
+            panic!("{command:?}: expected structured tool output, got {error:?}");
+        };
+        assert_eq!(
+            result.details["failure_kind"], "command_failed",
+            "{command:?}: {}",
+            result.details
+        );
+        assert!(
+            result.details["exit_code"]
+                .as_i64()
+                .is_some_and(|code| code != 0),
+            "{command:?}: {}",
+            result.details
+        );
+    }
+}
+
+#[tokio::test]
+async fn successful_commands_stay_successful() {
+    for (command, expected) in [
+        ("Write-Output ok", "ok"),
+        // The #8842 shape: a successful native command whose stderr was
+        // redirected must not become a failure.
+        (
+            "cmd /c \"echo progress 1>&2 & exit 0\" 2>&1 | Select-Object -Last 3",
+            "progress",
+        ),
+        (
+            "Set-StrictMode -Version Latest; cmd /c \"echo strict 1>&2 & exit 0\" 2>&1",
+            "strict",
+        ),
+        ("exit 0", ""),
+        // A finished statement followed by a comment stays valid PowerShell.
+        ("Write-Output done # comment", "done"),
+    ] {
+        let result = run_result(command)
+            .await
+            .unwrap_or_else(|error| panic!("{command:?} must succeed: {error:?}"));
+        let output = text(&result);
+        assert!(
+            output.contains(expected),
+            "{command:?}: expected {expected:?} in {output:?}"
+        );
+    }
 }
