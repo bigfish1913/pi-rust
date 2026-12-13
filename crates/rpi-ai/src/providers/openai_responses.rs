@@ -1926,12 +1926,8 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
                     },
                 })
             } else {
-                let mut tool = json!({"type":"function","name":t.name,"description":t.description,"parameters":crate::schema::wire_parameters(t.parameters.as_value())});
-                // A root combinator is projected away above, so the sent schema is
-                // less strict than the registered one: say so explicitly.
-                if crate::schema::has_top_level_combinators(t.parameters.as_value()) {
-                    tool["strict"] = Value::Bool(false);
-                }
+                // Responses can normalize schemas to strict mode if `strict` is omitted.
+                let mut tool = json!({"type":"function","name":t.name,"description":t.description,"parameters":crate::schema::wire_parameters(t.parameters.as_value()),"strict":false});
                 // OpenAI rejects `strict: true` unless every object node carries
                 // `additionalProperties: false`, which `schemars` does not emit for
                 // the built-in tools. Transform first and only advertise strict
@@ -2748,14 +2744,21 @@ mod tests {
             "strict mode requires every property to be listed"
         );
 
-        // Opted out: no `strict` key, so the raw schema is sent unchanged.
+        // Opted out: explicitly disable strict mode and preserve optional fields.
         assert_eq!(tools[1]["name"], "ls");
-        assert!(
-            tools[1].get("strict").is_none(),
-            "an opted-out tool must not advertise strict: {}",
-            tools[1]
+        assert_eq!(tools[1]["strict"], false);
+        assert_eq!(
+            tools[1]["parameters"],
+            *context.tools[1].parameters.as_value()
         );
-        assert!(tools[1]["parameters"].get("additionalProperties").is_none());
+
+        // A model without strict support must keep the original schema even for opt-ins.
+        let body = build_request(&model(), &context, &SimpleStreamOptions::default());
+        assert_eq!(body["tools"][0]["strict"], false);
+        assert_eq!(
+            body["tools"][0]["parameters"],
+            *context.tools[0].parameters.as_value()
+        );
     }
 
     #[test]
@@ -3024,7 +3027,15 @@ mod tests {
             tools: vec![tool],
         };
         let body = build_request(&grammar_model(), &context, &SimpleStreamOptions::default());
-        assert_eq!(body["tools"][0]["type"], "custom");
+        assert_eq!(
+            body["tools"][0],
+            json!({
+                "type": "custom",
+                "name": "run_grammar",
+                "description": "run grammar input",
+                "format": {"type": "grammar", "syntax": "lark", "definition": "start: /.+/"}
+            })
+        );
         assert_eq!(body["input"][0]["type"], "custom_tool_call");
         assert_eq!(body["input"][0]["input"], "a\"\nb");
         assert_eq!(body["input"][1]["type"], "custom_tool_call_output");

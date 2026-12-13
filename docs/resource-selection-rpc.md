@@ -168,6 +168,15 @@ has settled, match the `agent_settled` frame to the operation's request ID. An i
 `stop_run` is harmless. Use `abort` when the client needs to reclaim queued
 messages, for example to restore them to its editor.
 
+By default, stdin EOF lets an already accepted prompt finish. A controller that
+owns a `rpi --mode rpc` child can set `RPI_RPC_CANCEL_ON_EOF=1` **in that child's
+environment** to cancel an accepted prompt on EOF instead. On Unix, such a
+child also shuts down when its parent exits, even if another process still
+holds the stdin pipe open. Only `1` enables the opt-in; the CLI consumes this
+setting so its tool subprocesses do not inherit it. Shared Host
+daemons do not bind their lifetime to the client that launched them; closing
+one Host socket only ends that connection's session.
+
 Ready also includes:
 
 ```json
