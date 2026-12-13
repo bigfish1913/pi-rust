@@ -630,6 +630,87 @@ fn build_summary_options(
     Ok(o)
 }
 
+// Reject heading-only responses and explicit refusals, not empty sections.
+fn validate_summary(text: &str) -> Result<(), CompactionError> {
+    let content = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            if line.is_empty() {
+                return false;
+            }
+            let rest = line.trim_start_matches('#');
+            let hashes = line.len() - rest.len();
+            !(matches!(hashes, 1..=6) && (rest.is_empty() || rest.starts_with([' ', '\t'])))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if content.is_empty() {
+        return Err(CompactionError::summarization_failed(
+            "Summarization returned only headings",
+        ));
+    }
+    // A real summary may itself describe a missing-history bug. Only
+    // classify the whole response as a refusal when every statement is
+    // one, regardless of how often the model repeated itself.
+    let lower = content.to_ascii_lowercase();
+    let refused = lower.lines().all(claims_absent_history)
+        || claims_absent_history(&lower.split_whitespace().collect::<Vec<_>>().join(" "));
+    if refused {
+        return Err(CompactionError::summarization_failed(
+            "Summary claims there was no history to summarize",
+        ));
+    }
+    Ok(())
+}
+
+fn claims_absent_history(line: &str) -> bool {
+    let mut statements = line
+        .split(['.', '!', '?', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .peekable();
+    statements.peek().is_some() && statements.all(is_missing_history_statement)
+}
+
+fn is_missing_history_statement(body: &str) -> bool {
+    let body = body.trim_matches(|c: char| "-* ".contains(c));
+    let body = body.strip_prefix("sorry,").unwrap_or(body).trim();
+    let body = body
+        .strip_prefix("there is ")
+        .or_else(|| body.strip_prefix("there are "))
+        .unwrap_or(body);
+    let body = body.strip_prefix("the ").unwrap_or(body);
+    // Explicit claims, not generic negatives about the contents of history.
+    [
+        "no conversation to summarize",
+        "no conversation history to summarize",
+        "no conversation provided",
+        "no conversation was provided",
+        "no conversation history provided",
+        "no conversation history was provided",
+        "no conversation available",
+        "no conversation history available",
+        "no messages available to summarize",
+        "conversation is empty",
+        "conversation history is empty",
+        "provided conversation is empty",
+        "conversation appears to be empty",
+        "provided history appears to be empty",
+        "nothing to summarize",
+        "nothing to summarise",
+        "i don't see any conversation",
+        "i do not see any conversation",
+        "i haven't received any conversation history to summarize",
+        "please provide the conversation",
+        "please provide the conversation history",
+        "please provide the conversation to summarize",
+        "please provide the conversation history to summarize",
+        "nothing to summarize from the provided conversation",
+    ]
+    .contains(&body)
+}
+
 /// `generateSummaryWithUsage`. Builds the conversation+prompt user message,
 /// calls `complete_simple_with_retries`, maps `aborted`/`error` stop reasons to
 /// `CompactionError`. Returns `(text, usage)`.
@@ -700,6 +781,7 @@ pub async fn generate_summary_with_usage(
             "Summarization returned an empty summary",
         ));
     }
+    validate_summary(&text)?;
     Ok((text, response.usage))
 }
 
@@ -760,6 +842,7 @@ pub async fn generate_turn_prefix_summary(
             "Turn prefix summarization returned an empty summary",
         ));
     }
+    validate_summary(&text)?;
     Ok((text, response.usage))
 }
 
