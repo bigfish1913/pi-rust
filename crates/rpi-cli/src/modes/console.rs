@@ -3,6 +3,14 @@ use std::collections::VecDeque;
 use std::io::{self, BufRead, IsTerminal, Write};
 use tokio::sync::mpsc;
 
+// Budget read-ahead by memory, so a few short lines cannot hide /abort.
+// Apply backpressure to large pipes without limiting individual prompts.
+const READ_AHEAD_BYTES: usize = 8 * 1024 * 1024;
+
+fn line_bytes(line: &io::Result<String>) -> usize {
+    std::mem::size_of_val(line) + line.as_ref().map_or(0, String::capacity)
+}
+
 /// Line-oriented chat selected by `--console` or used when the TUI is unavailable.
 pub async fn interactive_repl(
     harness: &AgentHarness,
@@ -64,7 +72,8 @@ async fn run(
     mut images: Vec<ImageContent>,
 ) -> io::Result<i32> {
     let mut out = io::stdout();
-    let interactive = io::stdin().is_terminal() && out.is_terminal();
+    let terminal_input = io::stdin().is_terminal();
+    let interactive = terminal_input && out.is_terminal();
     if interactive {
         writeln!(
             out,
@@ -75,6 +84,7 @@ async fn run(
     let mut prompts = initial.into_iter().chain(extra_messages.iter().cloned());
     let mut input = input_lines()?;
     let mut pending = VecDeque::new();
+    let mut pending_bytes = 0;
     let mut status = 0;
     loop {
         let prompt = if let Some(prompt) = prompts.next() {
@@ -85,7 +95,10 @@ async fn run(
                 out.flush()?;
             }
             let line = match pending.pop_front() {
-                Some(line) => line,
+                Some(line) => {
+                    pending_bytes -= line_bytes(&line);
+                    line
+                }
                 None => match input.recv().await {
                     Some(line) => line,
                     None => break,
@@ -133,7 +146,7 @@ async fn run(
             tokio::select! {
                 biased;
                 code = &mut turn => break code,
-                line = input.recv(), if pending.len() < 16 => match line {
+                line = input.recv(), if terminal_input || pending_bytes < READ_AHEAD_BYTES => match line {
                     None => break turn.await,
                     Some(Ok(text)) if text.trim() == "/abort" => {
                         tokio::select! {
@@ -143,7 +156,17 @@ async fn run(
                         }
                         break turn.await;
                     }
-                    Some(line) => pending.push_back(line),
+                    Some(Ok(text)) if text.trim().is_empty() => {}
+                    // Keep reading terminal commands even when a large paste fills
+                    // the queue. Never silently discard piped input.
+                    Some(Ok(text)) if pending_bytes >= READ_AHEAD_BYTES
+                        && !matches!(text.trim(), "/exit" | "/quit") => {
+                        eprintln!("Console queue full. Line rejected. Wait for a reply or type /abort.");
+                    }
+                    Some(line) => {
+                        pending_bytes += line_bytes(&line);
+                        pending.push_back(line);
+                    }
                 }
             }
         };

@@ -376,7 +376,7 @@ def console_scenario(binary, root):
         result = run(data=b"CONSOLE_DENIED\nunused\n")
         assert result.returncode == 1 and b"401" in result.stderr, result
         assert len(model.calls) == 1, model.calls
-        result = run("FIRST", data=b"SECOND\n/quit\n")
+        result = run("FIRST", data=b"SECOND\n/quit\nUNUSED\n")
         assert result.returncode == 0, result
         assert result.stdout.splitlines() == [b"COMPLETED:FIRST", b"COMPLETED:SECOND"], result
         assert len(model.calls) == 3, model.calls
@@ -400,10 +400,13 @@ def console_scenario(binary, root):
             proc.stdin.write(b"CRASH_PENDING\n")
             proc.stdin.flush()
             assert model.entered.wait(TIMEOUT), "console prompt did not start"
-            proc.stdin.write(b"/abort\n")
+            # A short burst of queued lines must not mask the control command.
+            before = len(model.calls)
+            proc.stdin.write(b"\n" * 16 + b"QUEUED\n" * 64 + b"/abort\n")
             proc.stdin.flush()
             assert proc.wait(timeout=10) == 1
             assert b"aborted" in proc.stderr.read() and not proc.stdout.read()
+            assert len(model.calls) == before, model.calls
         finally:
             model.release.set()
             if proc.poll() is None:

@@ -294,6 +294,15 @@ impl Args {
         self.unknown_flags.get("console").is_some_and(|v| v == true)
     }
 
+    pub(crate) fn extension_flag_enabled(&self, name: &str) -> bool {
+        self.unknown_flags.get(name).is_some_and(|flag| {
+            flag == true
+                || flag
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case("false"))
+        })
+    }
+
     pub(crate) fn fork_cut_errors(&self) -> Vec<&'static str> {
         let mut errors = Vec::new();
         if self.fork.is_none() {
@@ -805,19 +814,11 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
         .errors
         .extend(fork_errors.into_iter().map(str::to_owned));
 
-    let enabled = |name: &str| {
-        result.unknown_flags.get(name).is_some_and(|flag| {
-            flag == true
-                || flag
-                    .as_str()
-                    .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case("false"))
-        })
-    };
     if result.console() {
         // Reject competing stdio owners even when their extensions are absent.
         // Otherwise the console could forward protocol frames to the model.
         for name in ["tui", "web", "webserver", "acp", "mcp", "http", "webui"] {
-            if enabled(name) {
+            if result.extension_flag_enabled(name) {
                 result
                     .errors
                     .push(format!("--console cannot be combined with --{name}"));
@@ -841,7 +842,7 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
             }
         }
     }
-    if result.native_tui && enabled("tui") {
+    if result.native_tui && result.extension_flag_enabled("tui") {
         result
             .errors
             .push("--native-tui cannot be combined with --tui".into());
@@ -1419,6 +1420,7 @@ mod tests {
         }
         let parsed = parse_args(&s(&["--native-tui", "--tui=false"]));
         assert!(parsed.native_tui);
+        assert!(!parsed.extension_flag_enabled("tui"));
         assert!(parsed.errors.is_empty());
     }
 

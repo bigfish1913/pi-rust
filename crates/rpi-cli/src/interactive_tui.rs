@@ -1374,7 +1374,7 @@ pub(crate) async fn interactive_tui_with_terminal(
         .snapshot_arc();
     // A file in the package registry does not establish that registration
     // succeeded. Never point a failed explicit --tui launch back at itself.
-    let tui_ready = !args.unknown_flags.contains_key("tui")
+    let tui_ready = !args.extension_flag_enabled("tui")
         && snapshot
             .as_ref()
             .is_some_and(|registry| registry.flags().iter().any(|flag| flag.name == "tui"));
