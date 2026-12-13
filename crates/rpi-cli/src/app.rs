@@ -197,6 +197,13 @@ async fn run_inner() -> i32 {
     if let Some(addr) = take_flag_value(&argv, "--connect") {
         if argv
             .iter()
+            .any(|arg| arg == "--console" || arg.starts_with("--console="))
+        {
+            eprintln!("error: --console cannot be combined with --connect");
+            return EXIT_USAGE;
+        }
+        if argv
+            .iter()
             .any(|arg| arg == "--host" || arg.starts_with("--host="))
         {
             eprintln!("error: --host cannot be combined with --connect");
@@ -747,7 +754,8 @@ async fn run_inner() -> i32 {
             return EXIT_RUNTIME;
         }
     }
-    let stdin_text = if wants_rpc_channel || stdio_claimed {
+    // The console reads its own input one line at a time, including pipes.
+    let stdin_text = if wants_rpc_channel || stdio_claimed || parsed.console() {
         None
     } else {
         read_piped_stdin()
@@ -1583,6 +1591,7 @@ mod tests {
         }
         for args in [
             vec!["--native-tui"],
+            vec!["--console"],
             vec!["--mode", "rpc"],
             vec!["--host=work"],
             vec!["--tui"],

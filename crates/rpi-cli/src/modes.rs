@@ -7,15 +7,11 @@
 //! - [`json`] — single-shot streaming: emit each harness event as a JSON line
 //!   on stdout, then the final outcome. Mirrors TS `runPrintMode`
 //!   (`mode === "json"`) + [`json_event::toJsonEvent`].
-//! - [`interactive`] — a minimal line-oriented REPL: read prompts from stdin,
-//!   run each, print the assistant text, loop until EOF / `/exit`. v1 does NOT
-//!   port the TS `InteractiveMode` TUI (`modes/interactive/*` — a full terminal
-//!   UI with Ink/React components); this is a deliberately minimal replacement,
-//!   documented in the initial port notes (retired).
+//! - [`interactive`] — TUI by default, or line-by-line chat with `--console`.
 //!
 //! All three drive the same `AgentHarness` via `AgentLane::prompt_text`.
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::Write;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
@@ -177,11 +173,11 @@ async fn print_to(
             }
             _ => {
                 let text = assistant_text(m);
-                let _ = out.write_all(text.as_bytes());
-                if !text.ends_with('\n') {
-                    let _ = out.write_all(b"\n");
+                let newline = if text.ends_with('\n') { "" } else { "\n" };
+                if let Err(error) = write!(out, "{text}{newline}").and_then(|_| out.flush()) {
+                    eprintln!("error writing output: {error}");
+                    return crate::app::EXIT_RUNTIME;
                 }
-                let _ = out.flush();
             }
         }
     }
@@ -4033,7 +4029,9 @@ pub(crate) async fn interactive_with_terminal(
     let force_tui = std::env::var("RPI_FORCE_TUI")
         .map(|v| v == "1")
         .unwrap_or(false);
-    let code = if terminal.is_host() || force_tui || crate::interactive_tui::is_tui_supported() {
+    let code = if terminal.is_host()
+        || (!args.console() && (force_tui || crate::interactive_tui::is_tui_supported()))
+    {
         // Use TUI-based interactive mode. The TUI future is intentionally
         // heap-allocated: its large state machine otherwise overflows the
         // default Windows main-thread stack before its body starts polling.
@@ -4048,7 +4046,8 @@ pub(crate) async fn interactive_with_terminal(
         ))
         .await
     } else {
-        // Fall back to simple REPL. No transcript container to hold notes, so
+        drop(event_rx);
+        // The console has no transcript container to hold notes, so
         // the startup notices print as plain lines instead.
         for notice in &reload_context.startup_notices {
             eprintln!("note: {notice}");
@@ -4082,125 +4081,14 @@ pub(crate) async fn interactive_with_terminal(
     code
 }
 
-/// Simple REPL-based interactive mode (fallback for non-TTY environments).
-pub async fn interactive_repl(
-    harness: &AgentHarness,
-    #[allow(unused_variables)] args: &Args,
-    initial: Option<String>,
-    extra_messages: &[String],
-    initial_images: Vec<ImageContent>,
-) -> i32 {
-    // Debug: confirm we entered REPL mode
-    let lane: Arc<dyn AgentLane> = harness.lane("main");
-    let stdin = std::io::stdin();
-    let is_tty = stdin.is_terminal();
+mod console;
+pub use console::interactive_repl;
 
-    if is_tty {
-        println!(
-            "rpi interactive (v1 minimal REPL). Type /exit to quit, /abort to cancel a run.\n"
-        );
-    }
-
-    // Run the initial prompt + extra messages first (same as print mode).
-    let mut prompts: Vec<String> = Vec::new();
-    if let Some(init) = initial {
-        prompts.push(init);
-    }
-    for m in extra_messages {
-        prompts.push(m.clone());
-    }
-    let mut images = initial_images;
-    for prompt in prompts {
-        if let Err(code) = run_one(&lane, &prompt, std::mem::take(&mut images)).await {
-            return code;
-        }
-    }
-
-    // Then read lines from stdin until EOF / `/exit`.
-    let mut line = String::new();
-    loop {
-        if is_tty {
-            print!("> ");
-            let _ = std::io::stdout().flush();
-        }
-        line.clear();
-        match stdin.lock().read_line(&mut line) {
-            Ok(0) => break, // EOF
-            Ok(_) => {}
-            Err(_) => break,
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed == "/exit" || trimmed == "/quit" {
-            break;
-        }
-        if trimmed == "/abort" {
-            let _ = lane.abort().await;
-            eprintln!("(aborted)");
-            continue;
-        }
-        if let Err(code) = run_one(&lane, trimmed, Vec::new()).await {
-            return code;
-        }
-    }
-    0
-}
-
-/// Run a single prompt in interactive mode, printing the assistant reply (or
-/// the error). Returns `Ok(())` on success/soft-failure, `Err(exit_code)` on a
-/// hard rejection.
-async fn run_one(
-    lane: &Arc<dyn AgentLane>,
-    prompt: &str,
-    images: Vec<ImageContent>,
-) -> Result<(), i32> {
-    match lane.prompt_text(prompt, images).await {
-        Ok(result) => {
-            match &result.outcome {
-                HarnessRunOutcome::Completed { final_message, .. }
-                | HarnessRunOutcome::Aborted { final_message, .. } => {
-                    let text = assistant_text(final_message);
-                    if !text.is_empty() {
-                        println!("{text}");
-                    }
-                }
-                HarnessRunOutcome::Failed {
-                    error,
-                    final_message,
-                    ..
-                } => {
-                    if let Some(m) = final_message {
-                        if let Some(em) = &m.error_message {
-                            eprintln!("error: {em}");
-                        }
-                    }
-                    eprintln!("run failed: {error:?}");
-                }
-                HarnessRunOutcome::Suspended { .. } => {
-                    eprintln!("run suspended (deferred) — resume not supported in v1");
-                }
-            }
-            Ok(())
-        }
-        Err(e) => {
-            eprintln!("prompt rejected: {e}");
-            Err(1)
-        }
-    }
-}
-
-/// The print-mode (headless) message for a refused session write.
-///
-/// Print mode has no transcript to fall back on and no interactive `/export`
-/// either — the process is about to exit. Naming a recovery the user cannot run
-/// from here would be worse than saying what was lost, so this deliberately does
-/// not recommend exporting (unlike the TUI, where `/export` does work).
+/// Neither print mode nor the console has a transcript export command.
 fn session_storage_notice(message: &str) -> String {
     format!(
         "conversation not saved: {message} — the session log is missing this turn \
-         and print mode exits without writing it"
+         and cannot restore it later"
     )
 }
 
@@ -6692,7 +6580,7 @@ mod session_storage_notice_tests {
             "print mode has no interactive /export: {notice}"
         );
         assert!(
-            notice.contains("print mode exits"),
+            notice.contains("cannot restore it later"),
             "the notice must say the turn is not coming back: {notice}"
         );
     }
