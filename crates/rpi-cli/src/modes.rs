@@ -1019,9 +1019,9 @@ where
     // Exact resource profiles are restart-only. Other RPC sessions service
     // the same plugin mailbox as the TUI, without blocking the calling plugin.
     let plugin_reload = reload.as_ref().filter(|_| !harness.has_exact_resources());
-    let (reload_tx, mut reload_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(());
     let reload_mailbox = plugin_reload.map(|context| {
-        context.mailbox.install(reload_tx);
+        context.mailbox.install_coalesced(reload_tx);
         RpcReloadMailbox(context.mailbox.clone())
     });
     let mut reload_pending = false;
@@ -1058,14 +1058,17 @@ where
                 && !user_shell
                     .as_ref()
                     .is_some_and(crate::rpc::user_shell::UserShell::is_active);
-            if can_reload
+            let reloading = can_reload
                 && !writer_failed.is_cancelled()
                 && lane
                     .snapshot()
                     .await
-                    .is_ok_and(|state| state.active.is_none())
-            {
+                    .is_ok_and(|state| state.active.is_none());
+            if reloading {
+                // Acknowledge all signals up to this snapshot. Changes
+                // during reload must still trigger a subsequent pass.
                 reload_pending = false;
+                reload_rx.borrow_and_update();
                 let outcome = rpc_reload_resources(
                     harness,
                     plugin_reload.expect("pending plugin reload has a context"),
@@ -1084,7 +1087,14 @@ where
                     cancel_on_exit = true;
                     break 'requests;
                 }
-                Some(()) = reload_rx.recv(), if plugin_reload.is_some() && !reload_pending => {
+                Ok(()) = async {
+                    // Let queued frames and shutdown run before a reload
+                    // requested by a plugin during the last registration.
+                    if reloading {
+                        tokio::task::yield_now().await;
+                    }
+                    reload_rx.changed().await
+                }, if plugin_reload.is_some() && !reload_pending => {
                     reload_pending = true;
                 }
                 line = &mut incoming => break line,
@@ -1998,6 +2008,8 @@ where
                     } else if !external_names.is_empty() {
                         Err("remove configured external tools before reloading resources".into())
                     } else {
+                        reload_pending = false;
+                        reload_rx.borrow_and_update();
                         let outcome = rpc_reload_resources(
                             harness, context, &mut oauth_snapshot, &mut model_catalog,
                         ).await;
@@ -2190,12 +2202,11 @@ where
         write_line(&stdout, &response).await;
     }
 
-    drop(reload_mailbox);
-
     // Stdio supports draining an accepted prompt after EOF. A Host socket
     // belongs to one TUI, so disconnect cancels that session's run.
     // Release approvals and await settlement before tearing down the session.
     ui_dialog.detach();
+    drop(reload_mailbox);
     if let Some(shell) = user_shell.take() {
         shell.shutdown().await;
     }
