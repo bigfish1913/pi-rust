@@ -530,8 +530,9 @@ fn wrapped_provider_error_json(text: &str) -> Option<serde_json::Value> {
     let (tag, rest) = text.strip_prefix('[')?.split_once("] [")?;
     let (provider, model) = tag.split_once('/')?;
     if provider.is_empty()
-        || model.is_empty()
-        || model.contains('/')
+        // Routers can name a model as vendor/model. Keep rejecting
+        // malformed envelopes with empty segments.
+        || model.split('/').any(str::is_empty)
         || tag.contains(['[', ']'])
         || tag.chars().any(char::is_whitespace)
     {
@@ -1193,6 +1194,18 @@ mod tests {
             (
                 r#"http error 503: {"error":{"message":"[provider/model] [401]: {\"error\":{\"type\":\"authentication_error\"}}"}}"#,
                 false,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[openrouter/anthropic/claude-sonnet-4] [401]: {\"error\":{\"type\":\"authentication_error\"}}"}}"#,
+                false,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[openrouter/anthropic/claude-sonnet-4] [429]: {\"error\":{\"type\":\"rate_limit_error\"}}"}}"#,
+                true,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[provider//model] [401]: {\"error\":{\"type\":\"authentication_error\"}}"}}"#,
+                true,
             ),
             ("provider error [authentication_error]: server error", false),
             (
