@@ -1386,7 +1386,12 @@ impl ActionBridge {
 /// the leaf DAG. The TUI owns the receiver + the actual reload routine.
 #[derive(Clone)]
 pub struct ReloadMailbox {
-    tx: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>>>,
+    tx: Arc<std::sync::Mutex<Option<ReloadSender>>>,
+}
+
+enum ReloadSender {
+    Queue(tokio::sync::mpsc::UnboundedSender<()>),
+    Coalesced(tokio::sync::watch::Sender<()>),
 }
 
 impl Default for ReloadMailbox {
@@ -1407,20 +1412,24 @@ impl ReloadMailbox {
     /// any prior sender. The TUI drops the receiver on shutdown; a sender held
     /// here keeps the channel half-open, so [`clear`] on shutdown is advised.
     pub fn install(&self, tx: tokio::sync::mpsc::UnboundedSender<()>) {
-        *self.tx.lock().unwrap() = Some(tx);
+        *self.tx.lock().unwrap() = Some(ReloadSender::Queue(tx));
     }
 
-    /// Signal a reload (plugin-initiated via `runtime_action(Reload)`).
-    /// `Ok(())` if a TUI is installed (the signal was enqueued; the TUI may
-    /// still be mid-reload). `Err(())` if no TUI is installed (the host returns
-    /// a "reload not available" error to the plugin).
+    /// Install a receiver-driven reload signal. A burst advances the watch
+    /// version without allocating a queue while the RPC session is busy.
+    pub fn install_coalesced(&self, tx: tokio::sync::watch::Sender<()>) {
+        *self.tx.lock().unwrap() = Some(ReloadSender::Coalesced(tx));
+    }
+
+    /// Signal a reload without blocking the requesting plugin.
     pub fn signal(&self) -> Result<(), ()> {
         let g = self.tx.lock().unwrap();
         match &*g {
-            Some(tx) => {
+            Some(ReloadSender::Queue(tx)) => {
                 let _ = tx.send(());
                 Ok(())
             }
+            Some(ReloadSender::Coalesced(tx)) => tx.send(()).map_err(|_| ()),
             None => Err(()),
         }
     }
@@ -2610,6 +2619,27 @@ mod tests {
             "installed receiver saw the signal"
         );
         mailbox.clear();
+    }
+
+    #[tokio::test]
+    async fn rpc_reload_coalesces_bursts_but_keeps_new_changes() {
+        let mailbox = ReloadMailbox::new();
+        let (tx, mut rx) = tokio::sync::watch::channel(());
+        mailbox.install_coalesced(tx);
+        for _ in 0..32 {
+            mailbox.signal().unwrap();
+        }
+        rx.changed().await.unwrap();
+        assert!(!rx.has_changed().unwrap());
+        // Requests while waiting for the active turn belong to this reload.
+        mailbox.signal().unwrap();
+        rx.borrow_and_update();
+        assert!(!rx.has_changed().unwrap());
+        // Requests arriving after the reload starts need a second pass.
+        mailbox.signal().unwrap();
+        assert!(rx.has_changed().unwrap());
+        mailbox.clear();
+        assert!(mailbox.signal().is_err());
     }
 
     // ---- UiDialogMailbox (runtime action 17 / ask_user) ----
