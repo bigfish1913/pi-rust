@@ -657,24 +657,15 @@ pub(super) fn provider_selector_items(
     let auth = home.read_auth().unwrap_or_default();
     let auth_states = crate::credentials::statuses(&models_cfg, &auth, manifests);
 
-    let mut providers: Vec<(String, usize)> = Vec::new();
-    for model in &catalog {
-        match providers.iter_mut().find(|(id, _)| *id == model.provider) {
-            Some(entry) => entry.1 += 1,
-            None => providers.push((model.provider.clone(), 1)),
-        }
+    let mut providers = std::collections::BTreeMap::new();
+    for model in catalog {
+        *providers.entry(model.provider).or_insert(0usize) += 1;
     }
 
-    providers
+    let mut items: Vec<_> = providers
         .into_iter()
         .map(|(id, count)| {
             let label = provider_display_name(&id);
-            let marker = if current_provider.is_some_and(|current| id.eq_ignore_ascii_case(current))
-            {
-                " (current)"
-            } else {
-                ""
-            };
             let manifest = manifests.iter().find(|manifest| manifest.id == id);
             let (origin, protocol) = provider_origin_protocol(&id, &models_cfg, manifest);
             let key_status = match auth_states.get(&id).map(|state| &state.source) {
@@ -683,13 +674,20 @@ pub(super) fn provider_selector_items(
                 Some(crate::credentials::CredentialSource::Missing) | None => "未配置 key",
                 _ => "已配置 key",
             };
-            let description =
-                format!("{count} model(s) · {origin} · {protocol} · {key_status}{marker}");
+            let description = format!("{count} model(s) · {origin} · {protocol} · {key_status}");
             SelectItem::new(&id, &label)
                 .with_description(&description)
                 .with_search_text(&format!("{label} {id} {origin} {protocol} {key_status}"))
         })
-        .collect()
+        .collect();
+    // Keep literal ID order for case variants regardless of their first model.
+    items.sort_by_cached_key(|item| item.value.to_ascii_lowercase());
+    if let Some(index) = provider_selector_current_index(&items, current_provider) {
+        if let Some(description) = &mut items[index].description {
+            description.push_str(" (current)");
+        }
+    }
+    items
 }
 
 /// Build the provider rows shown by `/login`. Anonymous package providers are
