@@ -78,3 +78,23 @@ async fn param_block_stays_the_first_statement() {
     assert_real_stdout_and_empty_stderr("param([string]$Name='ok')\nWrite-Output $Name\n", "ok")
         .await;
 }
+
+/// Windows PowerShell 5.1 encodes its own text with the console code page
+/// (GBK on zh-CN, CP437 on en-US), so a character outside it used to reach the
+/// tool as `?`. The wrapper asks for UTF-8 before the script runs.
+#[tokio::test]
+async fn console_output_keeps_characters_outside_the_ansi_code_page() {
+    let output = run("Write-Output '中文 ✓'\n[Console]::Error.WriteLine('错误 ✓')\n").await;
+    assert!(
+        output.contains('✓'),
+        "a character outside the console code page was replaced: {output:?}"
+    );
+    assert!(
+        !output.contains('\u{fffd}'),
+        "output bytes could not be decoded: {output:?}"
+    );
+    assert!(
+        output.contains("中文") && output.contains("错误"),
+        "CJK text must survive both streams: {output:?}"
+    );
+}

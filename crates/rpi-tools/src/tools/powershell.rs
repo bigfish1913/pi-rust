@@ -86,13 +86,21 @@ fn resolve_powershell_program(program_files: Option<&str>, path: Option<&str>) -
     PathBuf::from("powershell.exe")
 }
 
-/// Wrapper sent via `-EncodedCommand`: set the progress preference, then run
-/// the staged script file in the caller's scope. The user's script is never
-/// concatenated into this text, so `using`/`param` and every other
-/// first-statement construct keep their original positions.
+/// Wrapper sent via `-EncodedCommand`: set the progress preference and UTF-8
+/// console output, then run the staged script file in the caller's scope. The
+/// user's script is never concatenated into this text, so `using`/`param` and
+/// every other first-statement construct keep their original positions.
+///
+/// Windows PowerShell 5.1 encodes its own text with the console code page
+/// (GBK on zh-CN, CP437 on en-US), which replaces characters outside that code
+/// page with `?`. Asking for UTF-8 first matches pwsh 7 and the decoder's
+/// UTF-8-first rule; a host that cannot switch code pages keeps 5.1's default
+/// instead of losing the whole tool call.
 fn build_wrapper_command(script_path: &str) -> String {
     let escaped = script_path.replace('\'', "\u{27}\u{27}");
-    format!("$ProgressPreference='SilentlyContinue'; . '{}'", escaped)
+    format!(
+        "$ProgressPreference='SilentlyContinue'; try {{ [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 }} catch {{}}; . '{escaped}'"
+    )
 }
 
 /// Stage the caller's script verbatim. The UTF-8 BOM makes Windows PowerShell
@@ -462,6 +470,23 @@ mod review_probes {
         assert!(
             wrapper.contains(". 'C:\\temp\\x.ps1'"),
             "the wrapper must dot-source the staged script: {wrapper}"
+        );
+    }
+
+    #[test]
+    fn review270_wrapper_requests_utf8_before_the_script_runs() {
+        // Windows PowerShell 5.1 encodes its own text with the console code
+        // page, so characters outside it are already `?` before the pipe.
+        let wrapper = wrapper_for("C:\\temp\\x.ps1");
+        let encoding = wrapper
+            .find("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8")
+            .unwrap_or_else(|| panic!("the wrapper must request UTF-8 output: {wrapper}"));
+        let script = wrapper
+            .find(". 'C:\\temp\\x.ps1'")
+            .expect("the wrapper must dot-source the staged script");
+        assert!(
+            encoding < script,
+            "UTF-8 must be requested before the script runs: {wrapper}"
         );
     }
 
