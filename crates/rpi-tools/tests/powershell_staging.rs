@@ -18,6 +18,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use rpi_agent::error::AgentError;
 use rpi_agent::types::ToolResultPartial;
 use rpi_tools::{ExecutionToolContext, FileSystem, InMemoryExecutionEnv, ShellScript};
 use tokio_util::sync::CancellationToken;
@@ -106,20 +107,47 @@ async fn a_cancelled_command_removes_its_staged_directory() {
         .await
     });
 
-    // Cancel only after staging is visible, so the test cannot pass because the
-    // command never started.
-    let mut observed = false;
+    // Cancel only after staging is visible and holds the caller's command, so
+    // the test cannot pass because the command never started or the file was
+    // empty.
+    let mut staged = None;
     for _ in 0..200 {
-        if !staged_dirs(&env).await.is_empty() {
-            observed = true;
+        if let Some(entry) = env
+            .list_dir("/tmp", None)
+            .await
+            .expect("the temp root stays listable")
+            .into_iter()
+            .find(|entry| entry.name.starts_with("rpi-ps-"))
+        {
+            staged = Some(entry.path.join("script.ps1"));
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(observed, "the tool never staged a script");
+    let staged = staged.expect("the tool never staged a script");
+    let script = env
+        .read_text_file(&staged.to_string_lossy(), None)
+        .await
+        .expect("the staged script is readable before cancellation");
+    assert!(
+        script.contains("Start-Sleep -Seconds 30"),
+        "the staged file must hold the caller's command: {script:?}"
+    );
     signal.cancel();
 
-    let _ = handle.await.expect("the execute task joins");
+    let error = handle
+        .await
+        .expect("the execute task joins")
+        .expect_err("a cancelled command must be an error");
+    let AgentError::StructuredTool(result) = error else {
+        panic!("expected a structured tool result, got {error:?}");
+    };
+    assert_eq!(result.details["failure_kind"], "cancelled");
+    assert!(
+        result.details.get("exit_code").is_none(),
+        "a cancelled command has no exit code: {}",
+        result.details
+    );
     assert!(
         staged_dirs(&env).await.is_empty(),
         "a cancelled command left its staged script behind: {:?}",
