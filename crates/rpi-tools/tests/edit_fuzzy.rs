@@ -640,3 +640,31 @@ async fn readonly_edit_recovery_fixture() {
         0o444
     );
 }
+
+#[tokio::test]
+async fn splices_keep_independent_cr_and_lf_breaks_separate() {
+    for (before, edits, expected) in [
+        ("a\rREMOVE\nb", vec![("REMOVE", "")], "a\r\n\nb"),
+        (
+            "a\rLEFT-RIGHT\nb",
+            vec![("LEFT-", ""), ("RIGHT", "")],
+            "a\r\n\nb",
+        ),
+        ("a\rOLD\nb", vec![("OLD", "\nnew")], "a\r\n\nnew\nb"),
+        ("a\rOLD\r\nb", vec![("OLD", "")], "a\r\r\nb"),
+    ] {
+        let (env, ctx) = fresh_context();
+        seed(&env, "mixed.txt", before.as_bytes().to_vec()).await;
+        let edits = edits
+            .into_iter()
+            .map(|(old, new)| serde_json::json!({"oldText":old, "newText":new}))
+            .collect::<Vec<_>>();
+        run_edit(
+            rpi_tools::create_edit_tool(&ctx),
+            serde_json::json!({"path": "mixed.txt", "edits": edits}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_back(&env, "mixed.txt").await, expected, "{before:?}");
+    }
+}

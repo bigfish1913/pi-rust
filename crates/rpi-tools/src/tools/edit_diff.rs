@@ -517,17 +517,26 @@ pub(super) fn apply_edits_with_cancel(
         }
         offset + extra
     };
+    // Each chunk starts and ends at an LF-view boundary, never inside a
+    // CRLF pair. A splice can put a lone CR directly before an independent
+    // LF. Complete the CR with an extra LF so both logical breaks survive.
     let mut new_content = String::with_capacity(content.len());
+    let mut append = |chunk: &str| {
+        if new_content.ends_with('\r') && chunk.starts_with('\n') {
+            new_content.push('\n');
+        }
+        new_content.push_str(chunk);
+    };
     let mut cursor = 0;
     for edit in matched_edits {
         check_cancel_file(cancel, Some(path))?;
         let start = raw_offset(edit.match_index);
         let end = raw_offset(edit.match_index + edit.match_length);
-        new_content.push_str(&content[cursor..start]);
-        new_content.push_str(&restore_line_endings(edit.new_text, ending));
+        append(&content[cursor..start]);
+        append(&restore_line_endings(edit.new_text, ending));
         cursor = end;
     }
-    new_content.push_str(&content[cursor..]);
+    append(&content[cursor..]);
     check_cancel_file(cancel, Some(path))?;
     if normalized_content == normalize_to_lf(&new_content) {
         return Err(
