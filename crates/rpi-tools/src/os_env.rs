@@ -1881,10 +1881,15 @@ mod stdin_transport_tests {
     use super::*;
     use std::time::Duration;
 
+    /// The script body must exceed the OS pipe buffer (64 KiB on Linux and
+    /// Windows) so a shell that stops reading stdin blocks the writer. ~264 KiB
+    /// is four times that; the 2 MiB this replaced made the upload itself take
+    /// ~3.4 s on Windows (Cygwin reads a pipe 4 KiB at a time), longer than the
+    /// deadline some callers used to assert against.
     fn long_script(first: &str, last: &str) -> String {
         format!(
             "{first}\n{}{last}\n",
-            "# benign stdin pipe fixture data\n".repeat(64 * 1024)
+            "# benign stdin pipe fixture data\n".repeat(8 * 1024)
         )
     }
 
@@ -1911,16 +1916,13 @@ mod stdin_transport_tests {
             "head -c 262144 /dev/zero | tr '\\0' a; head -c 262144 /dev/zero | tr '\\0' b >&2",
             "printf 'end of script'",
         );
+        // The outer deadline is the deadlock guard. Do not give the shell its
+        // own 3 s deadline: upload time is machine-dependent, and this test
+        // asserts that output drains while stdin is still being written, not a
+        // throughput bound.
         let output = tokio::time::timeout(
-            Duration::from_secs(4),
-            exec_stdin(
-                &env,
-                &script,
-                ShellExecOptions {
-                    timeout: Some(3.0),
-                    ..Default::default()
-                },
-            ),
+            Duration::from_secs(30),
+            exec_stdin(&env, &script, ShellExecOptions::default()),
         )
         .await
         .expect("shell blocked feeding stdin while its output pipes were full");
