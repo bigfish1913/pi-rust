@@ -1114,6 +1114,26 @@ fn add_user_message_renders_a_visible_user_bubble() {
 }
 
 #[test]
+fn native_tui_notice_recommends_install_repair_or_launch() {
+    for (state, command) in [
+        (TuiExtension::Missing, "rpi install rpi-tui"),
+        (TuiExtension::Skipped, "rpi"),
+        (TuiExtension::Inactive, "rpi install rpi-tui --force"),
+        (TuiExtension::Ready, "rpi --tui"),
+    ] {
+        let container = Arc::new(Container::new());
+        add_note_message(&container, &native_tui_notice(state));
+        let text = strip_ansi(&container.render(100).join("\n"));
+        assert!(text.contains("no longer receives updates"));
+        assert!(text.contains("will be removed"));
+        assert!(text.contains("rpi --console"));
+        assert!(text.contains(&format!("`{command}`")), "{text}");
+        assert_eq!(text.contains("rpi --tui"), command == "rpi --tui");
+        assert_eq!(text.contains("--force"), command.ends_with("--force"));
+    }
+}
+
+#[test]
 fn verbose_overrides_quiet_startup_listing() {
     assert!(should_show_startup_listing(false, false));
     assert!(should_show_startup_listing(true, false));

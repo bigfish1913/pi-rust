@@ -1,11 +1,11 @@
 //! Bounded independent runs owned by plugin invocations.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use futures::FutureExt;
-use rpi_agent::{AgentEmitter, AgentEvent};
+use rpi_agent::{AgentEmitter, AgentEvent, AgentMessage};
 use rpi_ai::types::AssistantMessageEvent;
 use rpi_harness::agent_harness::{AgentHarness, ChildHarness, HarnessRunOutcome};
 use rpi_harness::session::memory::{InMemorySessionStorage, SystemClock};
@@ -88,6 +88,7 @@ struct Job {
     cancel: CancellationToken,
     invocation_signal: Option<CancellationToken>,
     state: Mutex<State>,
+    settled: Condvar,
     observation: Arc<ObservedChild>,
 }
 
@@ -106,6 +107,8 @@ struct State {
     /// back with `as_u64`, so the type must not be able to exceed that range.
     started_ms: u64,
     finished_ms: Option<u64>,
+    agent_started_at: Option<Instant>,
+    first_model_progress: bool,
 }
 
 struct Start {
@@ -132,13 +135,19 @@ impl Job {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let transitioned = !state.is_finished();
         if transitioned {
-            state.error = Some(error.into());
-            state.mark_finished();
-            self.observation.finished(true, state.turns);
+            self.finish_failure(&mut state, error);
         }
         drop(state);
         self.cancel.cancel();
         transitioned
+    }
+
+    // Callers hold `state` and have checked that the job is still running.
+    fn finish_failure(&self, state: &mut State, error: impl Into<String>) {
+        state.error = Some(error.into());
+        state.mark_finished();
+        self.observation.finished(true, state.turns);
+        self.settled.notify_one();
     }
 
     fn complete(&self, outcome: HarnessRunOutcome, turns: u32) {
@@ -162,6 +171,7 @@ impl Job {
         state.mark_finished();
         self.observation
             .finished(!completed || state.error.is_some(), state.turns);
+        self.settled.notify_one();
     }
 
     fn observe(&self, event: AgentEvent) {
@@ -171,6 +181,20 @@ impl Job {
             self.observation.observe(&event);
             if state.is_finished() {
                 return;
+            }
+            if matches!(event, AgentEvent::AgentStart) {
+                state.agent_started_at.get_or_insert_with(Instant::now);
+            }
+            if matches!(
+                &event,
+                AgentEvent::MessageStart {
+                    message: AgentMessage::Assistant(_),
+                    ..
+                } | AgentEvent::MessageUpdate { .. }
+                    | AgentEvent::RetryScheduled { .. }
+                    | AgentEvent::TurnEnd { .. }
+            ) {
+                state.first_model_progress = true;
             }
             match event {
                 AgentEvent::TurnEnd { .. } => state.turns += 1,
@@ -185,9 +209,7 @@ impl Job {
                     if state.bytes.saturating_add(delta.len()) > MAX_OUTPUT
                         || state.events >= MAX_EVENTS
                     {
-                        state.error = Some("child output limit exceeded".into());
-                        state.mark_finished();
-                        self.observation.finished(true, state.turns);
+                        self.finish_failure(&mut state, "child output limit exceeded");
                         limit_hit = true;
                     } else {
                         state.bytes += delta.len();
@@ -451,6 +473,7 @@ impl IndependentRuns {
             owner,
             cancel: preparation.signal.child_token(),
             invocation_signal,
+            settled: Condvar::new(),
             state: Mutex::new(State {
                 started_ms: now_ms(),
                 ..State::default()
@@ -528,6 +551,15 @@ impl IndependentRuns {
             .remember(observation);
         let execution_scope = child.execution_scope.clone();
         let cleanup_harness = child.harness.clone();
+        // The watchdog must not depend on the executor that polls the child.
+        let submitted_at = Instant::now();
+        let watchdog = job.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("rpi-child-watchdog".into())
+            .spawn(move || watchdog.watch(submitted_at, WatchdogLimits::new(timeout)))
+        {
+            tracing::warn!(%error, "could not start independent run watchdog");
+        }
         let settlement = preparation.admission.clone();
         preparation
             .admission
@@ -587,6 +619,84 @@ fn parse_tools(args: &Value) -> Result<Option<Vec<String>>, String> {
         })
         .transpose()
         .map_err(str::to_owned)
+}
+
+struct WatchdogLimits {
+    startup: Duration,
+    first_model: Duration,
+    run_timeout: Duration,
+    timeout_grace: Duration,
+}
+
+impl WatchdogLimits {
+    fn new(timeout: u64) -> Self {
+        Self {
+            startup: Duration::from_secs(60),
+            first_model: Duration::from_secs(15 * 60),
+            run_timeout: Duration::from_secs(timeout),
+            timeout_grace: Duration::from_secs(5),
+        }
+    }
+
+    fn next_deadline(&self, submitted_at: Instant, state: &State) -> (Instant, String) {
+        let overall = submitted_at + self.run_timeout + self.timeout_grace;
+        if let Some(agent_started_at) = state.agent_started_at {
+            let first_model = agent_started_at + self.first_model;
+            if !state.first_model_progress && first_model < overall {
+                return (
+                    first_model,
+                    format!(
+                        "child showed no model progress within {} seconds of agent start",
+                        self.first_model.as_secs()
+                    ),
+                );
+            }
+        } else {
+            let startup = submitted_at + self.startup;
+            if startup < overall {
+                return (
+                    startup,
+                    format!(
+                        "child did not start its agent loop within {} seconds",
+                        self.startup.as_secs()
+                    ),
+                );
+            }
+        }
+        (
+            overall,
+            format!(
+                "child did not settle within {} seconds plus {} seconds of grace (watchdog)",
+                self.run_timeout.as_secs(),
+                self.timeout_grace.as_secs()
+            ),
+        )
+    }
+}
+
+impl Job {
+    /// Bounds the reported state and requests cooperative cancellation. It does
+    /// not release the admission permit or prove that child work has stopped.
+    fn watch(&self, submitted_at: Instant, limits: WatchdogLimits) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.is_finished() {
+            let (deadline, failure) = limits.next_deadline(submitted_at, &state);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.finish_failure(&mut state, &failure);
+                drop(state);
+                self.cancel.cancel();
+                tracing::warn!(%failure, "independent run watchdog fired");
+                return;
+            }
+            // Recheck progress under the state lock when the deadline arrives.
+            // Progress can only extend this wait, so only settlement must notify.
+            (state, _) = self
+                .settled
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 async fn run_child(
