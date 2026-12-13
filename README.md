@@ -146,7 +146,7 @@ rpi install rpi-tui
 rpi
 ```
 
-For simple line-by-line chat, run `rpi --console`. Type `/exit` to quit. The console works without extensions.
+For simple line-by-line chat, run `rpi --console`. Type `/help` for local help or `/exit` to quit. The console works without extensions.
 
 Without the extension, `rpi` still opens the built-in TUI. It no longer receives updates and will be removed in a future release. You can still select it for one launch with `rpi --native-tui`. Local sessions also fall back to the built-in TUI when the extension lacks workspace handoff support or a trusted project overrides terminal appearance settings.
 

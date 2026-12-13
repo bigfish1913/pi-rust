@@ -4001,119 +4001,83 @@ pub(crate) async fn interactive_with_terminal(
 /// Line-oriented chat selected by `--console` or used when the TUI is unavailable.
 pub async fn interactive_repl(
     harness: &AgentHarness,
-    #[allow(unused_variables)] args: &Args,
+    args: &Args,
     initial: Option<String>,
     extra_messages: &[String],
     initial_images: Vec<ImageContent>,
 ) -> i32 {
-    let lane: Arc<dyn AgentLane> = harness.lane("main");
     let stdin = std::io::stdin();
-    let is_tty = stdin.is_terminal();
-
-    if is_tty {
-        println!("rpi console. Type /exit to quit.\n");
+    let interactive = stdin.is_terminal() && std::io::stdout().is_terminal();
+    if interactive {
+        println!("rpi console. Type /help for commands or /exit to quit.\n");
     }
 
-    // Run the initial prompt + extra messages first (same as print mode).
-    let mut prompts: Vec<String> = Vec::new();
-    if let Some(init) = initial {
-        prompts.push(init);
-    }
-    for m in extra_messages {
-        prompts.push(m.clone());
-    }
+    let mut prompts = initial.into_iter().chain(extra_messages.iter().cloned());
     let mut images = initial_images;
-    for prompt in prompts {
-        if let Err(code) = run_one(&lane, &prompt, std::mem::take(&mut images)).await {
-            return code;
-        }
-    }
-
-    // Then read lines from stdin until EOF / `/exit`.
-    let mut line = String::new();
+    // Expanded @file contents are prompt data, even when they look like commands.
+    let mut has_attachments = !args.file_args.is_empty() || !images.is_empty();
+    let mut status = 0;
     loop {
-        if is_tty {
-            print!("> ");
-            let _ = std::io::stdout().flush();
-        }
-        line.clear();
-        match stdin.lock().read_line(&mut line) {
-            Ok(0) => break, // EOF
-            Ok(_) => {}
-            Err(_) => break,
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed == "/exit" || trimmed == "/quit" {
-            break;
-        }
-        if trimmed == "/abort" {
-            let _ = lane.abort().await;
-            eprintln!("(aborted)");
-            continue;
-        }
-        if let Err(code) = run_one(&lane, trimmed, Vec::new()).await {
-            return code;
-        }
-    }
-    0
-}
-
-/// Run a single prompt in interactive mode, printing the assistant reply (or
-/// the error). Returns `Ok(())` on success/soft-failure, `Err(exit_code)` on a
-/// hard rejection.
-async fn run_one(
-    lane: &Arc<dyn AgentLane>,
-    prompt: &str,
-    images: Vec<ImageContent>,
-) -> Result<(), i32> {
-    match lane.prompt_text(prompt, images).await {
-        Ok(result) => {
-            match &result.outcome {
-                HarnessRunOutcome::Completed { final_message, .. }
-                | HarnessRunOutcome::Aborted { final_message, .. } => {
-                    let text = assistant_text(final_message);
-                    if !text.is_empty() {
-                        println!("{text}");
-                    }
-                }
-                HarnessRunOutcome::Failed {
-                    error,
-                    final_message,
-                    ..
-                } => {
-                    if let Some(m) = final_message {
-                        if let Some(em) = &m.error_message {
-                            eprintln!("error: {em}");
-                        }
-                    }
-                    eprintln!("run failed: {error:?}");
-                }
-                HarnessRunOutcome::Suspended { .. } => {
-                    eprintln!("run suspended (deferred) — resume not supported in v1");
+        let prompt = if let Some(prompt) = prompts.next() {
+            prompt
+        } else {
+            if interactive {
+                print!("> ");
+                let _ = std::io::stdout().flush();
+            }
+            let mut line = String::new();
+            match stdin.lock().read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("error reading console input: {error}");
+                    return crate::app::EXIT_RUNTIME;
                 }
             }
-            Ok(())
+            if line.trim().is_empty() {
+                continue;
+            }
+            line.trim().to_owned()
+        };
+
+        if !std::mem::take(&mut has_attachments) {
+            match prompt.trim() {
+                "/exit" | "/quit" => break,
+                "/abort" => {
+                    let _ = harness.lane("main").abort().await;
+                    eprintln!("(aborted)");
+                    continue;
+                }
+                command if command.split_whitespace().next() == Some("/help") => {
+                    println!("Enter one message per line. /help shows this help. /exit or /quit closes the console.");
+                    continue;
+                }
+                _ => {}
+            }
         }
-        Err(e) => {
-            eprintln!("prompt rejected: {e}");
-            Err(1)
+
+        // Share print mode's error, cancellation and persistence handling, but
+        // emit every reply. Never consume the next piped command after a failure.
+        status = print(
+            harness,
+            args,
+            Some(prompt),
+            &[],
+            std::mem::take(&mut images),
+        )
+        .await;
+        if status != 0 && !interactive {
+            break;
         }
     }
+    status
 }
 
-/// The print-mode (headless) message for a refused session write.
-///
-/// Print mode has no transcript to fall back on and no interactive `/export`
-/// either — the process is about to exit. Naming a recovery the user cannot run
-/// from here would be worse than saying what was lost, so this deliberately does
-/// not recommend exporting (unlike the TUI, where `/export` does work).
+/// Neither print mode nor the console has a transcript export command.
 fn session_storage_notice(message: &str) -> String {
     format!(
         "conversation not saved: {message} — the session log is missing this turn \
-         and print mode exits without writing it"
+         and cannot restore it later"
     )
 }
 
@@ -6531,7 +6495,7 @@ mod session_storage_notice_tests {
             "print mode has no interactive /export: {notice}"
         );
         assert!(
-            notice.contains("print mode exits"),
+            notice.contains("cannot restore it later"),
             "the notice must say the turn is not coming back: {notice}"
         );
     }

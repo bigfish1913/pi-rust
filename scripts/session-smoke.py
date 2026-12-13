@@ -64,6 +64,9 @@ class Model:
                     messages = body["messages"]
                     last_user = max(i for i, m in enumerate(messages) if m["role"] == "user")
                     prompt = text(messages[last_user].get("content"))
+                    if prompt == "CONSOLE_DENIED":
+                        self.send_error(401, "simulated console authentication failure")
+                        return
                     # runResume is a custom transcript notice projected as a
                     # provider user message, not a duplicated user prompt.
                     if prompt == "Continuing the run that was interrupted (resume 1 of 3).":
@@ -335,6 +338,50 @@ def message_view(messages):
             for m in messages]
 
 
+def console_scenario(binary, root):
+    root.mkdir()
+    model = Model(root)
+    try:
+        env = environment(root, model)
+
+        def run(*args, data=None, stdin=None):
+            return subprocess.run(
+                [str(binary), "--console", "--no-session", "--no-extensions", "--no-approve",
+                 "--no-context-files", "--no-skills", "--no-prompt-templates", *args],
+                env=env, cwd=root / "workspace", input=data, stdin=stdin,
+                capture_output=True, timeout=TIMEOUT)
+
+        for flag in ("--web", "--webserver", "--webserver=help", "--native-host=work"):
+            result = run(flag, data=b"unused\n")
+            assert result.returncode == 2 and b"--console" in result.stderr, result
+
+        result = run(data=b"/help\n/exit\n")
+        assert result.returncode == 0 and b"/exit" in result.stdout, result
+        result = run(data=b"\xff\nunused\n")
+        assert result.returncode == 1 and b"error reading console input" in result.stderr, result
+        assert not model.calls, model.calls
+
+        if os.name == "posix":
+            master, slave = os.openpty()
+            try:
+                os.write(master, b"/exit\n")
+                result = run(stdin=slave)
+                assert result.returncode == 0 and not result.stdout, result
+            finally:
+                os.close(slave)
+                os.close(master)
+
+        result = run(data=b"CONSOLE_DENIED\nunused\n")
+        assert result.returncode == 1 and b"401" in result.stderr, result
+        assert len(model.calls) == 1, model.calls
+        result = run("FIRST", data=b"SECOND\n/quit\n")
+        assert result.returncode == 0, result
+        assert result.stdout.splitlines() == [b"COMPLETED:FIRST", b"COMPLETED:SECOND"], result
+        assert len(model.calls) == 3, model.calls
+    finally:
+        model.close()
+
+
 def scenario(binary, root, encoding, extensions):
     model, hosts = Model(root), []
     try:
@@ -474,6 +521,8 @@ def main():
     results = []
     dump(diagnostics / "inputs.json", {"rpi": str(binary), "extensions": list(map(str, extensions))})
     encodings = ("compact-deltas", "snapshot") if args.encoding == "both" else (args.encoding,)
+    console_scenario(binary, diagnostics / "console")
+    print("PASS console", flush=True)
     for encoding in encodings:
         root = diagnostics / encoding
         root.mkdir()

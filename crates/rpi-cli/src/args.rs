@@ -818,6 +818,11 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
             (result.native_tui, "--native-tui"),
             (enabled("tui"), "--tui"),
             (enabled("web"), "--web"),
+            (enabled("webserver"), "--webserver"),
+            (
+                result.unknown_flags.contains_key("native-host"),
+                "--native-host",
+            ),
             (result.unknown_flags.contains_key("server"), "--server"),
             (result.print, "--print"),
             (result.mode != Mode::Text, "--mode json/rpc"),
@@ -1000,7 +1005,7 @@ pub fn print_help() {
                                  (no local provider/tools/session; all agent work is remote)
   --token <token>                Auth token for `--connect` (printed by `--server`; may also
                                  be provided via the RPI_SERVER_TOKEN env var)
-  --console                      Simple line-by-line chat without the TUI (/exit to quit)
+  --console                      Line-by-line chat without the TUI (/help, /exit)
   --native-tui                   Use the deprecated built-in TUI for this launch
   --tui-mode <mode>              TUI buffer: regular or fullscreen (macOS default: regular)
   --tui-footer <mode>            Native TUI footer: full (default), context, hidden, or auto
@@ -1374,6 +1379,9 @@ mod tests {
             "--native-tui",
             "--tui",
             "--web",
+            "--webserver",
+            "--webserver=help",
+            "--native-host=work",
             "--server",
             "-p",
             "--mode=rpc",
