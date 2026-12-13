@@ -494,9 +494,96 @@ where
     }
 }
 
+// Read one JSON value; a gateway may append a cooldown notice.
+fn provider_error_json(text: &str) -> Option<serde_json::Value> {
+    serde_json::Deserializer::from_str(text)
+        .into_iter()
+        .next()?
+        .ok()
+}
+
+const TERMINAL_PROVIDER_CODES: &[&str] = &[
+    "authentication_error",
+    "invalid_api_key",
+    "invalid_token",
+    "permission_error",
+    "model_not_found",
+];
+
+fn is_terminal_provider_code(code: &str) -> bool {
+    TERMINAL_PROVIDER_CODES
+        .iter()
+        .any(|terminal| code.eq_ignore_ascii_case(terminal))
+}
+
+fn has_terminal_provider_code(error: &serde_json::Value) -> bool {
+    let error = error.get("error").unwrap_or(error);
+    ["code", "type"].iter().any(|field| {
+        error[*field]
+            .as_str()
+            .is_some_and(is_terminal_provider_code)
+    })
+}
+
+fn wrapped_provider_error_json(text: &str) -> Option<serde_json::Value> {
+    // The envelope locates the JSON; its bracketed status is not a retry signal.
+    let (tag, rest) = text.strip_prefix('[')?.split_once("] [")?;
+    let (provider, model) = tag.split_once('/')?;
+    if provider.is_empty()
+        // Routers can name a model as vendor/model. Keep rejecting
+        // malformed envelopes with empty segments.
+        || model.split('/').any(str::is_empty)
+        || tag.contains(['[', ']'])
+        || tag.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let (status, payload) = rest.split_once("]:")?;
+    status.parse::<u16>().ok()?;
+    provider_error_json(payload)
+}
+
+fn is_terminal_provider_error(message: &str) -> bool {
+    let body = if let Some((code, body)) = message
+        .strip_prefix("provider error [")
+        .and_then(|rest| rest.split_once("]: "))
+    {
+        if is_terminal_provider_code(code) {
+            return true;
+        }
+        body
+    } else if let Some(rest) = message.strip_prefix("http error ") {
+        let Some((status, body)) = rest.split_once(": ") else {
+            return false;
+        };
+        if status.parse::<u16>().is_err() {
+            return false;
+        }
+        body
+    } else {
+        message.strip_prefix("sse error: ").unwrap_or(message)
+    };
+    let json = provider_error_json(body);
+    if json.as_ref().is_some_and(has_terminal_provider_code) {
+        return true;
+    }
+    let inner = json
+        .as_ref()
+        .and_then(|error| {
+            error
+                .pointer("/error/message")
+                .or_else(|| error.get("message"))
+        })
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(body);
+    wrapped_provider_error_json(inner)
+        .as_ref()
+        .is_some_and(has_terminal_provider_code)
+}
+
 /// Classify provider HTTP statuses and typed SSE body read failures. Use
-/// transient text heuristics for unstructured errors. Quota and billing
-/// errors are terminal.
+/// transient text heuristics for unstructured errors. Quota, billing, and
+/// explicit terminal provider errors take precedence over retryable statuses.
 pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
     if message.stop_reason != StopReason::Error {
         return false;
@@ -514,8 +601,11 @@ pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
         "out of budget",
         "quota exceeded",
         "billing",
+        "oauth access token has expired",
+        "re-authenticate",
+        "invalid x-api-key",
     ];
-    if NON_RETRYABLE.iter().any(|p| lower.contains(p)) {
+    if NON_RETRYABLE.iter().any(|p| lower.contains(p)) || is_terminal_provider_error(msg) {
         return false;
     }
     if let Some(retryable) = rpi_ai::AiError::http_status_retryability(msg)
@@ -630,6 +720,87 @@ fn build_summary_options(
     Ok(o)
 }
 
+// Reject heading-only responses and explicit refusals, not empty sections.
+fn validate_summary(text: &str) -> Result<(), CompactionError> {
+    let content = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            if line.is_empty() {
+                return false;
+            }
+            let rest = line.trim_start_matches('#');
+            let hashes = line.len() - rest.len();
+            !(matches!(hashes, 1..=6) && (rest.is_empty() || rest.starts_with([' ', '\t'])))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if content.is_empty() {
+        return Err(CompactionError::summarization_failed(
+            "Summarization returned only headings",
+        ));
+    }
+    // A real summary may itself describe a missing-history bug. Only
+    // classify the whole response as a refusal when every statement is
+    // one, regardless of how often the model repeated itself.
+    let lower = content.to_ascii_lowercase();
+    let refused = lower.lines().all(claims_absent_history)
+        || claims_absent_history(&lower.split_whitespace().collect::<Vec<_>>().join(" "));
+    if refused {
+        return Err(CompactionError::summarization_failed(
+            "Summary claims there was no history to summarize",
+        ));
+    }
+    Ok(())
+}
+
+fn claims_absent_history(line: &str) -> bool {
+    let mut statements = line
+        .split(['.', '!', '?', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .peekable();
+    statements.peek().is_some() && statements.all(is_missing_history_statement)
+}
+
+fn is_missing_history_statement(body: &str) -> bool {
+    let body = body.trim_matches(|c: char| "-* ".contains(c));
+    let body = body.strip_prefix("sorry,").unwrap_or(body).trim();
+    let body = body
+        .strip_prefix("there is ")
+        .or_else(|| body.strip_prefix("there are "))
+        .unwrap_or(body);
+    let body = body.strip_prefix("the ").unwrap_or(body);
+    // Explicit claims, not generic negatives about the contents of history.
+    [
+        "no conversation to summarize",
+        "no conversation history to summarize",
+        "no conversation provided",
+        "no conversation was provided",
+        "no conversation history provided",
+        "no conversation history was provided",
+        "no conversation available",
+        "no conversation history available",
+        "no messages available to summarize",
+        "conversation is empty",
+        "conversation history is empty",
+        "provided conversation is empty",
+        "conversation appears to be empty",
+        "provided history appears to be empty",
+        "nothing to summarize",
+        "nothing to summarise",
+        "i don't see any conversation",
+        "i do not see any conversation",
+        "i haven't received any conversation history to summarize",
+        "please provide the conversation",
+        "please provide the conversation history",
+        "please provide the conversation to summarize",
+        "please provide the conversation history to summarize",
+        "nothing to summarize from the provided conversation",
+    ]
+    .contains(&body)
+}
+
 /// `generateSummaryWithUsage`. Builds the conversation+prompt user message,
 /// calls `complete_simple_with_retries`, maps `aborted`/`error` stop reasons to
 /// `CompactionError`. Returns `(text, usage)`.
@@ -700,6 +871,7 @@ pub async fn generate_summary_with_usage(
             "Summarization returned an empty summary",
         ));
     }
+    validate_summary(&text)?;
     Ok((text, response.usage))
 }
 
@@ -760,6 +932,7 @@ pub async fn generate_turn_prefix_summary(
             "Turn prefix summarization returned an empty summary",
         ));
     }
+    validate_summary(&text)?;
     Ok((text, response.usage))
 }
 
@@ -1074,6 +1247,84 @@ mod tests {
             ("http error 501: gateway temporarily unavailable", true),
             ("http error 529: gateway refused the request", true),
             ("503 service unavailable", true),
+        ] {
+            message.error_message = Some(text.into());
+            assert_eq!(is_retryable_assistant_error(&message), retryable, "{text}");
+        }
+    }
+
+    #[test]
+    fn terminal_provider_errors_override_retryability() {
+        let mut message = AssistantMessage::empty(rpi_ai::types::Api::Faux, "p", "m", 0);
+        message.stop_reason = StopReason::Error;
+        for (text, retryable) in [
+            (
+                r#"http error 503: {"error":{"code":"invalid_api_key"}}"#,
+                false,
+            ),
+            (
+                r#"http error 503: {"error":{"type":"permission_error"}}"#,
+                false,
+            ),
+            (
+                r#"http error 503: {"code":"INVALID_TOKEN"} (reset after 10s)"#,
+                false,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[provider/model] [400]: {\"error\":{\"code\":\"model_not_found\"}} (reset after 10m)"}}"#,
+                false,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[provider/model] [401]: {\"error\":{\"type\":\"authentication_error\"}}"}}"#,
+                false,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[openrouter/anthropic/claude-sonnet-4] [401]: {\"error\":{\"type\":\"authentication_error\"}}"}}"#,
+                false,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[openrouter/anthropic/claude-sonnet-4] [429]: {\"error\":{\"type\":\"rate_limit_error\"}}"}}"#,
+                true,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[provider//model] [401]: {\"error\":{\"type\":\"authentication_error\"}}"}}"#,
+                true,
+            ),
+            ("provider error [authentication_error]: server error", false),
+            (
+                r#"provider error [sse_error]: {"error":{"type":"authentication_error","message":"server error"}}"#,
+                false,
+            ),
+            (
+                r#"sse error: {"error":{"type":"authentication_error","message":"server error"}}"#,
+                false,
+            ),
+            ("http error 503: OAuth access token has expired", false),
+            ("http error 503: Re-authenticate to continue", false),
+            ("http error 503: Invalid x-api-key", false),
+            ("http error 503: service unavailable", true),
+            ("http error 529: overloaded", true),
+            ("http error 429: rate limit", true),
+            (
+                "http error 503: upstream unavailable; failed worker IDs [401]",
+                true,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[provider/model] [403]: upstream error"}}"#,
+                true,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[provider/model] [404]: model_not_found in diagnostics"}}"#,
+                true,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"invalid_token in upstream logs","code":"not_invalid_api_key"}}"#,
+                true,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[provider/model] [429]: {\"error\":{\"type\":\"rate_limit_error\"}}"}}"#,
+                true,
+            ),
         ] {
             message.error_message = Some(text.into());
             assert_eq!(is_retryable_assistant_error(&message), retryable, "{text}");

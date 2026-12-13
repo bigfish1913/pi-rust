@@ -2,7 +2,7 @@
 //! The command is passed through `-EncodedCommand` so quotes and newlines in
 //! user input cannot be reinterpreted by the outer Bash transport.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,7 +15,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::env::{FileContent, ShellOverride};
+use crate::env::{ExecutionEnv, FileContent, ShellOverride};
 use crate::error::ExecutionErrorCode;
 use crate::shell_output::{execute_shell_with_capture, ShellCaptureOptions, ShellCaptureResult};
 use crate::tools::bash::{build_shell_output, shell_failure, shell_result, BashFailureKind};
@@ -134,19 +134,29 @@ impl AgentTool for PowerShellTool {
         // demonstrated with real `-EncodedCommand` invocations. With the file
         // indirection the wrapped command is always the same shape, and the
         // caller's bytes reach PowerShell untouched (UTF-8 BOM for 5.1).
-        let staged_path = self
+        // The tool owns this directory, so cleanup can remove it wholesale:
+        // `create_temp_file` may return a file in a backend's *shared* temp
+        // directory, where removing the parent is not safe.
+        let staged_dir = self
             .env
-            .create_temp_file("rpi-ps-", ".ps1", Some(&signal))
+            .create_temp_dir(Some("rpi-ps-"), Some(&signal))
             .await
-            .map_err(|e| AgentError::Tool(format!("create staged PowerShell script: {e}")))?;
-        self.env
+            .map_err(|e| AgentError::Tool(format!("create staged PowerShell directory: {e}")))?;
+        let staged_path = staged_dir.join("script.ps1");
+        if let Err(error) = self
+            .env
             .write_file(
                 &staged_path.to_string_lossy(),
                 FileContent::Bytes(build_staged_script(&input.command)),
                 Some(&signal),
             )
             .await
-            .map_err(|e| AgentError::Tool(format!("stage PowerShell script: {e}")))?;
+        {
+            remove_staged_script(&self.env, &staged_dir).await;
+            return Err(AgentError::Tool(format!(
+                "stage PowerShell script: {error}"
+            )));
+        }
         let script = build_wrapper_command(&staged_path.to_string_lossy());
         let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let encoded = STANDARD.encode(utf16);
@@ -159,8 +169,7 @@ impl AgentTool for PowerShellTool {
         } else {
             PathBuf::from("powershell.exe")
         };
-        let staged_path_text = staged_path.to_string_lossy().into_owned();
-        let capture = execute_shell_with_capture(
+        let outcome = execute_shell_with_capture(
             &self.env,
             &command,
             ShellCaptureOptions {
@@ -184,26 +193,26 @@ impl AgentTool for PowerShellTool {
                 return_execution_errors: true,
             },
         )
-        .await
-        .map_err(|e| AgentError::Tool(e.to_string()))?;
-        // The wrapper dot-sources this file synchronously; remove the staged
-        // script (and its isolated temp dir) after the child exits so repeated
-        // tool calls do not leave caller scripts behind in the OS temp dir.
-        let _ = self
-            .env
-            .remove(&staged_path_text, false, true, Some(&signal))
-            .await;
-        if let Some(dir) = staged_path.parent() {
-            let _ = self
-                .env
-                .remove(&dir.to_string_lossy(), false, true, Some(&signal))
-                .await;
-        }
+        .await;
+        // The wrapper dot-sources this file synchronously, so the script is no
+        // longer needed once capture returns. Cleanup must outlive `signal`: a
+        // cancelled token made both removes no-ops and left the caller's script
+        // text in the OS temp dir after an abort. Run it before propagating an
+        // execution error so that path cannot leak the script either.
+        remove_staged_script(&self.env, &staged_dir).await;
+        let capture = outcome.map_err(|e| AgentError::Tool(e.to_string()))?;
         // Reuse the bash terminal-output construction: a truncated tail must
         // carry the same continuation notice and structured details instead
         // of being returned as if it were the whole output.
         capture_result(&capture)
     }
+}
+
+/// Remove the temp directory created for one staged script. Cancellation is
+/// deliberately not forwarded: cleanup runs after the child exits (or aborts)
+/// and the directory belongs to this tool, not to the caller's signal.
+async fn remove_staged_script(env: &Arc<dyn ExecutionEnv>, dir: &Path) {
+    let _ = env.remove(&dir.to_string_lossy(), true, true, None).await;
 }
 
 /// Terminal result for one capture. Split out from `execute` so the
