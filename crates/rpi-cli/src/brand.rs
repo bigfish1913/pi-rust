@@ -1,8 +1,4 @@
-//! 启动标志：`docs/images/rpi-logo.jpg` 那枚齿轮 + rpi 的终端版本。
-//!
-//! 标志由 [`render`] 的静态表格给出（32 列 × 16 行半块字符，用主题默认前景色），
-//! 不做 3D 扫描、不做自转动画：欢迎页只需要一张确定、紧凑、和源图同构的图，
-//! 首屏行数也不该被装饰吃掉。
+//! 启动标志使用齿轮和 rPi 字标，按终端宽度切换布局。
 
 pub(crate) mod render;
 
@@ -36,8 +32,8 @@ impl Default for BrandLockup {
 }
 
 impl Component for BrandLockup {
-    fn render(&self, _width: usize) -> Vec<String> {
-        render::lockup()
+    fn render(&self, width: usize) -> Vec<String> {
+        render::lockup(width)
     }
 
     fn invalidate(&self) {
@@ -58,8 +54,7 @@ mod tests {
     fn lockup_fits_the_welcome_header() {
         let rows = BrandLockup::new().render(80);
         assert_eq!(rows.len(), render::ROWS);
-        // 首屏预算：80×24 下欢迎页只剩 17 行给转录区（见 `render` 的模块文档）。
-        assert_eq!(rows.len(), 12);
+        assert_eq!(rows.len(), 8);
         assert!(rows.iter().all(|row| visible_width(row) == render::COLS));
         assert!(strip_ansi(&rows[5]).contains('█'));
     }
