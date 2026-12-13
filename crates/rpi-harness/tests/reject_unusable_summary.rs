@@ -10,7 +10,13 @@ use rpi_harness::{
 
 #[tokio::test]
 async fn unusable_summary_does_not_replace_history() {
+    let repeated = "## Goal\n- No conversation history was provided.\n## Next steps\n- Please provide the conversation.\n".repeat(8);
     for (summary, valid) in [
+        (repeated.as_str(), false),
+        ("No conversation history\nwas provided. Please provide the conversation.", false),
+        ("## Completed\nFixed a chat bug and added tests.\n## Verification\n- Conversation is empty after logout, as expected.", true),
+        ("Conversation is empty after logout, as expected.", true),
+        ("## Test output\nConversation is empty.\n## Change\nReset the thread on logout.", true),
         ("No conversation history was provided.", false),
         ("## Goal\n## Progress", false),
         ("## Goal\nPreserve the synthetic task.", true),

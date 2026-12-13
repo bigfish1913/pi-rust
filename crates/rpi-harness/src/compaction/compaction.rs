@@ -650,13 +650,11 @@ fn validate_summary(text: &str) -> Result<(), CompactionError> {
             "Summarization returned only headings",
         ));
     }
-    // Count only actual content: headings cannot exempt a short refusal.
-    if content.chars().count() >= 400 {
-        return Ok(());
-    }
-    let lower = content.to_lowercase();
-    // Inspect statements, not quoted examples or mentions inside descriptions.
-    let refused = lower.lines().any(claims_absent_history)
+    // A real summary may itself describe a missing-history bug. Only
+    // classify the whole response as a refusal when every statement is
+    // one, regardless of how often the model repeated itself.
+    let lower = content.to_ascii_lowercase();
+    let refused = lower.lines().all(claims_absent_history)
         || claims_absent_history(&lower.split_whitespace().collect::<Vec<_>>().join(" "));
     if refused {
         return Err(CompactionError::summarization_failed(
@@ -666,8 +664,17 @@ fn validate_summary(text: &str) -> Result<(), CompactionError> {
     Ok(())
 }
 
-fn claims_absent_history(body: &str) -> bool {
-    let body = body.trim_start_matches(|c: char| "-* ".contains(c));
+fn claims_absent_history(line: &str) -> bool {
+    let mut statements = line
+        .split(['.', '!', '?', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .peekable();
+    statements.peek().is_some() && statements.all(is_missing_history_statement)
+}
+
+fn is_missing_history_statement(body: &str) -> bool {
+    let body = body.trim_matches(|c: char| "-* ".contains(c));
     let body = body.strip_prefix("sorry,").unwrap_or(body).trim();
     let body = body
         .strip_prefix("there is ")
@@ -696,20 +703,12 @@ fn claims_absent_history(body: &str) -> bool {
         "i do not see any conversation",
         "i haven't received any conversation history to summarize",
         "please provide the conversation",
+        "please provide the conversation history",
+        "please provide the conversation to summarize",
+        "please provide the conversation history to summarize",
+        "nothing to summarize from the provided conversation",
     ]
-    .iter()
-    .any(|claim| {
-        body.strip_prefix(claim).is_some_and(|tail| {
-            tail.is_empty()
-                || tail.starts_with(['.', '!', '?', ':', ',', ';'])
-                || if claim.starts_with("nothing to summari") {
-                    // "Nothing to summarize tests ..." describes a test, not missing history.
-                    tail.starts_with(" from ") || tail.starts_with(" because ")
-                } else {
-                    tail.starts_with(' ')
-                }
-        })
-    })
+    .contains(&body)
 }
 
 /// `generateSummaryWithUsage`. Builds the conversation+prompt user message,
