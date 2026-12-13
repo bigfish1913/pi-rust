@@ -34,7 +34,11 @@ const HISTORY_LIMIT: usize = 100;
 const OVERSIZED_HISTORY_NOTICE: &str =
     "Skipped oversized saved messages while loading Host history.";
 
-pub(super) async fn run(connection: Connection, rpc: bool) -> Result<(), String> {
+pub(super) async fn run(
+    connection: Connection,
+    rpc: bool,
+    skipped_frontend: bool,
+) -> Result<(), String> {
     use std::io::IsTerminal;
     let Connection {
         name,
@@ -98,6 +102,10 @@ pub(super) async fn run(connection: Connection, rpc: bool) -> Result<(), String>
     let (tx, rx) = mpsc::unbounded_channel();
     let mut status = status(&ready["state"]);
     let _ = tx.send(DriverEvent::Status(status.clone()));
+    let frontend = crate::interactive_tui::TuiExtension::unavailable(skipped_frontend);
+    let _ = tx.send(DriverEvent::Notice(
+        crate::interactive_tui::native_tui_notice(frontend),
+    ));
     let reader = tokio::spawn(async move {
         let mut warned_oversized = false;
         while let Ok(frame) = read_frame::<_, Value>(&mut read, MAX_FRAME_BYTES).await {

@@ -7,15 +7,11 @@
 //! - [`json`] — single-shot streaming: emit each harness event as a JSON line
 //!   on stdout, then the final outcome. Mirrors TS `runPrintMode`
 //!   (`mode === "json"`) + [`json_event::toJsonEvent`].
-//! - [`interactive`] — a minimal line-oriented REPL: read prompts from stdin,
-//!   run each, print the assistant text, loop until EOF / `/exit`. v1 does NOT
-//!   port the TS `InteractiveMode` TUI (`modes/interactive/*` — a full terminal
-//!   UI with Ink/React components); this is a deliberately minimal replacement,
-//!   documented in the initial port notes (retired).
+//! - [`interactive`] — TUI by default, or line-by-line chat with `--console`.
 //!
 //! All three drive the same `AgentHarness` via `AgentLane::prompt_text`.
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::Write;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
@@ -177,11 +173,11 @@ async fn print_to(
             }
             _ => {
                 let text = assistant_text(m);
-                let _ = out.write_all(text.as_bytes());
-                if !text.ends_with('\n') {
-                    let _ = out.write_all(b"\n");
+                let newline = if text.ends_with('\n') { "" } else { "\n" };
+                if let Err(error) = write!(out, "{text}{newline}").and_then(|_| out.flush()) {
+                    eprintln!("error writing output: {error}");
+                    return crate::app::EXIT_RUNTIME;
                 }
-                let _ = out.flush();
             }
         }
     }
@@ -410,6 +406,14 @@ pub async fn rpc_with_durable_home(
     model_catalog: Vec<rpi_ai::Model>,
     options: RpcOptions,
 ) -> i32 {
+    let controller = RPC_CONTROLLER.get();
+    #[cfg(unix)]
+    if let Some(controller) = controller.filter(|controller| controller.owned) {
+        if let Err(error) = controller.watch_parent() {
+            eprintln!("[rpi] could not watch the RPC controller: {error}");
+            return 1;
+        }
+    }
     rpc_with_native_durable_io(
         harness,
         agent_events.take(),
@@ -420,7 +424,7 @@ pub async fn rpc_with_durable_home(
         ),
         RpcLifetime {
             local_user_shell: crate::rpc::user_shell::enabled(),
-            ..RpcLifetime::default()
+            ..RpcLifetime::stdio(controller)
         },
         tokio::io::BufReader::new(tokio::io::stdin()),
         std::io::stdout(),
@@ -465,6 +469,8 @@ pub(crate) async fn rpc_host_session<R, W>(
         },
         true,
         RpcLifetime {
+            // The socket owns this session, not the daemon. Disconnecting
+            // cancels the run without binding the daemon to its first client.
             cancel_on_eof: true,
             idle_timeout,
             ..RpcLifetime::default()
@@ -613,11 +619,80 @@ where
     .await
 }
 
+static RPC_CONTROLLER: std::sync::OnceLock<RpcController> = std::sync::OnceLock::new();
+
+struct RpcController {
+    owned: bool,
+    #[cfg(unix)]
+    parent: nix::unistd::Pid,
+    gone: tokio_util::sync::CancellationToken,
+}
+
+/// Record the CLI's private stdio RPC policy and the original parent at
+/// process startup. The returned token is cancelled on Unix parent exit,
+/// and only if the binary actually enters controller-owned stdio RPC.
+#[doc(hidden)]
+pub fn capture_rpc_controller(
+    value: Option<&std::ffi::OsStr>,
+) -> tokio_util::sync::CancellationToken {
+    RPC_CONTROLLER
+        .get_or_init(|| RpcController::new(value))
+        .gone
+        .clone()
+}
+
+impl RpcController {
+    fn new(value: Option<&std::ffi::OsStr>) -> Self {
+        Self {
+            owned: value == Some(std::ffi::OsStr::new("1")),
+            #[cfg(unix)]
+            parent: nix::unistd::getppid(),
+            gone: tokio_util::sync::CancellationToken::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn watch_parent(&self) -> std::io::Result<()> {
+        use std::time::Duration;
+
+        let parent = self.parent;
+        let gone = self.gone.clone();
+        std::thread::Builder::new()
+            .name("rpi-rpc-parent".into())
+            .spawn(move || {
+                while nix::unistd::getppid() == parent {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                gone.cancel();
+                // A stalled extension or writer can prevent orderly teardown.
+                // Give it time to finish, then bound the lifetime of the orphan.
+                std::thread::sleep(Duration::from_secs(10));
+                // SAFETY: Only this controller-owned process is terminated.
+                unsafe { nix::libc::_exit(1) };
+            })?;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct RpcLifetime {
     local_user_shell: bool,
     cancel_on_eof: bool,
+    controller_gone: tokio_util::sync::CancellationToken,
     idle_timeout: Option<std::time::Duration>,
+}
+
+impl RpcLifetime {
+    fn stdio(controller: Option<&RpcController>) -> Self {
+        match controller.filter(|controller| controller.owned) {
+            Some(controller) => Self {
+                cancel_on_eof: true,
+                controller_gone: controller.gone.clone(),
+                ..Self::default()
+            },
+            None => Self::default(),
+        }
+    }
 }
 
 fn child_observation_host(
@@ -1016,6 +1091,15 @@ where
             ready["resourceState"]["enabled"] = serde_json::json!(false);
         }
     }
+    // Exact resource profiles are restart-only. Other RPC sessions service
+    // the same plugin mailbox as the TUI, without blocking the calling plugin.
+    let plugin_reload = reload.as_ref().filter(|_| !harness.has_exact_resources());
+    let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(());
+    let reload_mailbox = plugin_reload.map(|context| {
+        context.mailbox.install_coalesced(reload_tx);
+        RpcReloadMailbox(context.mailbox.clone())
+    });
+    let mut reload_pending = false;
     write_line(&stdout, &ready).await;
     for event in startup_events {
         write_agent_event(&stdout, &event).await;
@@ -1028,33 +1112,90 @@ where
         // already consumed bytes and must survive a settlement notification.
         let incoming = crate::rpc::framing::read_frame(&mut input);
         tokio::pin!(incoming);
-        let idle_timeout = lifetime.idle_timeout;
+        let mut idle_deadline = None;
         let line = loop {
             let idle = run_task.is_none() && command_tasks.is_empty();
+            let deadline = if idle {
+                lifetime.idle_timeout.map(|timeout| {
+                    *idle_deadline.get_or_insert_with(|| tokio::time::Instant::now() + timeout)
+                })
+            } else {
+                idle_deadline = None;
+                None
+            };
+            // Keep reading frames (including aborts and UI replies) while the
+            // plugin that requested the reload is still running. As with the
+            // explicit reload_resources command, don't replace external tools.
+            let can_reload = reload_pending
+                && external_names.is_empty()
+                && !run_active.load(std::sync::atomic::Ordering::Acquire)
+                && command_tasks.iter().all(|task| task.is_finished())
+                && !user_shell
+                    .as_ref()
+                    .is_some_and(crate::rpc::user_shell::UserShell::is_active);
+            let reloading = can_reload
+                && !writer_failed.is_cancelled()
+                && lane
+                    .snapshot()
+                    .await
+                    .is_ok_and(|state| state.active.is_none());
+            if reloading {
+                // Acknowledge all signals up to this snapshot. Changes
+                // during reload must still trigger a subsequent pass.
+                reload_pending = false;
+                reload_rx.borrow_and_update();
+                let outcome = rpc_reload_resources(
+                    harness,
+                    plugin_reload.expect("pending plugin reload has a context"),
+                    &mut oauth_snapshot,
+                    &mut model_catalog,
+                )
+                .await;
+                eprintln!("[rpi] reload: {}", outcome.summary);
+                for detail in outcome.details {
+                    eprintln!("[rpi] reload: {detail}");
+                }
+            }
             tokio::select! {
                 biased;
+                _ = lifetime.controller_gone.cancelled() => {
+                    cancel_on_exit = true;
+                    break 'requests;
+                }
                 _ = writer_failed.cancelled() => {
                     cancel_on_exit = true;
                     break 'requests;
                 }
+                Ok(()) = async {
+                    // Let queued frames and shutdown run before a reload
+                    // requested by a plugin during the last registration.
+                    if reloading {
+                        tokio::task::yield_now().await;
+                    }
+                    reload_rx.changed().await
+                }, if plugin_reload.is_some() && !reload_pending => {
+                    reload_pending = true;
+                }
                 line = &mut incoming => break line,
-                result = async { run_task.as_mut().unwrap().await }, if idle_timeout.is_some() && run_task.is_some() => {
+                result = async { run_task.as_mut().unwrap().await }, if (lifetime.idle_timeout.is_some() || reload_pending) && run_task.is_some() => {
                     run_task = None;
                     if let Err(error) = result {
                         eprintln!("[rpi] rpc prompt task failed: {error}");
                         exit_code = 1;
                     }
                 }
-                _ = async { command_tasks.last_mut().unwrap().await }, if idle_timeout.is_some() && !command_tasks.is_empty() => {
+                _ = async { command_tasks.last_mut().unwrap().await }, if (lifetime.idle_timeout.is_some() || reload_pending) && !command_tasks.is_empty() => {
                     command_tasks.pop();
                 }
-                _ = async { tokio::time::sleep(idle_timeout.unwrap()).await }, if idle_timeout.is_some() && idle => {
+                _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
                     write_line(&stdout, &serde_json::json!({
                         "type": "host_idle_timeout",
-                        "idleTimeoutSeconds": idle_timeout.unwrap().as_secs(),
+                        "idleTimeoutSeconds": lifetime.idle_timeout.unwrap().as_secs(),
                     })).await;
                     break 'requests;
                 }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)),
+                    if reload_pending && external_names.is_empty() && idle => {}
             }
         };
         let line = match line {
@@ -1946,18 +2087,11 @@ where
                     } else if !external_names.is_empty() {
                         Err("remove configured external tools before reloading resources".into())
                     } else {
-                        // The old snapshot can hold DLL residency through retirement.
-                        drop(oauth_snapshot.take());
-                        let outcome =
-                            crate::session::reload_extension_resources(harness, context).await;
-                        oauth_snapshot = context.extension_session.lock().unwrap().snapshot_arc();
-                        if !outcome.had_errors {
-                            model_catalog = context
-                                .catalog
-                                .read()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .clone();
-                        }
+                        reload_pending = false;
+                        reload_rx.borrow_and_update();
+                        let outcome = rpc_reload_resources(
+                            harness, context, &mut oauth_snapshot, &mut model_catalog,
+                        ).await;
                         Ok(serde_json::json!({"summary":outcome.summary,
                             "details":outcome.details,"hadWarnings":outcome.had_warnings,
                             "hadErrors":outcome.had_errors}))
@@ -2147,10 +2281,11 @@ where
         write_line(&stdout, &response).await;
     }
 
-    // Stdio supports draining an accepted prompt after EOF. A Host socket
-    // belongs to one TUI, so disconnect cancels that session's run.
+    // Plain stdio drains an accepted prompt after EOF. Controller-owned
+    // stdio and a disconnected Host session instead cancel that run.
     // Release approvals and await settlement before tearing down the session.
     ui_dialog.detach();
+    drop(reload_mailbox);
     if let Some(shell) = user_shell.take() {
         shell.shutdown().await;
     }
@@ -2215,6 +2350,35 @@ where
     }
     owner.armed = false;
     exit_code
+}
+
+// Clear before draining RPC work on normal shutdown, and on future drop.
+struct RpcReloadMailbox(rpi_extensions::ReloadMailbox);
+
+impl Drop for RpcReloadMailbox {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
+async fn rpc_reload_resources(
+    harness: &AgentHarness,
+    context: &crate::session::ReloadContext,
+    oauth_snapshot: &mut Option<Arc<rpi_extensions::RegistrySnapshot>>,
+    model_catalog: &mut Vec<rpi_ai::Model>,
+) -> crate::session::ReloadOutcome {
+    // The old snapshot can hold DLL residency through retirement.
+    drop(oauth_snapshot.take());
+    let outcome = crate::session::reload_extension_resources(harness, context).await;
+    *oauth_snapshot = context.extension_session.lock().unwrap().snapshot_arc();
+    if !outcome.had_errors {
+        *model_catalog = context
+            .catalog
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+    }
+    outcome
 }
 
 // All dispatcher-created tasks have a retained join, including writer/pumps
@@ -3950,7 +4114,9 @@ pub(crate) async fn interactive_with_terminal(
     let force_tui = std::env::var("RPI_FORCE_TUI")
         .map(|v| v == "1")
         .unwrap_or(false);
-    let code = if terminal.is_host() || force_tui || crate::interactive_tui::is_tui_supported() {
+    let code = if terminal.is_host()
+        || (!args.console() && (force_tui || crate::interactive_tui::is_tui_supported()))
+    {
         // Use TUI-based interactive mode. The TUI future is intentionally
         // heap-allocated: its large state machine otherwise overflows the
         // default Windows main-thread stack before its body starts polling.
@@ -3965,7 +4131,8 @@ pub(crate) async fn interactive_with_terminal(
         ))
         .await
     } else {
-        // Fall back to simple REPL. No transcript container to hold notes, so
+        drop(event_rx);
+        // The console has no transcript container to hold notes, so
         // the startup notices print as plain lines instead.
         for notice in &reload_context.startup_notices {
             eprintln!("note: {notice}");
@@ -3999,125 +4166,14 @@ pub(crate) async fn interactive_with_terminal(
     code
 }
 
-/// Simple REPL-based interactive mode (fallback for non-TTY environments).
-pub async fn interactive_repl(
-    harness: &AgentHarness,
-    #[allow(unused_variables)] args: &Args,
-    initial: Option<String>,
-    extra_messages: &[String],
-    initial_images: Vec<ImageContent>,
-) -> i32 {
-    // Debug: confirm we entered REPL mode
-    let lane: Arc<dyn AgentLane> = harness.lane("main");
-    let stdin = std::io::stdin();
-    let is_tty = stdin.is_terminal();
+mod console;
+pub use console::interactive_repl;
 
-    if is_tty {
-        println!(
-            "rpi interactive (v1 minimal REPL). Type /exit to quit, /abort to cancel a run.\n"
-        );
-    }
-
-    // Run the initial prompt + extra messages first (same as print mode).
-    let mut prompts: Vec<String> = Vec::new();
-    if let Some(init) = initial {
-        prompts.push(init);
-    }
-    for m in extra_messages {
-        prompts.push(m.clone());
-    }
-    let mut images = initial_images;
-    for prompt in prompts {
-        if let Err(code) = run_one(&lane, &prompt, std::mem::take(&mut images)).await {
-            return code;
-        }
-    }
-
-    // Then read lines from stdin until EOF / `/exit`.
-    let mut line = String::new();
-    loop {
-        if is_tty {
-            print!("> ");
-            let _ = std::io::stdout().flush();
-        }
-        line.clear();
-        match stdin.lock().read_line(&mut line) {
-            Ok(0) => break, // EOF
-            Ok(_) => {}
-            Err(_) => break,
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed == "/exit" || trimmed == "/quit" {
-            break;
-        }
-        if trimmed == "/abort" {
-            let _ = lane.abort().await;
-            eprintln!("(aborted)");
-            continue;
-        }
-        if let Err(code) = run_one(&lane, trimmed, Vec::new()).await {
-            return code;
-        }
-    }
-    0
-}
-
-/// Run a single prompt in interactive mode, printing the assistant reply (or
-/// the error). Returns `Ok(())` on success/soft-failure, `Err(exit_code)` on a
-/// hard rejection.
-async fn run_one(
-    lane: &Arc<dyn AgentLane>,
-    prompt: &str,
-    images: Vec<ImageContent>,
-) -> Result<(), i32> {
-    match lane.prompt_text(prompt, images).await {
-        Ok(result) => {
-            match &result.outcome {
-                HarnessRunOutcome::Completed { final_message, .. }
-                | HarnessRunOutcome::Aborted { final_message, .. } => {
-                    let text = assistant_text(final_message);
-                    if !text.is_empty() {
-                        println!("{text}");
-                    }
-                }
-                HarnessRunOutcome::Failed {
-                    error,
-                    final_message,
-                    ..
-                } => {
-                    if let Some(m) = final_message {
-                        if let Some(em) = &m.error_message {
-                            eprintln!("error: {em}");
-                        }
-                    }
-                    eprintln!("run failed: {error:?}");
-                }
-                HarnessRunOutcome::Suspended { .. } => {
-                    eprintln!("run suspended (deferred) — resume not supported in v1");
-                }
-            }
-            Ok(())
-        }
-        Err(e) => {
-            eprintln!("prompt rejected: {e}");
-            Err(1)
-        }
-    }
-}
-
-/// The print-mode (headless) message for a refused session write.
-///
-/// Print mode has no transcript to fall back on and no interactive `/export`
-/// either — the process is about to exit. Naming a recovery the user cannot run
-/// from here would be worse than saying what was lost, so this deliberately does
-/// not recommend exporting (unlike the TUI, where `/export` does work).
+/// Neither print mode nor the console has a transcript export command.
 fn session_storage_notice(message: &str) -> String {
     format!(
         "conversation not saved: {message} — the session log is missing this turn \
-         and print mode exits without writing it"
+         and cannot restore it later"
     )
 }
 
@@ -4138,6 +4194,113 @@ mod tests {
         AssistantMessage, Content, StopReason, TextContent, TextContentType, Usage,
     };
     use rpi_harness::session::types::OperationError;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_plugin_reload_replaces_resources_and_clears_mailbox() {
+        use tokio::io::AsyncWriteExt;
+        let temp = tempfile::tempdir().unwrap();
+        let agent = temp.path().join("agent");
+        std::fs::create_dir(&agent).unwrap();
+        let home = crate::config::AgentHome::from_option(Some(agent)).unwrap();
+        let args = crate::args::Args {
+            trust_override: Some(false),
+            no_session: true,
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_context_files: true,
+            ..crate::args::Args::default()
+        };
+        let resolved = crate::provider::resolve(
+            &home,
+            Some("anthropic"),
+            Some(crate::provider::DEFAULT_MODEL_ID),
+            None,
+            Some("test-key"),
+            None,
+        )
+        .unwrap();
+        let (harness, _, context) =
+            crate::session::build(&home, &resolved, &args, temp.path(), false)
+                .await
+                .unwrap();
+        let mailbox = context.mailbox.clone();
+        // A completed reload swaps in a fresh action bridge and invalidates the old one.
+        let bridge_cell = context.action_bridge.clone();
+        let original_bridge = bridge_cell.lock().unwrap().clone().expect("startup bridge");
+        assert_eq!(
+            mailbox.signal(),
+            Err(()),
+            "no receiver before the loop starts"
+        );
+
+        let (mut client, output, task) = {
+            let (client, input) = tokio::io::duplex(4096);
+            let output = RpcOutput::default();
+            let captured = output.clone();
+            let ui = context.ui_dialog.clone();
+            let session = context.extension_session.clone();
+            let task = tokio::spawn(async move {
+                rpc_with_native_durable_io(
+                    &harness,
+                    None,
+                    vec![],
+                    RpcOptions {
+                        ui_dialog: ui,
+                        oauth_snapshot: None,
+                        extension_session: Some(session),
+                        message_updates: crate::args::RpcMessageUpdates::default(),
+                        native_durable: false,
+                        home: home,
+                        reload: Some(context),
+                    },
+                    true,
+                    RpcLifetime::default(),
+                    tokio::io::BufReader::new(input),
+                    captured,
+                )
+                .await
+            });
+            (client, output, task)
+        };
+        client
+            .write_all(b"{\"type\":\"ping\",\"id\":\"before\"}\n")
+            .await
+            .unwrap();
+        output.wait_for(|m| m["id"] == "before").await;
+        assert_eq!(
+            mailbox.signal(),
+            Ok(()),
+            "RPC accepts the same reload signal as the TUI"
+        );
+        client
+            .write_all(b"{\"type\":\"ping\",\"id\":\"after\"}\n")
+            .await
+            .unwrap();
+        output.wait_for(|m| m["id"] == "after").await;
+        // When idle, the queued reload is applied before reading the next frame.
+        let current_bridge = bridge_cell
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("bridge after reload");
+        assert!(
+            !Arc::ptr_eq(&original_bridge, &current_bridge),
+            "reload replaced the bridge"
+        );
+        assert!(
+            !original_bridge.is_active(),
+            "reload invalidated the old bridge"
+        );
+        assert!(current_bridge.is_active());
+        drop(client);
+        assert_eq!(task.await.unwrap(), 0);
+        assert_eq!(
+            mailbox.signal(),
+            Err(()),
+            "receiver cleared when the loop ends"
+        );
+    }
 
     #[test]
     fn provider_update_preserves_image_input_unless_changed_or_replaced() {
@@ -5711,6 +5874,80 @@ mod tests {
                 if finished.run_id == run_id)));
     }
 
+    #[test]
+    fn stdio_controller_lifetime_requires_an_opt_in() {
+        use std::ffi::OsStr;
+
+        assert!(!RpcLifetime::stdio(None).cancel_on_eof);
+        for value in ["", "0", "false"] {
+            let ctl = RpcController::new(Some(OsStr::new(value)));
+            assert!(!RpcLifetime::stdio(Some(&ctl)).cancel_on_eof);
+        }
+        let ctl = RpcController::new(Some(OsStr::new("1")));
+        assert!(RpcLifetime::stdio(Some(&ctl)).cancel_on_eof);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_eof_cancels_accepted_controller_prompt() {
+        use tokio::io::AsyncWriteExt;
+
+        let controller = RpcController::new(Some(std::ffi::OsStr::new("1")));
+        let (harness, provider) = rpc_test_harness(&"word ".repeat(3000), 50.0).await;
+        let lifetime = RpcLifetime::stdio(Some(&controller));
+        let (mut client, input) = tokio::io::duplex(4096);
+        let output = RpcOutput::default();
+        let captured = output.clone();
+        let task = tokio::spawn(async move {
+            rpc_with_native_durable_io(
+                &harness,
+                None,
+                vec![],
+                RpcOptions {
+                    ui_dialog: rpi_extensions::UiDialogMailbox::new(),
+                    oauth_snapshot: None,
+                    extension_session: None,
+                    message_updates: crate::args::RpcMessageUpdates::default(),
+                    native_durable: false,
+                    home: crate::config::AgentHome::process(),
+                    reload: None,
+                },
+                true,
+                lifetime,
+                tokio::io::BufReader::new(input),
+                captured,
+            )
+            .await
+        });
+        client
+            .write_all(b"{\"type\":\"prompt\",\"id\":1,\"message\":\"test\"}\n")
+            .await
+            .unwrap();
+        let accepted = output.wait_for(|frame| frame["id"] == 1).await;
+        assert_eq!(accepted["data"]["accepted"], true, "{accepted}");
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while provider
+                .state()
+                .call_count
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the accepted prompt must start streaming");
+        client.shutdown().await.unwrap();
+        let code = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("RPC must settle promptly after EOF")
+            .unwrap();
+        assert_eq!(code, 0);
+        let settled = output
+            .wait_for(|frame| frame["type"] == "agent_settled")
+            .await;
+        assert_eq!(settled["outcome"], "aborted", "{settled}");
+    }
+
     #[tokio::test]
     async fn rpc_eof_drains_queued_final_events() {
         let harness = AgentHarness::create(Default::default()).await.unwrap();
@@ -6535,7 +6772,7 @@ mod session_storage_notice_tests {
             "print mode has no interactive /export: {notice}"
         );
         assert!(
-            notice.contains("print mode exits"),
+            notice.contains("cannot restore it later"),
             "the notice must say the turn is not coming back: {notice}"
         );
     }
