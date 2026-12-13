@@ -143,8 +143,14 @@ impl ReplyFilter {
             }
         }
         let bytes = key_bytes(&event, self.bytes.starts_with(REPLY_PREFIX));
-        // A real Esc (or a truncated prefix) can precede the OSC introducer.
-        if !self.bytes.is_empty() && matches!(bytes, Some([Some(27), Some(b']')])) {
+        // A second Esc can start a split OSC after a user's Esc or a
+        // truncated prefix. Inside the body it can instead start the ST.
+        let starts_osc = match bytes {
+            Some([Some(27), Some(b']')]) => true,
+            Some([Some(27), None]) => !self.bytes.starts_with(REPLY_PREFIX),
+            _ => false,
+        };
+        if starts_osc && !self.bytes.is_empty() {
             self.release();
         }
         self.held.push_back(event);
@@ -322,6 +328,25 @@ mod tests {
         }
         assert!(filter.feed(key(KeyCode::Char('g'), KeyModifiers::CONTROL), after));
         assert_eq!(filter.pop_ready(after), None);
+    }
+
+    #[test]
+    fn split_osc_after_user_escape_replays_only_the_user_key_pair() {
+        let now = Instant::now();
+        let mut filter = ReplyFilter::armed(now);
+        let esc = key(KeyCode::Esc, KeyModifiers::NONE);
+        let up = release_of(&esc);
+        for event in [esc.clone(), up.clone(), esc.clone(), up.clone()] {
+            assert!(!filter.feed(event, now));
+        }
+        assert_eq!(filter.pop_ready(now), Some(esc.clone()));
+        assert_eq!(filter.pop_ready(now), Some(up));
+        for ch in "]7501;?:states=idle".chars() {
+            assert!(!filter.feed(key(KeyCode::Char(ch), KeyModifiers::NONE), now));
+        }
+        assert!(!filter.feed(esc, now));
+        assert!(filter.feed(key(KeyCode::Char('\\'), KeyModifiers::NONE), now));
+        assert_eq!(filter.pop_ready(now), None);
     }
 
     #[test]
