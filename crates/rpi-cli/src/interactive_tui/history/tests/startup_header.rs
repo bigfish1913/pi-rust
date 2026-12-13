@@ -96,6 +96,8 @@ async fn first_and_second_reply_keep_startup_logo_tools_and_notes_in_scroll_hist
         assert_eq!(content.matches(&reply).count(), 1);
     }
     for width in [28, 100] {
+        let logo = crate::brand::render::lockup(width);
+        let logo_row = strip_ansi(&logo[3]);
         let scroll = ScrollView::new(
             state.chat_container.clone(),
             ScrollViewOptions {
@@ -107,13 +109,13 @@ async fn first_and_second_reply_keep_startup_logo_tools_and_notes_in_scroll_hist
         let tail = strip_ansi(&scroll.render_with_viewport(width, 8).join("\n"));
         assert!(tail.contains("synthetic-reply-1"), "{tail}");
         assert!(
-            !tail.contains("▄▀▀"),
+            !tail.contains(logo_row.trim()),
             "logo should scroll offscreen: {tail}"
         );
         scroll.scroll_to_start();
         let top = strip_ansi(&scroll.render_with_viewport(width, 8).join("\n"));
         assert!(
-            top.contains("▄▀▀"),
+            top.contains(logo_row.trim()),
             "logo should remain in scrollback: {top}"
         );
     }

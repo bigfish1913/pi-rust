@@ -59,7 +59,7 @@ pub(crate) async fn run_default_terminal(prefer_extension: bool) -> Option<i32> 
                     }
                 }
             }
-            super::area_terminal::run(connection, false).await
+            super::area_terminal::run(connection, false, !prefer_extension).await
         }
         Ok(None) => return None,
         Err(error) => Err(error),
@@ -201,7 +201,7 @@ async fn enter(name: Option<String>, agent: Option<String>, mode: Mode) -> Resul
         });
         writeln!(std::io::stdout().lock(), "{state}").map_err(|e| e.to_string())?;
     } else {
-        return super::area_terminal::run(connection, matches!(mode, Mode::Rpc)).await;
+        return super::area_terminal::run(connection, matches!(mode, Mode::Rpc), true).await;
     }
     Ok(())
 }

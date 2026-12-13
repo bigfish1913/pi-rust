@@ -43,6 +43,14 @@ fn main() -> ExitCode {
 
 /// 创建多线程 tokio runtime 并驱动整个 CLI，返回进程退出码。
 fn run() -> ExitCode {
+    // Read and consume this process's opt-in before starting any runtime
+    // threads. Tool and extension subprocesses must not inherit it.
+    const CANCEL_ON_EOF_ENV: &str = "RPI_RPC_CANCEL_ON_EOF";
+    let controller = std::env::var_os(CANCEL_ON_EOF_ENV);
+    if controller.is_some() {
+        std::env::remove_var(CANCEL_ON_EOF_ENV);
+    }
+    let controller_gone = rpi_cli::modes::capture_rpc_controller(controller.as_deref());
     // `block_in_place`（provider 流的同步桥）要求多线程 runtime，和原来的
     // `#[tokio::main(flavor = "multi_thread")]` 保持一致。
     #[cfg(target_os = "macos")]
@@ -68,5 +76,10 @@ fn run() -> ExitCode {
         .build()
         .expect("failed to build tokio runtime");
     let code = runtime.block_on(rpi_cli::app::run());
+    if controller_gone.is_cancelled() {
+        // The RPC loop and session teardown are complete, but an inherited
+        // pipe can still keep Tokio's blocking stdin reader open indefinitely.
+        runtime.shutdown_background();
+    }
     ExitCode::from(code as u8)
 }

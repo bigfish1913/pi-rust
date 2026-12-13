@@ -245,6 +245,12 @@ impl InstallOptions {
     }
 }
 
+pub(crate) fn tui_package_registered() -> bool {
+    installed_native_packages()
+        .iter()
+        .any(|package| package.name == TUI_PACKAGE)
+}
+
 pub(crate) fn installed_tui_library() -> Option<PathBuf> {
     let directory = crate::config::agent_dir().ok()?.join("extensions");
     let package = installed_native_packages()
@@ -2141,6 +2147,7 @@ Examples:
   rpi install rpi-todo --build
   rpi install --path . --force
 
+Run `rpi` for the default TUI or `rpi --console` for simple line-by-line chat.
 Use `rpi package update` to update an Agent package. A missing or incompatible
 prebuilt release is an error; use --build to compile a published extension."
     );

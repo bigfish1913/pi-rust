@@ -289,6 +289,20 @@ pub struct Args {
 }
 
 impl Args {
+    // Like --server, this is a launcher switch. Keep the public 1.x Args shape.
+    pub(crate) fn console(&self) -> bool {
+        self.unknown_flags.get("console").is_some_and(|v| v == true)
+    }
+
+    pub(crate) fn extension_flag_enabled(&self, name: &str) -> bool {
+        self.unknown_flags.get(name).is_some_and(|flag| {
+            flag == true
+                || flag
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case("false"))
+        })
+    }
+
     pub(crate) fn fork_cut_errors(&self) -> Vec<&'static str> {
         let mut errors = Vec::new();
         if self.fork.is_none() {
@@ -487,6 +501,12 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
                         )),
                     }
                 }
+            }
+            "--console" => {
+                if inline.is_some() {
+                    result.errors.push("--console does not take a value".into());
+                }
+                result.unknown_flags.insert("console".into(), true.into());
             }
             "--native-tui" => result.native_tui = true,
             "--tui-mode" => {
@@ -794,14 +814,35 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
         .errors
         .extend(fork_errors.into_iter().map(str::to_owned));
 
-    if result.native_tui
-        && result.unknown_flags.get("tui").is_some_and(|flag| {
-            flag == true
-                || flag
-                    .as_str()
-                    .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case("false"))
-        })
-    {
+    if result.console() {
+        // Reject competing stdio owners even when their extensions are absent.
+        // Otherwise the console could forward protocol frames to the model.
+        for name in ["tui", "web", "webserver", "acp", "mcp", "http", "webui"] {
+            if result.extension_flag_enabled(name) {
+                result
+                    .errors
+                    .push(format!("--console cannot be combined with --{name}"));
+            }
+        }
+        for (present, flag) in [
+            (result.native_tui, "--native-tui"),
+            (
+                result.unknown_flags.contains_key("native-host"),
+                "--native-host",
+            ),
+            (result.unknown_flags.contains_key("server"), "--server"),
+            (result.print, "--print"),
+            (result.mode != Mode::Text, "--mode json/rpc"),
+            (package, "rpi run package"),
+        ] {
+            if present {
+                result
+                    .errors
+                    .push(format!("--console cannot be combined with {flag}"));
+            }
+        }
+    }
+    if result.native_tui && result.extension_flag_enabled("tui") {
         result
             .errors
             .push("--native-tui cannot be combined with --tui".into());
@@ -897,7 +938,8 @@ fn split_csv(v: &str) -> Vec<String> {
 }
 
 /// Resolve the effective output [`Mode`]. Mirrors TS `resolveAppMode`:
-/// `rpc`→rpc, `json`→json, `print` or piped-stdin/redirected-stdout→print,
+/// `rpc`→rpc, `json`→json, `--console`→interactive,
+/// `print` or piped-stdin/redirected-stdout→print,
 /// else interactive. Here `stdin_is_tty`/`stdout_is_tty` come from
 /// `std::io::IsTerminal`.
 pub fn resolve_mode(parsed: &Args, stdin_is_tty: bool, stdout_is_tty: bool) -> RunMode {
@@ -910,6 +952,9 @@ pub fn resolve_mode(parsed: &Args, stdin_is_tty: bool, stdout_is_tty: bool) -> R
     }
     if parsed.mode == Mode::Json {
         return RunMode::Json;
+    }
+    if parsed.console() {
+        return RunMode::Interactive;
     }
     if parsed.print || !stdin_is_tty || !stdout_is_tty {
         RunMode::Print
@@ -939,6 +984,9 @@ pub fn print_help() {
 {u}Usage:{r}
   {name} [options] [@files...] [messages...]
 
+  {name} opens the TUI by default. Install the recommended extension with
+  `{name} install rpi-tui`, or use `{name} --console` for a simple prompt.
+
 {u}Options:{r}
   --provider <name>              Provider name (built-in, installed package, or models.json id)
   --model <pattern>              Model pattern or ID (supports \"provider/id\" and optional \":<thinking>\")
@@ -964,7 +1012,8 @@ pub fn print_help() {
                                  (no local provider/tools/session; all agent work is remote)
   --token <token>                Auth token for `--connect` (printed by `--server`; may also
                                  be provided via the RPI_SERVER_TOKEN env var)
-  --native-tui                   Use the built-in terminal frontend for this launch
+  --console                      Line-by-line chat without the TUI (/help, /exit)
+  --native-tui                   Use the deprecated built-in TUI for this launch
   --tui-mode <mode>              TUI buffer: regular or fullscreen (macOS default: regular)
   --tui-footer <mode>            Native TUI footer: full (default), context, hidden, or auto
   --list-models [search]         List available models (with optional fuzzy search)
@@ -1319,6 +1368,45 @@ mod tests {
     }
 
     #[test]
+    fn console_preserves_prompts_and_accepts_lines_from_stdin() {
+        let args = parse_args(&s(&["--console", "hello", "--no-session"]));
+        assert!(args.errors.is_empty());
+        assert!(args.console());
+        let mini = parse_args(&s(&["--console", "--mini"]));
+        assert!(mini.errors.is_empty() && mini.console() && mini.no_session);
+        assert_eq!(args.messages, ["hello"]);
+        assert_eq!(resolve_mode(&args, true, true), RunMode::Interactive);
+        assert_eq!(resolve_mode(&args, false, false), RunMode::Interactive);
+        assert_eq!(resolve_mode(&Args::default(), false, false), RunMode::Print);
+    }
+
+    #[test]
+    fn console_rejects_conflicting_frontends_and_output_modes() {
+        for flag in [
+            "--native-tui",
+            "--tui",
+            "--web",
+            "--webserver",
+            "--webserver=help",
+            "--acp",
+            "--mcp",
+            "--http",
+            "--webui=openwebui",
+            "--native-host=work",
+            "--server",
+            "-p",
+            "--mode=rpc",
+            "--mode=json",
+        ] {
+            assert!(
+                !parse_args(&s(&["--console", flag])).errors.is_empty(),
+                "{flag}"
+            );
+        }
+        assert!(!parse_args(&s(&["--console=false"])).errors.is_empty());
+    }
+
+    #[test]
     fn native_tui_rejects_an_enabled_rpc_frontend() {
         for args in [
             &["--native-tui", "--tui"][..],
@@ -1332,6 +1420,7 @@ mod tests {
         }
         let parsed = parse_args(&s(&["--native-tui", "--tui=false"]));
         assert!(parsed.native_tui);
+        assert!(!parsed.extension_flag_enabled("tui"));
         assert!(parsed.errors.is_empty());
     }
 
