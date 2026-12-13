@@ -7,15 +7,11 @@
 //! - [`json`] — single-shot streaming: emit each harness event as a JSON line
 //!   on stdout, then the final outcome. Mirrors TS `runPrintMode`
 //!   (`mode === "json"`) + [`json_event::toJsonEvent`].
-//! - [`interactive`] — a minimal line-oriented REPL: read prompts from stdin,
-//!   run each, print the assistant text, loop until EOF / `/exit`. v1 does NOT
-//!   port the TS `InteractiveMode` TUI (`modes/interactive/*` — a full terminal
-//!   UI with Ink/React components); this is a deliberately minimal replacement,
-//!   documented in the initial port notes (retired).
+//! - [`interactive`] — TUI by default, or line-by-line chat with `--console`.
 //!
 //! All three drive the same `AgentHarness` via `AgentLane::prompt_text`.
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::Write;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
@@ -177,11 +173,11 @@ async fn print_to(
             }
             _ => {
                 let text = assistant_text(m);
-                let _ = out.write_all(text.as_bytes());
-                if !text.ends_with('\n') {
-                    let _ = out.write_all(b"\n");
+                let newline = if text.ends_with('\n') { "" } else { "\n" };
+                if let Err(error) = write!(out, "{text}{newline}").and_then(|_| out.flush()) {
+                    eprintln!("error writing output: {error}");
+                    return crate::app::EXIT_RUNTIME;
                 }
-                let _ = out.flush();
             }
         }
     }
@@ -410,6 +406,14 @@ pub async fn rpc_with_durable_home(
     model_catalog: Vec<rpi_ai::Model>,
     options: RpcOptions,
 ) -> i32 {
+    let controller = RPC_CONTROLLER.get();
+    #[cfg(unix)]
+    if let Some(controller) = controller.filter(|controller| controller.owned) {
+        if let Err(error) = controller.watch_parent() {
+            eprintln!("[rpi] could not watch the RPC controller: {error}");
+            return 1;
+        }
+    }
     rpc_with_native_durable_io(
         harness,
         agent_events.take(),
@@ -420,7 +424,7 @@ pub async fn rpc_with_durable_home(
         ),
         RpcLifetime {
             local_user_shell: crate::rpc::user_shell::enabled(),
-            ..RpcLifetime::default()
+            ..RpcLifetime::stdio(controller)
         },
         tokio::io::BufReader::new(tokio::io::stdin()),
         std::io::stdout(),
@@ -465,6 +469,8 @@ pub(crate) async fn rpc_host_session<R, W>(
         },
         true,
         RpcLifetime {
+            // The socket owns this session, not the daemon. Disconnecting
+            // cancels the run without binding the daemon to its first client.
             cancel_on_eof: true,
             idle_timeout,
             ..RpcLifetime::default()
@@ -613,11 +619,80 @@ where
     .await
 }
 
+static RPC_CONTROLLER: std::sync::OnceLock<RpcController> = std::sync::OnceLock::new();
+
+struct RpcController {
+    owned: bool,
+    #[cfg(unix)]
+    parent: nix::unistd::Pid,
+    gone: tokio_util::sync::CancellationToken,
+}
+
+/// Record the CLI's private stdio RPC policy and the original parent at
+/// process startup. The returned token is cancelled on Unix parent exit,
+/// and only if the binary actually enters controller-owned stdio RPC.
+#[doc(hidden)]
+pub fn capture_rpc_controller(
+    value: Option<&std::ffi::OsStr>,
+) -> tokio_util::sync::CancellationToken {
+    RPC_CONTROLLER
+        .get_or_init(|| RpcController::new(value))
+        .gone
+        .clone()
+}
+
+impl RpcController {
+    fn new(value: Option<&std::ffi::OsStr>) -> Self {
+        Self {
+            owned: value == Some(std::ffi::OsStr::new("1")),
+            #[cfg(unix)]
+            parent: nix::unistd::getppid(),
+            gone: tokio_util::sync::CancellationToken::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn watch_parent(&self) -> std::io::Result<()> {
+        use std::time::Duration;
+
+        let parent = self.parent;
+        let gone = self.gone.clone();
+        std::thread::Builder::new()
+            .name("rpi-rpc-parent".into())
+            .spawn(move || {
+                while nix::unistd::getppid() == parent {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                gone.cancel();
+                // A stalled extension or writer can prevent orderly teardown.
+                // Give it time to finish, then bound the lifetime of the orphan.
+                std::thread::sleep(Duration::from_secs(10));
+                // SAFETY: Only this controller-owned process is terminated.
+                unsafe { nix::libc::_exit(1) };
+            })?;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct RpcLifetime {
     local_user_shell: bool,
     cancel_on_eof: bool,
+    controller_gone: tokio_util::sync::CancellationToken,
     idle_timeout: Option<std::time::Duration>,
+}
+
+impl RpcLifetime {
+    fn stdio(controller: Option<&RpcController>) -> Self {
+        match controller.filter(|controller| controller.owned) {
+            Some(controller) => Self {
+                cancel_on_eof: true,
+                controller_gone: controller.gone.clone(),
+                ..Self::default()
+            },
+            None => Self::default(),
+        }
+    }
 }
 
 fn child_observation_host(
@@ -1083,6 +1158,10 @@ where
             }
             tokio::select! {
                 biased;
+                _ = lifetime.controller_gone.cancelled() => {
+                    cancel_on_exit = true;
+                    break 'requests;
+                }
                 _ = writer_failed.cancelled() => {
                     cancel_on_exit = true;
                     break 'requests;
@@ -2202,8 +2281,8 @@ where
         write_line(&stdout, &response).await;
     }
 
-    // Stdio supports draining an accepted prompt after EOF. A Host socket
-    // belongs to one TUI, so disconnect cancels that session's run.
+    // Plain stdio drains an accepted prompt after EOF. Controller-owned
+    // stdio and a disconnected Host session instead cancel that run.
     // Release approvals and await settlement before tearing down the session.
     ui_dialog.detach();
     drop(reload_mailbox);
@@ -4035,7 +4114,9 @@ pub(crate) async fn interactive_with_terminal(
     let force_tui = std::env::var("RPI_FORCE_TUI")
         .map(|v| v == "1")
         .unwrap_or(false);
-    let code = if terminal.is_host() || force_tui || crate::interactive_tui::is_tui_supported() {
+    let code = if terminal.is_host()
+        || (!args.console() && (force_tui || crate::interactive_tui::is_tui_supported()))
+    {
         // Use TUI-based interactive mode. The TUI future is intentionally
         // heap-allocated: its large state machine otherwise overflows the
         // default Windows main-thread stack before its body starts polling.
@@ -4050,7 +4131,8 @@ pub(crate) async fn interactive_with_terminal(
         ))
         .await
     } else {
-        // Fall back to simple REPL. No transcript container to hold notes, so
+        drop(event_rx);
+        // The console has no transcript container to hold notes, so
         // the startup notices print as plain lines instead.
         for notice in &reload_context.startup_notices {
             eprintln!("note: {notice}");
@@ -4084,125 +4166,14 @@ pub(crate) async fn interactive_with_terminal(
     code
 }
 
-/// Simple REPL-based interactive mode (fallback for non-TTY environments).
-pub async fn interactive_repl(
-    harness: &AgentHarness,
-    #[allow(unused_variables)] args: &Args,
-    initial: Option<String>,
-    extra_messages: &[String],
-    initial_images: Vec<ImageContent>,
-) -> i32 {
-    // Debug: confirm we entered REPL mode
-    let lane: Arc<dyn AgentLane> = harness.lane("main");
-    let stdin = std::io::stdin();
-    let is_tty = stdin.is_terminal();
+mod console;
+pub use console::interactive_repl;
 
-    if is_tty {
-        println!(
-            "rpi interactive (v1 minimal REPL). Type /exit to quit, /abort to cancel a run.\n"
-        );
-    }
-
-    // Run the initial prompt + extra messages first (same as print mode).
-    let mut prompts: Vec<String> = Vec::new();
-    if let Some(init) = initial {
-        prompts.push(init);
-    }
-    for m in extra_messages {
-        prompts.push(m.clone());
-    }
-    let mut images = initial_images;
-    for prompt in prompts {
-        if let Err(code) = run_one(&lane, &prompt, std::mem::take(&mut images)).await {
-            return code;
-        }
-    }
-
-    // Then read lines from stdin until EOF / `/exit`.
-    let mut line = String::new();
-    loop {
-        if is_tty {
-            print!("> ");
-            let _ = std::io::stdout().flush();
-        }
-        line.clear();
-        match stdin.lock().read_line(&mut line) {
-            Ok(0) => break, // EOF
-            Ok(_) => {}
-            Err(_) => break,
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed == "/exit" || trimmed == "/quit" {
-            break;
-        }
-        if trimmed == "/abort" {
-            let _ = lane.abort().await;
-            eprintln!("(aborted)");
-            continue;
-        }
-        if let Err(code) = run_one(&lane, trimmed, Vec::new()).await {
-            return code;
-        }
-    }
-    0
-}
-
-/// Run a single prompt in interactive mode, printing the assistant reply (or
-/// the error). Returns `Ok(())` on success/soft-failure, `Err(exit_code)` on a
-/// hard rejection.
-async fn run_one(
-    lane: &Arc<dyn AgentLane>,
-    prompt: &str,
-    images: Vec<ImageContent>,
-) -> Result<(), i32> {
-    match lane.prompt_text(prompt, images).await {
-        Ok(result) => {
-            match &result.outcome {
-                HarnessRunOutcome::Completed { final_message, .. }
-                | HarnessRunOutcome::Aborted { final_message, .. } => {
-                    let text = assistant_text(final_message);
-                    if !text.is_empty() {
-                        println!("{text}");
-                    }
-                }
-                HarnessRunOutcome::Failed {
-                    error,
-                    final_message,
-                    ..
-                } => {
-                    if let Some(m) = final_message {
-                        if let Some(em) = &m.error_message {
-                            eprintln!("error: {em}");
-                        }
-                    }
-                    eprintln!("run failed: {error:?}");
-                }
-                HarnessRunOutcome::Suspended { .. } => {
-                    eprintln!("run suspended (deferred) — resume not supported in v1");
-                }
-            }
-            Ok(())
-        }
-        Err(e) => {
-            eprintln!("prompt rejected: {e}");
-            Err(1)
-        }
-    }
-}
-
-/// The print-mode (headless) message for a refused session write.
-///
-/// Print mode has no transcript to fall back on and no interactive `/export`
-/// either — the process is about to exit. Naming a recovery the user cannot run
-/// from here would be worse than saying what was lost, so this deliberately does
-/// not recommend exporting (unlike the TUI, where `/export` does work).
+/// Neither print mode nor the console has a transcript export command.
 fn session_storage_notice(message: &str) -> String {
     format!(
         "conversation not saved: {message} — the session log is missing this turn \
-         and print mode exits without writing it"
+         and cannot restore it later"
     )
 }
 
@@ -5903,6 +5874,80 @@ mod tests {
                 if finished.run_id == run_id)));
     }
 
+    #[test]
+    fn stdio_controller_lifetime_requires_an_opt_in() {
+        use std::ffi::OsStr;
+
+        assert!(!RpcLifetime::stdio(None).cancel_on_eof);
+        for value in ["", "0", "false"] {
+            let ctl = RpcController::new(Some(OsStr::new(value)));
+            assert!(!RpcLifetime::stdio(Some(&ctl)).cancel_on_eof);
+        }
+        let ctl = RpcController::new(Some(OsStr::new("1")));
+        assert!(RpcLifetime::stdio(Some(&ctl)).cancel_on_eof);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_eof_cancels_accepted_controller_prompt() {
+        use tokio::io::AsyncWriteExt;
+
+        let controller = RpcController::new(Some(std::ffi::OsStr::new("1")));
+        let (harness, provider) = rpc_test_harness(&"word ".repeat(3000), 50.0).await;
+        let lifetime = RpcLifetime::stdio(Some(&controller));
+        let (mut client, input) = tokio::io::duplex(4096);
+        let output = RpcOutput::default();
+        let captured = output.clone();
+        let task = tokio::spawn(async move {
+            rpc_with_native_durable_io(
+                &harness,
+                None,
+                vec![],
+                RpcOptions {
+                    ui_dialog: rpi_extensions::UiDialogMailbox::new(),
+                    oauth_snapshot: None,
+                    extension_session: None,
+                    message_updates: crate::args::RpcMessageUpdates::default(),
+                    native_durable: false,
+                    home: crate::config::AgentHome::process(),
+                    reload: None,
+                },
+                true,
+                lifetime,
+                tokio::io::BufReader::new(input),
+                captured,
+            )
+            .await
+        });
+        client
+            .write_all(b"{\"type\":\"prompt\",\"id\":1,\"message\":\"test\"}\n")
+            .await
+            .unwrap();
+        let accepted = output.wait_for(|frame| frame["id"] == 1).await;
+        assert_eq!(accepted["data"]["accepted"], true, "{accepted}");
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while provider
+                .state()
+                .call_count
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the accepted prompt must start streaming");
+        client.shutdown().await.unwrap();
+        let code = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("RPC must settle promptly after EOF")
+            .unwrap();
+        assert_eq!(code, 0);
+        let settled = output
+            .wait_for(|frame| frame["type"] == "agent_settled")
+            .await;
+        assert_eq!(settled["outcome"], "aborted", "{settled}");
+    }
+
     #[tokio::test]
     async fn rpc_eof_drains_queued_final_events() {
         let harness = AgentHarness::create(Default::default()).await.unwrap();
@@ -6727,7 +6772,7 @@ mod session_storage_notice_tests {
             "print mode has no interactive /export: {notice}"
         );
         assert!(
-            notice.contains("print mode exits"),
+            notice.contains("cannot restore it later"),
             "the notice must say the turn is not coming back: {notice}"
         );
     }

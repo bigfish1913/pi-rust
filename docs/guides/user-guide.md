@@ -25,6 +25,16 @@ cargo install --path crates/rpi-cli --force
 
 `cargo install` 安装的是可执行文件；它不等同于 `rpi install`。后者用于安装由 `rpi-plugin-sdk` 构建的 Rust 动态库扩展。
 
+### 选择交互界面
+
+在终端运行 `rpi` 默认进入 TUI。宿主不会自动安装扩展。想体验推荐的终端界面，运行一次 `rpi install rpi-tui`，之后直接运行 `rpi`。未安装扩展时仍使用内置 TUI，该界面已停止更新，将在后续版本移除。
+
+运行 `rpi --console` 可逐行对话，即使已安装 TUI 扩展也会进入控制台。输入 `/help` 查看本地帮助，输入 `/abort` 取消正在执行的请求，输入 `/exit` 或 `/quit` 退出。
+
+交互时，请求失败后可以继续提问。通过管道输入时，遇到请求失败、取消或输入输出错误，控制台会停止处理后续消息并返回非零退出码。重定向标准输出时，欢迎语和输入提示符不会写入文件。
+
+请求执行期间，控制台最多预读约 8 MiB 的排队输入，空行不占队列。达到上限后，管道会暂停读取，排在后面的 `/abort` 也要等待读取恢复。终端仍可输入 `/abort`、`/exit` 或 `/quit`，其他新输入会被拒绝并显示提示。
+
 ### 从源码启动与构建
 
 本项目是 Rust Cargo workspace，不是 Node/npm 项目，根目录没有 `package.json`。在仓库根目录执行：
@@ -173,6 +183,7 @@ ANTHROPIC_AUTH_TOKEN=token
 --timeout <seconds>     LLM API 请求超时（默认 600）
 --stream-idle-timeout <seconds> 流式响应字节之间的最大等待时间（默认 300，0 禁用）
 --thinking <level>      标准档位或当前模型声明的原生档位
+--console               逐行对话，无需 TUI 扩展
 --print, -p             单次运行并退出
 --mode text|json|rpc    输出模式
 --continue, -c          继续最近会话
