@@ -840,3 +840,19 @@ mod acceptance;
 
 #[path = "main_screen_scroll_up/dock_history.rs"]
 mod dock_history;
+
+#[test]
+fn shrink_preserves_a_full_width_last_row_and_clears_the_tail() {
+    let term = VirtualTerminal::new(40, 8);
+    let tui = TuiAltScreen::new(Box::new(term.clone()), true, None);
+    tui.set_main_screen_mode(true);
+    let text = Arc::new(Text::new("header\nmore\nlast", 0, 0));
+    tui.set_layout_root(Some(text.clone()));
+    tui.start_readerless();
+    let row = format!("{}Z", "x".repeat(39));
+    text.set_text(format!("header\n{row}"));
+    tui.request_render(false);
+    let visible = term.visible();
+    assert_eq!(visible[1], row);
+    assert!(visible[2..].iter().all(|line| line.trim().is_empty()));
+}

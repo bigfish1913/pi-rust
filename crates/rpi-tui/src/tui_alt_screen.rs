@@ -1288,12 +1288,17 @@ impl TuiAltScreen {
             // a forced/resize frame. Only real forward overflow saves rows;
             // repairing an equal-sized live suffix never advances scrollback.
             terminal.write("\x1b[?2026h");
-            // ED(2) archives the entire live screen in iTerm2, including the
-            // editor/status dock. Erase each live row in place instead; CUD
-            // never scrolls, even at the bottom, and saved rows stay untouched.
+            // ED(2) can archive the dock in iTerm2. Clear the rows being
+            // rewritten in place, then erase the unused tail from column 1
+            // of its first row. After writing a full-width line the cursor
+            // can still be on its final cell, so ED(0) there would erase it.
+            let rewrite_rows = new_live.len().max(1).min(height);
             let mut clear = String::from("\x1b[H\x1b[2K");
-            for _ in 1..height {
+            for _ in 1..rewrite_rows {
                 clear.push_str("\x1b[1B\x1b[2K");
+            }
+            if rewrite_rows < height {
+                clear.push_str("\x1b[1B\x1b[J");
             }
             clear.push_str("\x1b[H");
             terminal.write(&clear);
@@ -1305,17 +1310,6 @@ impl TuiAltScreen {
             // in the window, which is what pinned a core on image-heavy
             // sessions.
             terminal.write(&lines[next_top..].join("\r\n"));
-            // The erase above clears the whole viewport, but the rewrite only
-            // covers the document rows. When the document is shorter than the
-            // window (a `/` popup just collapsed, an empty transcript), the
-            // rows below the rewritten document would stay erased forever: no
-            // later diff touches them because `previous_screen` ends at the
-            // document, and the user sees a blank band under the dock until a
-            // forced repaint. Erase-down from the cursor (the document's last
-            // row) clears that tail in the same synchronized frame.
-            if lines.len() - next_top < height {
-                terminal.write("\x1b[J");
-            }
             terminal.write("\x1b[?2026l");
             *self.main_hardware_row.lock().unwrap() = lines.len().saturating_sub(1);
             *self.main_viewport_top.lock().unwrap() =
@@ -2249,33 +2243,6 @@ mod tests {
         );
     }
 
-    /// Trace: what does the very first frame write when the document is much
-    /// shorter than the window? If the initial replay only writes the document
-    /// rows, the previous shell content below it survives until something
-    /// reconciles the tail.
-    #[test]
-    fn trace_short_document_first_frame_writes_below_document_end() {
-        let terminal = ResizableTerminal::new(40, 24);
-        let output = terminal.output();
-        let tui = TuiAltScreen::new(Box::new(terminal), false, None);
-        tui.set_main_screen_mode(true);
-        let t = Arc::new(Text::new("hello", 0, 0));
-        let root = Arc::new(VStack::from_children(vec![StackChild::Entry(
-            StackEntry::new(t.clone() as Arc<dyn Component>)
-                .basis(0)
-                .grow(1)
-                .shrink(1)
-                .min_size(1),
-        )]));
-        tui.set_layout_root(Some(root));
-        tui.start_readerless();
-        let frame = output.lock().unwrap().clone();
-        println!("=== initial frame, {n} bytes ===", n = frame.len());
-        println!("{frame:?}");
-        println!("=== contains erase-to-EOL: {}", frame.contains("\u{1b}[K"));
-        println!("=== contains ED: {}", frame.contains("\u{1b}[2J"));
-    }
-
     /// Reported exact trigger (Warp): type `/` — the autocomplete popup grows
     /// the dock; delete it — the dock shrinks. The shrink frame must erase the
     /// popup rows that the previous frame painted. Pin the real panel stack
@@ -2361,14 +2328,8 @@ mod tests {
         );
     }
 
-    /// A pure shrink where the document stays TALLER than the window: the
-    /// reconcile frame must bottom-anchor the rewrite (`next_top =
-    /// len - height`), otherwise it repaints `lines[old_top..]` — a few rows
-    /// short of the viewport — and those document rows are blanked forever
-    /// (review of #589). Pins the full rewrite: every erased row gets a new
-    /// document row, with no stale gap at the bottom.
     #[test]
-    fn pure_shrink_bottom_anchors_the_reconcile_rewrite() {
+    fn shrink_preserves_the_live_anchor_and_removes_the_old_last_row() {
         let terminal = ResizableTerminal::new(40, 12);
         let output = terminal.output();
         let tui = TuiAltScreen::new(Box::new(terminal), false, None);
@@ -2403,13 +2364,9 @@ mod tests {
         );
         tui.do_render(false);
         let frame = output.lock().unwrap().clone();
-        // The rewrite must cover the window's last row with real content:
-        // the erase loop writes 12 ESC[2K, the rewrite must answer with 12
-        // document rows — visible as `doc row 01` being dropped (rows [0..12]
-        // of 13) and `doc row 12` (the new last row) being written.
         assert!(
             frame.contains("doc row 12"),
-            "the bottom-anchored rewrite must include the new last row, got: {frame:?}"
+            "the rewrite must include the new last row, got: {frame:?}"
         );
         assert!(
             !frame.contains("doc row 13"),
@@ -2428,7 +2385,7 @@ mod tests {
     /// never touches those rows. This is exactly where users see a stale
     /// band of old output hanging between the transcript and the footer.
     #[test]
-    fn command_notice_growth_then_shrink_leaves_stale_rows_below_document_end() {
+    fn command_notice_growth_then_shrink_clears_stale_rows_below_document_end() {
         let terminal = ResizableTerminal::new(40, 24);
         let output = terminal.output();
         let tui = TuiAltScreen::new(Box::new(terminal), false, None);
