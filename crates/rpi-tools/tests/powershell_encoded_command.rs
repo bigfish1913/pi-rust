@@ -137,6 +137,11 @@ async fn failed_commands_report_a_failing_exit_code() {
         // Windows PowerShell 5.1 turns redirected native stderr into error
         // records; a real exit 7 must still fail.
         "cmd /c \"echo progress 1>&2 & exit 7\" 2>&1 | Select-Object -Last 3",
+        // A native failure without the stderr redirect must fail too.
+        "cmd /c \"echo progress 1>&2 & exit 7\"",
+        // A terminating error is already an error; the suffix must not turn it
+        // into a success by running after the throw.
+        "throw \"failed\"",
         // Unfinished statements are parse errors: nothing may run. Without the
         // suffix's lone `;` line, the suffix would be read as a continuation of
         // the pipeline and the first statement could execute.
@@ -177,6 +182,19 @@ async fn successful_commands_stay_successful() {
         (
             "Set-StrictMode -Version Latest; cmd /c \"echo strict 1>&2 & exit 0\" 2>&1",
             "strict",
+        ),
+        // The rest of the #8842 matrix: discarding stderr, capturing the
+        // pipeline in a variable, a previous cmdlet failure, and a stale native
+        // exit code followed by a successful statement all stay successful.
+        ("cmd /c \"echo discarded 1>&2 & exit 0\" 2>$null", ""),
+        ("$output = cmd /c \"echo captured 1>&2 & exit 0\" 2>&1", ""),
+        (
+            "Get-Item C:\\rpi-missing-then-ok; cmd /c \"echo after-failure 1>&2 & exit 0\" 2>&1",
+            "after-failure",
+        ),
+        (
+            "cmd /c \"echo stale 1>&2 & exit 7\"; Write-Output done",
+            "done",
         ),
         ("exit 0", ""),
         // A finished statement followed by a comment stays valid PowerShell.
