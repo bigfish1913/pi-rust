@@ -142,6 +142,10 @@ async fn failed_commands_report_a_failing_exit_code() {
         // A terminating error is already an error; the suffix must not turn it
         // into a success by running after the throw.
         "throw \"failed\"",
+        // An explicit `exit` ends the script before the suffix runs, so the
+        // dot-source wrapper can only report 1. Pinned because "the tool now
+        // fails" must not accidentally imply "the tool reports N".
+        "exit 5",
         // Unfinished statements are parse errors: nothing may run. Without the
         // suffix's lone `;` line, the suffix would be read as a continuation of
         // the pipeline and the first statement could execute.
@@ -163,6 +167,32 @@ async fn failed_commands_report_a_failing_exit_code() {
             result.details["exit_code"]
                 .as_i64()
                 .is_some_and(|code| code != 0),
+            "{command:?}: {}",
+            result.details
+        );
+    }
+}
+
+/// A failing native command keeps its own exit code, so a caller can tell
+/// `cmd /c exit 2` from an unparsable script. A cmdlet failure has no native
+/// code to report and stays 1.
+#[tokio::test]
+async fn native_failures_keep_their_exit_code() {
+    for (command, expected) in [
+        ("cmd /c exit 7", 7),
+        ("cmd /c \"echo progress 1>&2 & exit 7\"", 7),
+        (
+            "cmd /c \"echo progress 1>&2 & exit 7\" 2>&1 | Select-Object -Last 3",
+            7,
+        ),
+        ("Get-Item C:\\rpi-missing-exit-status", 1),
+    ] {
+        let Err(AgentError::StructuredTool(result)) = run_result(command).await else {
+            panic!("{command:?} must report a failing command");
+        };
+        assert_eq!(
+            result.details["exit_code"].as_i64(),
+            Some(expected),
             "{command:?}: {}",
             result.details
         );

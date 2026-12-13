@@ -129,15 +129,23 @@ fn build_wrapper_command(script_path: &str) -> String {
 /// the native command exited 0 (upstream issue #8842). This suffix runs last
 /// inside the staged file and maps those cases back to the exit codes
 /// `-Command` reports: 0 when the last statement succeeded, or when the only
-/// failure was such a stderr record and the native command exited 0; 1
-/// otherwise.
+/// failure was such a stderr record and the native command exited 0; the native
+/// exit code when the last statement was a failing native command (`cmd /c exit
+/// 7` reports 7, not 1); 1 otherwise.
 ///
 /// The leading `;` line keeps an unfinished last statement (`Get-ChildItem |`)
 /// a parse error instead of letting it continue into the suffix and run. A
 /// command that ends in a backtick would also continue into the suffix, so it
 /// gets no suffix. An explicit `exit N` terminates the script before the
 /// suffix; the dot-source wrapper reports that as 1, not N.
-const EXIT_STATUS_SUFFIX: &str = "\n;\nif ($?) { exit 0 }\nif (($LASTEXITCODE -eq 0) -and (\"$($Error[0].FullyQualifiedErrorId)\" -like \"NativeCommandError*\")) { exit 0 }\nexit 1";
+///
+/// A native failure is reported through `$host.SetShouldExit`, not `exit N`:
+/// under `-EncodedCommand` a nested `exit N` collapses to 1, while the host
+/// request keeps N and still lets the script finish normally instead of
+/// terminating the process with output still buffered. A cmdlet failure that
+/// follows an earlier failing native command reports that earlier code, not 1
+/// (`$LASTEXITCODE` is the only code left in scope); both are failures.
+const EXIT_STATUS_SUFFIX: &str = "\n;\nif ($?) { exit 0 }\nif (($LASTEXITCODE -eq 0) -and (\"$($Error[0].FullyQualifiedErrorId)\" -like \"NativeCommandError*\")) { exit 0 }\nif ($LASTEXITCODE) { try { $host.SetShouldExit($LASTEXITCODE) } catch { exit 1 } } else { exit 1 }";
 
 /// Stage the caller's script verbatim at the top of the file, then append the
 /// exit-status suffix. The UTF-8 BOM makes Windows PowerShell 5.1 decode the
