@@ -2254,12 +2254,27 @@ pub async fn reload_extension_resources(
     harness: &AgentHarness,
     ctx: &ReloadContext,
 ) -> ReloadOutcome {
-    reload_extension_resources_inner(harness, ctx, || {}).await
+    reload_extension_resources_inner(harness, ctx, &[], || {}).await
+}
+
+/// [`reload_extension_resources`] for a session whose connected client owns
+/// extra tools (RPC controller tools). The tools named in `preserved` are
+/// carried through the swap unchanged and the client's active selection is kept
+/// instead of being reset to the host defaults. A reload whose plugins would
+/// register a tool with one of those names is rejected before anything is
+/// retired.
+pub async fn reload_extension_resources_preserving(
+    harness: &AgentHarness,
+    ctx: &ReloadContext,
+    preserved: &[String],
+) -> ReloadOutcome {
+    reload_extension_resources_inner(harness, ctx, preserved, || {}).await
 }
 
 async fn reload_extension_resources_inner<F>(
     harness: &AgentHarness,
     ctx: &ReloadContext,
+    preserved: &[String],
     after_prepare: F,
 ) -> ReloadOutcome
 where
@@ -2393,6 +2408,30 @@ where
     if extension_session.is_empty() && !effective_args.no_extensions {
         // The fresh session may be empty if no cdylibs are present — not a
         // warning per se, but note it.
+    }
+    // Controller tools are not owned by plugins. Reject a candidate that would
+    // shadow one while the old session is still live, so a refused reload
+    // changes nothing.
+    if let Some(snapshot) = extension_session.snapshot() {
+        let collisions: Vec<String> = snapshot
+            .tools()
+            .iter()
+            .map(|tool| tool.tool.name.clone())
+            .filter(|name| preserved.contains(name))
+            .collect();
+        if !collisions.is_empty() {
+            return ReloadOutcome {
+                summary: "Reload rejected because a plugin tool collides with a controller tool"
+                    .into(),
+                had_warnings: true,
+                details: vec![format!(
+                    "plugin tool name(s) already used by the controller: {}",
+                    collisions.join(", ")
+                )],
+                had_errors: true,
+                project_trusted: None,
+            };
+        }
     }
     if effective_args.verbose {
         if let Some(s) = extension_session.summary() {
@@ -2662,6 +2701,35 @@ where
     );
     let mut active = active_tool_names(&tools, &effective_args);
     active = filter_active_tool_names(active, &effective_args);
+    let (kept_tools, kept_active) = if preserved.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        // The client owns these tools and the active selection it made over
+        // them and the built-ins; neither belongs to the host defaults.
+        let prior_tools = harness.get_tools().await.unwrap_or_default();
+        let prior_active = harness
+            .lane("main")
+            .get_active_tools()
+            .await
+            .unwrap_or_default();
+        let prior_names: Vec<String> = prior_tools
+            .iter()
+            .map(|tool| tool.tool.schema().name.clone())
+            .collect();
+        // Tools that existed before keep the client's choice; only tools this
+        // reload introduced follow the host defaults.
+        active.retain(|name| !prior_names.contains(name) || prior_active.contains(name));
+        let kept_tools: Vec<HarnessTool> = prior_tools
+            .into_iter()
+            .filter(|tool| preserved.contains(&tool.tool.schema().name))
+            .collect();
+        let kept_active = kept_tools
+            .iter()
+            .map(|tool| tool.tool.schema().name.clone())
+            .filter(|name| prior_active.contains(name))
+            .collect();
+        (kept_tools, kept_active)
+    };
     let prompt_metadata = extension_tool_prompt_metadata(&extension_session);
     let prior_reasoning_replayed = rpi_ai::model::prior_reasoning_is_replayed(&ctx.resolved_model);
     let mut prompt_sources = PromptSources::resolve(
@@ -2746,6 +2814,9 @@ where
 
     ctx.tool_context
         .set_project_resources_allowed(project_trusted);
+    let mut tools = tools;
+    tools.extend(kept_tools);
+    active.extend(kept_active);
     if harness.set_tools(tools, Some(active)).await.is_ok() {
         harness.set_skill_execution_env(env.clone());
         *ctx.execution_env.lock().unwrap() = env;
@@ -6037,7 +6108,7 @@ mod tests {
         .await
         .unwrap();
 
-        let outcome = reload_extension_resources_inner(&harness, &context, || {
+        let outcome = reload_extension_resources_inner(&harness, &context, &[], || {
             std::fs::write(agent.join("settings.json"), "{ malformed").unwrap();
         })
         .await;
