@@ -15,9 +15,12 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
+use crate::clixml::ClixmlFilter;
 use crate::env::{ExecutionEnv, FileContent, ShellOverride};
 use crate::error::ExecutionErrorCode;
-use crate::shell_output::{execute_shell_with_capture, ShellCaptureOptions, ShellCaptureResult};
+use crate::shell_output::{
+    execute_shell_with_capture_filtered, ShellCaptureOptions, ShellCaptureResult,
+};
 use crate::tools::bash::{build_shell_output, shell_failure, shell_result, BashFailureKind};
 use crate::tools::tool_context::ExecutionToolContext;
 
@@ -198,7 +201,13 @@ impl AgentTool for PowerShellTool {
         } else {
             PathBuf::from("powershell.exe")
         };
-        let outcome = execute_shell_with_capture(
+        // Windows PowerShell 5.1 serializes the error and warning streams as
+        // CLIXML whenever stderr is redirected (it always is here). Decode the
+        // envelope inside the capture, so truncation and the full-output file
+        // see the same text the caller does. pwsh 7 emits plain text and the
+        // filter passes it through.
+        let mut filter = ClixmlFilter::default();
+        let outcome = execute_shell_with_capture_filtered(
             &self.env,
             &command,
             ShellCaptureOptions {
@@ -221,6 +230,7 @@ impl AgentTool for PowerShellTool {
                 on_chunk: None,
                 return_execution_errors: true,
             },
+            &mut filter,
         )
         .await;
         // The wrapper dot-sources this file synchronously, so the script is no

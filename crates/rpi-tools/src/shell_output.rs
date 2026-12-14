@@ -240,7 +240,7 @@ impl Drop for OutputSpill {
 /// leading ESC byte (a C0 control) dropped: dropping only ESC left the
 /// sequence body behind, so colored output (e.g. `vite` build logs) surfaced
 /// as literal `[36m`-style garbage in the tool response.
-fn sanitize_and_strip_cr(chunk: &str) -> String {
+pub(crate) fn sanitize_and_strip_cr(chunk: &str) -> String {
     let mut out = String::with_capacity(chunk.len());
     let mut chars = chunk.chars().peekable();
     while let Some(c) = chars.next() {
@@ -303,11 +303,44 @@ fn skip_escape_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
+/// Applies a tool-specific transformation per chunk before capture
+/// bookkeeping (preview, truncation counters, full-output spill). Keeping the
+/// transform here means a decoded stream cannot leave the returned preview and
+/// the spill file disagreeing.
+pub(crate) trait ChunkFilter: Send {
+    /// Transform one sanitized chunk. Text the filter does not recognize must
+    /// pass through unchanged.
+    fn push(&mut self, chunk: String) -> String;
+    /// Flush bytes buffered across chunks at end of stream.
+    fn finish(&mut self) -> String;
+}
+
+struct PassThrough;
+
+impl ChunkFilter for PassThrough {
+    fn push(&mut self, chunk: String) -> String {
+        chunk
+    }
+    fn finish(&mut self) -> String {
+        String::new()
+    }
+}
+
 /// Run the shell and consume its output while the process is running.
 pub async fn execute_shell_with_capture(
     env: &Arc<dyn ExecutionEnv>,
     command: &str,
     options: ShellCaptureOptions<'_>,
+) -> Result<ShellCaptureResult, ExecutionError> {
+    execute_shell_with_capture_filtered(env, command, options, &mut PassThrough).await
+}
+
+/// [`execute_shell_with_capture`] with a crate-private [`ChunkFilter`].
+pub(crate) async fn execute_shell_with_capture_filtered(
+    env: &Arc<dyn ExecutionEnv>,
+    command: &str,
+    options: ShellCaptureOptions<'_>,
+    filter: &mut dyn ChunkFilter,
 ) -> Result<ShellCaptureResult, ExecutionError> {
     let (sender, mut receiver) = mpsc::channel::<String>(NATIVE_OUTPUT_QUEUE);
     let exec = env.exec_streamed(
@@ -334,11 +367,17 @@ pub async fn execute_shell_with_capture(
         let mut on_chunk = options.on_chunk;
         while let Some(chunk) = receiver.recv().await {
             let text = sanitize_and_strip_cr(&chunk);
+            let text = filter.push(text);
             state.ingest_chunk(&text);
             spill.record(&text, state.is_truncated()).await;
             if let Some(callback) = on_chunk.as_mut() {
                 callback(&chunk, &|| state.create_progress(None));
             }
+        }
+        let tail = filter.finish();
+        if !tail.is_empty() {
+            state.ingest_chunk(&tail);
+            spill.record(&tail, state.is_truncated()).await;
         }
         state.create_progress(spill.finish().await)
     };
