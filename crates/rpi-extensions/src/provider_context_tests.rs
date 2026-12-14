@@ -188,3 +188,84 @@ fn explicit_sessionless_context_never_adopts_an_ambient_cli_session() {
         .iter()
         .all(|(_, value)| value["sessionId"].is_null()));
 }
+
+#[test]
+fn independent_runs_leave_parent_prompt_and_observer_state_alone() {
+    use rpi_agent::tool_execution_scope::ToolExecutionScope;
+
+    let _lock = LOCK.lock().unwrap();
+    EVENTS.lock().unwrap().clear();
+    TRANSFORMS.lock().unwrap().clear();
+    let hook = hooks(registry(), ExtensionProviderContext::default());
+    let parent = prompt();
+    let request = |ctx: &Context| {
+        let patch = hook.transform_context(&model(), ctx);
+        hook.before_request(&model(), ctx, &SimpleStreamOptions::default());
+        patch
+    };
+    let original = request(&parent).expect("parent transform");
+    // Match the real shared binding, including a child with the parent's timestamp.
+    // It must neither reuse the parent's patch nor evict it with its own prompt.
+    let barrier = Barrier::new(3);
+    let children = std::thread::scope(|threads| {
+        let calls: Vec<_> = (42..45)
+            .map(|timestamp| {
+                let request = &request;
+                let barrier = &barrier;
+                threads.spawn(move || {
+                    barrier.wait();
+                    let scope = Arc::new(ToolExecutionScope::default());
+                    futures::executor::block_on(scope.run(async {
+                        request(&Context::new(vec![Message::User(
+                            rpi_ai::types::UserMessage::new("child", timestamp),
+                        )]))
+                    }))
+                })
+            })
+            .collect();
+        calls
+            .into_iter()
+            .map(|call| call.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(children.iter().all(Option::is_none));
+    assert_eq!(request(&parent), Some(original));
+    assert_eq!(TRANSFORMS.lock().unwrap().len(), 1);
+    let events = EVENTS.lock().unwrap();
+    let count = |tag| events.iter().filter(|(t, _)| *t == tag).count();
+    assert_eq!(count(EventTag::BeforeAgentStart), 1);
+    assert_eq!(count(EventTag::BeforeProviderRequest), 5);
+    assert_eq!(count(EventTag::BeforeProviderHeaders), 5);
+}
+
+#[test]
+fn prompt_callback_can_reenter_without_waiting_or_repeating_side_effects() {
+    use std::sync::Weak;
+
+    static ACTIVE: Mutex<Weak<ExtensionProviderHooks>> = Mutex::new(Weak::new());
+    rpi_plugin_sdk::string_handler! { fn reenter(_input, output, _data) {
+        // Take the reference once so even a broken cache cannot recurse forever.
+        let Some(hook) = std::mem::take(&mut *ACTIVE.lock().unwrap()).upgrade() else {
+            return 1;
+        };
+        // Fail promptly on the old lock-across-callback implementation.
+        if hook.last_forced_prompt.try_lock().is_err() {
+            return 1;
+        }
+        if hook.transform_context(&model(), &prompt()).is_some() {
+            return 1;
+        }
+        i32::from(!output.write(json!({"systemPrompt":"patched"}).to_string()))
+    } }
+    let mut registry = crate::registry::ExtensionRegistry::new();
+    registry.register_before_agent_start(reenter, free, std::ptr::null_mut());
+    let hook = Arc::new(hooks(
+        Arc::new(registry.snapshot()),
+        ExtensionProviderContext::default(),
+    ));
+    *ACTIVE.lock().unwrap() = Arc::downgrade(&hook);
+    for _ in 0..2 {
+        let patch = hook.transform_context(&model(), &prompt()).unwrap();
+        assert_eq!(patch.system_prompt.as_deref(), Some("patched"));
+    }
+}
