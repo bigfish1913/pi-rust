@@ -4,35 +4,20 @@
 //! sometimes with exit code 0 — so these probes assert stdout **and** stderr,
 //! not just the process status or the base64 round trip.
 //!
-//! They need a real Windows PowerShell, so they are compiled and run only on
-//! Windows CI (`cargo check --workspace --all-targets` covers compilation
-//! there, `windows-latest` hosts ship both `pwsh` and `powershell.exe`).
-//!
-//! The console-code-page regression (#622) only exists under 5.1, and the tool
-//! resolves `pwsh` 7 first when one is installed. Every probe pins 5.1 through
-//! `RPI_POWERSHELL_PATH`, so the coverage cannot silently move to 7 on a host
-//! that has both.
+//! Run these tests on Windows with both Windows PowerShell 5.1 and pwsh.
+//! The console-code-page regression (#622) specifically needs 5.1.
 
 #![cfg(windows)]
 
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 
 use rpi_agent::error::AgentError;
 use rpi_agent::types::{AgentToolResult, TextContentOrImage, ToolResultPartial};
 use rpi_tools::{ExecutionToolContext, OsExecutionEnv};
 use tokio_util::sync::CancellationToken;
 
-/// Pin the interpreter once per test process: the tool reads the override on
-/// every call, so later probes inherit it without touching the environment
-/// again.
-fn pin_windows_powershell_51() {
-    static PIN: Once = Once::new();
-    PIN.call_once(|| std::env::set_var("RPI_POWERSHELL_PATH", "powershell.exe"));
-}
-
 /// Run one command through the real tool and return its terminal result.
 async fn run_result(command: &str) -> Result<AgentToolResult, AgentError> {
-    pin_windows_powershell_51();
     let tmp = tempfile::tempdir().unwrap();
     let env = Arc::new(OsExecutionEnv::with_cwd(tmp.path().to_path_buf()));
     let context = ExecutionToolContext::new(env, None);
@@ -134,6 +119,11 @@ async fn failed_commands_report_a_failing_exit_code() {
         "cmd /c exit 7",
         "Get-Item C:\\rpi-missing-exit-status",
         "Write-Error 'failed'",
+        "Write-Error 'failed' # `",
+        "Set-StrictMode -Version Latest; Write-Error 'failed'",
+        "Set-StrictMode -Version Latest; Get-Item ./rpi-missing-exit-status",
+        "end { Write-Error 'failed' }",
+        "process { Write-Error 'failed' }",
         // Windows PowerShell 5.1 turns redirected native stderr into error
         // records; a real exit 7 must still fail.
         "cmd /c \"echo progress 1>&2 & exit 7\" 2>&1 | Select-Object -Last 3",
@@ -142,13 +132,9 @@ async fn failed_commands_report_a_failing_exit_code() {
         // A terminating error is already an error; the suffix must not turn it
         // into a success by running after the throw.
         "throw \"failed\"",
-        // An explicit `exit` ends the script before the suffix runs, so the
-        // dot-source wrapper can only report 1. Pinned because "the tool now
-        // fails" must not accidentally imply "the tool reports N".
+        // An explicit `exit` bypasses the check. Require failure, not a specific code.
         "exit 5",
-        // Unfinished statements are parse errors: nothing may run. Without the
-        // suffix's lone `;` line, the suffix would be read as a continuation of
-        // the pipeline and the first statement could execute.
+        // Parse the original script before inserting the status check.
         "Get-ChildItem |",
         "Write-Output ('ran-' + 'marker'); Get-ChildItem |",
     ] {
@@ -158,6 +144,12 @@ async fn failed_commands_report_a_failing_exit_code() {
         let AgentError::StructuredTool(result) = error else {
             panic!("{command:?}: expected structured tool output, got {error:?}");
         };
+        let output = text(&result);
+        assert!(!output.contains("ran-marker"), "{command:?}: {output}");
+        assert!(
+            !output.contains("VariableIsUndefined"),
+            "{command:?}: {output}"
+        );
         assert_eq!(
             result.details["failure_kind"], "command_failed",
             "{command:?}: {}",
@@ -180,6 +172,7 @@ async fn failed_commands_report_a_failing_exit_code() {
 async fn native_failures_keep_their_exit_code() {
     for (command, expected) in [
         ("cmd /c exit 7", 7),
+        ("end { cmd /c exit 7 }", 7),
         ("cmd /c \"echo progress 1>&2 & exit 7\"", 7),
         (
             "cmd /c \"echo progress 1>&2 & exit 7\" 2>&1 | Select-Object -Last 3",
@@ -203,6 +196,9 @@ async fn native_failures_keep_their_exit_code() {
 async fn successful_commands_stay_successful() {
     for (command, expected) in [
         ("Write-Output ok", "ok"),
+        ("[CmdletBinding()]\nparam()\nbegin { $value = 'started' }\nend { if ($value) { Write-Output 'done' } } # }", "done"),
+        ("process { Write-Output 'done' }", "done"),
+        ("begin { Write-Output 'done' }", "done"),
         // The #8842 shape: a successful native command whose stderr was
         // redirected must not become a failure.
         (

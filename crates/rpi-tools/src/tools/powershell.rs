@@ -114,49 +114,21 @@ fn resolve_powershell_program(
 /// instead of losing the whole tool call.
 fn build_wrapper_command(script_path: &str) -> String {
     let escaped = script_path.replace('\'', "\u{27}\u{27}");
+    // Parse the original file before inserting the exit check. The helper's
+    // variables stay out of the user's scope and the user script still runs
+    // from its real file with the original path and first statement.
+    let prepare = include_str!("powershell_status.ps1");
     format!(
-        "$ProgressPreference='SilentlyContinue'; try {{ [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 }} catch {{}}; . '{escaped}'"
+        "$ProgressPreference='SilentlyContinue'; try {{ [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 }} catch {{}}; & {{{prepare}}} '{escaped}'\n. '{escaped}'"
     )
 }
 
-/// Restore the `-Command` exit rule for a dot-sourced staged script.
-///
-/// The wrapper runs the script with `. 'file'`, and the dot-source call reports
-/// its own success: a script whose last statement failed (`cmd /c exit 7`,
-/// `Get-Item missing`, `Write-Error`) still exits 0. Windows PowerShell 5.1
-/// additionally turns redirected native stderr into error records and clears
-/// `$?`, so `git push 2>&1 | Select-Object -Last 3` would look failed although
-/// the native command exited 0 (upstream issue #8842). This suffix runs last
-/// inside the staged file and maps those cases back to the exit codes
-/// `-Command` reports: 0 when the last statement succeeded, or when the only
-/// failure was such a stderr record and the native command exited 0; the native
-/// exit code when the last statement was a failing native command (`cmd /c exit
-/// 7` reports 7, not 1); 1 otherwise.
-///
-/// The leading `;` line keeps an unfinished last statement (`Get-ChildItem |`)
-/// a parse error instead of letting it continue into the suffix and run. A
-/// command that ends in a backtick would also continue into the suffix, so it
-/// gets no suffix. An explicit `exit N` terminates the script before the
-/// suffix; the dot-source wrapper reports that as 1, not N.
-///
-/// A native failure is reported through `$host.SetShouldExit`, not `exit N`:
-/// under `-EncodedCommand` a nested `exit N` collapses to 1, while the host
-/// request keeps N and still lets the script finish normally instead of
-/// terminating the process with output still buffered. A cmdlet failure that
-/// follows an earlier failing native command reports that earlier code, not 1
-/// (`$LASTEXITCODE` is the only code left in scope); both are failures.
-const EXIT_STATUS_SUFFIX: &str = "\n;\nif ($?) { exit 0 }\nif (($LASTEXITCODE -eq 0) -and (\"$($Error[0].FullyQualifiedErrorId)\" -like \"NativeCommandError*\")) { exit 0 }\nif ($LASTEXITCODE) { try { $host.SetShouldExit($LASTEXITCODE) } catch { exit 1 } } else { exit 1 }";
-
-/// Stage the caller's script verbatim at the top of the file, then append the
-/// exit-status suffix. The UTF-8 BOM makes Windows PowerShell 5.1 decode the
-/// file as UTF-8 instead of the legacy ANSI codepage.
+/// Stage the caller's script verbatim. The UTF-8 BOM makes Windows PowerShell
+/// 5.1 decode the file as UTF-8 instead of the legacy ANSI codepage.
 fn build_staged_script(command: &str) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(command.len() + 3 + EXIT_STATUS_SUFFIX.len());
+    let mut bytes = Vec::with_capacity(command.len() + 3);
     bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
     bytes.extend_from_slice(command.as_bytes());
-    if !command.ends_with('`') {
-        bytes.extend_from_slice(EXIT_STATUS_SUFFIX.as_bytes());
-    }
     bytes
 }
 
@@ -578,26 +550,11 @@ mod review_probes {
     fn review270_user_script_is_written_verbatim_with_utf8_bom() {
         // The staged file carries the caller's bytes 1:1 plus a UTF-8 BOM so
         // Windows PowerShell 5.1 reads non-ASCII correctly without BOM sniffing.
-        // The exit-status suffix follows the caller's script; it never precedes
-        // it, so `using`/`param` stay the first statement.
         let mut staged = build_staged_script(REVIEW_USING_SCRIPT);
         assert!(staged.starts_with(b"\xEF\xBB\xBF"), "BOM required for 5.1");
-        assert!(staged[3..].starts_with(REVIEW_USING_SCRIPT.as_bytes()));
-        assert!(staged.ends_with(EXIT_STATUS_SUFFIX.as_bytes()));
+        assert_eq!(&staged[3..], REVIEW_USING_SCRIPT.as_bytes());
         staged = build_staged_script(REVIEW_PARAM_SCRIPT);
-        assert!(staged[3..].starts_with(REVIEW_PARAM_SCRIPT.as_bytes()));
-        assert!(staged.ends_with(EXIT_STATUS_SUFFIX.as_bytes()));
-    }
-
-    #[test]
-    fn exit_status_suffix_is_guarded_and_skipped_after_a_backtick() {
-        // The lone `;` line turns an unfinished last statement into a parse
-        // error instead of letting it continue into `if ($?)`.
-        assert!(EXIT_STATUS_SUFFIX.starts_with("\n;\n"));
-        // A trailing backtick continues the caller's last line into the
-        // suffix, so that script must stay unchanged.
-        let staged = build_staged_script("Write-Output ok `");
-        assert_eq!(&staged[3..], b"Write-Output ok `");
+        assert_eq!(&staged[3..], REVIEW_PARAM_SCRIPT.as_bytes());
     }
 
     #[test]
@@ -645,8 +602,7 @@ mod review_probes {
                 !wire.contains(&format!("{old_prefix}{}", script.trim_end())),
                 "the old prefix+script concatenation must be gone: {wire}"
             );
-            assert!(staged[3..].starts_with(script.as_bytes()));
-            assert!(staged.ends_with(EXIT_STATUS_SUFFIX.as_bytes()));
+            assert_eq!(&staged[3..], script.as_bytes());
         }
     }
 }
