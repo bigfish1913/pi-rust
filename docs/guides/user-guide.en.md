@@ -234,7 +234,7 @@ The server prints a token at startup and enables token authentication by default
 
 ## 4. Built-in tools and safety boundaries
 
-The default tool set contains Pi-compatible `read`, `bash`, `edit`, and `write`, plus rpi's read-only `docs` lookup tool. Windows also registers `powershell` by default.
+The default tool set contains Pi-compatible `read`, `bash`, `edit`, and `write`, plus rpi's read-only `docs` lookup tool. Windows also registers `powershell` by default: it prefers `pwsh` on `PATH`, then `%ProgramFiles%\PowerShell\7\pwsh.exe`, and finally Windows PowerShell 5.1. Set `RPI_POWERSHELL_PATH` to a program path when a host must pin the interpreter.
 
 Restrict the default tool set in `.rpi/settings.json`:
 
