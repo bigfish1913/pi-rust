@@ -201,11 +201,12 @@ impl AgentTool for PowerShellTool {
         } else {
             PathBuf::from("powershell.exe")
         };
-        // Windows PowerShell 5.1 serializes the error and warning streams as
-        // CLIXML whenever stderr is redirected (it always is here). Decode the
-        // envelope inside the capture, so truncation and the full-output file
-        // see the same text the caller does. pwsh 7 emits plain text and the
-        // filter passes it through.
+        // Both Windows PowerShell 5.1 and pwsh 7 serialize the error and
+        // warning streams as CLIXML whenever stderr is redirected (it always is
+        // here). Decode the envelope inside the capture, so truncation and the
+        // full-output file see the same text the caller does; pwsh 7's VT
+        // sequences arrive as `_x001B_` escapes and the capture sanitizer
+        // strips them after decoding.
         let mut filter = ClixmlFilter::default();
         let outcome = execute_shell_with_capture_filtered(
             &self.env,

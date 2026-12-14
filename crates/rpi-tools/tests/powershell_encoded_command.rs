@@ -303,8 +303,54 @@ async fn clixml_is_decoded_before_the_full_output_spill() {
 }
 
 fn assert_no_clixml(output: &str) {
-    for noise in ["#< CLIXML", "<Objs", "</Objs>", "_x000D_", "&gt;", "&amp;"] {
+    for noise in [
+        "#< CLIXML",
+        "<Objs",
+        "</Objs>",
+        "_x000D_",
+        "&gt;",
+        "&amp;",
+        // pwsh 7 embeds its VT sequences as `_x001B_` escapes; a leftover
+        // sequence means the sanitizer ran before the decoder.
+        "\u{1b}",
+        "[31;1m",
+    ] {
         assert!(!output.contains(noise), "found {noise:?} in {output}");
     }
     assert!(!output.contains('\r'), "{output}");
+}
+
+/// `Write-Host` reaches stdout as text and stderr as an information record.
+/// The record carries the staged script path, so it must not survive.
+#[tokio::test]
+async fn clixml_information_records_are_not_forwarded() {
+    let result = run_result("Write-Host 'hi-host'; Write-Output done")
+        .await
+        .expect("Write-Host is not a failure");
+    let output = text(&result);
+    assert_no_clixml(&output);
+    assert!(
+        output.contains("hi-host") && output.contains("done"),
+        "{output}"
+    );
+    for noise in ["<S N=", "InformationRecord"] {
+        assert!(!output.contains(noise), "found {noise:?} in {output}");
+    }
+}
+
+/// The serializers escape characters outside the BMP as two surrogate
+/// escapes; leaving them literal puts `_xD83D__xDE00_` in the caller's text.
+#[tokio::test]
+async fn clixml_error_text_keeps_astral_characters() {
+    let Err(AgentError::StructuredTool(result)) =
+        run_result("Write-Error 'emoji \u{1F600} ok'").await
+    else {
+        panic!("Write-Error must fail");
+    };
+    let output = text(&result);
+    assert_no_clixml(&output);
+    assert!(
+        output.contains('\u{1F600}'),
+        "astral character lost: {output}"
+    );
 }
