@@ -141,8 +141,11 @@ async fn shared_image_registers_independent_sessions_across_concurrent_open_and_
 #[tokio::test]
 async fn legacy_plugins_keep_private_images() {
     let legacy = fixture("legacy_shared_host_image", false, 0);
-    let images = SharedPluginImages::default();
+    let cache = tempfile::tempdir().unwrap();
+    let root = cache.path().join("images");
+    let images = SharedPluginImages::with_cache_directory(root.clone());
     let first = open(&images, &legacy.path);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
     let second = open(&images, &legacy.path);
     assert_ne!(
         handler(&first).handler as usize,
@@ -153,4 +156,80 @@ async fn legacy_plugins_keep_private_images() {
     close(first).await;
     assert_eq!(count(&second), 2);
     close(second).await;
+}
+
+#[tokio::test]
+async fn fresh_loaders_reuse_only_matching_images() {
+    use std::os::unix::fs::MetadataExt;
+    // Match the Host process boundary. dyld may retain a mapping after
+    // dlclose and report its old pathname when the same inode is reopened.
+    const WARM: &str = "RPI_TEST_WARM_IMAGE";
+    if let Some(source) = std::env::var_os(WARM) {
+        let root = std::env::var_os("RPI_TEST_IMAGE_ROOT").unwrap();
+        let images = SharedPluginImages::with_cache_directory(root.into());
+        let session = open(&images, Path::new(&source));
+        assert_eq!(count(&session), 1);
+        close(session).await;
+        return;
+    }
+    let original = fixture("disk_image", true, 0);
+    let replacement = fixture("new_disk_image", true, 100);
+    let cache = tempfile::tempdir().unwrap();
+    let root = cache.path().join("images");
+    let load = || {
+        open(
+            &SharedPluginImages::with_cache_directory(root.clone()),
+            &original.path,
+        )
+    };
+    let worker = Command::new(std::env::current_exe().unwrap())
+        .arg("fresh_loaders_reuse_only_matching_images")
+        .env(WARM, &original.path)
+        .env("RPI_TEST_IMAGE_ROOT", &root)
+        .status()
+        .unwrap();
+    assert!(worker.success());
+    let entry = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+    let inode = fs::metadata(&entry).unwrap().ino();
+    assert_ne!(inode, fs::metadata(&original.path).unwrap().ino());
+
+    let second = load();
+    assert_eq!(count(&second), 1);
+    let warm = fs::metadata(&entry).unwrap();
+    assert_eq!(warm.ino(), inode);
+    assert!(warm.nlink() >= 2);
+
+    fs::rename(&replacement.path, &original.path).unwrap();
+    let updated = load();
+    assert_eq!(count(&updated), 101);
+    assert_eq!(count(&second), 2);
+    assert_ne!(fs::metadata(&entry).unwrap().ino(), inode);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    close(second).await;
+    close(updated).await;
+}
+
+#[tokio::test]
+async fn rejected_cache_link_cannot_overwrite_its_target() {
+    use std::os::unix::fs::symlink;
+    let original = fixture("disk_image_link", true, 0);
+    let cache = tempfile::tempdir().unwrap();
+    let root = cache.path().join("images");
+    let load = || {
+        open(
+            &SharedPluginImages::with_cache_directory(root.clone()),
+            &original.path,
+        )
+    };
+    close(load()).await;
+    let entry = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+    let unrelated = cache.path().join("unrelated");
+    fs::write(&unrelated, b"untouched").unwrap();
+    fs::remove_file(&entry).unwrap();
+    symlink(&unrelated, &entry).unwrap();
+    let session = load();
+    assert_eq!(count(&session), 1);
+    assert_eq!(fs::read(unrelated).unwrap(), b"untouched");
+    assert!(!entry.is_symlink());
+    close(session).await;
 }
