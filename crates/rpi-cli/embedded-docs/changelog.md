@@ -11,6 +11,12 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
+## [1.2.1](https://github.com/bigfish1913/pi-rust/compare/v1.2.0...v1.2.1)
+
+### Fixed
+
+- *(tui)* Keep OSC 7501 terminal status replies out of the input box at startup when a console drops escape characters or pauses mid-reply ([#634](https://github.com/bigfish1913/pi-rust/pull/634)).
+
 ## [1.2.0](https://github.com/bigfish1913/pi-rust/compare/v1.1.1...v1.2.0)
 
 ### Rust API migration
