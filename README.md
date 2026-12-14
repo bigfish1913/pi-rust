@@ -29,6 +29,12 @@ for upstream attribution.
 
 [Quick start](#quick-start) · [Website](https://rpi.bigfisharc.cn/) · [Docs](https://rpi.bigfisharc.cn/docs.html) · [Extension catalog and submissions](https://rpi.bigfisharc.cn/packages.html?lang=en) · [rpi-extension](https://github.com/pi-rust/rpi-extension)
 
+## Host mode
+
+On macOS, [`rpi --native-host work`](#persistent-shared-host-areas-on-macos) starts or reconnects to a shared Host. Multiple persistent agents can run in one process, each with its own session. On Unix, [`rpi --host work`](#shared-local-host-on-unix) runs each session in a separate child process.
+
+**1,000 idle agents used 58.3–60.8 MiB in total** in two runs of `rpi host serve` on macOS arm64 (v1.2.1). We measured the whole Host process (`phys_footprint`) with fresh sessions, no extensions and no model or tool calls. [Measurements and method](docs/performance/host-memory.md)
+
 ## See it in action
 
 ![rpi TUI reading a project README and displaying the run and test commands](docs/images/rpi-interactive.png)
