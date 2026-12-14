@@ -11,6 +11,33 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
+## [1.2.0](https://github.com/bigfish1913/pi-rust/compare/v1.1.1...v1.2.0)
+
+### Rust API migration
+
+**This release contains source-incompatible changes for Rust callers using the 1.1.1 API.** Update exhaustive matches and struct literals before upgrading. Struct patterns can use `..` to ignore unused fields.
+
+- Handle `ThinkingLevel::Provider(_)` when matching reasoning levels. Use `level.as_str()` to preserve the provider's label.
+- For models without provider-declared levels, set `supported_thinking_levels: None` on `Model`, `ModelDefinition` and `ProviderModel`. On `ProviderModel`, also set `reasoning` and `thinking_level_map` to `None` when unspecified.
+- Set `SessionEntryCommit.message_role` and `RpcOptions.reload` to `None` when the role or reload context is unavailable.
+- Set `AutocompleteSuggestions.source` to `AutocompleteSource::SlashCommand` for slash-command names and `AutocompleteSource::Other` for other suggestions.
+- For the previous default startup behavior, set `Args.rpc_startup_credential` and `Args.native_tui` to `false`.
+
+### Added
+
+- *(cli)* Use `rpi --console` for line-by-line chat, including piped input and `/abort`. Install the optional `rpi-tui` frontend with `rpi install rpi-tui`. The built-in TUI is deprecated and remains available with `--native-tui` ([#586](https://github.com/bigfish1913/pi-rust/pull/586), [#604](https://github.com/bigfish1913/pi-rust/pull/604)).
+- *(rpc)* Browse session trees, page through history and queued drafts, and rename or export sessions. Controllers can opt in to tying session lifetime to the stdio connection ([#586](https://github.com/bigfish1913/pi-rust/pull/586), [#619](https://github.com/bigfish1913/pi-rust/pull/619)).
+- *(cli)* Complete `/skill:<name>` commands and use Tab to replace a command name with the cursor inside it ([#559](https://github.com/bigfish1913/pi-rust/pull/559), [#596](https://github.com/bigfish1913/pi-rust/pull/596)).
+- *(ai)* Use the reasoning levels and image capabilities declared by the selected model in requests, RPC and the TUI ([#597](https://github.com/bigfish1913/pi-rust/pull/597), [#598](https://github.com/bigfish1913/pi-rust/pull/598)).
+
+### Fixed
+
+- *(ai)* Preserve conditional and referenced tool schema fields, and send explicit `strict: false` for non-strict Responses tools ([#598](https://github.com/bigfish1913/pi-rust/pull/598), [#607](https://github.com/bigfish1913/pi-rust/pull/607)).
+- *(harness)* Reject unusable compaction summaries and avoid retrying terminal errors wrapped by model gateways ([#611](https://github.com/bigfish1913/pi-rust/pull/611), [#613](https://github.com/bigfish1913/pi-rust/pull/613)).
+- *(tools)* Preserve mixed line endings when editing files. Report PowerShell failures correctly, preserve output encoding and clean up staged scripts after cancellation ([#609](https://github.com/bigfish1913/pi-rust/pull/609), [#623](https://github.com/bigfish1913/pi-rust/pull/623), [#626](https://github.com/bigfish1913/pi-rust/pull/626), [#628](https://github.com/bigfish1913/pi-rust/pull/628)).
+- *(tui)* Keep terminal status replies out of keyboard input and clear stale rows when the display shrinks ([#602](https://github.com/bigfish1913/pi-rust/pull/602), [#605](https://github.com/bigfish1913/pi-rust/pull/605)).
+- *(extensions)* Honor plugin reload requests and isolate independent runs from parent prompt hooks ([#616](https://github.com/bigfish1913/pi-rust/pull/616), [#631](https://github.com/bigfish1913/pi-rust/pull/631)).
+
 ## [1.1.1](https://github.com/bigfish1913/pi-rust/compare/v1.0.1...v1.1.1)
 
 ### Added
