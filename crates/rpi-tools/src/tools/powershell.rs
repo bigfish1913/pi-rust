@@ -114,8 +114,12 @@ fn resolve_powershell_program(
 /// instead of losing the whole tool call.
 fn build_wrapper_command(script_path: &str) -> String {
     let escaped = script_path.replace('\'', "\u{27}\u{27}");
+    // Parse the original file before inserting the exit check. The helper's
+    // variables stay out of the user's scope and the user script still runs
+    // from its real file with the original path and first statement.
+    let prepare = include_str!("powershell_status.ps1");
     format!(
-        "$ProgressPreference='SilentlyContinue'; try {{ [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 }} catch {{}}; . '{escaped}'"
+        "$ProgressPreference='SilentlyContinue'; try {{ [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 }} catch {{}}; & {{{prepare}}} '{escaped}'\n. '{escaped}'"
     )
 }
 

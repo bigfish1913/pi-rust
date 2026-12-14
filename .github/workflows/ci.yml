@@ -140,6 +140,16 @@ jobs:
       - name: Check all extension features and test targets
         run: cargo check -p rpi-extensions --all-features --tests --locked
 
+      - name: Exercise the PowerShell tool on Windows PowerShell 5.1 and pwsh
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($program in 'powershell.exe', 'pwsh.exe') {
+            $env:RPI_POWERSHELL_PATH = (Get-Command $program -CommandType Application | Select-Object -First 1).Source
+            cargo test -p rpi-tools --test powershell_encoded_command --locked
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
   test:
     name: >-
       Cargo test${{ github.event_name == 'pull_request' &&
