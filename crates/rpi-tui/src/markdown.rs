@@ -1228,9 +1228,9 @@ fn push_wrapped_with_prefix(
         } else {
             continuation.as_deref().unwrap_or(prefix)
         };
-        // `wrap_text_with_ansi` preserves the separating space at a wrap
-        // boundary. It is useful for paragraphs, but here it would make a
-        // continuation one column farther right than the list's text.
+        // The wrapper drops the space at a break, so a continuation already
+        // starts at the list text column; trimming stays as a guard for
+        // callers that hand in pre-indented text.
         let body = if index == 0 {
             line.as_str()
         } else {
