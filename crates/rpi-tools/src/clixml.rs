@@ -12,8 +12,9 @@
 //!
 //! [`ClixmlFilter`] decodes the envelope before the capture layer truncates or
 //! spills output, so the preview and the full-output file agree. It never drops
-//! text it cannot render: an unparsable document, an unknown stream, and a
-//! document no marker announced all pass through untouched.
+//! text it cannot render: an unparsable or partially handled document, an
+//! unknown stream, and a document no marker announced all pass through
+//! untouched, marker included.
 
 use crate::shell_output::{sanitize_and_strip_cr, ChunkFilter};
 
@@ -142,8 +143,12 @@ fn process_doc_line(
     marker_pending: &mut bool,
     out: &mut String,
 ) {
+    // Only a marker-announced document is an envelope we may rewrite. A
+    // command's own XML sample carries no reliable transport signal, and a
+    // document that does not decode completely is preserved verbatim instead
+    // of having its handled records consumed and the rest lost.
     let trimmed = doc.trim();
-    let decoded = (trimmed.starts_with("<Objs") && trimmed.contains(NAMESPACE))
+    let decoded = (*marker_pending && trimmed.starts_with("<Objs"))
         .then(|| decode_doc(trimmed))
         .flatten();
     match decoded {
@@ -155,12 +160,10 @@ fn process_doc_line(
                 out.push('\n');
             }
         }
-        // Noise is dropped only for an envelope a marker announced; a document
-        // the command printed itself is the caller's own text.
-        Some(Decoded::NotOutput) if *marker_pending => {
+        Some(Decoded::NotOutput) => {
             *marker_pending = false;
         }
-        Some(Decoded::NotOutput) | None => {
+        None => {
             if *marker_pending {
                 out.push_str(MARKER);
                 out.push('\n');
@@ -174,19 +177,162 @@ fn process_doc_line(
     }
 }
 
-/// Extract the text streams from one CLIXML document. Returns `None` when the
-/// document is malformed or carries a stream this filter cannot render, which
-/// keeps the raw line instead of losing it.
+/// Parse the opening tag at the start of `text`: element name, offset just
+/// past `>`, and whether it is self-closing.
+fn parse_open_tag(text: &str) -> Option<(&str, usize, bool)> {
+    let body = text.strip_prefix('<')?;
+    let name_len = body
+        .bytes()
+        .take_while(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':')
+        })
+        .count();
+    if name_len == 0 {
+        return None;
+    }
+    let bytes = body.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (index, byte) in bytes.iter().enumerate().skip(name_len) {
+        match quote {
+            Some(open) if *byte == open => quote = None,
+            Some(_) => {}
+            None if *byte == b'"' || *byte == b'\'' => quote = Some(*byte),
+            None if *byte == b'>' => {
+                let self_closing = index > 0 && bytes[index - 1] == b'/';
+                return Some((&body[..name_len], index + 2, self_closing));
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+/// Value of the attribute `key` inside one opening tag.
+fn xml_attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let mut index = 1;
+    while index < bytes.len() {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() || matches!(bytes[index], b'>' | b'/') {
+            break;
+        }
+        let key_start = index;
+        while index < bytes.len()
+            && !bytes[index].is_ascii_whitespace()
+            && !matches!(bytes[index], b'=' | b'>')
+        {
+            index += 1;
+        }
+        let attr_key = &tag[key_start..index];
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() || bytes[index] != b'=' {
+            continue;
+        }
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() || !matches!(bytes[index], b'"' | b'\'') {
+            return None;
+        }
+        let quote = bytes[index];
+        index += 1;
+        let value_start = index;
+        while index < bytes.len() && bytes[index] != quote {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            return None;
+        }
+        if attr_key == key {
+            return Some(&tag[value_start..index]);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Offset just past the closing tag of the element that opens at `text[0]`.
+/// Every nested tag must be balanced and named like its opening tag.
+fn element_end(text: &str, open_end: usize) -> Option<usize> {
+    let (root, _, _) = parse_open_tag(text)?;
+    let mut stack: Vec<&str> = vec![root];
+    let mut pos = open_end;
+    while pos < text.len() {
+        let lt = text[pos..].find('<')?;
+        let index = pos + lt;
+        if text[index..].starts_with("</") {
+            let close_len = text[index..].find('>')?;
+            let close_name = text[index + 2..index + close_len].trim();
+            if stack.pop() != Some(close_name) {
+                return None;
+            }
+            if stack.is_empty() {
+                return Some(index + close_len + 1);
+            }
+            pos = index + close_len + 1;
+        } else {
+            let (child, end, self_closing) = parse_open_tag(&text[index..])?;
+            if !self_closing {
+                stack.push(child);
+            }
+            pos = index + end;
+        }
+    }
+    None
+}
+
+/// Extract the text streams from one complete CLIXML document.
+///
+/// Every top-level record and the whole envelope are validated before any
+/// text is consumed: a document that is unclosed, carries trailing bytes, or
+/// holds a record whose stream this filter cannot render returns `None`, so
+/// the caller keeps the raw line instead of losing the unhandled part.
 fn decode_doc(doc: &str) -> Option<Decoded> {
+    if !doc.ends_with("</Objs>") {
+        return None;
+    }
+    let (name, open_end, self_closing) = parse_open_tag(doc)?;
+    if name != "Objs" || self_closing {
+        return None;
+    }
+    if xml_attr(&doc[..open_end], "xmlns") != Some(NAMESPACE) {
+        return None;
+    }
     let mut decoded = String::new();
     let mut text_streams = 0usize;
-    let mut rest = doc;
-    while let Some(start) = rest.find("<S S=\"") {
-        let after = &rest[start + 6..];
-        let (stream, body_start) = split_record_head(after)?;
-        let end = after[body_start..].find("</S>")?;
-        if is_text_stream(stream) {
-            let text = decode_text(&after[body_start..body_start + end]);
+    let mut records = 0usize;
+    let mut rest = &doc[open_end..doc.len() - "</Objs>".len()];
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let (element, element_open_end, self_closing) = parse_open_tag(rest)?;
+        if !matches!(element, "S" | "Obj") {
+            return None;
+        }
+        let end = if self_closing {
+            element_open_end
+        } else {
+            element_end(rest, element_open_end)?
+        };
+        let stream = xml_attr(&rest[..element_open_end], "S")?;
+        records += 1;
+        if element == "S" && is_text_stream(stream) {
+            let inner = if self_closing {
+                ""
+            } else {
+                &rest[element_open_end..end - (element.len() + 3)]
+            };
+            if inner.contains('<') {
+                return None;
+            }
+            let text = decode_text(inner);
             if !text.is_empty() {
                 if !decoded.is_empty() && !decoded.ends_with('\n') {
                     // A record without a line ending of its own would run into
@@ -196,45 +342,21 @@ fn decode_doc(doc: &str) -> Option<Decoded> {
                 decoded.push_str(&text);
             }
             text_streams += 1;
-        } else if !is_ignorable_stream(stream) {
+        } else if is_ignorable_stream(stream) {
+            // progress / information: handled, no output
+        } else {
             return None;
         }
-        rest = &after[body_start + end + 4..];
+        rest = &rest[end..];
+    }
+    if records == 0 {
+        return None;
     }
     if text_streams > 0 {
-        return Some(Decoded::Text(decoded));
+        Some(Decoded::Text(decoded))
+    } else {
+        Some(Decoded::NotOutput)
     }
-    // Without a string record the document can only be progress/information
-    // noise, and only when every object record is one of those.
-    ignorable_object_records(doc).then_some(Decoded::NotOutput)
-}
-
-/// Split `<Name S="stream" ...>` at the attribute: the stream name and the
-/// index where the record body starts.
-fn split_record_head(after: &str) -> Option<(&str, usize)> {
-    let quote = after.find('"')?;
-    let stream = &after[..quote];
-    let gt = after[quote + 1..].find('>')?;
-    Some((stream, quote + 1 + gt + 1))
-}
-
-/// True when the document carries at least one `<Obj S="...">` record and every
-/// such record is progress or information.
-fn ignorable_object_records(doc: &str) -> bool {
-    let mut seen = false;
-    let mut rest = doc;
-    while let Some(start) = rest.find("<Obj S=\"") {
-        let after = &rest[start + 8..];
-        let Some(quote) = after.find('"') else {
-            return false;
-        };
-        if !is_ignorable_stream(&after[..quote]) {
-            return false;
-        }
-        seen = true;
-        rest = &after[quote..];
-    }
-    seen
 }
 
 /// Streams that carry text the caller should see.
@@ -394,7 +516,8 @@ mod tests {
 
     #[test]
     fn warning_document_keeps_lowercase_stream() {
-        assert_eq!(filtered(&[WARNING_DOC]), "careful\n");
+        // Without the marker the document is caller text, not an envelope.
+        assert_eq!(filtered(&[WARNING_DOC]), WARNING_DOC);
         assert_eq!(filtered(&["#< CLIXML\n", WARNING_DOC]), "careful\n");
     }
 
@@ -451,7 +574,8 @@ mod tests {
 
     #[test]
     fn entity_and_powershell_escapes_are_decoded() {
-        let doc = r##"<Objs xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">a&lt;b&gt; &amp;c &#65; &#x42; _x0043_ _x000D__x000A_</S></Objs>
+        let doc = r##"#< CLIXML
+<Objs xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">a&lt;b&gt; &amp;c &#65; &#x42; _x0043_ _x000D__x000A_</S></Objs>
 "##;
         assert_eq!(filtered(&[doc]), "a<b> &c A B C \n");
     }
@@ -513,7 +637,8 @@ mod tests {
 
     #[test]
     fn astral_characters_are_joined_from_surrogate_escapes() {
-        let doc = r##"<Objs xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">emoji _xD83D__xDE00_ ok</S></Objs>
+        let doc = r##"#< CLIXML
+<Objs xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">emoji _xD83D__xDE00_ ok</S></Objs>
 "##;
         assert_eq!(filtered(&[doc]), "emoji \u{1F600} ok\n");
     }
@@ -531,11 +656,133 @@ mod tests {
     #[test]
     fn trailing_marker_and_partial_document_are_flushed() {
         assert_eq!(filtered(&["#< CLIXML"]), "#< CLIXML\n");
-        assert_eq!(filtered(&[WARNING_DOC]), "careful\n");
+        assert_eq!(
+            filtered(&["#< CLIXML\n", WARNING_DOC]),
+            "careful\n",
+            "a marker with its complete document still decodes at end of stream"
+        );
+        assert_eq!(
+            filtered(&[WARNING_DOC]),
+            WARNING_DOC,
+            "a markerless document is caller text"
+        );
     }
 
     #[test]
-    fn document_without_a_marker_is_still_decoded() {
-        assert_eq!(filtered(&[&format!("{WARNING_DOC}\n")]), "careful\n");
+    fn document_without_a_marker_is_preserved() {
+        // No reliable transport signal: a caller's own XML sample must not be
+        // rewritten, even when it names PowerShell's namespace.
+        let line = format!("{WARNING_DOC}\n");
+        assert_eq!(filtered(&[&line]), line);
+    }
+
+    /// Owner review case 1: a text record followed by a record the decoder
+    /// cannot render must keep the whole envelope instead of returning only
+    /// the handled prefix.
+    #[test]
+    fn mixed_unhandled_object_preserves_the_whole_envelope() {
+        let doc = r##"<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="warning">careful</S><Obj S="output" RefId="0"><ToString>important</ToString></Obj></Objs>"##;
+        let raw = format!("#< CLIXML\n{doc}\n");
+        let out = filtered(&[&raw]);
+        assert_eq!(out, raw, "partially decoded document lost text: {out}");
+        assert!(out.contains("important"), "{out}");
+    }
+
+    /// Owner review case 2: a marked document without its closing tag and with
+    /// trailing text must preserve both the record text and the trailing bytes.
+    #[test]
+    fn unterminated_document_with_trailing_text_is_preserved() {
+        let doc = r##"<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">oops</S>tail must survive"##;
+        let raw = format!("#< CLIXML\n{doc}\n");
+        let out = filtered(&[&raw]);
+        assert_eq!(out, raw, "unterminated document lost text: {out}");
+        assert!(out.contains("tail must survive"), "{out}");
+    }
+
+    /// Owner review case 3: a namespaced document without a marker must not be
+    /// rewritten.
+    #[test]
+    fn namespaced_document_without_marker_is_preserved() {
+        let line = format!("{WARNING_DOC}\n");
+        assert_eq!(filtered(&[&line]), line);
+    }
+
+    #[test]
+    fn trailing_bytes_after_a_complete_document_are_preserved() {
+        let doc = format!("{WARNING_DOC}tail\n");
+        let raw = format!("#< CLIXML\n{doc}");
+        assert_eq!(filtered(&[&raw]), raw);
+    }
+
+    #[test]
+    fn document_with_an_extra_root_or_stray_text_is_preserved() {
+        let extra_root = r##"<Objs xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="warning">a</S></Objs><Objs xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="warning">b</S></Objs>"##;
+        let raw = format!("#< CLIXML\n{extra_root}\n");
+        assert_eq!(filtered(&[&raw]), raw);
+        let stray = r##"<Objs xmlns="http://schemas.microsoft.com/powershell/2004/04">stray<S S="warning">a</S></Objs>"##;
+        let raw = format!("#< CLIXML\n{stray}\n");
+        assert_eq!(filtered(&[&raw]), raw);
+    }
+
+    #[test]
+    fn document_with_unknown_stream_next_to_a_text_record_is_preserved() {
+        let doc = r##"<Objs xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="warning">careful</S><S S="output">x</S></Objs>"##;
+        let raw = format!("#< CLIXML\n{doc}\n");
+        assert_eq!(filtered(&[&raw]), raw);
+    }
+
+    /// Preview and full-output spill must agree for a preserved envelope.
+    #[tokio::test]
+    async fn preserved_envelopes_reach_preview_and_spill_identically() {
+        use crate::env::ExecutionEnv;
+        use crate::in_memory::{InMemoryExecutionEnv, ShellScript};
+        use crate::shell_output::{execute_shell_with_capture_filtered, ShellCaptureOptions};
+
+        let memory = std::sync::Arc::new(InMemoryExecutionEnv::new());
+        let mixed = r##"<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="warning">careful</S><Obj S="output" RefId="0"><ToString>important</ToString></Obj></Objs>"##;
+        let unterminated = r##"<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">oops</S>tail must survive"##;
+        let markerless = WARNING_DOC;
+        let stderr = format!("#< CLIXML\n{mixed}\n#< CLIXML\n{unterminated}\n{markerless}\n");
+        // Exceed the default line limit so the capture writes a spill file too.
+        let stdout: String = (0..2100).map(|index| format!("line {index}\n")).collect();
+        memory
+            .register_shell(
+                "probe",
+                ShellScript {
+                    stdout,
+                    stderr: stderr.clone(),
+                    exit_code: 0,
+                    delay_ms: None,
+                },
+            )
+            .await;
+        let env: std::sync::Arc<dyn ExecutionEnv> = memory;
+        let mut filter = ClixmlFilter::default();
+        let capture = execute_shell_with_capture_filtered(
+            &env,
+            "probe",
+            ShellCaptureOptions::default(),
+            &mut filter,
+        )
+        .await
+        .expect("capture");
+        let path = capture
+            .full_output_path
+            .clone()
+            .expect("large output spills");
+        let spilled = env
+            .read_text_file(&path.to_string_lossy(), None)
+            .await
+            .expect("read spill");
+        for (name, text) in [("preview", &capture.output), ("spill", &spilled)] {
+            for needle in ["important", "tail must survive", markerless, "#< CLIXML"] {
+                assert!(text.contains(needle), "{name} lost {needle:?}: {text}");
+            }
+        }
+        // The two preserved envelopes were neither decoded nor truncated away.
+        assert!(
+            capture.output.contains("careful") && spilled.contains("careful"),
+            "preview/spill disagree: {spilled}"
+        );
     }
 }
