@@ -307,10 +307,16 @@ fn skip_escape_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
 /// bookkeeping (preview, truncation counters, full-output spill). Keeping the
 /// transform here means a decoded stream cannot leave the returned preview and
 /// the spill file disagreeing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CaptureStream {
+    Stdout,
+    Stderr,
+}
+
 pub(crate) trait ChunkFilter: Send {
     /// Transform one sanitized chunk. Text the filter does not recognize must
     /// pass through unchanged.
-    fn push(&mut self, chunk: String) -> String;
+    fn push(&mut self, stream: CaptureStream, chunk: String) -> String;
     /// Flush bytes buffered across chunks at end of stream.
     fn finish(&mut self) -> String;
 }
@@ -318,7 +324,7 @@ pub(crate) trait ChunkFilter: Send {
 struct PassThrough;
 
 impl ChunkFilter for PassThrough {
-    fn push(&mut self, chunk: String) -> String {
+    fn push(&mut self, _stream: CaptureStream, chunk: String) -> String {
         chunk
     }
     fn finish(&mut self) -> String {
@@ -342,8 +348,8 @@ pub(crate) async fn execute_shell_with_capture_filtered(
     options: ShellCaptureOptions<'_>,
     filter: &mut dyn ChunkFilter,
 ) -> Result<ShellCaptureResult, ExecutionError> {
-    let (sender, mut receiver) = mpsc::channel::<String>(NATIVE_OUTPUT_QUEUE);
-    let exec = env.exec_streamed(
+    let (sender, mut receiver) = mpsc::channel::<(bool, String)>(NATIVE_OUTPUT_QUEUE);
+    let exec = env.exec_streamed_tagged(
         command,
         ShellExecOptions {
             shell: options.shell,
@@ -365,9 +371,14 @@ pub(crate) async fn execute_shell_with_capture_filtered(
             failed: false,
         };
         let mut on_chunk = options.on_chunk;
-        while let Some(chunk) = receiver.recv().await {
+        while let Some((is_stderr, chunk)) = receiver.recv().await {
             let text = sanitize_and_strip_cr(&chunk);
-            let text = filter.push(text);
+            let stream = if is_stderr {
+                CaptureStream::Stderr
+            } else {
+                CaptureStream::Stdout
+            };
+            let text = filter.push(stream, text);
             state.ingest_chunk(&text);
             spill.record(&text, state.is_truncated()).await;
             if let Some(callback) = on_chunk.as_mut() {

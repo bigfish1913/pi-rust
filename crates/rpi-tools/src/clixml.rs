@@ -16,7 +16,7 @@
 //! unknown stream, and a document no marker announced all pass through
 //! untouched, marker included.
 
-use crate::shell_output::{sanitize_and_strip_cr, ChunkFilter};
+use crate::shell_output::{sanitize_and_strip_cr, CaptureStream, ChunkFilter};
 
 const MARKER: &str = "#< CLIXML";
 /// Every document the serializers emit carries this namespace. Requiring it
@@ -47,8 +47,8 @@ pub(crate) struct ClixmlFilter {
     marker_pending: bool,
 }
 
-impl ChunkFilter for ClixmlFilter {
-    fn push(&mut self, chunk: String) -> String {
+impl ClixmlFilter {
+    fn push_stderr(&mut self, chunk: String) -> String {
         // Nothing buffered and the chunk ends on a line boundary: decode it
         // without copying it into `pending` first.
         if self.pending.is_empty() && chunk.ends_with('\n') {
@@ -73,6 +73,18 @@ impl ChunkFilter for ClixmlFilter {
             self.pending.clear();
         }
         out
+    }
+}
+
+impl ChunkFilter for ClixmlFilter {
+    fn push(&mut self, stream: CaptureStream, chunk: String) -> String {
+        match stream {
+            // PowerShell serializes the CLIXML envelope on stderr. stdout is
+            // passed through untouched so its chunks cannot split a document
+            // line when the two pipes are drained concurrently.
+            CaptureStream::Stdout => chunk,
+            CaptureStream::Stderr => self.push_stderr(chunk),
+        }
     }
 
     fn finish(&mut self) -> String {
@@ -524,10 +536,18 @@ mod tests {
     use super::*;
 
     fn filtered(chunks: &[&str]) -> String {
+        let streams: Vec<(CaptureStream, &str)> = chunks
+            .iter()
+            .map(|chunk| (CaptureStream::Stderr, *chunk))
+            .collect();
+        filtered_streams(&streams)
+    }
+
+    fn filtered_streams(chunks: &[(CaptureStream, &str)]) -> String {
         let mut filter = ClixmlFilter::default();
         let mut out = String::new();
-        for chunk in chunks {
-            out.push_str(&filter.push((*chunk).to_owned()));
+        for (stream, chunk) in chunks {
+            out.push_str(&filter.push(*stream, (*chunk).to_owned()));
         }
         out.push_str(&filter.finish());
         out
@@ -565,10 +585,34 @@ mod tests {
 
     #[test]
     fn marker_and_document_may_be_split_by_stdout() {
-        // The capture merges stdout and stderr chunks; the marker arrives on
-        // stderr, then stdout, then the document.
-        let out = filtered(&["#< CLIXML\n", "done\n", &format!("{WARNING_DOC}\n")]);
+        // The marker arrives on stderr, then stdout, then the document.
+        let doc = format!("{WARNING_DOC}\n");
+        let out = filtered_streams(&[
+            (CaptureStream::Stderr, "#< CLIXML\n"),
+            (CaptureStream::Stdout, "done\n"),
+            (CaptureStream::Stderr, &doc),
+        ]);
         assert_eq!(out, "done\ncareful\n");
+    }
+
+    #[test]
+    fn stdout_interleaved_inside_a_clixml_line_does_not_corrupt_the_document() {
+        let split = PROGRESS_DOC.len() / 2;
+        let tail = format!("{}\n", &PROGRESS_DOC[split..]);
+        let out = filtered_streams(&[
+            (CaptureStream::Stderr, "#< CLIXML\n"),
+            (CaptureStream::Stderr, &PROGRESS_DOC[..split]),
+            (CaptureStream::Stdout, "done\n"),
+            (CaptureStream::Stderr, &tail),
+        ]);
+        assert_eq!(out, "done\n");
+    }
+
+    #[test]
+    fn stdout_marker_text_is_not_decoded() {
+        let line = format!("#< CLIXML\n{WARNING_DOC}\n");
+        let out = filtered_streams(&[(CaptureStream::Stdout, &line)]);
+        assert_eq!(out, line);
     }
 
     #[test]
@@ -688,8 +732,11 @@ mod tests {
     #[test]
     fn oversized_unterminated_document_fails_open() {
         let mut filter = ClixmlFilter::default();
-        let mut out = filter.push("#< CLIXML\n".to_owned());
-        out.push_str(&filter.push(format!("<Objs {}", "x".repeat(MAX_PENDING_BYTES + 1))));
+        let mut out = filter.push(CaptureStream::Stderr, "#< CLIXML\n".to_owned());
+        out.push_str(&filter.push(
+            CaptureStream::Stderr,
+            format!("<Objs {}", "x".repeat(MAX_PENDING_BYTES + 1)),
+        ));
         out.push_str(&filter.finish());
         assert!(out.contains("#< CLIXML"), "marker lost");
         assert!(out.contains("xxxx"), "raw bytes lost");
