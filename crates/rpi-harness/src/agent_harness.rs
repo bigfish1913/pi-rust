@@ -7714,6 +7714,25 @@ mod session_switch_tests {
                 drop(recorder);
                 drop(session);
                 drop(storage);
+                // The frame writer task holds a pinned Session clone until its
+                // channel closes; wait for the lease before reopening.
+                let lock = format!("{}.lock", metadata.path);
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        let available = std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(&lock)
+                            .map(|file| fs2::FileExt::try_lock_exclusive(&file).is_ok())
+                            .unwrap_or(false);
+                        if available {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    }
+                })
+                .await
+                .expect("frame writer did not release the session writer lease");
                 let reopened = Session::new(
                     Arc::new(repo.open_by_jsonl_metadata(&metadata).await.unwrap()),
                     None,
