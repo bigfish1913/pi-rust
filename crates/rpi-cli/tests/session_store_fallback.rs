@@ -12,8 +12,12 @@ use rpi_cli::session::session_fs;
 use rpi_tools::env::{FileContent, FileSystem};
 use rpi_tools::{fs_key, libsql_fs::TursoFs, redb_fs::RedbFs};
 
-fn root() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rpi-session-hot-fallback-{}", std::process::id()));
+fn root(tag: &str) -> PathBuf {
+    std::fs::create_dir_all(std::env::temp_dir()).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "rpi-session-hot-fallback-{}-{tag}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -55,7 +59,7 @@ fn wait_for(path: &Path) {
 
 #[test]
 fn hot_cache_held_by_another_process_falls_back_to_cold() {
-    let root = root();
+    let root = root("t0");
     let _env = env_lock();
     let cold_db = root.join(".store.sqlite");
     let hot_db = root.join(".store.redb");
@@ -95,7 +99,7 @@ fn hot_cache_held_by_another_process_falls_back_to_cold() {
 #[test]
 fn hot_cache_then_switch_to_redb_keeps_raw_history() {
     let _env = env_lock();
-    let root = root();
+    let root = root("t1");
     let key = fs_key(&root.join("default/sess-h.jsonl").to_string_lossy());
     let raw = "{\"kind\":\"header\"}
 {\"kind\":\"entry\"}
@@ -115,4 +119,87 @@ fn hot_cache_then_switch_to_redb_keeps_raw_history() {
     std::env::remove_var("MIRACH_SESSION_STORE");
     std::env::remove_var("MIRACH_SESSION_BACKEND");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 迁移把旧 `.store.redb` 改名成 cache 后，再 open 原路径必须新建库并写进去，
+/// 不能被进程内缓存拿回已改名的句柄（reviewer 在 macOS 复现）。
+#[test]
+fn legacy_redb_migration_reopens_original_path() {
+    let _env = env_lock();
+    let root = root("t2");
+    let legacy = root.join(".store.redb");
+    let old = fs_key(&root.join("default/sess-old.jsonl").to_string_lossy());
+    {
+        let fs = RedbFs::open(&legacy, &root).unwrap();
+        futures::executor::block_on(fs.write_file(&old, FileContent::Text("old\n".into()), None))
+            .unwrap();
+    }
+
+    std::env::set_var("MIRACH_SESSION_STORE", "db");
+    std::env::set_var("MIRACH_SESSION_BACKEND", "redb");
+    let fs = session_fs(&root, &root).unwrap();
+    let fresh = fs_key(&root.join("default/sess-new.jsonl").to_string_lossy());
+    futures::executor::block_on(fs.write_file(&fresh, FileContent::Text("new\n".into()), None))
+        .unwrap();
+
+    eprintln!(
+        "DIR {:?}",
+        std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        legacy.is_file(),
+        "original path must be recreated, not the cache"
+    );
+    assert!(root.join(".store.cache.redb").is_file());
+    assert_eq!(
+        std::fs::metadata(&legacy).unwrap().len() > 0,
+        true,
+        "write must land in the recreated store"
+    );
+
+    // 重启模拟：删掉 cache，再用新进程从独立库读回刚写的键。
+    drop(fs);
+    rpi_cli::session::clear_fs_cache_for_tests();
+    std::fs::remove_file(root.join(".store.cache.redb")).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "redb_store_reader_child"])
+        .env("RPITEST_READ_KEY", &fresh)
+        .env("RPITEST_ROOT", &root)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "fresh process must read the rebuilt store"
+    );
+    assert_eq!(
+        std::fs::read(root.join("read-result")).unwrap(),
+        b"new
+"
+    );
+
+    // 旧会话已经从改名前的库补进冷库。
+    let cold = TursoFs::open(root.join(".store.sqlite"), &root).unwrap();
+    assert_eq!(
+        futures::executor::block_on(cold.read_text_file(&old, None)).unwrap(),
+        "old\n"
+    );
+
+    std::env::remove_var("MIRACH_SESSION_STORE");
+    std::env::remove_var("MIRACH_SESSION_BACKEND");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 子进程：新进程里从重建的独立库读键（模拟重启；父进程会先删掉 cache）。
+#[test]
+fn redb_store_reader_child() {
+    let Ok(key) = std::env::var("RPITEST_READ_KEY") else {
+        return;
+    };
+    let root = PathBuf::from(std::env::var("RPITEST_ROOT").unwrap());
+    let fs = RedbFs::open(root.join(".store.redb"), &root).unwrap();
+    let bytes = futures::executor::block_on(fs.read_binary_file(&key, None)).unwrap();
+    std::fs::write(root.join("read-result"), bytes).unwrap();
 }

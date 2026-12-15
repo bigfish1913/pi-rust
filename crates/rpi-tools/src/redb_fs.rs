@@ -26,8 +26,8 @@
 //! - Directories are logical (`dirs` table); no real directories are created.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -132,7 +132,44 @@ pub struct RedbFs {
     last_mtime: Arc<AtomicI64>,
 }
 
+/// 进程内共享的 Database（redb 独占锁：同进程二次 open 必须复用）。
+static SHARED_DBS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<Database>>>,
+> = std::sync::OnceLock::new();
+
 impl RedbFs {
+    fn cache_key(db_path: &Path) -> PathBuf {
+        let parent = db_path
+            .parent()
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+            .unwrap_or_default();
+        let name = db_path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        parent.join(name)
+    }
+
+    /// 库文件被改名后清掉旧路径缓存：否则再次 open 旧路径会拿到已改名库的
+    /// 句柄，写入落到错误文件（迁移 `.store.redb` → cache 后实测）。
+    pub fn forget_cached(db_path: impl AsRef<Path>) {
+        let key = Self::cache_key(db_path.as_ref());
+        if let Some(shared) = SHARED_DBS.get() {
+            if let Ok(mut guard) = shared.lock() {
+                guard.remove(&key);
+            }
+        }
+    }
+
+    /// 关闭进程内全部库句柄（测试模拟重启）。
+    pub fn clear_cache() {
+        if let Some(shared) = SHARED_DBS.get() {
+            if let Ok(mut guard) = shared.lock() {
+                guard.clear();
+            }
+        }
+    }
+
     /// 进程内共享的 Database（同进程第二次 open 同一文件会因 redb 独占锁失败，
     /// 宿主与引擎都必须拿到同一个实例）。
     pub fn open(db_path: impl AsRef<Path>, cwd: impl Into<PathBuf>) -> Result<Self, FileError> {
@@ -147,21 +184,9 @@ impl RedbFs {
             })?;
         }
         // 键 = 规范化父目录 + 文件名（宿主与引擎传的根字符串斜杠可能不同）
-        let key = {
-            let parent = db_path
-                .parent()
-                .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
-                .unwrap_or_default();
-            let name = db_path
-                .file_name()
-                .map(|n| n.to_os_string())
-                .unwrap_or_default();
-            parent.join(name)
-        };
-        static SHARED: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<Database>>>,
-        > = std::sync::OnceLock::new();
-        let shared = SHARED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let key = Self::cache_key(db_path);
+        let shared =
+            SHARED_DBS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         let mut guard = shared.lock().map_err(|_| {
             err(
                 FileErrorCode::Unknown,
@@ -1169,6 +1194,176 @@ impl RedbFs {
             }
         }
         Ok(Some(out))
+    }
+
+    /// 读事务内的 (size, mtime, segmented)；表缺失 = 没有这个键。
+    fn meta_in_txn(
+        txn: &redb::ReadTransaction,
+        key: &str,
+    ) -> Result<Option<(u64, i64, bool)>, FileError> {
+        let files = match txn.open_table(FILES) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => {
+                return Err(err(
+                    FileErrorCode::Unknown,
+                    key,
+                    format!("redb fs: table: {e}"),
+                ));
+            }
+        };
+        let Some(row) = files
+            .get(key)
+            .map_err(|e| err(FileErrorCode::Unknown, key, format!("redb fs: get: {e}")))?
+        else {
+            return Ok(None);
+        };
+        let (blob, mtime) = row.value();
+        let segmented = txn
+            .open_table(SEGMENTED)
+            .ok()
+            .and_then(|table| table.get(key).ok().flatten())
+            .is_some();
+        if !segmented {
+            return Ok(Some((blob.len() as u64, mtime, false)));
+        }
+        let size = txn
+            .open_table(SIZES)
+            .ok()
+            .and_then(|table| table.get(key).ok().flatten().map(|v| v.value()))
+            .unwrap_or(blob.len() as u64);
+        Ok(Some((size, mtime, true)))
+    }
+
+    /// 读事务内取全文（段化 = 拼行，BLOB = 原值）。
+    fn read_all_in_txn(
+        txn: &redb::ReadTransaction,
+        key: &str,
+        segmented: bool,
+    ) -> Result<Option<Vec<u8>>, FileError> {
+        if !segmented {
+            let files = txn
+                .open_table(FILES)
+                .map_err(|e| err(FileErrorCode::Unknown, key, format!("redb fs: table: {e}")))?;
+            return Ok(files
+                .get(key)
+                .map_err(|e| err(FileErrorCode::Unknown, key, format!("redb fs: get: {e}")))?
+                .map(|row| row.value().0.to_vec()));
+        }
+        let entries = txn.open_table(ENTRIES).map_err(|e| {
+            err(
+                FileErrorCode::Unknown,
+                key,
+                format!("redb fs: entries: {e}"),
+            )
+        })?;
+        let mut out = Vec::new();
+        for row in entries
+            .range::<(&str, u64)>((key, 0u64)..=(key, u64::MAX))
+            .map_err(|e| {
+                err(
+                    FileErrorCode::Unknown,
+                    key,
+                    format!("redb fs: entries: {e}"),
+                )
+            })?
+        {
+            let (k, value) = row.map_err(|e| {
+                err(
+                    FileErrorCode::Unknown,
+                    key,
+                    format!("redb fs: entries: {e}"),
+                )
+            })?;
+            if k.value().0 != key {
+                break;
+            }
+            out.extend_from_slice(value.value().7);
+        }
+        Ok(Some(out))
+    }
+
+    /// 读事务内取重叠行区间（只用于段化文件）。
+    fn range_in_txn(
+        txn: &redb::ReadTransaction,
+        key: &str,
+        size: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, FileError> {
+        if !Self::offsets_valid_txn(txn, key)? {
+            // 旧索引：在独立写事务里补建后重开读事务由调用方保证；这里只读。
+        }
+        let end = offset.saturating_add(len as u64).min(size);
+        let offsets = txn.open_table(ENTRY_OFFSETS).map_err(|e| {
+            err(
+                FileErrorCode::Unknown,
+                key,
+                format!("redb fs: offsets: {e}"),
+            )
+        })?;
+        let mut starts: Vec<(u64, u64)> = Vec::new();
+        for row in offsets
+            .range::<(&str, u64)>((key, 0u64)..=(key, u64::MAX))
+            .map_err(|e| {
+                err(
+                    FileErrorCode::Unknown,
+                    key,
+                    format!("redb fs: offsets: {e}"),
+                )
+            })?
+        {
+            let (k, off) = row.map_err(|e| {
+                err(
+                    FileErrorCode::Unknown,
+                    key,
+                    format!("redb fs: offsets: {e}"),
+                )
+            })?;
+            if k.value().0 != key {
+                break;
+            }
+            let start = off.value();
+            if start >= end {
+                break;
+            }
+            starts.push((k.value().1, start));
+        }
+        let entries = txn.open_table(ENTRIES).map_err(|e| {
+            err(
+                FileErrorCode::Unknown,
+                key,
+                format!("redb fs: entries: {e}"),
+            )
+        })?;
+        let mut out = Vec::new();
+        for (i, (ord, start)) in starts.iter().enumerate() {
+            let body_end = starts.get(i + 1).map(|(_, s)| *s).unwrap_or(size);
+            if body_end <= offset {
+                continue;
+            }
+            let Some(value) = entries
+                .get(&(key, *ord))
+                .map_err(|e| err(FileErrorCode::Unknown, key, format!("redb fs: entry: {e}")))?
+            else {
+                continue;
+            };
+            let bytes = value.value().7;
+            let from = offset.saturating_sub(*start) as usize;
+            let to = (end.saturating_sub(*start) as usize).min(bytes.len());
+            if from < to {
+                out.extend_from_slice(&bytes[from..to]);
+            }
+        }
+        Ok(out)
+    }
+
+    fn offsets_valid_txn(txn: &redb::ReadTransaction, key: &str) -> Result<bool, FileError> {
+        Ok(txn
+            .open_table(ENTRY_OFFSETS_VALID)
+            .ok()
+            .and_then(|table| table.get(key).ok().flatten())
+            .is_some())
     }
 
     /// Sync write (import/migration paths).
@@ -2203,6 +2398,80 @@ impl FileSystem for RedbFs {
     async fn generation(&self, path: &str) -> Result<Option<i64>, FileError> {
         let key = crate::fs_key(path);
         Ok(self.file_meta_sync(&key)?.map(|(_, mtime)| mtime))
+    }
+    async fn read_all_checked(
+        &self,
+        path: &str,
+        expected: Option<i64>,
+    ) -> Result<Vec<u8>, FileError> {
+        let key = crate::fs_key(path);
+        let txn = self.db.begin_read().map_err(|e| {
+            err(
+                FileErrorCode::Unknown,
+                &key,
+                format!("redb fs: read txn: {e}"),
+            )
+        })?;
+        let Some((_, mtime, segmented)) = Self::meta_in_txn(&txn, &key)? else {
+            return Err(err(FileErrorCode::Unknown, &key, "file not found"));
+        };
+        if let Some(expected) = expected {
+            if mtime != expected {
+                return Err(err(
+                    FileErrorCode::Unknown,
+                    &key,
+                    format!("file replaced since open: {key}"),
+                ));
+            }
+        }
+        Self::read_all_in_txn(&txn, &key, segmented)?
+            .ok_or_else(|| err(FileErrorCode::Unknown, &key, "file not found"))
+    }
+
+    async fn read_range_checked(
+        &self,
+        path: &str,
+        offset: u64,
+        length: usize,
+        expected: Option<i64>,
+    ) -> Result<Vec<u8>, FileError> {
+        let key = crate::fs_key(path);
+        if self.is_segmented(&key)? && !self.offsets_valid(&key)? {
+            self.ensure_offsets(&key)?;
+        }
+        let txn = self.db.begin_read().map_err(|e| {
+            err(
+                FileErrorCode::Unknown,
+                &key,
+                format!("redb fs: read txn: {e}"),
+            )
+        })?;
+        let Some((size, mtime, segmented)) = Self::meta_in_txn(&txn, &key)? else {
+            return Err(err(FileErrorCode::Unknown, &key, "file not found"));
+        };
+        if let Some(expected) = expected {
+            if mtime != expected {
+                return Err(err(
+                    FileErrorCode::Unknown,
+                    &key,
+                    format!("file replaced since open: {key}"),
+                ));
+            }
+        }
+        if !segmented {
+            let files = txn
+                .open_table(FILES)
+                .map_err(|e| err(FileErrorCode::Unknown, &key, format!("redb fs: table: {e}")))?;
+            let bytes = files
+                .get(&*key)
+                .map_err(|e| err(FileErrorCode::Unknown, &key, format!("redb fs: get: {e}")))?
+                .map(|row| row.value().0.to_vec())
+                .unwrap_or_default();
+            let start = (offset as usize).min(bytes.len());
+            let end = start.saturating_add(length).min(bytes.len());
+            return Ok(bytes[start..end].to_vec());
+        }
+        Self::range_in_txn(&txn, &key, size, offset, length)
     }
 
     async fn open_append_file(&self, path: &str) -> Result<Option<Box<dyn AppendFile>>, FileError> {
@@ -3259,10 +3528,11 @@ mod tests {
         fs.rename_file(&path, &renamed, None).await.unwrap();
         assert!(!fs.exists(&path, None).await.unwrap());
         assert!(fs.exists(&renamed, None).await.unwrap());
-        assert!(fs
-            .has_file_with_suffix(&normalize(&root.join("s/--c--w--")), ".jsonl", None)
-            .await
-            .unwrap());
+        assert!(
+            fs.has_file_with_suffix(&normalize(&root.join("s/--c--w--")), ".jsonl", None)
+                .await
+                .unwrap()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3543,6 +3813,8 @@ mod tests {
             .await
             .unwrap();
         assert!(reader.read_range(0, 2).await.is_err());
+        // read_all 也必须绑定代际（此前按路径直读，会返回替换后的字节）。
+        assert!(reader.read_all().await.is_err());
     }
     /// 同上：redb 不能先复制全部行再切片。
     #[tokio::test]
@@ -3661,11 +3933,13 @@ two
         assert_eq!(reader.byte_len().await.unwrap(), Some(body.len() as u64));
         let got = reader.read_range(100, 64).await.unwrap();
         assert_eq!(got, body.as_bytes()[100..164].to_vec());
-        assert!(reader
-            .read_range(body.len() as u64 + 5, 8)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            reader
+                .read_range(body.len() as u64 + 5, 8)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// 旧版本写的整块 BLOB 会话：首次 append 必须无损转行表（升级路径）。

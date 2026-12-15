@@ -240,20 +240,13 @@ impl RangeReader {
 #[async_trait]
 impl ReadFile for RangeReader {
     async fn read_all(&self) -> Result<Vec<u8>, FileError> {
-        self.fs.read_binary_file(&self.path, None).await
+        self.fs.read_all_checked(&self.path, self.generation).await
     }
 
     async fn read_range(&self, offset: u64, length: usize) -> Result<Vec<u8>, FileError> {
-        if let Some(expected) = self.generation {
-            let current = self.fs.generation(&self.path).await?;
-            if current != Some(expected) {
-                return Err(FileError::new(
-                    FileErrorCode::Unknown,
-                    format!("file replaced since open: {}", self.path),
-                ));
-            }
-        }
-        self.fs.read_range(&self.path, offset, length, None).await
+        self.fs
+            .read_range_checked(&self.path, offset, length, self.generation)
+            .await
     }
 
     async fn byte_len(&self) -> Result<Option<u64>, FileError> {
@@ -320,6 +313,42 @@ pub trait FileSystem: Send + Sync {
         max_lines: Option<usize>,
         cancel: Option<&CancellationToken>,
     ) -> Result<Vec<String>, FileError>;
+
+    /// 代际绑定的全文读取：检查与读取应处于同一快照（后端可覆盖）。
+    async fn read_all_checked(
+        &self,
+        path: &str,
+        expected: Option<i64>,
+    ) -> Result<Vec<u8>, FileError> {
+        self.check_generation(path, expected).await?;
+        self.read_binary_file(path, None).await
+    }
+
+    /// 代际绑定的区间读取：检查与读取应处于同一快照（后端可覆盖）。
+    async fn read_range_checked(
+        &self,
+        path: &str,
+        offset: u64,
+        length: usize,
+        expected: Option<i64>,
+    ) -> Result<Vec<u8>, FileError> {
+        self.check_generation(path, expected).await?;
+        self.read_range(path, offset, length, None).await
+    }
+
+    /// 打开句柄的代际校验；`None` 表示后端不支持代际（视为通过）。
+    async fn check_generation(&self, path: &str, expected: Option<i64>) -> Result<(), FileError> {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        if self.generation(path).await? != Some(expected) {
+            return Err(FileError::new(
+                FileErrorCode::Unknown,
+                format!("file replaced since open: {path}"),
+            ));
+        }
+        Ok(())
+    }
 
     async fn read_binary_file(
         &self,
@@ -711,11 +740,13 @@ mod capability_tests {
     async fn legacy_capabilities_keep_their_default_behavior() {
         let mut writer = LegacyAppender::default();
         let appender: &mut dyn AppendFile = &mut writer;
-        assert!(appender
-            .append_with_receipt(b"frame\n")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            appender
+                .append_with_receipt(b"frame\n")
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(writer.0, b"frame\n");
         let reader: Arc<dyn ReadFile> = Arc::new(LegacyReader);
         assert_eq!(reader.byte_len().await.unwrap(), None);

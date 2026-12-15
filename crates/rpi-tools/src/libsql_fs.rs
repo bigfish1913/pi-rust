@@ -21,8 +21,8 @@
 //! reactor is required.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -738,6 +738,72 @@ impl TursoFs {
         Ok(Some(out))
     }
 
+    /// 持锁区间读：调用方已持连接（事务内用）。
+    async fn read_range_on(
+        conn: &libsql::Connection,
+        key: &str,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<Vec<u8>>, FileError> {
+        let Some((size, _, segmented)) = Self::read_meta_full_async_on(&conn, key).await? else {
+            return Ok(None);
+        };
+        if !segmented {
+            let mut rows = conn
+                .query(
+                    "SELECT substr(bytes, ?2, ?3) FROM files WHERE path = ?1",
+                    libsql::params![key, offset as i64 + 1, len as i64],
+                )
+                .await
+                .map_err(|e| err(FileErrorCode::Unknown, key, format!("turso fs: range: {e}")))?;
+            return match rows
+                .next()
+                .await
+                .map_err(|e| err(FileErrorCode::Unknown, key, format!("turso fs: range: {e}")))?
+            {
+                Some(row) => Ok(Some(row.get::<Vec<u8>>(0).map_err(|e| {
+                    err(FileErrorCode::Unknown, key, format!("turso fs: range: {e}"))
+                })?)),
+                None => Ok(None),
+            };
+        }
+        let end = offset.saturating_add(len as u64).min(size);
+        let mut chunks: Vec<(u64, Vec<u8>)> = Vec::new();
+        // 偏移索引：只取与 [offset,end) 重叠的行，不再复制整段正文。
+        let mut rows = conn
+                .query(
+                    "SELECT off, bytes FROM entries WHERE path = ?1 AND off < ?2 AND off + length(bytes) > ?3 ORDER BY off",
+                    libsql::params![key, end as i64, offset as i64],
+                )
+                .await
+                .map_err(|e| err(FileErrorCode::Unknown, key, format!("turso fs: range: {e}")))?;
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|e| err(FileErrorCode::Unknown, key, format!("turso fs: range: {e}")))?
+        {
+            let start = row
+                .get::<i64>(0)
+                .map_err(|e| err(FileErrorCode::Unknown, key, format!("turso fs: range: {e}")))?
+                as u64;
+            let bytes = row
+                .get::<Vec<u8>>(1)
+                .map_err(|e| err(FileErrorCode::Unknown, key, format!("turso fs: range: {e}")))?;
+            RANGE_BODY_BYTES.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            chunks.push((start, bytes));
+        }
+        chunks.sort_by_key(|(start, _)| *start);
+        let mut out = Vec::new();
+        for (start, bytes) in chunks {
+            let from = offset.saturating_sub(start) as usize;
+            let to = (end.saturating_sub(start) as usize).min(bytes.len());
+            if from < to {
+                out.extend_from_slice(&bytes[from..to]);
+            }
+        }
+        Ok(Some(out))
+    }
+
     /// 区间读（摘要尾窗）：段化文件从尾部向前覆盖，只取重叠切片。
     pub fn read_range_sync(
         &self,
@@ -747,64 +813,7 @@ impl TursoFs {
     ) -> Result<Option<Vec<u8>>, FileError> {
         futures::executor::block_on(async {
             let conn = self.conn().await;
-            let Some((size, _, segmented)) = Self::read_meta_full_async_on(&conn, key).await?
-            else {
-                return Ok(None);
-            };
-            if !segmented {
-                let mut rows = conn
-                    .query(
-                        "SELECT substr(bytes, ?2, ?3) FROM files WHERE path = ?1",
-                        libsql::params![key, offset as i64 + 1, len as i64],
-                    )
-                    .await
-                    .map_err(|e| {
-                        err(FileErrorCode::Unknown, key, format!("turso fs: range: {e}"))
-                    })?;
-                return match rows.next().await.map_err(|e| {
-                    err(FileErrorCode::Unknown, key, format!("turso fs: range: {e}"))
-                })? {
-                    Some(row) => Ok(Some(row.get::<Vec<u8>>(0).map_err(|e| {
-                        err(FileErrorCode::Unknown, key, format!("turso fs: range: {e}"))
-                    })?)),
-                    None => Ok(None),
-                };
-            }
-            let end = offset.saturating_add(len as u64).min(size);
-            let mut chunks: Vec<(u64, Vec<u8>)> = Vec::new();
-            // 偏移索引：只取与 [offset,end) 重叠的行，不再复制整段正文。
-            let mut rows = conn
-                .query(
-                    "SELECT off, bytes FROM entries WHERE path = ?1 AND off < ?2 AND off + length(bytes) > ?3 ORDER BY off",
-                    libsql::params![key, end as i64, offset as i64],
-                )
-                .await
-                .map_err(|e| err(FileErrorCode::Unknown, key, format!("turso fs: range: {e}")))?;
-            while let Some(row) = rows
-                .next()
-                .await
-                .map_err(|e| err(FileErrorCode::Unknown, key, format!("turso fs: range: {e}")))?
-            {
-                let start = row.get::<i64>(0).map_err(|e| {
-                    err(FileErrorCode::Unknown, key, format!("turso fs: range: {e}"))
-                })? as u64;
-                let bytes = row.get::<Vec<u8>>(1).map_err(|e| {
-                    err(FileErrorCode::Unknown, key, format!("turso fs: range: {e}"))
-                })?;
-                RANGE_BODY_BYTES
-                    .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                chunks.push((start, bytes));
-            }
-            chunks.sort_by_key(|(start, _)| *start);
-            let mut out = Vec::new();
-            for (start, bytes) in chunks {
-                let from = offset.saturating_sub(start) as usize;
-                let to = (end.saturating_sub(start) as usize).min(bytes.len());
-                if from < to {
-                    out.extend_from_slice(&bytes[from..to]);
-                }
-            }
-            Ok(Some(out))
+            Self::read_range_on(&conn, key, offset, len).await
         })
     }
 
@@ -1910,6 +1919,80 @@ impl FileSystem for TursoFs {
         let key = crate::fs_key(path);
         Ok(self.read_meta_async(&key).await?.map(|(_, mtime)| mtime))
     }
+    async fn read_all_checked(
+        &self,
+        path: &str,
+        expected: Option<i64>,
+    ) -> Result<Vec<u8>, FileError> {
+        let key = crate::fs_key(path);
+        let conn = self.conn().await;
+        conn.execute_batch("BEGIN DEFERRED").await.map_err(|e| {
+            err(
+                FileErrorCode::Unknown,
+                &key,
+                format!("turso fs: begin: {e}"),
+            )
+        })?;
+        let result: Result<Vec<u8>, FileError> = async {
+            let Some((_, mtime, _)) = Self::read_meta_full_async_on(&conn, &key).await? else {
+                return Err(err(FileErrorCode::Unknown, &key, "file not found"));
+            };
+            if let Some(expected) = expected {
+                if mtime != expected {
+                    return Err(err(
+                        FileErrorCode::Unknown,
+                        &key,
+                        format!("file replaced since open: {key}"),
+                    ));
+                }
+            }
+            let Some((bytes, _)) = Self::read_file_on(&conn, &key).await? else {
+                return Err(err(FileErrorCode::Unknown, &key, "file not found"));
+            };
+            Ok(bytes)
+        }
+        .await;
+        let _ = conn.execute_batch("ROLLBACK").await;
+        result
+    }
+
+    async fn read_range_checked(
+        &self,
+        path: &str,
+        offset: u64,
+        length: usize,
+        expected: Option<i64>,
+    ) -> Result<Vec<u8>, FileError> {
+        let key = crate::fs_key(path);
+        let conn = self.conn().await;
+        conn.execute_batch("BEGIN DEFERRED").await.map_err(|e| {
+            err(
+                FileErrorCode::Unknown,
+                &key,
+                format!("turso fs: begin: {e}"),
+            )
+        })?;
+        let result: Result<Vec<u8>, FileError> = async {
+            let Some((_, mtime, _)) = Self::read_meta_full_async_on(&conn, &key).await? else {
+                return Err(err(FileErrorCode::Unknown, &key, "file not found"));
+            };
+            if let Some(expected) = expected {
+                if mtime != expected {
+                    return Err(err(
+                        FileErrorCode::Unknown,
+                        &key,
+                        format!("file replaced since open: {key}"),
+                    ));
+                }
+            }
+            Self::read_range_on(&conn, &key, offset, length)
+                .await?
+                .ok_or_else(|| err(FileErrorCode::Unknown, &key, "short range"))
+        }
+        .await;
+        let _ = conn.execute_batch("ROLLBACK").await;
+        result
+    }
 
     async fn open_append_file(
         &self,
@@ -2843,6 +2926,8 @@ mod size_tests {
             .await
             .unwrap();
         assert!(reader.read_range(0, 2).await.is_err());
+        // read_all 也必须绑定代际（此前按路径直读，会返回替换后的字节）。
+        assert!(reader.read_all().await.is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
     /// 靠近文件头的短范围读只物化重叠行，不扫整段会话正文。
