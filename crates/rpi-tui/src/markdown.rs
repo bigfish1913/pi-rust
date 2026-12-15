@@ -1228,9 +1228,9 @@ fn push_wrapped_with_prefix(
         } else {
             continuation.as_deref().unwrap_or(prefix)
         };
-        // `wrap_text_with_ansi` preserves the separating space at a wrap
-        // boundary. It is useful for paragraphs, but here it would make a
-        // continuation one column farther right than the list's text.
+        // The wrapper drops the space at a break, so a continuation already
+        // starts at the list text column; trimming stays as a guard for
+        // callers that hand in pre-indented text.
         let body = if index == 0 {
             line.as_str()
         } else {
@@ -1556,6 +1556,33 @@ mod tests {
             "wrapped rows lost text: {plain:?}"
         );
         assert!(plain.iter().all(|line| visible_width(line) <= 14));
+    }
+
+    #[test]
+    fn test_markdown_code_keeps_indentation_without_blank_row() {
+        for width in [10usize, 12] {
+            let md = Markdown::new("```\n    hello\n```", 0, 0);
+            let lines: Vec<String> = md
+                .render(width)
+                .iter()
+                .map(|line| crate::ansi::strip_ansi(line))
+                .collect();
+            assert!(
+                lines.iter().all(|line| !line.trim().is_empty()),
+                "indented code emitted a blank row at width {width}: {lines:?}"
+            );
+            let compact: String = lines.iter().map(|line| line.replace(' ', "")).collect();
+            assert!(
+                compact.contains("hello"),
+                "wrapped code lost text at width {width}: {lines:?}"
+            );
+            let first = lines[0].trim_end();
+            let leading = first.len() - first.trim_start().len();
+            assert!(
+                leading >= 7,
+                "code indentation lost at width {width}: {lines:?}"
+            );
+        }
     }
 
     #[test]

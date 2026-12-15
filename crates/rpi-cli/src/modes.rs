@@ -2688,9 +2688,18 @@ async fn rpc_run_cancellable<T>(
             if !harness.active_operation_snapshot().is_some_and(|run| run.lane == "main") {
                 return Err("Operation aborted".into());
             }
-            // The operation can hold the message-write gate across storage I/O.
-            // Keep polling it while abort waits to acquire that same gate.
-            let (abort, result) = tokio::join!(biased; lane.abort(), &mut operation);
+            // Poll once here to reserve our place at the write gate before the
+            // operation can settle. A synchronous provider hook can then block
+            // this task on AppendEntry behind that very waiter. Drive a pending
+            // abort independently, and keep driving any I/O owned by the run.
+            let lane = Arc::clone(lane);
+            let mut abort = Box::pin(async move { lane.abort().await });
+            if let std::task::Poll::Ready(result) = futures::poll!(&mut abort) {
+                return Ok((operation.await?, result.ok()));
+            }
+            let task = AbortOnDropHandle::new(tokio::spawn(abort));
+            let (abort, result) = tokio::join!(task, &mut operation);
+            let abort = abort.map_err(|error| format!("RPC abort task failed: {error}"))?;
             Ok((result?, abort.ok()))
         }
         result = &mut operation => result.map(|value| (value, None)),
@@ -5241,6 +5250,59 @@ mod tests {
             .await
         });
         (client, output, task)
+    }
+
+    #[tokio::test]
+    async fn rpc_abort_does_not_block_a_synchronous_provider_callback() {
+        use rpi_harness::{execution::ExecutionRequest, session::types::QueueKind};
+        use tokio_util::sync::CancellationToken;
+
+        let (harness, _) = rpc_test_harness("unused", 0.0).await;
+        let lane = harness.lane("main");
+        let cancel = CancellationToken::new();
+        let _admitted = harness
+            .admit_streaming_prompt(
+                UserMessage::new("prompt", 0).into(),
+                QueueKind::Steer,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        lane.steer(UserMessage::new("queued", 1).into())
+            .await
+            .unwrap();
+        let request = ExecutionRequest::autonomous();
+        let (reply, callback) = tokio::sync::oneshot::channel::<()>();
+        let mut run = Box::pin(rpc_run_cancellable(
+            &harness,
+            &lane,
+            cancel.clone(),
+            &request,
+            async { callback.await.map_err(|e| e.to_string()) },
+        ));
+        assert!(futures::poll!(&mut run).is_pending());
+
+        // The RPC reader signals cancellation and takes the message gate. On
+        // this single-thread runtime the actual reclaim cannot run until we yield.
+        cancel.cancel();
+        let mut reader = lane.abort();
+        assert!(futures::poll!(&mut reader).is_pending());
+        assert!(futures::poll!(&mut run).is_pending());
+        assert_eq!(reader.await.unwrap().steer.len(), 1);
+
+        // A synchronous AfterProviderResponse callback cannot return to the
+        // run's poll until the host has appended its goal-state entry.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            harness.append_custom_entry("goal-state", None),
+        )
+        .await
+        .expect("abort queued ahead of the callback must make independent progress")
+        .unwrap();
+        reply.send(()).unwrap();
+        let (_, reclaimed) = run.await.unwrap();
+        assert!(reclaimed.unwrap().steer.is_empty());
+        assert!(lane.queued_messages().await.unwrap().is_empty());
     }
 
     #[tokio::test]
