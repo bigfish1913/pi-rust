@@ -201,36 +201,65 @@ fn parse_open_tag(text: &str) -> Option<(&str, usize, bool)> {
                 let self_closing = index > 0 && bytes[index - 1] == b'/';
                 return Some((&body[..name_len], index + 2, self_closing));
             }
+            None if *byte == b'<' => return None,
             None => {}
         }
     }
     None
 }
 
-/// Value of the attribute `key` inside one opening tag.
+/// Value of the attribute `key` inside one opening tag. The complete attribute
+/// list is validated first: malformed or duplicate attributes make the tag
+/// unsupported rather than silently taking the first match.
 fn xml_attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
     let bytes = tag.as_bytes();
+    if bytes.first() != Some(&b'<') || bytes.last() != Some(&b'>') {
+        return None;
+    }
     let mut index = 1;
-    while index < bytes.len() {
+    while index < bytes.len()
+        && !bytes[index].is_ascii_whitespace()
+        && !matches!(bytes[index], b'>' | b'/')
+    {
+        index += 1;
+    }
+    let mut seen: Vec<&'a str> = Vec::new();
+    let mut found = None;
+    loop {
         while index < bytes.len() && bytes[index].is_ascii_whitespace() {
             index += 1;
         }
-        if index >= bytes.len() || matches!(bytes[index], b'>' | b'/') {
+        if index >= bytes.len() {
+            return None;
+        }
+        if bytes[index] == b'>' {
+            if index + 1 != bytes.len() {
+                return None;
+            }
+            break;
+        }
+        if bytes[index] == b'/' {
+            if index + 2 != bytes.len() || bytes[index + 1] != b'>' {
+                return None;
+            }
             break;
         }
         let key_start = index;
         while index < bytes.len()
             && !bytes[index].is_ascii_whitespace()
-            && !matches!(bytes[index], b'=' | b'>')
+            && !matches!(bytes[index], b'=' | b'>' | b'/' | b'<' | b'"' | b'\'')
         {
             index += 1;
+        }
+        if index == key_start {
+            return None;
         }
         let attr_key = &tag[key_start..index];
         while index < bytes.len() && bytes[index].is_ascii_whitespace() {
             index += 1;
         }
         if index >= bytes.len() || bytes[index] != b'=' {
-            continue;
+            return None;
         }
         index += 1;
         while index < bytes.len() && bytes[index].is_ascii_whitespace() {
@@ -243,17 +272,25 @@ fn xml_attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
         index += 1;
         let value_start = index;
         while index < bytes.len() && bytes[index] != quote {
+            if bytes[index] == b'<' {
+                return None;
+            }
             index += 1;
         }
         if index >= bytes.len() {
             return None;
         }
-        if attr_key == key {
-            return Some(&tag[value_start..index]);
-        }
+        let value = &tag[value_start..index];
         index += 1;
+        if seen.contains(&attr_key) {
+            return None;
+        }
+        seen.push(attr_key);
+        if attr_key == key {
+            found = Some(value);
+        }
     }
-    None
+    found
 }
 
 /// Offset just past the closing tag of the element that opens at `text[0]`.
@@ -296,8 +333,9 @@ fn decode_doc(doc: &str) -> Option<Decoded> {
     if !doc.ends_with("</Objs>") {
         return None;
     }
+    let body_end = doc.len().checked_sub("</Objs>".len())?;
     let (name, open_end, self_closing) = parse_open_tag(doc)?;
-    if name != "Objs" || self_closing {
+    if name != "Objs" || self_closing || open_end > body_end {
         return None;
     }
     if xml_attr(&doc[..open_end], "xmlns") != Some(NAMESPACE) {
@@ -306,7 +344,7 @@ fn decode_doc(doc: &str) -> Option<Decoded> {
     let mut decoded = String::new();
     let mut text_streams = 0usize;
     let mut records = 0usize;
-    let mut rest = &doc[open_end..doc.len() - "</Objs>".len()];
+    let mut rest = doc.get(open_end..body_end)?;
     loop {
         rest = rest.trim_start();
         if rest.is_empty() {
@@ -327,7 +365,11 @@ fn decode_doc(doc: &str) -> Option<Decoded> {
             let inner = if self_closing {
                 ""
             } else {
-                &rest[element_open_end..end - (element.len() + 3)]
+                let inner_end = end.checked_sub(element.len() + 3)?;
+                if element_open_end > inner_end {
+                    return None;
+                }
+                rest.get(element_open_end..inner_end)?
             };
             if inner.contains('<') {
                 return None;
@@ -676,6 +718,20 @@ mod tests {
         assert_eq!(filtered(&[&line]), line);
     }
 
+    #[test]
+    fn incomplete_opening_tag_is_preserved_without_panicking() {
+        let doc = r##"<Objs xmlns="http://schemas.microsoft.com/powershell/2004/04"</Objs>"##;
+        let raw = format!("#< CLIXML\n{doc}\n");
+        assert_eq!(filtered(&[&raw]), raw);
+    }
+
+    #[test]
+    fn duplicate_stream_attributes_preserve_the_document() {
+        let doc = r##"<Objs xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="warning" S="output">test</S></Objs>"##;
+        let raw = format!("#< CLIXML\n{doc}\n");
+        assert_eq!(filtered(&[&raw]), raw);
+    }
+
     /// Owner review case 1: a text record followed by a record the decoder
     /// cannot render must keep the whole envelope instead of returning only
     /// the handled prefix.
@@ -741,8 +797,13 @@ mod tests {
         let memory = std::sync::Arc::new(InMemoryExecutionEnv::new());
         let mixed = r##"<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="warning">careful</S><Obj S="output" RefId="0"><ToString>important</ToString></Obj></Objs>"##;
         let unterminated = r##"<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">oops</S>tail must survive"##;
+        let incomplete_open =
+            r##"<Objs xmlns="http://schemas.microsoft.com/powershell/2004/04"</Objs>"##;
+        let duplicate_stream = r##"<Objs xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="warning" S="output">test</S></Objs>"##;
         let markerless = WARNING_DOC;
-        let stderr = format!("#< CLIXML\n{mixed}\n#< CLIXML\n{unterminated}\n{markerless}\n");
+        let stderr = format!(
+            "#< CLIXML\n{mixed}\n#< CLIXML\n{unterminated}\n{markerless}\n#< CLIXML\n{incomplete_open}\n#< CLIXML\n{duplicate_stream}\n"
+        );
         // Exceed the default line limit so the capture writes a spill file too.
         let stdout: String = (0..2100).map(|index| format!("line {index}\n")).collect();
         memory
@@ -775,9 +836,19 @@ mod tests {
             .await
             .expect("read spill");
         for (name, text) in [("preview", &capture.output), ("spill", &spilled)] {
-            for needle in ["important", "tail must survive", markerless, "#< CLIXML"] {
+            for needle in [
+                "important",
+                "tail must survive",
+                markerless,
+                incomplete_open,
+                duplicate_stream,
+            ] {
                 assert!(text.contains(needle), "{name} lost {needle:?}: {text}");
             }
+            assert!(
+                text.matches("#< CLIXML").count() >= 4,
+                "{name} lost a marker: {text}"
+            );
         }
         // The two preserved envelopes were neither decoded nor truncated away.
         assert!(
