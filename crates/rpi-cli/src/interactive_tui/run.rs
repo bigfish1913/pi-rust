@@ -580,21 +580,22 @@ pub(super) fn is_remote_session() -> bool {
         || osc52_forced()
 }
 
-/// Without a display the terminal is the only clipboard route (containers,
-/// headless machines), so OSC 52 becomes the fallback write.
-pub(super) fn is_headless_linux() -> bool {
+/// On Linux the native clipboard backend is X11-only (`arboard` is built
+/// without `wayland-data-control`). Without a non-empty `DISPLAY` — headless
+/// containers, or pure Wayland without XWayland — the terminal's OSC 52
+/// sequence is the only usable clipboard route.
+pub(super) fn linux_needs_osc52_clipboard() -> bool {
     cfg!(target_os = "linux")
-        && std::env::var_os("DISPLAY").is_none()
-        && std::env::var_os("WAYLAND_DISPLAY").is_none()
-        && std::env::var_os("TERMUX_VERSION").is_none()
+        && std::env::var_os("DISPLAY").is_none_or(|value| value.is_empty())
+        && std::env::var_os("TERMUX_VERSION").is_none_or(|value| value.is_empty())
 }
 
-/// An attachment advertises its OSC 52 limit for SSH and headless clients.
-/// `None` selects the native clipboard on the local desktop. `Some(0)`
-/// disables writes when the attaching terminal cannot receive OSC 52.
+/// An attachment advertises its OSC 52 limit for SSH and Linux clients without
+/// an X11 display. `None` selects the native clipboard on the local desktop.
+/// `Some(0)` disables writes when the attaching terminal cannot receive OSC 52.
 #[cfg(unix)]
 pub(crate) fn attachment_osc52_limit(terminal: &dyn rpi_tui::Terminal) -> Option<usize> {
-    if !is_remote_session() && !is_headless_linux() {
+    if !is_remote_session() && !linux_needs_osc52_clipboard() {
         return None;
     }
     let usable = terminal.is_tty()
@@ -617,7 +618,8 @@ pub(super) fn copy_to_clipboard(
             if is_remote_session() {
                 return emit_osc52(terminal, text, osc52_max_encoded_length());
             }
-            (is_headless_linux() && emit_osc52(terminal, text, osc52_max_encoded_length()))
+            (linux_needs_osc52_clipboard()
+                && emit_osc52(terminal, text, osc52_max_encoded_length()))
                 || write_native_clipboard(text)
         }
         #[cfg(unix)]

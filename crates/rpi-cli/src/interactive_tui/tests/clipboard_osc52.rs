@@ -98,7 +98,7 @@ fn remote_session_detected_from_ssh_markers() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn headless_linux_detected_without_display() {
+fn linux_needs_osc52_without_x11_display() {
     let _guard = crate::config::test_support::env_lock().lock().unwrap();
     let prev = [
         ("DISPLAY", std::env::var_os("DISPLAY")),
@@ -109,16 +109,34 @@ fn headless_linux_detected_without_display() {
         std::env::remove_var(key);
     }
     assert!(
-        is_headless_linux(),
-        "no display variables on Linux means headless"
+        linux_needs_osc52_clipboard(),
+        "no DISPLAY on Linux needs OSC 52 fallback"
     );
 
     std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
-    assert!(!is_headless_linux(), "a Wayland display rules out headless");
+    assert!(
+        linux_needs_osc52_clipboard(),
+        "pure Wayland has no X11 native clipboard backend"
+    );
 
-    std::env::remove_var("WAYLAND_DISPLAY");
     std::env::set_var("DISPLAY", ":0");
-    assert!(!is_headless_linux(), "an X11 display rules out headless");
+    assert!(
+        !linux_needs_osc52_clipboard(),
+        "an X11 display (including XWayland) selects the native clipboard"
+    );
+
+    std::env::set_var("DISPLAY", "");
+    assert!(
+        linux_needs_osc52_clipboard(),
+        "an empty DISPLAY is not a usable X11 display"
+    );
+
+    std::env::remove_var("DISPLAY");
+    std::env::set_var("TERMUX_VERSION", "0.118.0");
+    assert!(
+        !linux_needs_osc52_clipboard(),
+        "Termux is not treated as headless Linux"
+    );
 
     for (key, value) in prev.iter() {
         match value {
