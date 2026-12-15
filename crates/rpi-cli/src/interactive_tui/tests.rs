@@ -694,6 +694,41 @@ fn dequeue_places_the_caret_at_the_end_of_the_last_line_in_bytes() {
 }
 
 #[tokio::test]
+async fn rejected_thinking_selection_preserves_footer_and_reports_failure() {
+    let harness = AgentHarness::create(Default::default()).await.unwrap();
+    let lane: Arc<dyn AgentLane> = harness.lane("main");
+    let state = test_tui_state();
+    state.footer.set_model("fixture");
+    state.footer.set_thinking_level(Some("low"));
+    let current = lane.get_thinking_level().await.unwrap();
+    let unsupported = rpi_ai::ThinkingLevel::parse("undeclared").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = crate::config::AgentHome::from_option(Some(tmp.path().to_owned())).unwrap();
+    let path = home.settings_path().unwrap();
+    let original = r#"{"defaultThinkingLevel":"low","other":42}"#;
+    std::fs::write(&path, original).unwrap();
+    apply_thinking_selection(&state, &lane, unsupported, Some(home.clone())).await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    assert_eq!(lane.get_thinking_level().await.unwrap(), current);
+    let footer = strip_ansi(&state.footer.render(120).join("\n"));
+    assert!(footer.contains("fixture • low"), "{footer}");
+    let messages = strip_ansi(&state.notice_container().render(120).join("\n"));
+    assert!(messages.contains("unsupported"), "{messages}");
+    assert!(!messages.contains("Thinking set"), "{messages}");
+
+    let valid = lane.get_model().await.unwrap().supported_thinking_levels()[0];
+    apply_thinking_selection(&state, &lane, valid, Some(home.clone())).await;
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["defaultThinkingLevel"], valid.as_str());
+    assert_eq!(saved["other"], 42);
+    std::fs::write(&path, "{invalid").unwrap();
+    apply_thinking_selection(&state, &lane, valid, Some(home)).await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{invalid");
+    let messages = strip_ansi(&state.notice_container().render(120).join("\n"));
+    assert!(messages.contains("Could not save default"), "{messages}");
+}
+
+#[tokio::test]
 async fn dequeue_restores_both_queues_images_and_folded_draft_without_aborting() {
     let harness = AgentHarness::create(Default::default()).await.unwrap();
     let lane: Arc<dyn AgentLane> = harness.lane("main");
@@ -1079,6 +1114,26 @@ fn add_user_message_renders_a_visible_user_bubble() {
 }
 
 #[test]
+fn native_tui_notice_recommends_install_repair_or_launch() {
+    for (state, command) in [
+        (TuiExtension::Missing, "rpi install rpi-tui"),
+        (TuiExtension::Skipped, "rpi"),
+        (TuiExtension::Inactive, "rpi install rpi-tui --force"),
+        (TuiExtension::Ready, "rpi --tui"),
+    ] {
+        let container = Arc::new(Container::new());
+        add_note_message(&container, &native_tui_notice(state));
+        let text = strip_ansi(&container.render(100).join("\n"));
+        assert!(text.contains("no longer receives updates"));
+        assert!(text.contains("will be removed"));
+        assert!(text.contains("rpi --console"));
+        assert!(text.contains(&format!("`{command}`")), "{text}");
+        assert_eq!(text.contains("rpi --tui"), command == "rpi --tui");
+        assert_eq!(text.contains("--force"), command.ends_with("--force"));
+    }
+}
+
+#[test]
 fn verbose_overrides_quiet_startup_listing() {
     assert!(should_show_startup_listing(false, false));
     assert!(should_show_startup_listing(true, false));
@@ -1162,6 +1217,26 @@ fn trust_command_uses_the_session_cwd_after_process_chdir() {
         .unwrap();
 
     assert!(status.success(), "child test process failed: {status}");
+}
+
+#[test]
+fn automatic_frontend_preserves_trusted_project_appearance_overrides() {
+    let project = tempfile::tempdir().unwrap();
+    let config = project.path().join(".rpi/settings.json");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, r#"{"defaultThinkingLevel":"low"}"#).unwrap();
+    assert!(!has_project_appearance_overrides(project.path(), true));
+
+    for settings in [
+        r#"{"hideThinkingBlock":false}"#,
+        r#"{"terminal":{"showImages":false}}"#,
+        r#"{"editorPaddingX":0}"#,
+        r#"{"collapseChangelog":true}"#,
+    ] {
+        std::fs::write(&config, settings).unwrap();
+        assert!(has_project_appearance_overrides(project.path(), true));
+        assert!(!has_project_appearance_overrides(project.path(), false));
+    }
 }
 
 #[test]
@@ -1387,20 +1462,16 @@ fn test_layout_renders_welcome_message() {
         StackChild::Entry(StackEntry::new(footer)),
     ]);
 
-    // The badge and welcome hints need a taller viewport.
-    let frame = rpi_tui::render_layout_frame(Arc::new(root), 80, 48);
+    let frame = rpi_tui::render_layout_frame(Arc::new(root), 80, 24);
 
-    let all: String = frame.lines.join("\n");
-    let logo_rows = all
-        .lines()
-        .take(crate::brand::render::ROWS)
-        .filter(|l| !l.trim().is_empty())
-        .count();
-    assert!(
-        logo_rows >= 8,
-        "Welcome logo not found (only {logo_rows} inked rows). Rendered: {}",
-        all
-    );
+    let all = strip_ansi(&frame.lines.join("\n"));
+    let mut lines = all.lines();
+    for row in crate::brand::render::lockup(80) {
+        assert_eq!(
+            lines.next().unwrap().trim_end(),
+            strip_ansi(&row).trim_end()
+        );
+    }
     assert!(
         all.contains("Enter send · Shift+Enter newline"),
         "Help text not found. Rendered: {}",
@@ -1423,11 +1494,9 @@ fn test_chat_container_has_welcome_content() {
 
     let lines = chat.render(80);
     let all: String = lines.join("\n");
-    // Welcome title is "rpi" (accent bold) + "interactive TUI" (muted),
-    // joined by an ANSI reset — strip ANSI before checking the substring.
     let plain = strip_ansi(&all);
     assert!(
-        plain.contains("rpi"),
+        plain.contains("interactive TUI"),
         "Welcome message not in chat container: {:?}",
         lines
     );
@@ -1505,8 +1574,7 @@ fn welcome_header_renders_the_brand_mark() {
     let lines: Vec<String> = chat.render(80).iter().map(|l| strip_ansi(l)).collect();
     let all = lines.join("\n");
 
-    // The fixed-width lockup is rendered with single-cell half blocks and spans
-    // the first rows of the welcome header.
+    // The full lockup uses single-cell half blocks above the welcome hints.
     let logo: Vec<&String> = lines.iter().take(crate::brand::render::ROWS).collect();
     assert!(
         logo.iter().filter(|l| !l.trim().is_empty()).count() >= 8,
@@ -1524,8 +1592,7 @@ fn welcome_header_renders_the_brand_mark() {
     // Regression guard for the layout bug this replaced: `π` is East-Asian
     // Ambiguous — width 1 normally, width 2 under a CJK locale — which
     // walked the old box borders out of alignment depending on the user's
-    // system. The crab is deliberately wide but unambiguous, and `crate::brand`
-    // tests pin its width so the padding cannot silently drift.
+    // system.
     assert!(
         !all.contains('π'),
         "the header must not use east-asian-ambiguous glyphs: {all}"
@@ -3178,6 +3245,88 @@ fn provider_switch_applies_live_and_keeps_configured_protocol_for_duplicate_mode
 }
 
 #[test]
+fn tools_selector_keeps_the_last_active_tool_enabled() {
+    let mut active = vec!["read".to_string(), "edit".to_string()];
+    toggle_tool_name(&mut active, "edit").unwrap();
+    assert_eq!(active, ["read"]);
+    assert!(toggle_tool_name(&mut active, "read").is_err());
+    assert_eq!(active, ["read"]);
+}
+
+#[test]
+fn tools_selector_lists_every_registered_tool() {
+    // Registry order as the harness reports it, including the two tools the CLI
+    // registers itself. The old rows came from the five-name builtin constant,
+    // so `durable` and `powershell` had no row and could not be toggled.
+    let registry: Vec<(String, String)> = [
+        ("read", "Read file contents"),
+        (
+            "bash",
+            "Execute Bash commands (Bash/POSIX syntax, also on Windows)",
+        ),
+        ("edit", "Find/replace edits to existing files"),
+        ("write", "Create or overwrite files"),
+        ("docs", "Look up rpi commands"),
+        (
+            "durable",
+            "Prototype native session/lane durable workflow and manual queue. No scheduler.",
+        ),
+        ("powershell", "Execute PowerShell commands on Windows"),
+    ]
+    .iter()
+    .map(|(name, description)| ((*name).to_string(), (*description).to_string()))
+    .collect();
+    let active: Vec<String> = ["read", "bash"]
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+    let items = tools_selector_items(&registry, &active);
+
+    assert_eq!(items.len(), registry.len());
+    let row = |name: &str| items.iter().find(|item| item.value == name).unwrap();
+    assert_eq!(row("read").label, "[x] read");
+    assert_eq!(row("docs").label, "[ ] docs");
+    assert_eq!(row("powershell").label, "[ ] powershell");
+    // Descriptions come from the same one-line snippets the system prompt uses.
+    assert!(row("bash").description.as_deref().unwrap().contains("Bash"));
+    // A tool without a snippet falls back to the first sentence of its schema.
+    assert_eq!(
+        row("durable").description.as_deref(),
+        Some("Prototype native session/lane durable workflow and manual queue")
+    );
+    // And an empty schema description still yields a readable row.
+    let unnamed = tools_selector_items(&[("custom".to_string(), String::new())], &[]);
+    assert_eq!(
+        unnamed[0].description.as_deref(),
+        Some("Toggle tool on/off")
+    );
+    // `[x]` follows the active set, not the row order.
+    let all_off = tools_selector_items(&registry, &[]);
+    assert!(all_off.iter().all(|item| item.label.starts_with("[ ]")));
+}
+
+#[test]
+fn provider_selector_opens_on_the_live_provider() {
+    with_isolated_config_dir(|| {
+        let items = provider_selector_items(&[], Some("openai"));
+        let index = provider_selector_current_index(&items, Some("openai")).unwrap();
+        assert_eq!(items[index].value, "openai");
+        assert_ne!(index, 0, "the live provider is not the first catalog row");
+        // Provider ids are matched case-insensitively, like the `(current)` marker.
+        assert_eq!(
+            provider_selector_current_index(&items, Some("OpenAI")),
+            Some(index)
+        );
+        // A provider outside the catalog keeps the default first row.
+        assert_eq!(
+            provider_selector_current_index(&items, Some("local-llm")),
+            None
+        );
+        assert_eq!(provider_selector_current_index(&items, None), None);
+    });
+}
+
+#[test]
 fn provider_selector_marks_the_live_provider_instead_of_the_saved_default() {
     with_isolated_config_dir(|| {
         let mut settings = crate::settings::Settings::default();
@@ -4062,6 +4211,138 @@ fn autocomplete_navigation_reaches_beyond_visible_window() {
         editor.get_text().starts_with("/choice5"),
         "Tab should accept the highlighted 6th item, got {}",
         editor.get_text()
+    );
+}
+
+#[test]
+fn tab_completion_mid_command_replaces_the_whole_token() {
+    let state = autocomplete_test_state(5);
+    state
+        .autocomplete
+        .set_provider(Arc::new(SlashCommandAutocompleteProvider::new(vec![
+            rpi_tui::SlashCommand {
+                name: "/clear".to_string(),
+                description: "Clear the conversation".to_string(),
+            },
+        ])));
+    let editor = Arc::new(Editor::simple());
+    editor.set_text("/clear");
+    editor.set_cursor(0, 4); // `/cle|ar`
+    refresh_autocomplete(&state, &editor);
+    assert!(accept_top_suggestion(&state, &editor));
+    assert_eq!(
+        editor.get_text(),
+        "/clear",
+        "the typed suffix must be replaced"
+    );
+    assert_eq!(editor_cursor_offset(&editor, &editor.get_text()), 6);
+}
+
+/// A provider-owned span that stops at the caret, like a plugin's draft
+/// completion (`#bud|get-tail`): its `end` is NOT the end of the token.
+struct DraftSpanProvider;
+
+impl rpi_tui::AutocompleteProvider for DraftSpanProvider {
+    fn get_suggestions(&self, input: &str, cursor: usize) -> Option<AutocompleteSuggestions> {
+        let before = input.get(..cursor)?;
+        let start = before
+            .rfind(char::is_whitespace)
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        if !before[start..].starts_with("#bud") {
+            return None;
+        }
+        Some(AutocompleteSuggestions {
+            items: vec![AutocompleteItem::new("#budget")],
+            start,
+            end: cursor,
+            is_path: false,
+            source: AutocompleteSource::Other,
+        })
+    }
+
+    fn name(&self) -> &str {
+        "draft-span"
+    }
+}
+
+#[test]
+fn tab_completion_keeps_text_after_the_caret_outside_the_draft_span() {
+    let state = autocomplete_test_state(5);
+    state.autocomplete.set_provider(Arc::new(DraftSpanProvider));
+    let editor = Arc::new(Editor::simple());
+    editor.set_text("#budget-tail");
+    editor.set_cursor(0, 4); // `#bud|get-tail`
+    refresh_autocomplete(&state, &editor);
+    assert!(accept_top_suggestion(&state, &editor));
+    let text = editor.get_text();
+    assert!(
+        text.starts_with("#budget"),
+        "the typed prefix must be completed, got {text:?}"
+    );
+    assert!(
+        text.contains("get-tail"),
+        "text after the caret was outside the provider's span and must survive, got {text:?}"
+    );
+}
+
+/// A plugin draft candidate may itself start with `/` (`/do|报告 keep` +
+/// `/docs/`). The shape mimics a slash-command name, so Tab must go by the
+/// provider that produced the list, not by the leading slash.
+struct SlashLookingDraftProvider;
+
+impl rpi_tui::AutocompleteProvider for SlashLookingDraftProvider {
+    fn get_suggestions(&self, input: &str, cursor: usize) -> Option<AutocompleteSuggestions> {
+        if !input.get(..cursor)?.starts_with("/do") {
+            return None;
+        }
+        Some(AutocompleteSuggestions {
+            items: vec![AutocompleteItem::new("/docs/").with_insert_space(false)],
+            start: 0,
+            end: cursor,
+            is_path: false,
+            source: AutocompleteSource::Other,
+        })
+    }
+
+    fn name(&self) -> &str {
+        "slash-looking-draft"
+    }
+}
+
+#[test]
+fn plugin_draft_tab_keeps_text_after_the_caret_outside_the_provided_span() {
+    let state = autocomplete_test_state(5);
+    state
+        .autocomplete
+        .set_provider(Arc::new(SlashLookingDraftProvider));
+    let editor = Arc::new(Editor::simple());
+    editor.set_text("/do报告 keep");
+    editor.set_cursor(0, 3); // `/do|报告 keep`
+    refresh_autocomplete(&state, &editor);
+    assert!(accept_top_suggestion(&state, &editor));
+    assert_eq!(
+        editor.get_text(),
+        "/docs/报告 keep",
+        "a `/`-prefixed draft candidate owns only the provider's span"
+    );
+}
+
+#[test]
+fn plugin_draft_enter_keeps_text_after_the_caret_outside_the_provided_span() {
+    let state = autocomplete_test_state(5);
+    state
+        .autocomplete
+        .set_provider(Arc::new(SlashLookingDraftProvider));
+    let editor = Arc::new(Editor::simple());
+    editor.set_text("/do报告 keep");
+    editor.set_cursor(0, 3); // `/do|报告 keep`
+    let completion = resolve_enter_completion(&state, &editor).expect("a decision");
+    assert!(completion.apply(&state, &editor));
+    assert_eq!(
+        editor.get_text(),
+        "/docs/报告 keep",
+        "Enter must not widen past the provider's span either"
     );
 }
 

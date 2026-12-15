@@ -812,7 +812,7 @@ pub async fn dispatch_lifecycle_event(
     if !crate::registry::assert_active(snapshot.active_flag()) {
         return None;
     }
-    let handlers = snapshot.handlers_for(tag).to_vec();
+    let handlers: Vec<_> = snapshot.lifecycle_handlers_for(tag).cloned().collect();
     if handlers.is_empty() {
         return None;
     }

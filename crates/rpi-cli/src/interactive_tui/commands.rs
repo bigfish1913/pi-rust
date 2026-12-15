@@ -239,28 +239,26 @@ impl SlashCommand for ThinkingCommand {
         let level_name = args.trim();
         if !level_name.is_empty() {
             // /thinking <level> — direct set (pi supports the param form).
-            let Some(level) = thinking_level_from_name(level_name) else {
-                add_error_message(
-                    &ctx.state.notice_container(),
-                    &format!(
-                        "Unknown thinking level \"{level_name}\". Valid: {}",
-                        crate::args::VALID_THINKING_LEVELS.join(", ")
-                    ),
-                );
-                ctx.tui.request_render(false);
-                return;
-            };
+            let level_name = level_name.to_owned();
             let lane = ctx.lane.clone();
-            let footer = ctx.state.footer.clone();
+            let state = ctx.state.clone();
+            let tui = ctx.tui.clone();
             ctx.state.session_write_tasks.spawn(async move {
-                let _ = lane.set_thinking_level(level).await;
+                match crate::session_driver::set_interactive_thinking_level(&lane, &level_name)
+                    .await
+                {
+                    Ok(level) => {
+                        let name = level.as_str();
+                        state.footer.set_thinking_level(Some(name));
+                        add_note_message(
+                            &state.notice_container(),
+                            &format!("Thinking set to {name}."),
+                        );
+                    }
+                    Err(error) => add_error_message(&state.notice_container(), &error.to_string()),
+                }
+                tui.request_render(false);
             });
-            footer.set_thinking_level(Some(thinking_level_name(level)));
-            add_note_message(
-                &ctx.state.notice_container(),
-                &format!("Thinking set to {level_name}."),
-            );
-            ctx.tui.request_render(false);
             return;
         }
         let current_id = ctx.state.current_model_key();
@@ -287,13 +285,7 @@ impl SlashCommand for ToolsCommand {
         "Toggle tools on/off"
     }
     fn execute(&self, ctx: &CommandContext, _args: &str) {
-        open_tools_selector(
-            &ctx.state,
-            &ctx.editor_container,
-            &ctx.editor,
-            &ctx.tui,
-            &ctx.lane,
-        );
+        let _ = ctx.tx.send(TuiMessage::OpenToolsSelector);
     }
 }
 

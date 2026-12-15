@@ -14,8 +14,8 @@ use crate::providers::{DELTA_FLUSH_BYTES, DELTA_FLUSH_INTERVAL};
 use crate::strict_schema::strict_tool_parameters;
 use crate::types::{
     Api, AssistantMessage, AssistantMessageEvent, ConstrainedSamplingConfig, Content, Context,
-    DoneReason, ErrorReason, ImageContent, InputModality, Message, StopReason, ThinkingLevel, Tool,
-    ToolCall, ToolCallType, Usage, UserContent,
+    DoneReason, ErrorReason, ImageContent, InputModality, Message, StopReason, Tool, ToolCall,
+    ToolCallType, Usage, UserContent,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -1905,7 +1905,8 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
         body["max_output_tokens"] = Value::from(max.max(16));
     }
     if model.reasoning {
-        if let Some(e) = reasoning_effort(model, opts.reasoning_level()) {
+        let level = super::request_reasoning_level(model, opts.reasoning_level());
+        if let Some(e) = super::openai_reasoning_effort(model, level) {
             body["reasoning"] = json!({"effort":e});
         }
     }
@@ -1925,7 +1926,8 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
                     },
                 })
             } else {
-                let mut tool = json!({"type":"function","name":t.name,"description":t.description,"parameters":t.parameters.as_value()});
+                // Responses can normalize schemas to strict mode if `strict` is omitted.
+                let mut tool = json!({"type":"function","name":t.name,"description":t.description,"parameters":crate::schema::wire_parameters(t.parameters.as_value()),"strict":false});
                 // OpenAI rejects `strict: true` unless every object node carries
                 // `additionalProperties: false`, which `schemars` does not emit for
                 // the built-in tools. Transform first and only advertise strict
@@ -2357,20 +2359,6 @@ fn responses_url(base: &str) -> String {
         format!("{b}/v1/responses")
     }
 }
-fn reasoning_effort(model: &Model, l: ThinkingLevel) -> Option<String> {
-    if let Some(map) = &model.thinking_level_map {
-        if let Some(mapped) = map.get(&l) {
-            return mapped.clone();
-        }
-    }
-    match l {
-        ThinkingLevel::Off => None,
-        ThinkingLevel::Minimal => Some("minimal".into()),
-        ThinkingLevel::Low => Some("low".into()),
-        ThinkingLevel::Medium => Some("medium".into()),
-        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => Some("high".into()),
-    }
-}
 fn supports_strict_mode(model: &Model) -> bool {
     match model.compat.as_ref() {
         Some(StreamingProtocolCompat::OpenaiResponses(c)) => {
@@ -2756,14 +2744,47 @@ mod tests {
             "strict mode requires every property to be listed"
         );
 
-        // Opted out: no `strict` key, so the raw schema is sent unchanged.
+        // Opted out: explicitly disable strict mode and preserve optional fields.
         assert_eq!(tools[1]["name"], "ls");
-        assert!(
-            tools[1].get("strict").is_none(),
-            "an opted-out tool must not advertise strict: {}",
-            tools[1]
+        assert_eq!(tools[1]["strict"], false);
+        assert_eq!(
+            tools[1]["parameters"],
+            *context.tools[1].parameters.as_value()
         );
-        assert!(tools[1]["parameters"].get("additionalProperties").is_none());
+
+        // A model without strict support must keep the original schema even for opt-ins.
+        let body = build_request(&model(), &context, &SimpleStreamOptions::default());
+        assert_eq!(body["tools"][0]["strict"], false);
+        assert_eq!(
+            body["tools"][0]["parameters"],
+            *context.tools[0].parameters.as_value()
+        );
+    }
+
+    #[test]
+    fn strict_tool_with_top_level_combinator_is_sent_sanitized_and_non_strict() {
+        let tool = Tool {
+            name: "pick".into(),
+            description: String::new(),
+            parameters: Schema::new(json!({
+                "type": "object",
+                "properties": {"x": {"type": "string"}},
+                "anyOf": [{"required": ["x"]}, {}]
+            })),
+            constrained_sampling: Some(crate::types::ConstrainedSamplingConfig::JsonSchema {
+                strict: crate::types::ConstrainedStrictness::Prefer,
+            }),
+        };
+        let context = Context {
+            system_prompt: None,
+            messages: Vec::new(),
+            tools: vec![tool],
+        };
+        let body = build_request(&strict_model(), &context, &SimpleStreamOptions::default());
+        let sent = &body["tools"][0];
+        assert_eq!(sent["strict"], false, "{sent}");
+        assert!(sent["parameters"].get("anyOf").is_none(), "{sent}");
+        assert_eq!(sent["parameters"]["properties"]["x"]["type"], "string");
     }
 
     #[test]
@@ -3006,7 +3027,15 @@ mod tests {
             tools: vec![tool],
         };
         let body = build_request(&grammar_model(), &context, &SimpleStreamOptions::default());
-        assert_eq!(body["tools"][0]["type"], "custom");
+        assert_eq!(
+            body["tools"][0],
+            json!({
+                "type": "custom",
+                "name": "run_grammar",
+                "description": "run grammar input",
+                "format": {"type": "grammar", "syntax": "lark", "definition": "start: /.+/"}
+            })
+        );
         assert_eq!(body["input"][0]["type"], "custom_tool_call");
         assert_eq!(body["input"][0]["input"], "a\"\nb");
         assert_eq!(body["input"][1]["type"], "custom_tool_call_output");
@@ -4024,7 +4053,8 @@ mod tests {
             let _ = socket.read(&mut request).await.unwrap();
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(), body
+                body.len(),
+                body
             );
             socket.write_all(response.as_bytes()).await.unwrap();
         });
@@ -4114,7 +4144,8 @@ mod tests {
             let _ = socket.read(&mut request).await;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(), body
+                body.len(),
+                body
             );
             socket.write_all(response.as_bytes()).await.unwrap();
         });

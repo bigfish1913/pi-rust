@@ -21,6 +21,7 @@ use crate::app::{EXIT_RUNTIME, EXIT_USAGE};
 /// Dispatch `rpi session <subcommand>`.
 pub async fn run(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
+        Some("import") => import(&args[1..]).await,
         Some("gc") => {
             let rest = &args[1..];
             if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
@@ -46,8 +47,51 @@ fn print_help() {
     println!();
     println!("Commands:");
     println!("  gc [path...] [--dry-run]  Drop payloads of frames a clear_run retired");
+    println!("  import PATH [--session-dir DIR]  Import a native session into the current project");
     println!();
     println!("`gc` without a path uses the session directory for the current project.");
+}
+
+async fn import(args: &[String]) -> i32 {
+    let (source, session_dir) = match args {
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("Usage: rpi session import PATH [--session-dir DIR]");
+            return 0;
+        }
+        [source] => (source, None),
+        [source, flag, dir] if flag == "--session-dir" => (source, Some(PathBuf::from(dir))),
+        _ => {
+            eprintln!("Usage: rpi session import PATH [--session-dir DIR]");
+            return EXIT_USAGE;
+        }
+    };
+    let result = async {
+        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+        let source = cwd.join(source);
+        if !source.extension().is_some_and(|ext| ext == "jsonl") {
+            return Err("Import source must be a native .jsonl session file".into());
+        }
+        let args = crate::args::Args {
+            session_dir,
+            ..Default::default()
+        };
+        let dir = crate::session::configured_session_dir(&args, &cwd);
+        crate::session::import_session_copy(&source, &cwd.to_string_lossy(), &dir, true).await
+    }
+    .await;
+    match result {
+        Ok(session) => {
+            println!(
+                "{}",
+                serde_json::json!({"sessionId":session.storage().metadata().id})
+            );
+            0
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            EXIT_RUNTIME
+        }
+    }
 }
 
 fn print_gc_help() {
@@ -154,7 +198,9 @@ fn collect_targets(targets: &[&String]) -> Result<Vec<PathBuf>, String> {
     if targets.is_empty() {
         let cwd = std::env::current_dir().map_err(|e| format!("could not read cwd: {e}"))?;
         let root = crate::session::default_session_dir(&cwd);
-        let project = root.join(project_session_dir_name(&cwd));
+        let project = root.join(rpi_harness::session::jsonl::jsonl_session_directory_name(
+            &cwd.to_string_lossy(),
+        ));
         if !project.is_dir() {
             return Err(format!(
                 "no session directory for this project at {}",
@@ -213,25 +259,6 @@ impl GcSessionLock {
         }
         Ok(GcSessionLock { _file: file })
     }
-}
-
-/// `--<cwd-with-leading-/or-\\-stripped-and-/\\-:-replaced-by-->--`, mirroring the
-/// repo's `jsonlSessionDirectoryName`. Kept local because the harness export
-/// lands in a separate PR; the shape is asserted by the repo's own unit test.
-fn project_session_dir_name(cwd: &Path) -> String {
-    let text = cwd.to_string_lossy();
-    let stripped = text
-        .strip_prefix('/')
-        .or_else(|| text.strip_prefix('\\'))
-        .unwrap_or(&text);
-    let replaced: String = stripped
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' => '-',
-            other => other,
-        })
-        .collect();
-    format!("--{replaced}--")
 }
 
 fn jsonl_files_in(dir: &Path) -> Vec<PathBuf> {
@@ -308,16 +335,6 @@ mod tests {
         let mut sorted = files.clone();
         sorted.sort();
         assert_eq!(files, sorted);
-    }
-
-    #[test]
-    fn review_issue14_cli_project_dir_name_matches_the_repo_encoding() {
-        // Same cases as the harness's own `directory_name_encoding` test.
-        assert_eq!(
-            project_session_dir_name(Path::new("/home/user/proj")),
-            "--home-user-proj--"
-        );
-        assert_eq!(project_session_dir_name(Path::new("/a/b:c")), "--a-b-c--");
     }
 
     #[tokio::test]

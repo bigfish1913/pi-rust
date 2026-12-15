@@ -132,6 +132,24 @@ fn profile(cwd: &Path, base_url: &str, key: &str) -> NativeBindingProfile {
         instruction_resources: None,
     }
 }
+
+#[tokio::test]
+async fn persistent_host_question_requires_an_explicit_tool_grant() {
+    let fixture = Fixture::new().await;
+    let record = fixture
+        .record("question", "workspace", &["ask_user"], None)
+        .await;
+    let mut profile = profile(&record.spec.launch.cwd, "http://127.0.0.1:9/v1", "test-key");
+    assert!(matches!(
+        profile.bind(record.spec.clone()).await,
+        Err(BackendError::Binding(
+            "requested tool is not preapproved by Host policy"
+        ))
+    ));
+    profile.tools = NativeToolPolicy::Preapproved(BTreeSet::from(["ask_user".into()]));
+    assert!(profile.bind(record.spec).await.is_ok());
+}
+
 enum RejectionStage {
     Preflight,
     Facts,

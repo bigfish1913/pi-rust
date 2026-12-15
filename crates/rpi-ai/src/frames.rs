@@ -45,9 +45,8 @@ use crate::types::{
     ThinkingContent, ToolCall,
 };
 
-/// One step of a streamed assistant message. Text, thinking, and tool-call
-/// frames follow the reference JSON format. Image frames extend durable replay
-/// to assistant snapshots containing complete image blocks.
+/// One step of a streamed assistant message. Field names match the reference
+/// implementation’s JSON so both implementations can read the same frames.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AssistantMessageFrame {
@@ -55,12 +54,6 @@ pub enum AssistantMessageFrame {
     /// provider, model, usage, timestamp); its content is empty by convention —
     /// blocks arrive through the `*_start` frames below.
     Start { partial: AssistantMessage },
-    /// An image is a complete block and has no delta or end frame.
-    Image {
-        #[serde(rename = "contentIndex")]
-        content_index: usize,
-        content: ImageContent,
-    },
     TextStart {
         #[serde(rename = "contentIndex")]
         content_index: usize,
@@ -139,7 +132,6 @@ impl AssistantMessageFrame {
     pub fn type_tag(&self) -> &'static str {
         match self {
             Self::Start { .. } => "start",
-            Self::Image { .. } => "image",
             Self::TextStart { .. } => "text_start",
             Self::TextDelta { .. } => "text_delta",
             Self::TextEnd { .. } => "text_end",
@@ -152,6 +144,22 @@ impl AssistantMessageFrame {
             Self::ToolcallEnd { .. } => "toolcall_end",
         }
     }
+}
+
+/// A frame stored for durable recovery. Regular stream frames keep their
+/// existing JSON representation. Images occupy complete content slots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StoredAssistantMessageFrame {
+    /// An image is a complete block and has no delta or end frame.
+    Image {
+        #[serde(rename = "contentIndex")]
+        content_index: usize,
+        content: ImageContent,
+    },
+    #[serde(untagged)]
+    Stream(AssistantMessageFrame),
 }
 
 /// A frame stream that violates the encoder/reducer contract. The reference
@@ -282,8 +290,8 @@ impl AssistantMessageFrameEncoder {
     pub fn encode_frames(
         &mut self,
         event: &AssistantMessageEvent,
-    ) -> Result<impl Iterator<Item = AssistantMessageFrame> + use<>, FrameError> {
-        let frame = self.encode(event)?;
+    ) -> Result<impl Iterator<Item = StoredAssistantMessageFrame> + use<>, FrameError> {
+        let frame = self.encode(event)?.map(StoredAssistantMessageFrame::Stream);
         let images = match event {
             AssistantMessageEvent::TextStart {
                 content_index,
@@ -315,20 +323,24 @@ impl AssistantMessageFrameEncoder {
     pub fn trailing_image_frames(
         &mut self,
         message: &AssistantMessage,
-    ) -> Vec<AssistantMessageFrame> {
+    ) -> Vec<StoredAssistantMessageFrame> {
         if !self.started {
             return Vec::new();
         }
         self.images_before(&message.content, message.content.len())
     }
 
-    fn images_before(&mut self, content: &[Content], end: usize) -> Vec<AssistantMessageFrame> {
+    fn images_before(
+        &mut self,
+        content: &[Content],
+        end: usize,
+    ) -> Vec<StoredAssistantMessageFrame> {
         let mut frames = Vec::new();
         for index in self.framed_content_len..end {
             let Some(Content::Image(image)) = content.get(index) else {
                 break;
             };
-            frames.push(AssistantMessageFrame::Image {
+            frames.push(StoredAssistantMessageFrame::Image {
                 content_index: index,
                 content: image.clone(),
             });
@@ -720,12 +732,42 @@ struct ReducerBlockState {
 pub fn reduce_frames(
     frames: &[AssistantMessageFrame],
 ) -> Result<Option<AssistantMessage>, FrameError> {
+    replay_frames(frames.iter().map(ReplayFrame::Stream))
+}
+
+/// Replay stored frames, including complete image blocks from the journal.
+pub fn reduce_stored_frames(
+    frames: &[StoredAssistantMessageFrame],
+) -> Result<Option<AssistantMessage>, FrameError> {
+    replay_frames(frames.iter().map(|frame| match frame {
+        StoredAssistantMessageFrame::Stream(frame) => ReplayFrame::Stream(frame),
+        StoredAssistantMessageFrame::Image {
+            content_index,
+            content,
+        } => ReplayFrame::Image {
+            content_index: *content_index,
+            content,
+        },
+    }))
+}
+
+enum ReplayFrame<'a> {
+    Stream(&'a AssistantMessageFrame),
+    Image {
+        content_index: usize,
+        content: &'a ImageContent,
+    },
+}
+
+fn replay_frames<'a>(
+    frames: impl IntoIterator<Item = ReplayFrame<'a>>,
+) -> Result<Option<AssistantMessage>, FrameError> {
     let mut message: Option<AssistantMessage> = None;
     let mut frame_before_start: Option<&'static str> = None;
     let mut states: BTreeMap<usize, ReducerBlockState> = BTreeMap::new();
 
     for frame in frames {
-        if let AssistantMessageFrame::Start { partial } = frame {
+        if let ReplayFrame::Stream(AssistantMessageFrame::Start { partial }) = frame {
             if message.is_some() {
                 return Err(frame_err(
                     "Assistant message frame sequence contains more than one start frame",
@@ -741,29 +783,36 @@ pub fn reduce_frames(
         }
         let Some(message) = message.as_mut() else {
             if frame_before_start.is_none() {
-                frame_before_start = Some(frame.type_tag());
+                frame_before_start = Some(match frame {
+                    ReplayFrame::Stream(frame) => frame.type_tag(),
+                    ReplayFrame::Image { .. } => "image",
+                });
             }
             continue;
         };
 
-        match frame {
-            AssistantMessageFrame::Start { .. } => unreachable!("handled above"),
-            AssistantMessageFrame::Image {
+        let frame = match frame {
+            ReplayFrame::Stream(frame) => frame,
+            ReplayFrame::Image {
                 content_index,
                 content,
             } => {
                 append_block(
                     message,
                     &mut states,
-                    *content_index,
+                    content_index,
                     Content::Image(content.clone()),
                     "image",
                 )?;
                 states
-                    .get_mut(content_index)
+                    .get_mut(&content_index)
                     .expect("image block appended")
                     .ended = true;
+                continue;
             }
+        };
+        match frame {
+            AssistantMessageFrame::Start { .. } => unreachable!("handled above"),
 
             AssistantMessageFrame::TextStart {
                 content_index,

@@ -29,6 +29,12 @@ for upstream attribution.
 
 [Quick start](#quick-start) · [Website](https://rpi.bigfisharc.cn/) · [Docs](https://rpi.bigfisharc.cn/docs.html) · [Extension catalog and submissions](https://rpi.bigfisharc.cn/packages.html?lang=en) · [rpi-extension](https://github.com/pi-rust/rpi-extension)
 
+## Host mode
+
+On macOS, [`rpi --native-host work`](#persistent-shared-host-areas-on-macos) starts or reconnects to a shared Host. Multiple persistent agents can run in one process, each with its own session. On Unix, [`rpi --host work`](#shared-local-host-on-unix) runs each session in a separate child process.
+
+**1,000 idle agents used 58.3–60.8 MiB in total** in two runs of `rpi host serve` on macOS arm64 (v1.2.1). We measured the whole Host process (`phys_footprint`) with fresh sessions, no extensions and no model or tool calls. [Measurements and method](docs/performance/host-memory.md)
+
 ## See it in action
 
 ![rpi TUI reading a project README and displaying the run and test commands](docs/images/rpi-interactive.png)
@@ -108,10 +114,11 @@ PATH, then run `rpi --version`. Append `-DryRun` to preview, or use
 **From npm** (requires Node.js 20+; no Rust toolchain needed):
 
 ```bash
-npm install -g @bigfishnpm/rpi
+npm install -g --foreground-scripts @bigfishnpm/rpi
 rpi --version
 ```
 
+Use `--foreground-scripts` to see the TUI installation messages.
 The npm installer downloads the matching GitHub Release binary and verifies both
 archive and executable SHA-256 checksums pinned in the package. It supports macOS
 (x64/ARM64), Windows (x64), and Linux (x64 glibc/musl and ARM64 glibc).
@@ -135,6 +142,21 @@ The Homebrew formula currently supports Apple silicon on macOS. Intel Macs can
 use the prebuilt installer for releases with an `x86_64-apple-darwin` asset, or
 `cargo install rpi-cli`. A winget manifest is [open for
 review](https://github.com/microsoft/winget-pkgs/pull/444745).
+
+**Choose a terminal interface**
+
+Run `rpi` to open the TUI by default. The host installers show the extension command and leave installation up to you. To try the recommended `rpi-tui` extension, install it once, then run `rpi` from your project directory.
+
+```sh
+rpi install rpi-tui
+rpi
+```
+
+For simple line-by-line chat, run `rpi --console`. Type `/help` for local help or `/exit` to quit. The console works without extensions.
+
+Without the extension, `rpi` still opens the built-in TUI. It no longer receives updates and will be removed in a future release. You can still select it for one launch with `rpi --native-tui`. Local sessions also fall back to the built-in TUI when the extension lacks workspace handoff support or a trusted project overrides terminal appearance settings.
+
+On older hosts, check `rpi install --help` and `rpi --help` for supported commands.
 
 **From source:**
 
@@ -166,7 +188,8 @@ AgentEnd observed; tool ran against OsExecutionEnv.
 
 ```bash
 export ANTHROPIC_API_KEY=...          # or OPENAI_API_KEY for OpenAI
-rpi                                   # interactive TUI
+rpi                                   # default TUI
+rpi --console                         # simple line-by-line chat
 rpi -p "summarize the README"         # one-shot
 rpi --mode json -p "list the crates"  # machine-readable event stream
 rpi --mini -p "explain this error"    # one-shot without saving the session
@@ -600,7 +623,7 @@ machine. See [`docs/remote/user-guide.md`](docs/remote/user-guide.md).
 
 | | |
 | --- | --- |
-| Current release | **[2.0.0](https://github.com/bigfish1913/pi-rust/releases)** (eleven workspace crates, one shared version) |
+| Current release | **[1.2.1](https://github.com/bigfish1913/pi-rust/releases)** (eleven workspace crates, one shared version) |
 | Stability | `rpi-ai`, `rpi-agent`, `rpi-tools`, `rpi-harness`, `rpi-plugin-sdk` are the intended stable surface |
 | MSRV | 1.88 |
 | Platforms | Linux (GNU and musl), macOS, Windows (CI runs the suite on Linux) |
@@ -679,7 +702,7 @@ Join us to ask questions, share ideas and try early builds.
 <table>
   <tr>
     <td align="center" width="50%">
-      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-10"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-10" width="230" alt="WeChat group QR code"></a><br>
+      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-14"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-14" width="230" alt="WeChat group QR code"></a><br>
       <sub><b>WeChat</b> — Scan to join</sub>
     </td>
     <td align="center" width="50%">

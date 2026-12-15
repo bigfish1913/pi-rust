@@ -4,6 +4,7 @@
 #[path = "support/resource_fixture.rs"]
 mod resource_fixture;
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -266,6 +267,61 @@ async fn one_host_runs_independent_concurrent_sessions() {
     timeout(Duration::from_secs(45), probe())
         .await
         .expect("shared Host probe timed out");
+}
+
+#[tokio::test]
+async fn local_host_opens_sessions_after_the_installed_binary_is_replaced() {
+    let root = tempfile::Builder::new()
+        .prefix("rh-bin-")
+        .tempdir()
+        .unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("project");
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    write_fixture(&agent, "127.0.0.1:1".parse().unwrap());
+
+    let executable = root.path().join("rpi");
+    std::fs::copy(env!("CARGO_BIN_EXE_rpi"), &executable).unwrap();
+    let replacement = root.path().join("replacement-rpi");
+    // An older rpi exits when invoked with the private worker flag.
+    std::fs::write(&replacement, "#!/bin/sh\nexit 2\n").unwrap();
+    std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut daemon = Command::new(&executable)
+        .arg("__rpi_local_host")
+        .current_dir(root.path())
+        .env("HOME", root.path())
+        .env("RPI_CODING_AGENT_DIR", &agent)
+        .env("RPI_CODING_AGENT_SESSION_DIR", root.path().join("sessions"))
+        .env("RPI_OFFLINE", "1")
+        .env_remove("RPI_EXTENSIONS_DIR")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = daemon.id().unwrap();
+    let socket = agent.join("local-host-v1/rpc.sock");
+    timeout(Duration::from_secs(20), async {
+        let (mut first, opened) = Client::open(&socket, &workspace).await;
+        assert_eq!(opened["host_pid"].as_u64(), Some(u64::from(pid)));
+        std::fs::rename(replacement, executable).unwrap();
+
+        let (second, reopened) = Client::open(&socket, &workspace).await;
+        assert_eq!(reopened["host_pid"], opened["host_pid"]);
+        assert_ne!(reopened["session_id"], opened["session_id"]);
+        assert!(first.history().await.contains("\"success\":true"));
+        drop((first, second));
+
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid.try_into().unwrap()),
+            nix::sys::signal::Signal::SIGTERM,
+        )
+        .unwrap();
+        assert!(daemon.wait().await.unwrap().success());
+    })
+    .await
+    .expect("local Host did not survive the executable replacement");
+    assert!(!agent.join("local-host-v1/worker-rpi").exists());
 }
 
 #[tokio::test]
@@ -1134,4 +1190,128 @@ async fn terminal_attachment_runs_native_session_commands_in_the_host() {
     })
     .await
     .expect("native Host TUI probe timed out");
+}
+
+// A spawner with a real child (not an exec), so killing it leaves the child
+// reparented. The process-group guard also cleans up on timeout or panic.
+struct SpawnerGroup(nix::unistd::Pid);
+
+impl Drop for SpawnerGroup {
+    fn drop(&mut self) {
+        use nix::sys::signal::{killpg, Signal};
+        let _ = killpg(self.0, Signal::SIGKILL);
+    }
+}
+
+fn spawn_with_controller_env(
+    root: &Path,
+    agent: &Path,
+    args: &[&str],
+) -> (tokio::process::Child, SpawnerGroup) {
+    let child = Command::new("/bin/sh")
+        .process_group(0)
+        // Non-interactive shells redirect an asynchronous command's stdin
+        // to /dev/null unless explicitly redirected.
+        .args([
+            "-c",
+            "exec 3<&0; \"$@\" <&3 3<&- & wait",
+            "sh",
+            env!("CARGO_BIN_EXE_rpi"),
+        ])
+        .args(args)
+        .current_dir(root)
+        .env("HOME", root)
+        .env("RPI_CODING_AGENT_DIR", agent)
+        .env("RPI_EXTENSIONS_DIR", agent.join("extensions"))
+        .env("RPI_OFFLINE", "1")
+        .env("RPI_CODING_AGENT_SESSION_DIR", root.join("sessions"))
+        .env("RPI_RPC_CANCEL_ON_EOF", "1")
+        .env("RPI_RPC_LOCAL_USER_SHELL", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let group = SpawnerGroup(nix::unistd::Pid::from_raw(child.id().unwrap() as i32));
+    (child, group)
+}
+
+#[tokio::test]
+async fn controller_owned_stdio_exits_when_its_parent_dies_with_stdin_open() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    std::fs::create_dir(&agent).unwrap();
+    write_fixture(&agent, "127.0.0.1:1".parse().unwrap());
+    let (mut spawner, _group) = spawn_with_controller_env(
+        root.path(),
+        &agent,
+        &["--mode", "rpc", "--no-native-durable", "--no-session"],
+    );
+    let mut stdin = spawner.stdin.take().unwrap();
+    let mut frames = BufReader::new(spawner.stdout.take().unwrap()).lines();
+    timeout(Duration::from_secs(20), async {
+        loop {
+            let line = frames.next_line().await.unwrap().expect("RPC must become ready");
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["type"] == "ready" {
+                break;
+            }
+        }
+        // Verify the environment in a real tool subprocess without mutating
+        // the test runner's process-wide environment.
+        let command = json!({"type":"run_user_shell", "id":"env", "command":"printf '%s' \"${RPI_RPC_CANCEL_ON_EOF-unset}\"", "excludeFromContext":true});
+        stdin.write_all(format!("{command}\n").as_bytes()).await.unwrap();
+        loop {
+            let line = frames.next_line().await.unwrap().expect("shell must finish");
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["id"] == "env" {
+                assert_eq!(frame["success"], true, "{frame}");
+            }
+            if frame["type"] == "user_shell_finished" {
+                assert_eq!(frame["message"]["data"]["output"], "unset", "{frame}");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("stdio child did not start and run a shell command");
+
+    spawner.kill().await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        while frames.next_line().await.unwrap().is_some() {}
+    })
+    .await
+    .expect("stdio child must exit without waiting for stdin EOF");
+    drop(stdin);
+}
+
+#[tokio::test]
+async fn shared_host_survives_spawner_exit() {
+    let root = tempfile::Builder::new()
+        .prefix("rh-parent-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("project");
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    write_fixture(&agent, "127.0.0.1:1".parse().unwrap());
+    let (mut spawner, _group) =
+        spawn_with_controller_env(root.path(), &agent, &["__rpi_local_host"]);
+    let socket = agent.join("local-host-v1/rpc.sock");
+    timeout(Duration::from_secs(20), async {
+        let (mut session, opened) = Client::open(&socket, &workspace).await;
+        spawner.kill().await.unwrap();
+        let pid = nix::unistd::Pid::from_raw(opened["host_pid"].as_i64().unwrap() as i32);
+        // Wait longer than the stdio watchdog's poll and hard-exit grace.
+        sleep(Duration::from_secs(11)).await;
+        session.send(json!({"type":"ping", "id":"existing"})).await;
+        let pong = session.until(|frame| frame["id"] == "existing").await;
+        assert_eq!(pong["success"], true, "{pong}");
+        let (_, fresh) = Client::open(&socket, &workspace).await;
+        assert_eq!(fresh["host_pid"], opened["host_pid"]);
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+    })
+    .await
+    .expect("Host daemon did not serve requests after its spawner exited");
 }

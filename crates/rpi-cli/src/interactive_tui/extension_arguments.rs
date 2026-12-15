@@ -23,7 +23,9 @@
 use std::sync::Arc;
 
 use rpi_extensions::SuggestItem;
-use rpi_tui::autocomplete::{AutocompleteItem, AutocompleteProvider, AutocompleteSuggestions};
+use rpi_tui::autocomplete::{
+    AutocompleteItem, AutocompleteProvider, AutocompleteSource, AutocompleteSuggestions,
+};
 
 /// Provider backed by the live extension session. Holds no state of its own
 /// beyond the session cell: worker, cache and refresh cadence live on the
@@ -201,6 +203,7 @@ impl ExtensionArgumentProvider {
             start: command_end,
             end: cursor,
             is_path: false,
+            source: AutocompleteSource::Other,
         })
     }
 }

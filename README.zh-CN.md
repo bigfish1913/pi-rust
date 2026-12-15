@@ -25,6 +25,12 @@ rpi 最初是 Mario Zechner 的 [Pi TypeScript SDK](https://github.com/earendil-
 
 [快速上手](#快速上手) · [官网](https://rpi.bigfisharc.cn/) · [文档](https://rpi.bigfisharc.cn/docs.html) · [扩展目录与收录](https://rpi.bigfisharc.cn/packages.html?lang=zh) · [rpi-extension](https://github.com/pi-rust/rpi-extension)
 
+## Host 模式
+
+在 macOS 上，运行 [`rpi --native-host work`](#macos-持久化共享-host-区域) 可以启动或重新连接共享 Host。多个持久化智能体共用一个进程，各自拥有独立会话。Unix 上的 [`rpi --host work`](#unix-本地共享-host) 则为每个会话启动独立子进程。
+
+**1000 个空闲智能体共占用 58.3–60.8 MiB 内存**。在 macOS arm64 上用 v1.2.1 的 `rpi host serve` 复测两轮，统计整个 Host 进程的物理内存占用（`phys_footprint`）。所有会话均为空，未加载扩展，也未调用模型或工具。[查看实测数据和方法](docs/performance/host-memory.md)
+
 ## 演示
 
 ![rpi 终端读取项目 README 并显示运行和测试命令](docs/images/rpi-interactive.png)
@@ -98,10 +104,11 @@ rpi 最初是 Mario Zechner 的 [Pi TypeScript SDK](https://github.com/earendil-
 **通过 npm 安装**（需要 Node.js 20 或更新版本，无需 Rust 工具链）
 
 ```bash
-npm install -g @bigfishnpm/rpi
+npm install -g --foreground-scripts @bigfishnpm/rpi
 rpi --version
 ```
 
+加上 `--foreground-scripts` 可查看 TUI 扩展的安装提示。
 npm 安装器从 GitHub Releases 下载对应平台的二进制，并按包内固定的 SHA-256 校验值验证归档和可执行文件。
 支持 macOS（x64/ARM64）、Windows（x64）和 Linux（x64 glibc/musl、ARM64 glibc）。
 
@@ -121,6 +128,21 @@ scoop install rpi                                     # Windows
 ```
 
 在 macOS 上，Homebrew 配方目前支持 Apple 芯片。Intel Mac 可以使用提供 `x86_64-apple-darwin` 产物的版本的预编译安装脚本，也可以运行 `cargo install rpi-cli`。[winget 安装清单正在审核](https://github.com/microsoft/winget-pkgs/pull/444745)。
+
+**选择终端界面**
+
+直接运行 `rpi` 默认进入 TUI。安装宿主时只显示扩展安装命令，不会自动安装扩展。想体验推荐的 `rpi-tui`，执行一次安装命令，之后在项目目录运行 `rpi` 即可。
+
+```sh
+rpi install rpi-tui
+rpi
+```
+
+如果只需要简单的逐行对话，直接运行 `rpi --console`。输入 `/help` 查看本地帮助，输入 `/exit` 退出。控制台无需安装扩展。
+
+未安装扩展时，`rpi` 仍会打开内置 TUI。内置 TUI 已停止更新，将在后续版本移除。暂时可用 `rpi --native-tui` 指定本次使用内置界面。扩展缺少工作区交接支持，或受信任的项目覆盖了终端显示设置时，本地会话也会回退到内置界面。
+
+旧版宿主请以 `rpi install --help` 和 `rpi --help` 列出的命令为准。
 
 **从源码运行**
 
@@ -151,7 +173,8 @@ AgentEnd observed; tool ran against OsExecutionEnv.
 
 ```bash
 export ANTHROPIC_API_KEY=...          # 使用 OpenAI 时设置 OPENAI_API_KEY
-rpi                                   # 交互式终端界面
+rpi                                   # 默认进入 TUI
+rpi --console                         # 简单的逐行对话
 rpi -p "总结这份 README"               # 单次运行
 rpi --mode json -p "列出所有 crate"    # 机器可读的事件流
 rpi --mini -p "解释这个错误"           # 单次运行，结束后不保存会话
@@ -469,7 +492,7 @@ rpi --connect host:port --token T   # 通过终端界面连接远程服务
 
 | 项目 | 状态 |
 | --- | --- |
-| 当前版本 | **[2.0.0](https://github.com/bigfish1913/pi-rust/releases)**（11 个工作区 crate 共用版本号） |
+| 当前版本 | **[1.2.1](https://github.com/bigfish1913/pi-rust/releases)**（11 个工作区 crate 共用版本号） |
 | 稳定接口 | 计划保持 `rpi-ai`、`rpi-agent`、`rpi-tools`、`rpi-harness` 和 `rpi-plugin-sdk` 的接口稳定 |
 | 最低 Rust 版本（MSRV） | 1.88 |
 | 支持的平台 | Linux（GNU 和 musl）、macOS、Windows（CI 在 Linux 上运行测试套件） |
@@ -535,7 +558,7 @@ MIT，详见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。
 <table>
   <tr>
     <td align="center" width="50%">
-      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-10"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-10" width="230" alt="微信交流群二维码"></a><br>
+      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-14"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-14" width="230" alt="微信交流群二维码"></a><br>
       <sub><b>微信交流群</b> — 扫码加入</sub>
     </td>
     <td align="center" width="50%">

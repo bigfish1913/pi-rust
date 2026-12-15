@@ -7,11 +7,19 @@ use super::{
     service::{attach_area_peer, HostService, ServiceError},
     AgentId, AgentState,
 };
+use crate::remote::protocol::{RemoteCommand, RemoteEvent};
 use rpi_agent::{AgentEmitter, AgentEvent};
+use rpi_extensions::UiDialogMailbox;
 use rpi_harness::agent_harness::HarnessRunOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex as SyncMutex, Weak},
+    time::Duration,
+};
 use tokio::{
     io::AsyncWrite,
     net::UnixStream,
@@ -21,18 +29,32 @@ use tokio_util::sync::CancellationToken;
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+const DIALOG_POLL_INTERVAL: Duration = Duration::from_millis(20);
 pub(super) const RESPONSE_TOO_LARGE: &str =
     "Host response exceeds frame budget; request a smaller page";
 const COMMANDS: &[&str] = &[
     "get_state",
+    "get_changelog",
+    "set_session_name",
+    "get_branch_overview",
+    "get_context_files",
+    "get_context_inventory",
     "get_messages",
+    "get_display_history",
     "get_message_summaries",
     "get_message_window",
     "get_history",
+    "get_session_tree",
+    "start_session_export",
+    "read_session_export",
+    "release_session_export",
+    "navigate",
     "get_available_models",
+    "set_model",
     "get_available_thinking_levels",
     "set_thinking_level",
     "get_commands",
+    "execute_command",
     "prompt",
     "abort",
 ];
@@ -80,6 +102,18 @@ impl Events {
         self.send(json!({"type":"thinking_level_changed", "thinkingLevel":level}));
     }
 
+    pub(in crate::host) fn session_name_changed(&self, name: &serde_json::Value) {
+        self.send(json!({"type":"session_name_changed", "sessionName":name}));
+    }
+
+    pub(in crate::host) fn session_tree_changed(&self) {
+        self.send(json!({"type":"session_tree_changed"}));
+    }
+
+    pub(in crate::host) fn model_changed(&self, model: &rpi_ai::Model) {
+        self.send(json!({"type":"model_changed", "modelId":model.id, "provider":model.provider}));
+    }
+
     pub(in crate::host) fn settled(&self, report: &BackendReport, pending_resume: bool) {
         if self.0.receiver_count() == 0 {
             return;
@@ -118,6 +152,129 @@ impl AgentEmitter for Events {
                 self.send(value);
             }
         }
+    }
+}
+
+pub(in crate::host) struct Dialogs {
+    mailbox: UiDialogMailbox,
+    peer: SyncMutex<Weak<DialogPeer>>,
+}
+
+impl Dialogs {
+    pub(in crate::host) fn new(mailbox: UiDialogMailbox) -> Self {
+        Self {
+            mailbox,
+            peer: SyncMutex::new(Weak::new()),
+        }
+    }
+
+    pub(in crate::host) fn attach(&self) -> super::ordinary::BackendResult<Arc<DialogPeer>> {
+        let mut peer = self.peer.lock().unwrap();
+        if let Some(peer) = peer.upgrade() {
+            return Ok(peer);
+        }
+        let generation = self.mailbox.try_attach_with_generation().ok_or(
+            super::ordinary::BackendError::Binding("Host area dialog mailbox is unavailable"),
+        )?;
+        let attachment = Arc::new(DialogPeer {
+            mailbox: self.mailbox.clone(),
+            generation,
+            active: SyncMutex::new(BTreeMap::new()),
+        });
+        *peer = Arc::downgrade(&attachment);
+        Ok(attachment)
+    }
+}
+
+/// The authenticated peers share one attachment for the lifetime of the last peer.
+pub(in crate::host) struct DialogPeer {
+    mailbox: UiDialogMailbox,
+    generation: u64,
+    active: SyncMutex<BTreeMap<String, Arc<[u8]>>>,
+}
+
+impl Drop for DialogPeer {
+    fn drop(&mut self) {
+        self.mailbox.detach_if_generation(self.generation);
+    }
+}
+
+impl DialogPeer {
+    fn refresh(&self, seen: &mut BTreeSet<String>, events: &Events) -> Vec<Arc<[u8]>> {
+        let mut active = self.active.lock().unwrap();
+        active.retain(|id, _| self.mailbox.is_pending(id));
+        for request in self.mailbox.take_all_unreserved() {
+            let event = RemoteEvent::UiDialogRequest {
+                request_id: request.request_id.clone(),
+                tool_call_id: request.tool_call_id,
+                ui: request.ui,
+            };
+            match encode_frame(&event, MAX_FRAME_BYTES) {
+                Ok(frame) => {
+                    active.insert(request.request_id, frame.into());
+                }
+                Err(_) => {
+                    let _ = self.mailbox.cancel(&request.request_id);
+                    events.send(json!({"type":"host_error","error":"Host dialog exceeded the frame budget"}));
+                }
+            }
+        }
+        for notice in self.mailbox.take_notifications() {
+            let event = RemoteEvent::ExtensionUiRequest {
+                id: uuid::Uuid::new_v4().to_string(),
+                method: "notify".into(),
+                message: notice.message,
+                notify_type: notice.notify_type,
+            };
+            events.send(serde_json::to_value(event).expect("UI notification serializes"));
+        }
+        let mut frames = Vec::new();
+        seen.retain(|id| {
+            if active.contains_key(id) {
+                return true;
+            }
+            let event = RemoteEvent::UiDialogClosed {
+                request_id: id.clone(),
+            };
+            // The matching request already fit in one frame.
+            frames.push(
+                encode_frame(&event, MAX_FRAME_BYTES)
+                    .expect("UI closure fits")
+                    .into(),
+            );
+            false
+        });
+        for (id, frame) in active.iter() {
+            if seen.insert(id.clone()) {
+                frames.push(frame.clone());
+            }
+        }
+        frames
+    }
+
+    fn respond(&self, msg: &Value) -> Result<Value, String> {
+        let RemoteCommand::UiDialogResponse {
+            request_id,
+            answer,
+            cancelled,
+        } = serde_json::from_value(msg.clone()).map_err(|_| "invalid UI dialog response")?
+        else {
+            return Err("invalid UI dialog response".into());
+        };
+        // Only presented requests can be resolved here. Share the lock with
+        // refresh and other responders so the first answer or cancellation wins.
+        let mut active = self.active.lock().unwrap();
+        if !active.contains_key(&request_id) || !self.mailbox.is_pending(&request_id) {
+            return Err("UI request is no longer pending".into());
+        }
+        if cancelled {
+            self.mailbox.cancel(&request_id)?;
+        } else {
+            self.mailbox
+                .respond(&request_id, answer.unwrap_or(Value::Null))?;
+        }
+        active.remove(&request_id);
+        Ok(json!({"accepted": true, "requestId":request_id}))
     }
 }
 
@@ -211,13 +368,21 @@ impl Session {
         .await
         .map_err(|_| Failure::Timeout)?
         .map_err(|_| Failure::Closed)?;
+        let mut commands = COMMANDS.to_vec();
+        if self.peer.dialogs.is_some() {
+            commands.push("ui_dialog_response");
+        }
         let ready = json!({"type":"ready","protocol":"rpi","version":1,
             "hostId":self.host_id,"agentId":self.agent_id,"sessionId":state["sessionId"],
-            "state":state,"supportedCommands":COMMANDS});
+            "state":state,"supportedCommands":commands});
         send(&mut write, &ready).await?;
         if state["activeOperation"].is_object() {
             send(&mut write, &json!({"type":"agent_start"})).await?;
         }
+        let mut seen_dialogs = BTreeSet::new();
+        let mut exports = crate::rpc::session_export::Exports::default();
+        let mut dialog_poll = tokio::time::interval(DIALOG_POLL_INTERVAL);
+        dialog_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let request = read_frame::<_, Value>(&mut read, MAX_FRAME_BYTES);
             tokio::pin!(request);
@@ -228,14 +393,33 @@ impl Session {
                         let event = event.map_err(|_| Failure::Closed)?;
                         timed_write(&mut write, &event).await?;
                     }
+                    _ = dialog_poll.tick(), if self.peer.dialogs.is_some() => {
+                        if let Some(dialogs) = &self.peer.dialogs {
+                            for frame in dialogs.refresh(&mut seen_dialogs, &self.events) {
+                                timed_write(&mut write, &frame).await?;
+                            }
+                        }
+                    }
                 }
             };
             let kind = command["type"].as_str().unwrap_or_default();
-            let result = tokio::time::timeout(COMMAND_TIMEOUT, self.command(kind, &command))
-                .await
-                .unwrap_or_else(|_| {
-                    Err("Host command timed out; inspect the Session before retrying".into())
-                });
+            let result = tokio::time::timeout(COMMAND_TIMEOUT, async {
+                match kind {
+                    "get_changelog" => crate::changelog::rpc_page(&command),
+                    "start_session_export" => self
+                        .client
+                        .prepare_export(&command)
+                        .await
+                        .map(|export| exports.start(export)),
+                    "read_session_export" => exports.read(&command),
+                    "release_session_export" => exports.release(&command),
+                    _ => self.command(kind, &command).await,
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err("Host command timed out; inspect the Session before retrying".into())
+            });
             let id = &command["id"];
             let mut response = match result {
                 Ok(data) => {
@@ -279,25 +463,64 @@ impl Session {
     async fn command(&self, kind: &str, msg: &Value) -> Result<Value, String> {
         match kind {
             "prompt" => {
-                let prompt = msg["message"]
-                    .as_str()
-                    .filter(|text| !text.trim().is_empty() && text.len() <= MAX_SUBMIT_PROMPT_BYTES)
-                    .ok_or("Host area prompt requires bounded text")?;
-                if msg.get("contentBlocks").is_some()
-                    || msg.get("images").is_some_and(|v| v != &json!([]))
-                {
-                    return Err("Host area prompt supports text only".into());
-                }
+                use crate::rpc::prompt_content::ParsedPrompt;
+                let prompt = if msg.get("contentBlocks").is_some() {
+                    let request = msg.clone();
+                    let parsed = tokio::task::spawn_blocking(move || {
+                        crate::rpc::prompt_content::parse_prompt_content(&request)
+                    })
+                    .await
+                    .map_err(|_| "Host prompt validation failed")??;
+                    match parsed {
+                        ParsedPrompt::Blocks(blocks) => {
+                            if blocks
+                                .iter()
+                                .any(|block| matches!(block, rpi_ai::Content::Image(_)))
+                            {
+                                let state =
+                                    self.client.area_command("get_state", &Value::Null).await?;
+                                let catalog = self
+                                    .client
+                                    .area_command("get_available_models", &Value::Null)
+                                    .await?;
+                                let accepts_images =
+                                    catalog["models"].as_array().into_iter().flatten().any(
+                                        |model| {
+                                            model["id"] == state["modelId"]
+                                                && model["provider"] == state["provider"]
+                                                && model["input"].as_array().is_some_and(|input| {
+                                                    input.iter().any(|item| item == "image")
+                                                })
+                                        },
+                                    );
+                                if !accepts_images {
+                                    return Err(
+                                        "selected Host model does not support image input".into()
+                                    );
+                                }
+                            }
+                            rpi_ai::types::UserContent::Blocks(blocks)
+                        }
+                        ParsedPrompt::Legacy(_) => return Err("invalid Host prompt blocks".into()),
+                    }
+                } else {
+                    let text = msg["message"]
+                        .as_str()
+                        .filter(|text| {
+                            !text.trim().is_empty() && text.len() <= MAX_SUBMIT_PROMPT_BYTES
+                        })
+                        .ok_or("Host area prompt requires bounded text")?;
+                    if msg.get("images").is_some_and(|value| value != &json!([])) {
+                        return Err("use ordered contentBlocks for image input".into());
+                    }
+                    rpi_ai::types::UserContent::Text(text.to_owned())
+                };
                 let ticket = self
                     .client
                     .submit_admitted(
                         self.host_id.to_string(),
                         RequestId::new().to_string(),
-                        vec![rpi_ai::UserMessage::new(
-                            prompt.to_owned(),
-                            crate::modes::rpc_now_ms(),
-                        )
-                        .into()],
+                        vec![rpi_ai::UserMessage::new(prompt, crate::modes::rpc_now_ms()).into()],
                     )
                     .await
                     .map_err(|e| e.to_string())?;
@@ -316,10 +539,25 @@ impl Session {
                 };
                 Ok(json!({"aborted":aborted}))
             }
-            "get_commands" => Ok(json!({"commands":[]})),
+            "ui_dialog_response" => self
+                .peer
+                .dialogs
+                .as_ref()
+                .ok_or("command is unavailable for this Host area")?
+                .respond(msg),
             _ => self.client.area_command(kind, msg).await,
         }
     }
+}
+
+pub(super) fn display_history_budget(request: &Value) -> Result<usize, String> {
+    let response = json!({
+        "type": "response", "id": request["id"], "command": "get_display_history",
+        "success": true, "data": null,
+    });
+    let envelope =
+        encode_frame(&response, MAX_FRAME_BYTES).map_err(|_| RESPONSE_TOO_LARGE.to_owned())?;
+    Ok(MAX_FRAME_BYTES - envelope.len() + b"null".len())
 }
 
 fn fit_terminal_history(response: &mut Value) -> Result<(), Failure> {
@@ -380,6 +618,36 @@ fn fit_terminal_history(response: &mut Value) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attached_peers_share_dialog_delivery_and_only_one_answer_wins() {
+        let mailbox = UiDialogMailbox::new();
+        let dialogs = Dialogs::new(mailbox.clone());
+        let a = dialogs.attach().unwrap();
+        let b = dialogs.attach().unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        mailbox
+            .handle(json!({"op":"open","requestId":"ask","ui":{"kind":"input"}}))
+            .unwrap();
+        let events = Events::new();
+        let mut seen_a = BTreeSet::new();
+        let mut seen_b = BTreeSet::new();
+        assert_eq!(a.refresh(&mut seen_a, &events).len(), 1);
+        assert_eq!(b.refresh(&mut seen_b, &events).len(), 1);
+        assert!(a.refresh(&mut seen_a, &events).is_empty());
+        a.respond(
+            &json!({"type":"ui_dialog_response","requestId":"ask","answer":{"values":["yes"]}}),
+        )
+        .unwrap();
+        assert!(b
+            .respond(&json!({"type":"ui_dialog_response","requestId":"ask","cancelled":true}))
+            .is_err());
+        assert_eq!(b.refresh(&mut seen_b, &events).len(), 1);
+        drop(a);
+        assert!(mailbox.is_attached());
+        drop(b);
+        assert!(!mailbox.is_attached());
+    }
 
     #[test]
     fn terminal_history_keeps_the_newest_renderable_rows_in_one_frame() {

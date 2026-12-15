@@ -59,6 +59,9 @@ fn run() -> Result<(), String> {
 }
 
 fn validate(expected: &str, allow_dirty: bool) -> Result<(), String> {
+    if !expected.starts_with("1.") {
+        return Err("host releases must stay on 1.x".into());
+    }
     if !allow_dirty {
         let status = command_output(
             "git",
@@ -544,6 +547,11 @@ fn command_status(program: &str, args: &[&str]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_major_upgrades_before_publish_checks() {
+        assert!(validate("2.0.1", true).unwrap_err().contains("1.x"));
+    }
 
     #[test]
     fn computes_sparse_index_paths() {

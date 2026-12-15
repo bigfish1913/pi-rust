@@ -249,7 +249,7 @@ impl AgentHome {
         base_url: &str,
         api_key: Option<&str>,
         model: ProviderModelConfig<'_>,
-        supports_images: bool,
+        supports_images: impl Into<Option<bool>>,
     ) -> Result<(), String> {
         update_provider_at(
             self.explicit_path(),
@@ -258,7 +258,7 @@ impl AgentHome {
             base_url,
             api_key,
             model,
-            supports_images,
+            supports_images.into(),
         )
     }
 
@@ -679,6 +679,49 @@ pub struct ProviderModelConfig<'a> {
     pub max_tokens: Option<u64>,
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProviderModelCapabilities {
+    pub supports_images: Option<bool>,
+    pub reasoning: Option<bool>,
+    pub supported_thinking_levels: Option<Vec<rpi_ai::ThinkingLevel>>,
+    pub thinking_level_map: Option<rpi_ai::types::ThinkingLevelMap>,
+}
+
+impl From<Option<bool>> for ProviderModelCapabilities {
+    fn from(supports_images: Option<bool>) -> Self {
+        Self {
+            supports_images,
+            ..Self::default()
+        }
+    }
+}
+
+impl ProviderModelConfig<'_> {
+    fn into_definition(self, capabilities: ProviderModelCapabilities) -> ModelDefinition {
+        ModelDefinition {
+            id: self.id.to_owned(),
+            name: self.name.map(str::to_owned),
+            base_url: None,
+            reasoning: capabilities.reasoning,
+            supported_thinking_levels: capabilities.supported_thinking_levels,
+            thinking_level_map: capabilities.thinking_level_map,
+            context_window: self.context_window,
+            max_tokens: self.max_tokens,
+            cost: None,
+            input: capabilities.supports_images.map(|images| {
+                let mut input = vec!["text".to_string()];
+                if images {
+                    input.push("image".to_string());
+                }
+                input
+            }),
+            headers: None,
+            compat: None,
+        }
+    }
+}
+
 const MAX_PROVIDER_FIELD_BYTES: usize = 4096;
 
 struct ProviderConfigInput<'a> {
@@ -788,7 +831,7 @@ pub(crate) fn add_provider_at(
     base_url: &str,
     api_key: &str,
     model: ProviderModelConfig<'_>,
-    supports_images: Option<bool>,
+    capabilities: impl Into<ProviderModelCapabilities>,
 ) -> Result<(), String> {
     let input = ProviderConfigInput::validate_fields(
         provider_id,
@@ -822,25 +865,7 @@ pub(crate) fn add_provider_at(
             api: Some(api.to_owned()),
             headers: None,
             auth_header: None,
-            models: vec![ModelDefinition {
-                id: model.id.to_owned(),
-                name: model.name.map(str::to_owned),
-                base_url: None,
-                reasoning: None,
-                thinking_level_map: None,
-                context_window: model.context_window,
-                max_tokens: model.max_tokens,
-                cost: None,
-                input: supports_images.map(|supports| {
-                    if supports {
-                        vec!["text".to_string(), "image".to_string()]
-                    } else {
-                        vec!["text".to_string()]
-                    }
-                }),
-                headers: None,
-                compat: None,
-            }],
+            models: vec![model.into_definition(capabilities.into())],
         },
     );
     save_models_config_at(agent_dir, &config).map_err(|error| error.to_string())
@@ -864,7 +889,7 @@ pub fn update_provider(
         base_url,
         api_key,
         model,
-        supports_images,
+        Some(supports_images),
     )
 }
 
@@ -877,7 +902,7 @@ pub(crate) fn update_provider_at(
     base_url: &str,
     api_key: Option<&str>,
     model: ProviderModelConfig<'_>,
-    supports_images: bool,
+    capabilities: impl Into<ProviderModelCapabilities>,
 ) -> Result<(), String> {
     let input = ProviderConfigInput::validate_fields(
         provider_id,
@@ -910,15 +935,28 @@ pub(crate) fn update_provider_at(
         .models
         .first_mut()
         .ok_or_else(|| format!("provider {provider_id:?} has no model to update"))?;
-    saved_model.id = model.id.to_owned();
-    saved_model.name = model.name.map(str::to_owned);
-    saved_model.context_window = model.context_window;
-    saved_model.max_tokens = model.max_tokens;
-    saved_model.input = Some(if supports_images {
-        vec!["text".to_string(), "image".to_string()]
-    } else {
-        vec!["text".to_string()]
-    });
+    let incoming = model.into_definition(capabilities.into());
+    let replaced = saved_model.id != incoming.id;
+    saved_model.id = incoming.id;
+    saved_model.name = incoming.name;
+    if replaced || incoming.context_window.is_some() {
+        saved_model.context_window = incoming.context_window;
+    }
+    if replaced || incoming.max_tokens.is_some() {
+        saved_model.max_tokens = incoming.max_tokens;
+    }
+    if replaced || incoming.reasoning.is_some() {
+        saved_model.reasoning = incoming.reasoning;
+    }
+    if replaced || incoming.input.is_some() {
+        saved_model.input = incoming.input;
+    }
+    if replaced || incoming.supported_thinking_levels.is_some() {
+        saved_model.supported_thinking_levels = incoming.supported_thinking_levels;
+    }
+    if replaced || incoming.thinking_level_map.is_some() {
+        saved_model.thinking_level_map = incoming.thinking_level_map;
+    }
     save_models_config_at(agent_dir, &config).map_err(|error| error.to_string())
 }
 
@@ -1628,7 +1666,15 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                update_provider_at(home, provider, api, url, Some(key), model(id, name), false),
+                update_provider_at(
+                    home,
+                    provider,
+                    api,
+                    url,
+                    Some(key),
+                    model(id, name),
+                    Some(false)
+                ),
                 Err(format!("{field} is too long")),
             );
             assert_eq!(std::fs::read(&path).unwrap(), original);
@@ -1646,7 +1692,7 @@ mod tests {
                 url,
                 omitted_key,
                 model("model-b", Some(&at_limit)),
-                true,
+                Some(true),
             )
             .unwrap();
             let config = load_models_config_at(home).unwrap();
@@ -1777,6 +1823,7 @@ mod tests {
                 base_url: None,
                 reasoning: None,
                 thinking_level_map: None,
+                supported_thinking_levels: None,
                 context_window: None,
                 max_tokens: None,
                 cost: None,
@@ -2062,6 +2109,7 @@ mod tests {
                 base_url: None,
                 reasoning: None,
                 thinking_level_map: None,
+                supported_thinking_levels: None,
                 context_window: None,
                 max_tokens: None,
                 cost: None,

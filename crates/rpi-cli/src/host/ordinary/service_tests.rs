@@ -710,12 +710,19 @@ async fn authenticated_session_peers_pin_only_their_owner_and_attach_again_after
             .with_tool_call("gate", serde_json::json!({}))
             .with_text("before-reconnect"),
     );
+    let mut reasoning_model = provider.default_model().clone();
+    reasoning_model.reasoning = true;
+    let reasoning_provider =
+        FauxProvider::with_models(provider.script().clone(), vec![reasoning_model]);
     let gate = Gate::new();
     let delay = Duration::from_millis(400);
     let mut records = Vec::new();
     let mut clients = Vec::new();
-    for name in ["first-peer", "another-agent"] {
-        let mut spec = fixture.spec(name, &provider, true).await;
+    for (name, provider) in [
+        ("first-peer", &reasoning_provider),
+        ("another-agent", &provider),
+    ] {
+        let mut spec = fixture.spec(name, provider, true).await;
         spec.timeouts.disconnected = crate::host::TimeoutOverride::After(
             std::num::NonZeroU64::new(delay.as_millis() as u64).unwrap(),
         );
@@ -799,6 +806,24 @@ async fn authenticated_session_peers_pin_only_their_owner_and_attach_again_after
         .as_array()
         .unwrap()
         .contains(&serde_json::json!("set_thinking_level")));
+    assert_eq!(second_ready["state"]["thinkingLevel"], "off");
+    write_frame(
+        &mut second_peer,
+        &send(serde_json::json!({"type":"get_available_thinking_levels", "id":"levels"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        receive(&mut second_peer).await["data"]["levels"],
+        serde_json::json!(["off"])
+    );
+    write_frame(
+        &mut second_peer,
+        &send(serde_json::json!({"type":"set_thinking_level", "id":"unsupported", "level":"high"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(receive(&mut second_peer).await["success"], false);
     let original_thinking = initial["state"]["thinkingLevel"].clone();
     let change = serde_json::json!({"type":"set_thinking_level", "id":"change", "level":"high"});
     write_frame(&mut first_peer, &send(change)).await.unwrap();
@@ -869,7 +894,7 @@ async fn authenticated_session_peers_pin_only_their_owner_and_attach_again_after
         &service,
         &fixture,
         &unloaded,
-        binder(provider, Some(gate), None),
+        binder(reasoning_provider, Some(gate), None),
     )
     .await;
     let (_new_peer, ready) = connect(first_id).await;

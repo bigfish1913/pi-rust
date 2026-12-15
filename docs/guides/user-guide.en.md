@@ -129,7 +129,7 @@ Frequently used global options:
 --base-url <url>        endpoint override
 --timeout <seconds>     LLM request timeout, default 600
 --stream-idle-timeout <seconds> maximum silence between streamed response bytes, default 300, 0 disables it
---thinking <level>      off/minimal/low/medium/high/xhigh/max
+--thinking <level>      standard level or a reasoning effort declared by the model
 --print, -p             run once and exit
 --mode text|json|rpc    output mode
 --continue, -c         continue the most recent session
@@ -234,7 +234,7 @@ The server prints a token at startup and enables token authentication by default
 
 ## 4. Built-in tools and safety boundaries
 
-The default tool set contains Pi-compatible `read`, `bash`, `edit`, and `write`, plus rpi's read-only `docs` lookup tool. Windows also registers `powershell` by default.
+The default tool set contains Pi-compatible `read`, `bash`, `edit`, and `write`, plus rpi's read-only `docs` lookup tool. Windows also registers `powershell` by default: it prefers `pwsh` on `PATH`, then `%ProgramFiles%\PowerShell\7\pwsh.exe`, and finally Windows PowerShell 5.1. Set `RPI_POWERSHELL_PATH` to a program path when a host must pin the interpreter.
 
 Restrict the default tool set in `.rpi/settings.json`:
 

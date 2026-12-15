@@ -32,6 +32,31 @@ use crate::remote::protocol::{RemoteCommand, RemoteEvent};
 use crate::remote::session::RemoteSession;
 use crate::transcript_view::{UiEvent, UiToolCall};
 
+/// Prefer exact advertised spelling while keeping built-in names case-insensitive in user input.
+pub(crate) async fn set_interactive_thinking_level(
+    lane: &Arc<dyn AgentLane>,
+    name: &str,
+) -> Result<ThinkingLevel, String> {
+    let name = name.trim();
+    let mut level =
+        ThinkingLevel::parse(name).ok_or_else(|| "invalid thinking level label".to_owned())?;
+    if matches!(level, ThinkingLevel::Provider(_)) {
+        let model = lane.get_model().await.map_err(|e| e.to_string())?;
+        if !model.supported_thinking_levels().contains(&level) {
+            if let Some(standard) = crate::args::VALID_THINKING_LEVELS
+                .iter()
+                .find(|s| s.eq_ignore_ascii_case(name))
+            {
+                level = ThinkingLevel::parse(standard).expect("standard thinking level");
+            }
+        }
+    }
+    lane.set_thinking_level(level)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(level)
+}
+
 /// A command the TUI sends to its backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriverCommand {
@@ -48,7 +73,7 @@ pub enum DriverCommand {
     RefreshState,
     /// Switch the active model by id.
     SetModel(String),
-    /// Set the thinking level (`off`…`max`).
+    /// Set a thinking level supported by the current model.
     SetThinkingLevel(String),
     /// Replace the active tool set.
     SetActiveTools(Vec<String>),
@@ -561,12 +586,9 @@ impl SessionDriver for LocalDriver {
                 Ok(())
             }
             DriverCommand::SetThinkingLevel(level) => {
-                let parsed = parse_thinking_level_name(&level)
-                    .ok_or_else(|| format!("unknown thinking level: {level}"))?;
-                self.lane
-                    .set_thinking_level(parsed)
+                set_interactive_thinking_level(&self.lane, &level)
                     .await
-                    .map_err(|e| e.to_string())
+                    .map(|_| ())
             }
             DriverCommand::SetActiveTools(tools) => self
                 .lane
@@ -631,38 +653,9 @@ async fn query_status(lane: &Arc<dyn AgentLane>, streaming: bool) -> DriverStatu
             .get_thinking_level()
             .await
             .ok()
-            .map(thinking_level_name)
-            .map(str::to_string),
+            .map(|level| level.as_str().to_owned()),
         active_tools: lane.get_active_tools().await.unwrap_or_default(),
         retry: None,
-    }
-}
-
-/// The wire/display name of a thinking level.
-fn thinking_level_name(level: ThinkingLevel) -> &'static str {
-    use ThinkingLevel::*;
-    match level {
-        Off => "off",
-        Minimal => "minimal",
-        Low => "low",
-        Medium => "medium",
-        High => "high",
-        Xhigh => "xhigh",
-        Max => "max",
-    }
-}
-
-/// Parse a thinking-level name (case-insensitive); `None` for an unknown name.
-fn parse_thinking_level_name(name: &str) -> Option<ThinkingLevel> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "off" => Some(ThinkingLevel::Off),
-        "minimal" => Some(ThinkingLevel::Minimal),
-        "low" => Some(ThinkingLevel::Low),
-        "medium" => Some(ThinkingLevel::Medium),
-        "high" => Some(ThinkingLevel::High),
-        "xhigh" => Some(ThinkingLevel::Xhigh),
-        "max" => Some(ThinkingLevel::Max),
-        _ => None,
     }
 }
 
@@ -748,11 +741,20 @@ mod tests {
 
     #[test]
     fn thinking_level_name_round_trips() {
-        for name in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
-            let level = parse_thinking_level_name(name).unwrap();
-            assert_eq!(thinking_level_name(level), name);
+        for name in [
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "Persistent",
+        ] {
+            let level = ThinkingLevel::parse(name).unwrap();
+            assert_eq!(level.as_str(), name);
         }
-        assert_eq!(parse_thinking_level_name("HIGH"), Some(ThinkingLevel::High));
-        assert_eq!(parse_thinking_level_name("bogus"), None);
+        assert_eq!(ThinkingLevel::parse("bad label"), None);
     }
 }

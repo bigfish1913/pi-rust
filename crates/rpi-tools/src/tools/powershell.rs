@@ -2,7 +2,7 @@
 //! The command is passed through `-EncodedCommand` so quotes and newlines in
 //! user input cannot be reinterpreted by the outer Bash transport.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,7 +15,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::env::{FileContent, ShellOverride};
+use crate::env::{ExecutionEnv, FileContent, ShellOverride};
 use crate::error::ExecutionErrorCode;
 use crate::shell_output::{execute_shell_with_capture, ShellCaptureOptions, ShellCaptureResult};
 use crate::tools::bash::{build_shell_output, shell_failure, shell_result, BashFailureKind};
@@ -68,7 +68,23 @@ pub fn create_powershell_tool(context: &ExecutionToolContext) -> Arc<dyn AgentTo
 /// silently ran 5.1: CLIXML/progress-stream noise, ANSI-GBK output and
 /// `NativeCommandError` wrapping. Pure function so the resolution order is
 /// testable on every host OS.
-fn resolve_powershell_program(program_files: Option<&str>, path: Option<&str>) -> PathBuf {
+///
+/// `RPI_POWERSHELL_PATH` pins the interpreter when the search picks the wrong
+/// one. It is used verbatim (a path or a program name), so a host with a
+/// shadowing `pwsh` and a user who needs 5.1 do not have to edit `PATH`.
+const PROGRAM_OVERRIDE_ENV: &str = "RPI_POWERSHELL_PATH";
+
+fn resolve_powershell_program(
+    program_override: Option<&str>,
+    program_files: Option<&str>,
+    path: Option<&str>,
+) -> PathBuf {
+    if let Some(program) = program_override
+        .map(str::trim)
+        .filter(|program| !program.is_empty())
+    {
+        return PathBuf::from(program);
+    }
     if let Some(path) = path {
         for dir in std::env::split_paths(path) {
             let candidate = dir.join("pwsh.exe");
@@ -86,13 +102,25 @@ fn resolve_powershell_program(program_files: Option<&str>, path: Option<&str>) -
     PathBuf::from("powershell.exe")
 }
 
-/// Wrapper sent via `-EncodedCommand`: set the progress preference, then run
-/// the staged script file in the caller's scope. The user's script is never
-/// concatenated into this text, so `using`/`param` and every other
-/// first-statement construct keep their original positions.
+/// Wrapper sent via `-EncodedCommand`: set the progress preference and UTF-8
+/// console output, then run the staged script file in the caller's scope. The
+/// user's script is never concatenated into this text, so `using`/`param` and
+/// every other first-statement construct keep their original positions.
+///
+/// Windows PowerShell 5.1 encodes its own text with the console code page
+/// (GBK on zh-CN, CP437 on en-US), which replaces characters outside that code
+/// page with `?`. Asking for UTF-8 first matches pwsh 7 and the decoder's
+/// UTF-8-first rule; a host that cannot switch code pages keeps 5.1's default
+/// instead of losing the whole tool call.
 fn build_wrapper_command(script_path: &str) -> String {
     let escaped = script_path.replace('\'', "\u{27}\u{27}");
-    format!("$ProgressPreference='SilentlyContinue'; . '{}'", escaped)
+    // Parse the original file before inserting the exit check. The helper's
+    // variables stay out of the user's scope and the user script still runs
+    // from its real file with the original path and first statement.
+    let prepare = include_str!("powershell_status.ps1");
+    format!(
+        "$ProgressPreference='SilentlyContinue'; try {{ [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 }} catch {{}}; & {{{prepare}}} '{escaped}'\n. '{escaped}'"
+    )
 }
 
 /// Stage the caller's script verbatim. The UTF-8 BOM makes Windows PowerShell
@@ -134,33 +162,43 @@ impl AgentTool for PowerShellTool {
         // demonstrated with real `-EncodedCommand` invocations. With the file
         // indirection the wrapped command is always the same shape, and the
         // caller's bytes reach PowerShell untouched (UTF-8 BOM for 5.1).
-        let staged_path = self
+        // The tool owns this directory, so cleanup can remove it wholesale:
+        // `create_temp_file` may return a file in a backend's *shared* temp
+        // directory, where removing the parent is not safe.
+        let staged_dir = self
             .env
-            .create_temp_file("rpi-ps-", ".ps1", Some(&signal))
+            .create_temp_dir(Some("rpi-ps-"), Some(&signal))
             .await
-            .map_err(|e| AgentError::Tool(format!("create staged PowerShell script: {e}")))?;
-        self.env
+            .map_err(|e| AgentError::Tool(format!("create staged PowerShell directory: {e}")))?;
+        let staged_path = staged_dir.join("script.ps1");
+        if let Err(error) = self
+            .env
             .write_file(
                 &staged_path.to_string_lossy(),
                 FileContent::Bytes(build_staged_script(&input.command)),
                 Some(&signal),
             )
             .await
-            .map_err(|e| AgentError::Tool(format!("stage PowerShell script: {e}")))?;
+        {
+            remove_staged_script(&self.env, &staged_dir).await;
+            return Err(AgentError::Tool(format!(
+                "stage PowerShell script: {error}"
+            )));
+        }
         let script = build_wrapper_command(&staged_path.to_string_lossy());
         let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let encoded = STANDARD.encode(utf16);
         let command = encoded;
         let program = if cfg!(windows) {
             resolve_powershell_program(
+                std::env::var(PROGRAM_OVERRIDE_ENV).ok().as_deref(),
                 std::env::var("ProgramFiles").ok().as_deref(),
                 std::env::var("PATH").ok().as_deref(),
             )
         } else {
             PathBuf::from("powershell.exe")
         };
-        let staged_path_text = staged_path.to_string_lossy().into_owned();
-        let capture = execute_shell_with_capture(
+        let outcome = execute_shell_with_capture(
             &self.env,
             &command,
             ShellCaptureOptions {
@@ -184,26 +222,26 @@ impl AgentTool for PowerShellTool {
                 return_execution_errors: true,
             },
         )
-        .await
-        .map_err(|e| AgentError::Tool(e.to_string()))?;
-        // The wrapper dot-sources this file synchronously; remove the staged
-        // script (and its isolated temp dir) after the child exits so repeated
-        // tool calls do not leave caller scripts behind in the OS temp dir.
-        let _ = self
-            .env
-            .remove(&staged_path_text, false, true, Some(&signal))
-            .await;
-        if let Some(dir) = staged_path.parent() {
-            let _ = self
-                .env
-                .remove(&dir.to_string_lossy(), false, true, Some(&signal))
-                .await;
-        }
+        .await;
+        // The wrapper dot-sources this file synchronously, so the script is no
+        // longer needed once capture returns. Cleanup must outlive `signal`: a
+        // cancelled token made both removes no-ops and left the caller's script
+        // text in the OS temp dir after an abort. Run it before propagating an
+        // execution error so that path cannot leak the script either.
+        remove_staged_script(&self.env, &staged_dir).await;
+        let capture = outcome.map_err(|e| AgentError::Tool(e.to_string()))?;
         // Reuse the bash terminal-output construction: a truncated tail must
         // carry the same continuation notice and structured details instead
         // of being returned as if it were the whole output.
         capture_result(&capture)
     }
+}
+
+/// Remove the temp directory created for one staged script. Cancellation is
+/// deliberately not forwarded: cleanup runs after the child exits (or aborts)
+/// and the directory belongs to this tool, not to the caller's signal.
+async fn remove_staged_script(env: &Arc<dyn ExecutionEnv>, dir: &Path) {
+    let _ = env.remove(&dir.to_string_lossy(), true, true, None).await;
 }
 
 /// Terminal result for one capture. Split out from `execute` so the
@@ -382,21 +420,45 @@ mod tests {
         let fixed = touch(&program_files.join("PowerShell").join("7"), "pwsh.exe");
         let path = on_path.to_string_lossy().into_owned();
         let pf = program_files.to_string_lossy().into_owned();
-        assert_eq!(resolve_powershell_program(Some(&pf), Some(&path)), pwsh);
+        assert_eq!(
+            resolve_powershell_program(None, Some(&pf), Some(&path)),
+            pwsh
+        );
         // Without a PATH hit the fixed install still beats 5.1.
-        assert_eq!(resolve_powershell_program(Some(&pf), None), fixed);
+        assert_eq!(resolve_powershell_program(None, Some(&pf), None), fixed);
         // An empty PATH still falls through to the fixed install when present.
-        assert_eq!(resolve_powershell_program(Some(&pf), Some("")), fixed);
+        assert_eq!(resolve_powershell_program(None, Some(&pf), Some("")), fixed);
         // With neither a PATH hit nor a fixed install, 5.1 remains
         // (resolved by CreateProcess). A stale ProgramFiles path must not be
         // treated as a hit.
         let missing_pf = tmp.path().join("no-such-program-files");
         assert_eq!(
-            resolve_powershell_program(Some(&missing_pf.to_string_lossy()), None),
+            resolve_powershell_program(None, Some(&missing_pf.to_string_lossy()), None),
             PathBuf::from("powershell.exe")
         );
         assert_eq!(
-            resolve_powershell_program(None, None),
+            resolve_powershell_program(None, None, None),
+            PathBuf::from("powershell.exe")
+        );
+    }
+
+    /// Regression for #622: the encoding fix only reaches a host that resolves
+    /// Windows PowerShell 5.1, and CI resolves `pwsh` 7 first. The override
+    /// lets the encoded-command test pin 5.1 on those hosts.
+    #[test]
+    fn program_override_wins_over_path_and_fixed_install() {
+        let pinned = PathBuf::from("C:\\Program Files\\WindowsPowerShell\\v1.0\\powershell.exe");
+        assert_eq!(
+            resolve_powershell_program(
+                Some(&pinned.to_string_lossy()),
+                Some("C:\\PF"),
+                Some("C:\\bin")
+            ),
+            pinned
+        );
+        // Blank overrides are not a pin: resolution keeps its normal order.
+        assert_eq!(
+            resolve_powershell_program(Some("   "), Some("C:\\PF"), Some("C:\\bin")),
             PathBuf::from("powershell.exe")
         );
     }
@@ -409,7 +471,7 @@ mod tests {
         std::fs::create_dir_all(&empty).unwrap();
         let path = empty.to_string_lossy().into_owned();
         assert_eq!(
-            resolve_powershell_program(None, Some(&path)),
+            resolve_powershell_program(None, Some(&path), None),
             PathBuf::from("powershell.exe")
         );
     }
@@ -453,6 +515,23 @@ mod review_probes {
         assert!(
             wrapper.contains(". 'C:\\temp\\x.ps1'"),
             "the wrapper must dot-source the staged script: {wrapper}"
+        );
+    }
+
+    #[test]
+    fn console_encoding_wrapper_requests_utf8_before_the_script_runs() {
+        // Windows PowerShell 5.1 encodes its own text with the console code
+        // page, so characters outside it are already `?` before the pipe.
+        let wrapper = wrapper_for("C:\\temp\\x.ps1");
+        let encoding = wrapper
+            .find("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8")
+            .unwrap_or_else(|| panic!("the wrapper must request UTF-8 output: {wrapper}"));
+        let script = wrapper
+            .find(". 'C:\\temp\\x.ps1'")
+            .expect("the wrapper must dot-source the staged script");
+        assert!(
+            encoding < script,
+            "UTF-8 must be requested before the script runs: {wrapper}"
         );
     }
 

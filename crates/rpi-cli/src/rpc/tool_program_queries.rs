@@ -28,6 +28,7 @@ pub(crate) fn commit_event(commit: SessionEntryCommit) -> Value {
             "entryId": commit.entry_id,
             "entryType": commit.entry_type,
             "customType": commit.custom_type,
+            "messageRole": commit.message_role,
             "lane": commit.lane,
         });
     };
@@ -328,6 +329,7 @@ mod tests {
             entry_id: "entry".into(),
             entry_type: "custom".into(),
             custom_type: Some("ordinary".into()),
+            message_role: None,
             lane: "main".into(),
             native_journal,
         }

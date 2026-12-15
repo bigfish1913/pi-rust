@@ -9,7 +9,14 @@ use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 pub const QUERY: &str = "\x1b]7501;?\x1b\\";
 pub const CLEAR: &str = "\x1b]7501;state=clear\x1b\\";
 const REPLY_PREFIX: &[u8] = b"\x1b]7501;?";
-const REPLY_WINDOW: Duration = Duration::from_millis(150);
+// Some console input paths deliver the printable characters but lose one or
+// both ESCs. Without framing, only accept the exact advertised capabilities.
+const CONSOLE_REPLY: &[u8] =
+    b"]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth";
+// Allow a late first byte without holding an ambiguous Esc for the entire probe.
+const PROBE_WINDOW: Duration = Duration::from_secs(5);
+const PREFIX_IDLE: Duration = Duration::from_millis(150);
+const REPLY_IDLE: Duration = Duration::from_secs(1);
 const MAX_SEQUENCE: usize = 4096;
 const MAX_MESSAGE_BYTES: usize = 2048;
 
@@ -89,6 +96,8 @@ impl ProgramStatus<'_> {
 #[derive(Default)]
 pub struct ReplyFilter {
     armed_at: Option<Instant>,
+    last_byte_at: Option<Instant>,
+    terminator_release: Option<KeyCode>,
     held: VecDeque<Event>,
     ready: VecDeque<Event>,
     bytes: Vec<u8>,
@@ -111,6 +120,14 @@ impl ReplyFilter {
     /// drain `pop_ready` before reading more input, including paste lookahead.
     pub fn feed(&mut self, event: Event, now: Instant) -> bool {
         self.expire(now);
+        // The terminator press disarms the filter. Its matching console
+        // release can still follow, before the next real key.
+        if let Some(code) = self.terminator_release.take() {
+            if matches!(&event, Event::Key(up) if up.kind == KeyEventKind::Release && up.code == code)
+            {
+                return false;
+            }
+        }
         if self.armed_at.is_none() {
             self.ready.push_back(event);
             return false;
@@ -123,54 +140,131 @@ impl ReplyFilter {
             self.ready.push_back(event);
             return false;
         }
-        let bytes = key_bytes(&event, self.bytes.starts_with(REPLY_PREFIX));
-        self.held.push_back(event);
-        if let Some(bytes) = bytes {
-            self.bytes.extend(bytes.into_iter().flatten());
-            if REPLY_PREFIX.starts_with(&self.bytes) {
+        // A Windows console may report a key-up for each reply byte. Keep
+        // matching pairs together so a failed match replays both in order.
+        // At most one release can be held per press. Unrelated releases pass
+        // through without interrupting a response or extending its deadline.
+        if let Event::Key(up) = &event {
+            if up.kind == KeyEventKind::Release {
+                if matches!(self.held.back(), Some(Event::Key(down))
+                    if down.kind == KeyEventKind::Press && down.code == up.code)
+                {
+                    self.held.push_back(event);
+                } else {
+                    self.ready.push_back(event);
+                }
                 return false;
             }
-            if let Some(body) = self.bytes.strip_prefix(REPLY_PREFIX) {
-                if self.bytes.len() <= MAX_SEQUENCE {
-                    let rest = body
-                        .strip_suffix(b"\x1b\\")
-                        .or_else(|| body.strip_suffix(b"\x07"));
-                    if let Some(rest) = rest {
-                        if rest.iter().all(u8::is_ascii_graphic) {
-                            self.armed_at = None;
-                            self.bytes.clear();
-                            self.held.clear();
-                            return true;
-                        }
-                    } else if body
-                        .strip_suffix(b"\x1b")
-                        .unwrap_or(body)
-                        .iter()
-                        .all(u8::is_ascii_graphic)
-                    {
-                        return false;
+        }
+        let in_reply = self.in_reply();
+        let bytes = key_bytes(&event, in_reply);
+        // A second Esc can start a split OSC after a user's Esc or a
+        // truncated prefix. Inside the body it can instead start the ST.
+        let starts_osc = match bytes {
+            Some([Some(27), Some(b']')]) => true,
+            Some([Some(27), None]) => !in_reply,
+            _ => false,
+        };
+        if starts_osc && !self.bytes.is_empty() {
+            self.release();
+        }
+        self.held.push_back(event);
+        if let Some(bytes) = bytes {
+            self.last_byte_at = Some(now);
+            self.bytes.extend(bytes.into_iter().flatten());
+            match classify_reply(&self.bytes) {
+                ReplyMatch::Pending => return false,
+                ReplyMatch::Complete => {
+                    if let Some(Event::Key(down)) = self.held.back() {
+                        self.terminator_release = Some(down.code);
                     }
+                    self.armed_at = None;
+                    self.last_byte_at = None;
+                    self.bytes.clear();
+                    self.held.clear();
+                    return true;
                 }
+                ReplyMatch::Mismatch => {}
             }
         }
         self.release();
         false
     }
 
+    fn in_reply(&self) -> bool {
+        self.bytes.starts_with(REPLY_PREFIX) || self.bytes.starts_with(&REPLY_PREFIX[1..])
+    }
+
     fn expire(&mut self, now: Instant) {
+        // Once the OSC number and query marker are known, allow a pause
+        // between console reads without delaying an ordinary Escape key.
+        let idle = if self.in_reply() {
+            REPLY_IDLE
+        } else {
+            PREFIX_IDLE
+        };
         if self
-            .armed_at
-            .is_some_and(|armed| now.saturating_duration_since(armed) >= REPLY_WINDOW)
+            .last_byte_at
+            .is_some_and(|last| now.saturating_duration_since(last) >= idle)
+        {
+            self.release();
+        }
+        // A response that has already started may finish across the deadline.
+        if self.held.is_empty()
+            && self
+                .armed_at
+                .is_some_and(|start| now.saturating_duration_since(start) >= PROBE_WINDOW)
         {
             self.armed_at = None;
-            self.release();
         }
     }
 
     fn release(&mut self) {
+        self.last_byte_at = None;
         self.bytes.clear();
         self.ready.append(&mut self.held);
     }
+}
+
+enum ReplyMatch {
+    Pending,
+    Complete,
+    Mismatch,
+}
+
+fn classify_reply(bytes: &[u8]) -> ReplyMatch {
+    if bytes.len() > MAX_SEQUENCE {
+        return ReplyMatch::Mismatch;
+    }
+    let text = bytes.strip_prefix(b"\x1b").unwrap_or(bytes);
+    if CONSOLE_REPLY.starts_with(text) {
+        return ReplyMatch::Pending;
+    }
+    match text.strip_prefix(CONSOLE_REPLY) {
+        Some(b"\x1b") => return ReplyMatch::Pending,
+        Some(b"\\" | b"\x1b\\" | b"\x07") => return ReplyMatch::Complete,
+        _ => {}
+    }
+    // All other replies require normal OSC framing, including the ESC in ST.
+    let Some(body) = bytes.strip_prefix(REPLY_PREFIX) else {
+        return ReplyMatch::Mismatch;
+    };
+    let rest = body
+        .strip_suffix(b"\x1b\\")
+        .or_else(|| body.strip_suffix(b"\x07"));
+    if let Some(rest) = rest {
+        if rest.iter().all(u8::is_ascii_graphic) {
+            return ReplyMatch::Complete;
+        }
+    } else if body
+        .strip_suffix(b"\x1b")
+        .unwrap_or(body)
+        .iter()
+        .all(u8::is_ascii_graphic)
+    {
+        return ReplyMatch::Pending;
+    }
+    ReplyMatch::Mismatch
 }
 
 fn key_bytes(event: &Event, in_reply: bool) -> Option<[Option<u8>; 2]> {
@@ -222,7 +316,7 @@ mod tests {
         let mut filter = ReplyFilter::armed(now);
         assert!(!filter.feed(escape.clone(), now));
         assert_eq!(filter.pop_ready(now), None);
-        assert_eq!(filter.pop_ready(now + REPLY_WINDOW), Some(escape.clone()));
+        assert_eq!(filter.pop_ready(now + PREFIX_IDLE), Some(escape.clone()));
         let mut filter = ReplyFilter::default();
         assert!(!filter.feed(escape.clone(), now));
         assert_eq!(filter.pop_ready(now), Some(escape));
@@ -243,6 +337,214 @@ mod tests {
             assert!(filter.feed(ending, now));
             assert_eq!(filter.pop_ready(now), None);
         }
+    }
+
+    fn release_of(event: &Event) -> Event {
+        let Event::Key(mut key) = event.clone() else {
+            unreachable!()
+        };
+        key.kind = KeyEventKind::Release;
+        Event::Key(key)
+    }
+
+    const CAPABILITIES: &str =
+        "]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth";
+
+    #[test]
+    fn console_reply_can_lose_either_or_both_escape_characters() {
+        for (start, end) in [("", ""), ("", "\x1b"), ("\x1b", ""), ("\x1b", "\x1b")] {
+            let now = Instant::now();
+            let mut filter = ReplyFilter::armed(now);
+            for ch in format!("{start}{CAPABILITIES}{end}\\").chars() {
+                let code = if ch == '\x1b' {
+                    KeyCode::Esc
+                } else {
+                    KeyCode::Char(ch)
+                };
+                let down = key(code, KeyModifiers::NONE);
+                let up = release_of(&down);
+                assert_eq!(filter.feed(down, now), ch == '\\');
+                assert_eq!(filter.pop_ready(now), None);
+                assert!(!filter.feed(up, now));
+                assert_eq!(filter.pop_ready(now), None);
+            }
+            let next = key(KeyCode::Char('a'), KeyModifiers::NONE);
+            assert!(!filter.feed(next.clone(), now));
+            assert_eq!(filter.pop_ready(now), Some(next));
+        }
+    }
+
+    #[test]
+    fn recognized_reply_survives_a_pause_between_chunks() {
+        let now = Instant::now();
+        let mut filter = ReplyFilter::armed(now);
+        for ch in CAPABILITIES[..26].chars() {
+            let mods = if ch == ']' {
+                KeyModifiers::ALT
+            } else {
+                KeyModifiers::NONE
+            };
+            assert!(!filter.feed(key(KeyCode::Char(ch), mods), now));
+        }
+        let later = now + Duration::from_millis(250);
+        assert_eq!(filter.pop_ready(later), None);
+        for ch in CAPABILITIES[26..].chars() {
+            assert!(!filter.feed(key(KeyCode::Char(ch), KeyModifiers::NONE), later));
+        }
+        assert!(filter.feed(key(KeyCode::Char('\\'), KeyModifiers::ALT), later));
+        assert_eq!(filter.pop_ready(later), None);
+    }
+
+    #[test]
+    fn printable_reply_lookalikes_and_paste_are_preserved() {
+        let now = Instant::now();
+        let literal = format!("{CAPABILITIES}\\");
+        for (text, at) in [
+            ("]7501;?\\", now),
+            ("]7501;?:states=idle\\", now),
+            (literal.as_str(), now + PROBE_WINDOW),
+        ] {
+            let mut filter = ReplyFilter::armed(now);
+            let events: Vec<_> = text
+                .chars()
+                .map(|ch| key(KeyCode::Char(ch), KeyModifiers::NONE))
+                .collect();
+            for event in &events {
+                assert!(!filter.feed(event.clone(), at));
+            }
+            for event in events {
+                assert_eq!(filter.pop_ready(at), Some(event));
+            }
+            assert_eq!(filter.pop_ready(at), None);
+        }
+        let mut filter = ReplyFilter::armed(now);
+        let paste = Event::Paste(literal);
+        assert!(!filter.feed(paste.clone(), now));
+        assert_eq!(filter.pop_ready(now), Some(paste));
+    }
+
+    #[test]
+    fn truncated_console_reply_replays_at_idle_deadline() {
+        let now = Instant::now();
+        let mut filter = ReplyFilter::armed(now);
+        let text = "]7501;?:states=idle";
+        for ch in text.chars() {
+            assert!(!filter.feed(key(KeyCode::Char(ch), KeyModifiers::NONE), now));
+        }
+        assert_eq!(filter.pop_ready(now + PREFIX_IDLE), None);
+        for ch in text.chars() {
+            assert_eq!(
+                filter.pop_ready(now + REPLY_IDLE),
+                Some(key(KeyCode::Char(ch), KeyModifiers::NONE))
+            );
+        }
+        assert_eq!(filter.pop_ready(now + REPLY_IDLE), None);
+    }
+
+    #[test]
+    fn late_capability_reply_survives_polling_and_key_releases() {
+        let start = Instant::now();
+        let mut filter = ReplyFilter::armed(start);
+        let now = start + Duration::from_millis(400);
+        assert_eq!(filter.pop_ready(now), None);
+        let prefix = key(KeyCode::Char(']'), KeyModifiers::ALT);
+        let body = "7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth";
+        for event in std::iter::once(prefix).chain(
+            body.chars()
+                .map(|ch| key(KeyCode::Char(ch), KeyModifiers::NONE)),
+        ) {
+            let up = release_of(&event);
+            assert!(!filter.feed(event, now));
+            assert!(!filter.feed(up, now));
+            assert_eq!(filter.pop_ready(now), None);
+        }
+        assert!(filter.feed(key(KeyCode::Char('\\'), KeyModifiers::ALT), now));
+        assert_eq!(filter.pop_ready(now), None);
+        let esc = key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!filter.feed(esc.clone(), now));
+        assert_eq!(filter.pop_ready(now), Some(esc));
+    }
+
+    #[test]
+    fn split_escape_reply_can_cross_the_original_probe_deadline() {
+        let start = Instant::now();
+        let mut filter = ReplyFilter::armed(start);
+        let before = start + Duration::from_millis(149);
+        let after = before + Duration::from_millis(4);
+        assert!(!filter.feed(key(KeyCode::Esc, KeyModifiers::NONE), before));
+        for ch in "]7501;?:states=idle".chars() {
+            assert!(!filter.feed(key(KeyCode::Char(ch), KeyModifiers::NONE), after));
+        }
+        assert!(filter.feed(key(KeyCode::Char('g'), KeyModifiers::CONTROL), after));
+        assert_eq!(filter.pop_ready(after), None);
+    }
+
+    #[test]
+    fn split_osc_after_user_escape_replays_only_the_user_key_pair() {
+        let now = Instant::now();
+        let mut filter = ReplyFilter::armed(now);
+        let esc = key(KeyCode::Esc, KeyModifiers::NONE);
+        let up = release_of(&esc);
+        for event in [esc.clone(), up.clone(), esc.clone(), up.clone()] {
+            assert!(!filter.feed(event, now));
+        }
+        assert_eq!(filter.pop_ready(now), Some(esc.clone()));
+        assert_eq!(filter.pop_ready(now), Some(up));
+        for ch in "]7501;?:states=idle".chars() {
+            assert!(!filter.feed(key(KeyCode::Char(ch), KeyModifiers::NONE), now));
+        }
+        assert!(!filter.feed(esc, now));
+        assert!(filter.feed(key(KeyCode::Char('\\'), KeyModifiers::NONE), now));
+        assert_eq!(filter.pop_ready(now), None);
+    }
+
+    #[test]
+    fn incomplete_candidate_restores_keys_and_paste_in_order() {
+        let now = Instant::now();
+        let mut filter = ReplyFilter::armed(now);
+        let alt = key(KeyCode::Char(']'), KeyModifiers::ALT);
+        let events = [
+            alt.clone(),
+            release_of(&alt),
+            key(KeyCode::Char('7'), KeyModifiers::NONE),
+            Event::Paste("\x1b]7501;?:states=idle\x07".into()),
+        ];
+        for event in &events {
+            assert!(!filter.feed(event.clone(), now));
+        }
+        for event in events {
+            assert_eq!(filter.pop_ready(now), Some(event));
+        }
+        assert_eq!(filter.pop_ready(now), None);
+    }
+
+    #[test]
+    fn late_escape_times_out_and_probe_does_not_delay_future_keys() {
+        let now = Instant::now();
+        let mut filter = ReplyFilter::armed(now);
+        let esc = key(KeyCode::Esc, KeyModifiers::NONE);
+        let late = now + Duration::from_millis(400);
+        filter.feed(esc.clone(), late);
+        assert_eq!(filter.pop_ready(late + PREFIX_IDLE), Some(esc.clone()));
+        filter.feed(esc.clone(), now + PROBE_WINDOW);
+        assert_eq!(filter.pop_ready(now + PROBE_WINDOW), Some(esc));
+    }
+
+    #[test]
+    fn prior_escape_is_preserved_when_a_reply_arrives_near_timeout() {
+        let now = Instant::now();
+        let mut filter = ReplyFilter::armed(now);
+        let esc = key(KeyCode::Esc, KeyModifiers::NONE);
+        let start = now + PROBE_WINDOW - Duration::from_millis(1);
+        filter.feed(esc.clone(), start);
+        filter.feed(key(KeyCode::Char(']'), KeyModifiers::ALT), start);
+        assert_eq!(filter.pop_ready(start), Some(esc));
+        let end = now + PROBE_WINDOW;
+        for ch in "7501;?:states=idle".chars() {
+            assert!(!filter.feed(key(KeyCode::Char(ch), KeyModifiers::NONE), end));
+        }
+        assert!(filter.feed(key(KeyCode::Char('\\'), KeyModifiers::ALT), end));
+        assert_eq!(filter.pop_ready(end), None);
     }
 
     #[test]

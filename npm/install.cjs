@@ -6,6 +6,20 @@ const { dirname, join } = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { distributionFor, download, installedBinary, targetFor, verifyBinary, verifyHash } = require('./lib.cjs');
 
+function showTerminalTips(binary) {
+  if (process.env.npm_config_global !== 'true' || process.env.RPI_INSTALL_TUI === '0') return;
+  const help = spawnSync(binary, ['install', '--help'], { encoding: 'utf8' });
+  if (help.status !== 0) return;
+  if (help.stdout.includes('rpi install rpi-tui ')) {
+    console.error('@bigfishnpm/rpi: Run "rpi" to open the TUI. To try the recommended extension, run "rpi install rpi-tui", then "rpi".');
+  } else if (help.stdout.includes('--github <owner/repo>')) {
+    console.error('@bigfishnpm/rpi: To install the recommended TUI extension, run "rpi install rpi-tui --github pi-rust/rpi-extension". Then run "rpi --tui".');
+  }
+  if (help.stdout.includes('rpi --console')) {
+    console.error('@bigfishnpm/rpi: For simple line-by-line chat, run "rpi --console".');
+  }
+}
+
 async function install() {
   const { version } = require('../package.json');
   const manifest = JSON.parse(readFileSync(join(__dirname, 'release.json'), 'utf8'));
@@ -15,6 +29,7 @@ async function install() {
   if (existsSync(destination)) {
     try {
       verifyBinary(destination, distribution);
+      showTerminalTips(destination);
       return;
     } catch {
       // Replace an incomplete or outdated installation only after verification.
@@ -53,6 +68,7 @@ async function install() {
     copyFileSync(extracted, staged);
     chmodSync(staged, 0o755);
     renameSync(staged, destination);
+    showTerminalTips(destination);
   } finally {
     if (staged) rmSync(staged, { force: true });
     rmSync(temporary, { recursive: true, force: true });

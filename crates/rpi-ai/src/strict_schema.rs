@@ -85,6 +85,11 @@ fn is_structured(schema: &Value) -> bool {
 /// when a construct the strict mode rejects is present (the caller falls back
 /// to the non-strict schema).
 pub(crate) fn make_strict_json_schema(schema: &Value) -> Result<Value, ()> {
+    // A strict schema is sent as is, so one with top-level combinators would reach providers
+    // that reject them (Anthropic). Decline; the caller sends the sanitized non-strict schema.
+    if crate::schema::has_top_level_combinators(schema) {
+        return Err(());
+    }
     let mut cloned = schema.clone();
     make_strict_node(&mut cloned)?;
     if !matches!(cloned.get("type"), Some(Value::String(s)) if s == "object") {
@@ -193,4 +198,19 @@ pub(crate) fn strict_tool_parameters(tool: &Tool) -> Option<Value> {
         return None;
     }
     make_strict_json_schema(tool.parameters.as_value()).ok()
+}
+
+#[cfg(test)]
+mod top_level_combinator_tests {
+    use super::make_strict_json_schema;
+    use serde_json::json;
+
+    #[test]
+    fn strict_declines_a_top_level_any_of() {
+        let schema = json!({"type":"object","properties":{"x":{"type":"string"}},
+            "anyOf":[{"required":["x"]},{}]});
+        assert!(make_strict_json_schema(&schema).is_err());
+        let plain = json!({"type":"object","properties":{"x":{"type":"string"}}});
+        assert!(make_strict_json_schema(&plain).is_ok());
+    }
 }

@@ -11,17 +11,58 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
-## [2.0.0](https://github.com/bigfish1913/pi-rust/compare/v1.1.0...v2.0.0) - 2026-12-08
+## [1.2.1](https://github.com/bigfish1913/pi-rust/compare/v1.2.0...v1.2.1)
 
 ### Fixed
 
-- *(ai)* keep the parsed prefix when streaming JSON is cut mid-member ([#549](https://github.com/bigfish1913/pi-rust/pull/549))
-- *(ai)* stop the faux provider from panicking on scripted image blocks ([#547](https://github.com/bigfish1913/pi-rust/pull/547))
-- *(tools)* report truncated PowerShell output instead of a silent tail ([#548](https://github.com/bigfish1913/pi-rust/pull/548))
+- *(tui)* Keep OSC 7501 terminal status replies out of the input box at startup when a console drops escape characters or pauses mid-reply ([#634](https://github.com/bigfish1913/pi-rust/pull/634)).
 
-### Other
+## [1.2.0](https://github.com/bigfish1913/pi-rust/compare/v1.1.1...v1.2.0)
 
-- Support a GitHub archive accelerator for native installs ([#553](https://github.com/bigfish1913/pi-rust/pull/553))
+### Rust API migration
+
+**This release contains source-incompatible changes for Rust callers using the 1.1.1 API.** Update exhaustive matches and struct literals before upgrading. Struct patterns can use `..` to ignore unused fields.
+
+- Handle `ThinkingLevel::Provider(_)` when matching reasoning levels. Use `level.as_str()` to preserve the provider's label.
+- For models without provider-declared levels, set `supported_thinking_levels: None` on `Model`, `ModelDefinition` and `ProviderModel`. On `ProviderModel`, also set `reasoning` and `thinking_level_map` to `None` when unspecified.
+- Set `SessionEntryCommit.message_role` and `RpcOptions.reload` to `None` when the role or reload context is unavailable.
+- Set `AutocompleteSuggestions.source` to `AutocompleteSource::SlashCommand` for slash-command names and `AutocompleteSource::Other` for other suggestions.
+- For the previous default startup behavior, set `Args.rpc_startup_credential` and `Args.native_tui` to `false`.
+
+### Added
+
+- *(cli)* Use `rpi --console` for line-by-line chat, including piped input and `/abort`. Install the optional `rpi-tui` frontend with `rpi install rpi-tui`. The built-in TUI is deprecated and remains available with `--native-tui` ([#586](https://github.com/bigfish1913/pi-rust/pull/586), [#604](https://github.com/bigfish1913/pi-rust/pull/604)).
+- *(rpc)* Browse session trees, page through history and queued drafts, and rename or export sessions. Controllers can opt in to tying session lifetime to the stdio connection ([#586](https://github.com/bigfish1913/pi-rust/pull/586), [#619](https://github.com/bigfish1913/pi-rust/pull/619)).
+- *(cli)* Complete `/skill:<name>` commands and use Tab to replace a command name with the cursor inside it ([#559](https://github.com/bigfish1913/pi-rust/pull/559), [#596](https://github.com/bigfish1913/pi-rust/pull/596)).
+- *(ai)* Use the reasoning levels and image capabilities declared by the selected model in requests, RPC and the TUI ([#597](https://github.com/bigfish1913/pi-rust/pull/597), [#598](https://github.com/bigfish1913/pi-rust/pull/598)).
+
+### Fixed
+
+- *(ai)* Preserve conditional and referenced tool schema fields, and send explicit `strict: false` for non-strict Responses tools ([#598](https://github.com/bigfish1913/pi-rust/pull/598), [#607](https://github.com/bigfish1913/pi-rust/pull/607)).
+- *(harness)* Reject unusable compaction summaries and avoid retrying terminal errors wrapped by model gateways ([#611](https://github.com/bigfish1913/pi-rust/pull/611), [#613](https://github.com/bigfish1913/pi-rust/pull/613)).
+- *(tools)* Preserve mixed line endings when editing files. Report PowerShell failures correctly, preserve output encoding and clean up staged scripts after cancellation ([#609](https://github.com/bigfish1913/pi-rust/pull/609), [#623](https://github.com/bigfish1913/pi-rust/pull/623), [#626](https://github.com/bigfish1913/pi-rust/pull/626), [#628](https://github.com/bigfish1913/pi-rust/pull/628)).
+- *(tui)* Keep terminal status replies out of keyboard input and clear stale rows when the display shrinks ([#602](https://github.com/bigfish1913/pi-rust/pull/602), [#605](https://github.com/bigfish1913/pi-rust/pull/605)).
+- *(extensions)* Honor plugin reload requests and isolate independent runs from parent prompt hooks ([#616](https://github.com/bigfish1913/pi-rust/pull/616), [#631](https://github.com/bigfish1913/pi-rust/pull/631)).
+
+## [1.1.1](https://github.com/bigfish1913/pi-rust/compare/v1.0.1...v1.1.1)
+
+### Added
+
+- *(install)* Install official Skills with `rpi install --kind skill` or `--kind skills`. Use `rpi import` to register local resources ([#573](https://github.com/bigfish1913/pi-rust/pull/573)).
+- *(install)* Support a GitHub archive accelerator for native installs ([#553](https://github.com/bigfish1913/pi-rust/pull/553)).
+- *(tui)* Emit OSC 7501 program status reports ([#560](https://github.com/bigfish1913/pi-rust/pull/560)).
+
+### Fixed
+
+- *(ai)* Preserve scripted images in durable recovery and retain the public `AssistantMessageFrame` API ([#547](https://github.com/bigfish1913/pi-rust/pull/547), [#590](https://github.com/bigfish1913/pi-rust/pull/590)).
+- *(ai)* Keep the parsed prefix when streaming JSON ends mid-member ([#549](https://github.com/bigfish1913/pi-rust/pull/549)).
+- *(ai)* Keep one tool ID and name when a gateway resends them ([#557](https://github.com/bigfish1913/pi-rust/pull/557)).
+- *(host)* Run Unix Local Host sessions in separate workers so their native resources are reclaimed on exit ([#583](https://github.com/bigfish1913/pi-rust/pull/583)).
+- *(host)* Keep Local Host session startup working when the installed `rpi` is replaced during an upgrade or rollback ([#593](https://github.com/bigfish1913/pi-rust/pull/593)).
+- *(extensions)* Skip native library filenames superseded by an upgrade ([#563](https://github.com/bigfish1913/pi-rust/pull/563)).
+- *(rpc)* Discover OAuth providers before login ([#566](https://github.com/bigfish1913/pi-rust/pull/566)).
+- *(cli)* Apply provider field limits consistently during updates ([#571](https://github.com/bigfish1913/pi-rust/pull/571)).
+- *(tools)* Report truncated PowerShell output ([#548](https://github.com/bigfish1913/pi-rust/pull/548)).
 
 ## [1.1.0](https://github.com/bigfish1913/pi-rust/compare/v1.0.0...v1.1.0) - 2026-12-06
 

@@ -1,9 +1,10 @@
 //! Native extensions and their resources are confined to the session process.
 
-use std::fs::File;
+use std::fs::{self, File, Permissions};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -48,9 +49,24 @@ pub(super) fn broker_capacity(configured: usize) -> Result<usize, String> {
     Ok(configured.min(available))
 }
 
+/// Keep a worker executable for the broker's lifetime. The area lock ensures
+/// that only one broker uses this path, including when replacing a copy left
+/// by a broker that exited without cleanup.
+pub(super) fn pin_executable(directory: &Path) -> io::Result<tempfile::TempPath> {
+    let staging = tempfile::tempdir_in(directory)?;
+    let snapshot = staging.path().join("rpi");
+    // An absent destination lets macOS clone the file on the same volume.
+    fs::copy(std::env::current_exe()?, &snapshot)?;
+    fs::set_permissions(&snapshot, Permissions::from_mode(0o500))?;
+    let executable = directory.join("worker-rpi");
+    fs::rename(snapshot, &executable)?;
+    tempfile::TempPath::try_from_path(executable)
+}
+
 pub(super) async fn serve(
     stream: UnixStream,
     startup: &Startup,
+    executable: &Path,
     shutdown: CancellationToken,
 ) -> Result<(), String> {
     let (input, mut output) = stream.into_split();
@@ -68,7 +84,7 @@ pub(super) async fn serve(
         .map_err(|error| error.to_string())?
         .mini
         .is_none();
-    let (mut stream, mut child) = match spawn() {
+    let (mut stream, mut child) = match spawn(executable) {
         Ok(worker) => worker,
         Err(error) => {
             return write_json(
@@ -110,10 +126,10 @@ pub(super) async fn serve(
     relayed
 }
 
-fn spawn() -> io::Result<(UnixStream, Child)> {
+fn spawn(executable: &Path) -> io::Result<(UnixStream, Child)> {
     let (broker, worker) = UnixStream::pair()?;
     let fd = OwnedFd::from(worker.into_std()?);
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = Command::new(executable);
     command
         .args([DAEMON_COMMAND, COMMAND])
         .stdin(Stdio::from(fd))

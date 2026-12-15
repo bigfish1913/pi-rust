@@ -37,6 +37,42 @@ async fn stop(client: &mut tokio::io::DuplexStream, task: tokio::task::JoinHandl
 }
 
 #[tokio::test]
+async fn bounded_display_history_keeps_the_cursor_past_oversized_rows() {
+    let (harness, _) = rpc_test_harness("unused", 0.0).await;
+    let mut ids = Vec::new();
+    for size in [265, 1_000, 165] {
+        ids.push(
+            harness
+                .append_message(rpi_ai::UserMessage::new("x".repeat(size), 0).into())
+                .await
+                .unwrap(),
+        );
+    }
+    let budget = 620;
+    let newest =
+        crate::rpc::message_queries::display_page(&harness, &json!({}), None, Some(budget))
+            .await
+            .unwrap();
+    assert!(serde_json::to_vec(&newest).unwrap().len() <= budget);
+    assert_eq!(newest["hasMore"], true);
+    assert_eq!(newest["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(newest["messages"][0]["entryId"], ids[1]);
+    assert_eq!(newest["messages"][0]["role"], "entry");
+    assert_eq!(newest["messages"][1]["entryId"], ids[2]);
+    let older = crate::rpc::message_queries::display_page(
+        &harness,
+        &json!({"beforeId": newest["firstId"]}),
+        None,
+        Some(budget),
+    )
+    .await
+    .unwrap();
+    assert_eq!(older["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(older["messages"][0]["entryId"], ids[0]);
+    assert_eq!(older["hasMore"], false);
+}
+
+#[tokio::test]
 async fn child_observation_commands_require_an_active_host() {
     let (harness, _) = rpc_test_harness("unused", 0.0).await;
     let parent = harness.session().storage().metadata().id;

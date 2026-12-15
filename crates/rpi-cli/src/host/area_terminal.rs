@@ -7,10 +7,14 @@ use super::{
     protocol::{Hello, Version, MAX_FRAME_BYTES, PROTOCOL},
 };
 use crate::{
-    remote::{protocol::RemoteEvent, session::message_text},
+    remote::{
+        protocol::{RemoteCommand, RemoteEvent},
+        session::{message_text, notification_text},
+    },
     session_driver::{map_remote_event, DriverCommand, DriverEvent, DriverStatus, SessionDriver},
     transcript_view::UiEvent,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     io,
@@ -30,7 +34,11 @@ const HISTORY_LIMIT: usize = 100;
 const OVERSIZED_HISTORY_NOTICE: &str =
     "Skipped oversized saved messages while loading Host history.";
 
-pub(super) async fn run(connection: Connection, rpc: bool) -> Result<(), String> {
+pub(super) async fn run(
+    connection: Connection,
+    rpc: bool,
+    skipped_frontend: bool,
+) -> Result<(), String> {
     use std::io::IsTerminal;
     let Connection {
         name,
@@ -94,6 +102,10 @@ pub(super) async fn run(connection: Connection, rpc: bool) -> Result<(), String>
     let (tx, rx) = mpsc::unbounded_channel();
     let mut status = status(&ready["state"]);
     let _ = tx.send(DriverEvent::Status(status.clone()));
+    let frontend = crate::interactive_tui::TuiExtension::unavailable(skipped_frontend);
+    let _ = tx.send(DriverEvent::Notice(
+        crate::interactive_tui::native_tui_notice(frontend),
+    ));
     let reader = tokio::spawn(async move {
         let mut warned_oversized = false;
         while let Ok(frame) = read_frame::<_, Value>(&mut read, MAX_FRAME_BYTES).await {
@@ -160,6 +172,13 @@ pub(super) async fn run(connection: Connection, rpc: bool) -> Result<(), String>
                     status.thinking = frame["thinkingLevel"].as_str().map(str::to_owned);
                     Some(DriverEvent::Status(status.clone()))
                 }
+                Some("model_changed") => {
+                    status.model = frame["modelId"].as_str().map(str::to_owned);
+                    Some(DriverEvent::Status(status.clone()))
+                }
+                Some("host_error") => frame["error"]
+                    .as_str()
+                    .map(|error| DriverEvent::Notice(error.into())),
                 Some("agent_start" | "agent_settled") => {
                     status.streaming = frame["type"] == "agent_start";
                     if let Some(error) = frame["error"].as_str() {
@@ -167,10 +186,7 @@ pub(super) async fn run(connection: Connection, rpc: bool) -> Result<(), String>
                     }
                     Some(DriverEvent::Status(status.clone()))
                 }
-                _ => serde_json::from_value::<RemoteEvent>(frame)
-                    .ok()
-                    .and_then(|event| map_remote_event(&event))
-                    .map(DriverEvent::Ui),
+                _ => remote_event(frame),
             };
             if event.is_some_and(|event| tx.send(event).is_err()) {
                 break;
@@ -225,6 +241,32 @@ fn history_event(message: &Value) -> Option<DriverEvent> {
     }
 }
 
+fn remote_event(frame: Value) -> Option<DriverEvent> {
+    match RemoteEvent::deserialize(&frame).ok()? {
+        RemoteEvent::UiDialogRequest {
+            request_id,
+            tool_call_id,
+            ui,
+        } => Some(DriverEvent::UiDialog(rpi_extensions::UiDialogRequest {
+            request_id,
+            tool_call_id,
+            ui,
+            raw: frame,
+        })),
+        RemoteEvent::UiDialogClosed { request_id } => Some(DriverEvent::UiDialogClosed(request_id)),
+        RemoteEvent::ExtensionUiRequest {
+            method,
+            message,
+            notify_type,
+            ..
+        } if method == "notify" => Some(DriverEvent::Notice(notification_text(
+            &message,
+            notify_type,
+        ))),
+        event => map_remote_event(&event).map(DriverEvent::Ui),
+    }
+}
+
 fn status(state: &Value) -> DriverStatus {
     DriverStatus {
         ready: true,
@@ -248,16 +290,14 @@ impl SessionDriver for Driver {
     }
 
     async fn send(&self, command: DriverCommand) -> Result<(), String> {
-        let mut frame = match command {
-            DriverCommand::Prompt(message) => json!({"type":"prompt","message":message}),
-            DriverCommand::Abort => json!({"type":"abort"}),
-            DriverCommand::RefreshState => json!({"type":"get_state"}),
-            DriverCommand::SetThinkingLevel(level) => {
-                json!({"type":"set_thinking_level", "level":level})
+        let id = uuid::Uuid::new_v4().to_string();
+        let frame = match command {
+            DriverCommand::Prompt(message) => json!({"type":"prompt","id":id,"message":message}),
+            DriverCommand::SetActiveTools(_) => {
+                return Err("command is unavailable for this Host area".into())
             }
-            _ => return Err("command is unavailable for this Host area".into()),
+            command => RemoteCommand::from(command).with_id(id),
         };
-        frame["id"] = json!(uuid::Uuid::new_v4().to_string());
         write_value(&mut *self.write.lock().await, &frame)
             .await
             .map_err(|e| e.to_string())

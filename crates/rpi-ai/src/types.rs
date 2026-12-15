@@ -511,11 +511,8 @@ pub enum InputModality {
     Image,
 }
 
-/// Thinking levels, mirroring TS `ThinkingLevel | "off"`.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
+/// A standard reasoning level or a case-sensitive label declared by a provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ThinkingLevel {
     #[default]
     Off,
@@ -525,6 +522,80 @@ pub enum ThinkingLevel {
     High,
     Xhigh,
     Max,
+    Provider(ProviderThinkingLabel),
+}
+
+/// An inline UTF-8 label. Private fields keep its validated length and bytes together.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProviderThinkingLabel {
+    bytes: [u8; 64],
+    len: u8,
+}
+
+impl ProviderThinkingLabel {
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("validated UTF-8 label")
+    }
+}
+
+impl std::fmt::Debug for ProviderThinkingLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl ThinkingLevel {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Off => "off",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+            Self::Provider(label) => label.as_str(),
+        }
+    }
+
+    /// Parse a nonempty label of up to 64 UTF-8 bytes, without whitespace or controls.
+    pub fn parse(label: &str) -> Option<Self> {
+        Some(match label {
+            "off" => Self::Off,
+            "minimal" => Self::Minimal,
+            "low" => Self::Low,
+            "medium" => Self::Medium,
+            "high" => Self::High,
+            "xhigh" => Self::Xhigh,
+            "max" => Self::Max,
+            _ => {
+                let mut bytes = [0; 64];
+                if label.is_empty() || label.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return None;
+                }
+                bytes
+                    .get_mut(..label.len())?
+                    .copy_from_slice(label.as_bytes());
+                Self::Provider(ProviderThinkingLabel {
+                    bytes,
+                    len: label.len() as u8,
+                })
+            }
+        })
+    }
+}
+
+impl Serialize for ThinkingLevel {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ThinkingLevel {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let label = String::deserialize(deserializer)?;
+        Self::parse(&label).ok_or_else(|| serde::de::Error::custom("invalid thinking level label"))
+    }
 }
 
 /// Maps pi thinking levels to provider-specific values; `None` marks a level as

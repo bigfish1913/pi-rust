@@ -67,6 +67,10 @@ mod instruction_resources {
                 crate::host::NativeBindingResources::Instructions(frozen),
             )),
             extensions: None,
+            #[cfg(unix)]
+            area_models: None,
+            #[cfg(unix)]
+            area_dialogs: None,
             filesystem: Some(Arc::new(FaultFs {
                 inner: Arc::new(OsExecutionEnv::with_cwd(record.spec.launch.cwd.clone())),
                 fault,

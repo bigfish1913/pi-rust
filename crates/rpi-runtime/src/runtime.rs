@@ -33,11 +33,7 @@ impl ResolvedModel {
                 model: self.model.id.clone(),
             },
             requested_thinking: self.thinking_level,
-            effective_thinking: if self.model.reasoning {
-                self.model.clamp_thinking_level(self.thinking_level)
-            } else {
-                rpi_ai::ThinkingLevel::Off
-            },
+            effective_thinking: self.model.clamp_thinking_level(self.thinking_level),
         }
     }
 }

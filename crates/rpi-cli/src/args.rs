@@ -137,6 +137,7 @@ pub struct Args {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
+    pub rpc_startup_credential: bool,
     /// `--base-url` — overrides `ANTHROPIC_BASE_URL` + each model's base URL,
     /// for third-party Anthropic-compatible gateways/proxies.
     pub base_url: Option<String>,
@@ -163,6 +164,8 @@ pub struct Args {
     /// buffer. macOS defaults to regular so native selection and terminal
     /// scrollback remain available together; other platforms use fullscreen.
     pub tui_mode: TuiMode,
+    /// Use the built-in TUI even when the RPC frontend is installed.
+    pub native_tui: bool,
     /// `--tui-footer full|context|hidden|auto` controls the built-in footer.
     pub tui_footer: TuiFooter,
 
@@ -286,6 +289,20 @@ pub struct Args {
 }
 
 impl Args {
+    // Like --server, this is a launcher switch. Keep the public 1.x Args shape.
+    pub(crate) fn console(&self) -> bool {
+        self.unknown_flags.get("console").is_some_and(|v| v == true)
+    }
+
+    pub(crate) fn extension_flag_enabled(&self, name: &str) -> bool {
+        self.unknown_flags.get(name).is_some_and(|flag| {
+            flag == true
+                || flag
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case("false"))
+        })
+    }
+
     pub(crate) fn fork_cut_errors(&self) -> Vec<&'static str> {
         let mut errors = Vec::new();
         if self.fork.is_none() {
@@ -485,6 +502,13 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
                     }
                 }
             }
+            "--console" => {
+                if inline.is_some() {
+                    result.errors.push("--console does not take a value".into());
+                }
+                result.unknown_flags.insert("console".into(), true.into());
+            }
+            "--native-tui" => result.native_tui = true,
             "--tui-mode" => {
                 if let Some(v) = take_value(&mut result, "--tui-mode") {
                     host_tui_arg_count += if inline.is_some() { 1 } else { 2 };
@@ -577,6 +601,7 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
             "--debug-system-prompt" => result.debug_system_prompt = true,
             "--provider" => result.provider = take_value(&mut result, "--provider"),
             "--model" => result.model = take_value(&mut result, "--model"),
+            "--rpc-startup-credential" => result.rpc_startup_credential = true,
             "--api-key" => result.api_key = take_value(&mut result, "--api-key"),
             "--base-url" => result.base_url = take_value(&mut result, "--base-url"),
             "--timeout" => {
@@ -789,6 +814,40 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
         .errors
         .extend(fork_errors.into_iter().map(str::to_owned));
 
+    if result.console() {
+        // Reject competing stdio owners even when their extensions are absent.
+        // Otherwise the console could forward protocol frames to the model.
+        for name in ["tui", "web", "webserver", "acp", "mcp", "http", "webui"] {
+            if result.extension_flag_enabled(name) {
+                result
+                    .errors
+                    .push(format!("--console cannot be combined with --{name}"));
+            }
+        }
+        for (present, flag) in [
+            (result.native_tui, "--native-tui"),
+            (
+                result.unknown_flags.contains_key("native-host"),
+                "--native-host",
+            ),
+            (result.unknown_flags.contains_key("server"), "--server"),
+            (result.print, "--print"),
+            (result.mode != Mode::Text, "--mode json/rpc"),
+            (package, "rpi run package"),
+        ] {
+            if present {
+                result
+                    .errors
+                    .push(format!("--console cannot be combined with {flag}"));
+            }
+        }
+    }
+    if result.native_tui && result.extension_flag_enabled("tui") {
+        result
+            .errors
+            .push("--native-tui cannot be combined with --tui".into());
+    }
+
     if result.host.is_some()
         && !result.mini
         && result.mode != Mode::Rpc
@@ -879,7 +938,8 @@ fn split_csv(v: &str) -> Vec<String> {
 }
 
 /// Resolve the effective output [`Mode`]. Mirrors TS `resolveAppMode`:
-/// `rpc`→rpc, `json`→json, `print` or piped-stdin/redirected-stdout→print,
+/// `rpc`→rpc, `json`→json, `--console`→interactive,
+/// `print` or piped-stdin/redirected-stdout→print,
 /// else interactive. Here `stdin_is_tty`/`stdout_is_tty` come from
 /// `std::io::IsTerminal`.
 pub fn resolve_mode(parsed: &Args, stdin_is_tty: bool, stdout_is_tty: bool) -> RunMode {
@@ -892,6 +952,9 @@ pub fn resolve_mode(parsed: &Args, stdin_is_tty: bool, stdout_is_tty: bool) -> R
     }
     if parsed.mode == Mode::Json {
         return RunMode::Json;
+    }
+    if parsed.console() {
+        return RunMode::Interactive;
     }
     if parsed.print || !stdin_is_tty || !stdout_is_tty {
         RunMode::Print
@@ -921,6 +984,9 @@ pub fn print_help() {
 {u}Usage:{r}
   {name} [options] [@files...] [messages...]
 
+  {name} opens the TUI by default. Install the recommended extension with
+  `{name} install rpi-tui`, or use `{name} --console` for a simple prompt.
+
 {u}Options:{r}
   --provider <name>              Provider name (built-in, installed package, or models.json id)
   --model <pattern>              Model pattern or ID (supports \"provider/id\" and optional \":<thinking>\")
@@ -934,7 +1000,7 @@ pub fn print_help() {
   --resource-config <file>       Exact versioned startup resources (RPC only; see docs/resource-selection-rpc.md)
   --system-prompt <text|file>    Replace the default system prompt
   --append-system-prompt <text>  Append text to the system prompt (repeatable)
-  --thinking <level>             off, minimal, low, medium, high, xhigh, max
+  --thinking <level>             standard level or a reasoning effort declared by the model
   --mode <mode>                  Output mode: text (default), json, or rpc
   --rpc-message-updates <mode>   RPC updates: compact-deltas (default) or snapshot (legacy)
   --host [area]                  Run in a shared local Host area (Unix), in TUI, RPC, or --mini mode
@@ -946,6 +1012,8 @@ pub fn print_help() {
                                  (no local provider/tools/session; all agent work is remote)
   --token <token>                Auth token for `--connect` (printed by `--server`; may also
                                  be provided via the RPI_SERVER_TOKEN env var)
+  --console                      Line-by-line chat without the TUI (/help, /exit)
+  --native-tui                   Use the deprecated built-in TUI for this launch
   --tui-mode <mode>              TUI buffer: regular or fullscreen (macOS default: regular)
   --tui-footer <mode>            Native TUI footer: full (default), context, hidden, or auto
   --list-models [search]         List available models (with optional fuzzy search)
@@ -1003,6 +1071,7 @@ pub fn print_help() {
   updates refresh --json        Check registries, then report update state as JSON
   auth login|check|logout        Manage persisted credentials in ~/.rpi/auth.json
                                 (see `rpi auth --help`)
+  trust [yes|no|clear]            Set or clear trust for the current project
   events path|tail               Inspect the extension event journal (needs
                                 RPI_EVENT_LOG=1; see `rpi events --help`)
   install <name>                 Install a published extension, Agent package, or Skill
@@ -1296,6 +1365,63 @@ mod tests {
             a.unknown_flags.get("bind"),
             Some(&serde_json::Value::String("127.0.0.1".into()))
         );
+    }
+
+    #[test]
+    fn console_preserves_prompts_and_accepts_lines_from_stdin() {
+        let args = parse_args(&s(&["--console", "hello", "--no-session"]));
+        assert!(args.errors.is_empty());
+        assert!(args.console());
+        let mini = parse_args(&s(&["--console", "--mini"]));
+        assert!(mini.errors.is_empty() && mini.console() && mini.no_session);
+        assert_eq!(args.messages, ["hello"]);
+        assert_eq!(resolve_mode(&args, true, true), RunMode::Interactive);
+        assert_eq!(resolve_mode(&args, false, false), RunMode::Interactive);
+        assert_eq!(resolve_mode(&Args::default(), false, false), RunMode::Print);
+    }
+
+    #[test]
+    fn console_rejects_conflicting_frontends_and_output_modes() {
+        for flag in [
+            "--native-tui",
+            "--tui",
+            "--web",
+            "--webserver",
+            "--webserver=help",
+            "--acp",
+            "--mcp",
+            "--http",
+            "--webui=openwebui",
+            "--native-host=work",
+            "--server",
+            "-p",
+            "--mode=rpc",
+            "--mode=json",
+        ] {
+            assert!(
+                !parse_args(&s(&["--console", flag])).errors.is_empty(),
+                "{flag}"
+            );
+        }
+        assert!(!parse_args(&s(&["--console=false"])).errors.is_empty());
+    }
+
+    #[test]
+    fn native_tui_rejects_an_enabled_rpc_frontend() {
+        for args in [
+            &["--native-tui", "--tui"][..],
+            &["--tui=help", "--native-tui"],
+        ] {
+            let parsed = parse_args(&s(args));
+            assert_eq!(
+                parsed.errors,
+                ["--native-tui cannot be combined with --tui"]
+            );
+        }
+        let parsed = parse_args(&s(&["--native-tui", "--tui=false"]));
+        assert!(parsed.native_tui);
+        assert!(!parsed.extension_flag_enabled("tui"));
+        assert!(parsed.errors.is_empty());
     }
 
     #[test]

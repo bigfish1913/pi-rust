@@ -61,9 +61,16 @@ def draft_release_prs():
     output(pr=json.dumps({"number": pr["number"], "head_branch": pr["head"]["ref"]}))
 
 
-def check_version(version, tags, commit, existing_commit=None):
-    if not VERSION.fullmatch(version):
+def require_host_series(version):
+    match = VERSION.fullmatch(version)
+    if not match:
         raise ValueError("release version must be a stable X.Y.Z")
+    if match[1] != "1":
+        raise ValueError("Host releases must stay on 1.x. Restore API compatibility before releasing.")
+
+
+def check_version(version, tags, commit, existing_commit=None):
+    require_host_series(version)
     if existing_commit is not None:
         if existing_commit != commit:
             raise ValueError("release tag already belongs to another commit; never move it")

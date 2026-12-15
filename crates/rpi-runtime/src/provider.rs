@@ -24,7 +24,6 @@ pub use factories::RuntimeFactories;
 #[cfg(test)]
 use crate::config::Credential;
 use crate::config::{self, DEFAULT_PROVIDER_ID};
-use crate::thinking::parse_thinking_level;
 use crate::{RuntimeSettings, ValueSource};
 
 /// The default Anthropic model when `--model` is absent. Kept in sync with the
@@ -342,6 +341,7 @@ pub(crate) fn resolve_with_factories(
             let mut selected = find_cli_model(
                 &parsed_pattern.model_id,
                 parsed_pattern.provider.as_deref(),
+                pattern_thinking,
                 &catalog,
                 &models_cfg,
                 &anthropic_credentials,
@@ -355,6 +355,7 @@ pub(crate) fn resolve_with_factories(
                 selected = find_cli_model(
                     &parsed_pattern.raw_model_id,
                     cli_provider,
+                    None,
                     &catalog,
                     &models_cfg,
                     &anthropic_credentials,
@@ -372,30 +373,37 @@ pub(crate) fn resolve_with_factories(
                         &openai_credentials,
                         false,
                     ) {
-                        let authenticated_raw_matches = |candidate: &str| {
-                            catalog
-                                .iter()
-                                .filter(|model| {
-                                    model.id.eq_ignore_ascii_case(candidate)
-                                        && (model.provider != inferred.provider
-                                            || model.id != inferred.id)
-                                        && model_is_authed_for_resolution(
-                                            model,
-                                            &anthropic_credentials,
-                                            &openai_credentials,
-                                            false,
-                                        )
-                                })
-                                .collect::<Vec<_>>()
-                        };
+                        let authenticated_raw_matches =
+                            |candidate: &str, thinking: Option<ThinkingLevel>| {
+                                catalog
+                                    .iter()
+                                    .filter(|model| {
+                                        model.id.eq_ignore_ascii_case(candidate)
+                                            && thinking.map_or(true, |level| {
+                                                valid_requested_level(model, level)
+                                            })
+                                            && (model.provider != inferred.provider
+                                                || model.id != inferred.id)
+                                            && model_is_authed_for_resolution(
+                                                model,
+                                                &anthropic_credentials,
+                                                &openai_credentials,
+                                                false,
+                                            )
+                                    })
+                                    .collect::<Vec<_>>()
+                            };
                         let mut raw_matches =
-                            authenticated_raw_matches(&parsed_pattern.raw_model_id);
+                            authenticated_raw_matches(&parsed_pattern.raw_model_id, None);
                         let mut matched_complete_raw_id = true;
                         if raw_matches.is_empty() && parsed_pattern.thinking.is_some() {
                             if let Some((raw_without_thinking, _)) =
                                 parsed_pattern.raw_model_id.rsplit_once(':')
                             {
-                                raw_matches = authenticated_raw_matches(raw_without_thinking);
+                                raw_matches = authenticated_raw_matches(
+                                    raw_without_thinking,
+                                    pattern_thinking,
+                                );
                                 matched_complete_raw_id = false;
                             }
                         }
@@ -409,6 +417,7 @@ pub(crate) fn resolve_with_factories(
                 } else {
                     selected = find_cli_model(
                         &parsed_pattern.raw_model_id,
+                        None,
                         None,
                         &catalog,
                         &models_cfg,
@@ -424,6 +433,7 @@ pub(crate) fn resolve_with_factories(
                             selected = find_cli_model(
                                 raw_without_thinking,
                                 None,
+                                pattern_thinking,
                                 &catalog,
                                 &models_cfg,
                                 &anthropic_credentials,
@@ -438,7 +448,11 @@ pub(crate) fn resolve_with_factories(
                 Some(m) => m,
                 None => {
                     return Err(ResolveError::NoMatch {
-                        pattern: parsed_pattern.model_id,
+                        pattern: if matches!(pattern_thinking, Some(ThinkingLevel::Provider(_))) {
+                            raw.to_owned()
+                        } else {
+                            parsed_pattern.model_id
+                        },
                         available,
                     });
                 }
@@ -459,7 +473,7 @@ pub(crate) fn resolve_with_factories(
             let settings_thinking = settings
                 .default_thinking_level
                 .as_deref()
-                .and_then(parse_thinking_level);
+                .and_then(ThinkingLevel::parse);
 
             // (3) Saved default from settings, when the provider is anthropic
             // (or absent — v1 is anthropic-only) OR names a configured
@@ -489,7 +503,7 @@ pub(crate) fn resolve_with_factories(
             });
             if let Some(model) = saved {
                 let thinking_level = cli_thinking
-                    .or(settings_thinking)
+                    .or(settings_thinking.filter(|level| valid_requested_level(&model, *level)))
                     .unwrap_or(DEFAULT_THINKING_LEVEL);
                 (model, thinking_level)
             } else {
@@ -506,6 +520,18 @@ pub(crate) fn resolve_with_factories(
             }
         }
     };
+
+    if !valid_requested_level(&model, thinking_level) {
+        let supported = model.supported_thinking_levels();
+        return Err(ResolveError::InvalidThinkingLevel(
+            thinking_level.as_str().to_owned(),
+            supported
+                .iter()
+                .map(ThinkingLevel::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
 
     // ---- Provider build ----
     let selected_api = model.api.clone();
@@ -1156,7 +1182,7 @@ fn split_model_pattern(
     let thinking = if has_full_exact_match {
         None
     } else if let Some((head, suffix)) = model_id.rsplit_once(':') {
-        if let Some(level) = parse_thinking_level(suffix) {
+        if let Some(level) = ThinkingLevel::parse(suffix) {
             model_id = head.to_string();
             Some(level)
         } else {
@@ -1173,6 +1199,12 @@ fn split_model_pattern(
         thinking,
         inferred_provider,
     })
+}
+
+/// Standard preferences can be clamped on every model. A native label belongs
+/// only to the model that explicitly advertises it.
+fn valid_requested_level(model: &Model, level: ThinkingLevel) -> bool {
+    !matches!(level, ThinkingLevel::Provider(_)) || model.clamp_thinking_level(level) == level
 }
 
 /// Case-insensitive exact id match, optionally scoped to a provider.
@@ -1198,6 +1230,7 @@ fn find_model(
 fn find_cli_model(
     pattern: &str,
     provider: Option<&str>,
+    thinking: Option<ThinkingLevel>,
     catalog: &[Model],
     cfg: &config::ModelsConfig,
     anthropic_credentials: &AnthropicCredentials,
@@ -1207,6 +1240,7 @@ fn find_cli_model(
         .iter()
         .filter(|model| {
             model.id.eq_ignore_ascii_case(pattern)
+                && thinking.map_or(true, |level| valid_requested_level(model, level))
                 && provider.map_or(true, |requested| provider_matches(model, requested, cfg))
         })
         .collect();

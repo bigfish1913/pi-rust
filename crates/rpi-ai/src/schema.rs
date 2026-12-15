@@ -13,7 +13,7 @@ use crate::error::AiError;
 use crate::types::{Tool, ToolCall};
 use jsonschema::paths::PathChunk;
 use jsonschema::JSONSchema;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -397,7 +397,7 @@ pub fn validate_tool_arguments(tool: &Tool, tool_call: &ToolCall) -> Result<Valu
             Err(e) => {
                 return Err(AiError::Schema {
                     message: format!("could not compile tool schema for {:?}: {e}", tool.name),
-                })
+                });
             }
         },
     };
@@ -621,5 +621,198 @@ mod tests {
         };
         let err = validate_tool_call(&tools, &tc).unwrap_err();
         assert!(matches!(err, AiError::Schema { .. }));
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Wire schema — what providers send to the model
+// ----------------------------------------------------------------------------
+
+/// Top-level keywords Anthropic rejects in a tool's input schema (and other gateways treat as
+/// errors). Tool arguments are still validated against the full schema by
+/// [`validate_tool_arguments`], so dropping them from the copy sent to the model loses no checks.
+const TOP_LEVEL_COMBINATORS: [&str; 7] = ["allOf", "anyOf", "oneOf", "not", "if", "then", "else"];
+
+/// Whether a schema has any of the top-level keywords [`wire_parameters`] removes.
+pub fn has_top_level_combinators(schema: &Value) -> bool {
+    schema.as_object().is_some_and(|map| {
+        TOP_LEVEL_COMBINATORS
+            .iter()
+            .any(|key| map.contains_key(*key))
+    })
+}
+
+/// Build a provider-facing copy. Collect positive object branches and both
+/// conditional outcomes, leaving property schemas and the validator intact.
+/// A negative schema describes forbidden fields, so do not advertise them.
+pub fn wire_parameters(schema: &Value) -> Value {
+    let mut wire = schema.clone();
+    if !has_top_level_combinators(schema) {
+        return wire;
+    }
+    let Some(map) = wire.as_object_mut() else {
+        return wire;
+    };
+    // Follow only local JSON Pointers. Visit each node once, including when
+    // recursive definitions or several refs point back to the same branch.
+    let mut pending = vec![(schema, false)];
+    let mut visited = HashSet::new();
+    let mut alternatives = std::collections::BTreeMap::<&str, Vec<&Value>>::new();
+    while let Some((node, predicate)) = pending.pop() {
+        if !visited.insert((std::ptr::from_ref(node), predicate)) {
+            continue;
+        }
+        if let Some(props) = node.get("properties").and_then(Value::as_object) {
+            for (name, prop) in props {
+                let seen = alternatives.entry(name).or_default();
+                // A predicate-only field may take other values in the else branch.
+                if !predicate && !seen.contains(&prop) {
+                    seen.push(prop);
+                }
+            }
+        }
+        if let Some(target) = node
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| reference.strip_prefix('#'))
+            .and_then(|pointer| schema.pointer(pointer))
+        {
+            pending.push((target, predicate));
+        }
+        for key in ["else", "then", "if"] {
+            if let Some(branch) = node.get(key) {
+                pending.push((branch, predicate || key == "if"));
+            }
+        }
+        for key in ["oneOf", "anyOf", "allOf"] {
+            if let Some(branches) = node.get(key).and_then(Value::as_array) {
+                pending.extend(branches.iter().rev().map(|branch| (branch, predicate)));
+            }
+        }
+    }
+    for key in TOP_LEVEL_COMBINATORS {
+        map.remove(key);
+    }
+    if !alternatives.is_empty() {
+        let properties = map
+            .entry("properties")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(properties) = properties.as_object_mut() {
+            for (name, definitions) in alternatives {
+                // Existing root fields retain their declared constraints.
+                properties
+                    .entry(name)
+                    .or_insert_with(|| match definitions.as_slice() {
+                        [] => json!({}),
+                        [only] => (*only).clone(),
+                        _ => json!({"anyOf": definitions}),
+                    });
+            }
+        }
+    }
+    map.entry("type")
+        .or_insert_with(|| Value::String("object".into()));
+    wire
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::wire_parameters;
+    use serde_json::json;
+
+    #[test]
+    fn conditional_outcomes_and_recursive_local_refs_keep_their_parameters() {
+        let schema = json!({
+            "type":"object",
+            "$defs":{"a/b":{"allOf":[{"$ref":"#/$defs/a~1b"},{"properties":{"payload":{"type":"string"}}}]}},
+            "if":{"properties":{"kind":{"const":"upload"}}},
+            "then":{"oneOf":[{"$ref":"#/$defs/a~1b"},{"properties":{"url":{"type":"string"}}}]},
+            "else":{"properties":{"path":{"type":"string"}}},
+            "not":{"properties":{"forbidden":{"type":"string"}}}
+        });
+        let wire = wire_parameters(&schema);
+        assert_eq!(
+            wire["properties"],
+            json!({
+                "kind":{}, "payload":{"type":"string"},
+                "url":{"type":"string"}, "path":{"type":"string"}
+            })
+        );
+        assert_eq!(wire["$defs"], schema["$defs"]);
+        assert!(schema.get("then").is_some());
+    }
+
+    #[test]
+    fn plain_schemas_remain_unchanged() {
+        let plain = json!({"$ref":"#/$defs/input","$defs":{"input":{"type":"object"}}});
+        assert_eq!(wire_parameters(&plain), plain);
+    }
+
+    #[test]
+    fn top_level_combinators_are_dropped_and_nested_ones_kept() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string"},
+                "value": {"anyOf": [{"type": "string"}, {"type": "number"}]}
+            },
+            "required": ["action"],
+            "allOf": [{"if": {"properties": {"action": {"const": "add"}}}, "then": {"required": ["value"]}}],
+            "anyOf": [{"required": ["action"]}],
+            "oneOf": [{}], "not": {}, "if": {}, "then": {}, "else": {}
+        });
+        assert_eq!(
+            wire_parameters(&schema),
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string"},
+                    "value": {"anyOf": [{"type": "string"}, {"type": "number"}]}
+                },
+                "required": ["action"]
+            })
+        );
+        assert_eq!(wire_parameters(&json!(true)), json!(true));
+    }
+
+    #[test]
+    fn parameters_that_live_only_in_a_combinator_stay_visible() {
+        let schema = json!({"oneOf":[
+            {"type":"object","properties":{"name":{"type":"string"}},"required":["name"]},
+            {"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}
+        ]});
+        assert_eq!(
+            wire_parameters(&schema),
+            json!({"type":"object","properties":{"name":{"type":"string"},"id":{"type":"integer"}}})
+        );
+        // A top-level property wins over a branch property with the same name.
+        let schema = json!({"type":"object","properties":{"a":{"type":"string"}},
+            "anyOf":[{"properties":{"a":{"type":"number"},"b":{"type":"boolean"}}}]});
+        assert_eq!(
+            wire_parameters(&schema),
+            json!({"type":"object","properties":{"a":{"type":"string"},"b":{"type":"boolean"}}})
+        );
+        // A schema that was only combinators without properties is still an object.
+        assert_eq!(
+            wire_parameters(&json!({"not":{}})),
+            json!({"type":"object"})
+        );
+        assert_eq!(
+            wire_parameters(&json!({"description":"Input","not":{}})),
+            json!({"description":"Input","type":"object"})
+        );
+        // A discriminated union keeps every alternative of the shared property.
+        let union = json!({"oneOf":[
+            {"properties":{"action":{"const":"add"},"text":{"type":"string"}}},
+            {"properties":{"action":{"const":"remove"},"id":{"type":"integer"}}}
+        ]});
+        assert_eq!(
+            wire_parameters(&union),
+            json!({"type":"object","properties":{
+                "action":{"anyOf":[{"const":"add"},{"const":"remove"}]},
+                "text":{"type":"string"},
+                "id":{"type":"integer"}
+            }})
+        );
     }
 }

@@ -14,7 +14,8 @@ source instead, use 'cargo install rpi-cli'.
 param(
     [string] $Version = '',
     [string] $Dir = '',
-    [switch] $DryRun
+    [switch] $DryRun,
+    [switch] $WithoutTui
 )
 
 $ErrorActionPreference = 'Stop'
@@ -128,6 +129,26 @@ try {
     & $Destination --version
     if ($LASTEXITCODE -ne 0) {
         throw "Installed rpi could not run --version (exit code $LASTEXITCODE)."
+    }
+    if (-not $WithoutTui) {
+        try {
+            $InstallHelp = & $Destination install --help
+            if ($LASTEXITCODE -ne 0) { throw "rpi install --help exited with code $LASTEXITCODE." }
+            $InstallHelp = $InstallHelp -join "`n"
+            if ($InstallHelp -match 'rpi install rpi-tui ') {
+                Write-Host 'Run "rpi" to open the TUI. To try the recommended extension, run "rpi install rpi-tui", then "rpi".'
+            }
+            elseif ($InstallHelp -match '--github <owner/repo>') {
+                Write-Host 'To install the recommended TUI extension, run "rpi install rpi-tui --github pi-rust/rpi-extension". Then run "rpi --tui".'
+            }
+            if ($InstallHelp -match 'rpi --console') {
+                Write-Host 'For simple line-by-line chat, run "rpi --console".'
+            }
+        }
+        catch {
+            Write-Warning "Could not read rpi installation help. $($_.Exception.Message)"
+            $global:LASTEXITCODE = 0
+        }
     }
 }
 finally {

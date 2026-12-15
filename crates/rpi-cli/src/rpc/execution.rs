@@ -54,6 +54,26 @@ pub(crate) fn attach(value: &mut Value, identity: &ExecutionIdentity) {
     value["lane"] = json!(identity.lane);
 }
 
+pub(crate) fn cache_miss(
+    tracker: &mut rpi_harness::cache_stats::CacheMissTracker,
+    event: &ExecutionEvent,
+) -> Option<Value> {
+    let event = match event {
+        ExecutionEvent::SessionProgress(event) => event,
+        ExecutionEvent::Progress {
+            identity, event, ..
+        } if identity.lane == "main" => event,
+        _ => return None,
+    };
+    let rpi_agent::events::AgentEvent::MessageEnd { message, .. } = event else {
+        return None;
+    };
+    let miss = tracker.observe(message.as_assistant()?, &rpi_harness::cache_stats::NoPrices)?;
+    Some(
+        json!({"type":"cache_miss","missedTokens":miss.missed_tokens,"missedCost":miss.missed_cost}),
+    )
+}
+
 pub(crate) async fn forward(out: &RpcWriter, event: ExecutionEvent, correlated: bool) {
     match event {
         ExecutionEvent::SessionProgress(event) => write_agent_event(out, &event).await,

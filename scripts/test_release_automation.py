@@ -5,6 +5,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 import os
+import subprocess
 import sys
 import tomllib
 
@@ -77,13 +78,13 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertFalse(automation.release_pr(self.pr, self.commit))
 
     def test_new_version_or_identical_commit_retry_but_no_retag_or_downgrade(self):
-        automation.check_version("0.3.25", ["v0.3.24"], self.commit)
-        automation.check_version("0.3.25", ["v0.3.25"], self.commit, self.commit)
-        for version in ("0.3.23", "0.3.24", "0.03.25", "0.3.25-rc1"):
+        automation.check_version("1.3.25", ["v1.3.24"], self.commit)
+        automation.check_version("1.3.25", ["v1.3.25"], self.commit, self.commit)
+        for version in ("1.3.23", "1.3.24", "1.03.25", "1.3.25-rc1"):
             with self.assertRaises(ValueError):
-                automation.check_version(version, ["v0.3.24"], self.commit)
+                automation.check_version(version, ["v1.3.24"], self.commit)
         with self.assertRaisesRegex(ValueError, "another commit"):
-            automation.check_version("0.3.25", [], self.commit, "b" * 40)
+            automation.check_version("1.3.25", [], self.commit, "b" * 40)
 
     def test_fork_and_pull_request_events_are_denied_before_api_access(self):
         for repository, event, ref in (("fork/pi-rust", "push", "refs/heads/main"),
@@ -142,14 +143,14 @@ class ReleaseGateTests(unittest.TestCase):
                                           "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
                                           "GITHUB_SHA": self.commit}), \
                     patch.object(sys, "argv", ["script", command]), \
-                    patch.object(automation, "run", side_effect=[self.commit, "v0.3.24"]), \
+                    patch.object(automation, "run", side_effect=[self.commit, "v1.3.24"]), \
                     patch.object(automation.Path, "read_text", side_effect=[
-                        '[workspace.package]\nversion = "0.3.25"\n',
-                        '## [0.3.25](https://github.com/compare/v0.3.24...v0.3.25) - 2026-10-15\n']), \
+                        '[workspace.package]\nversion = "1.3.25"\n',
+                        '## [1.3.25](https://github.com/compare/v1.3.24...v1.3.25) - 2026-10-15\n']), \
                     patch.object(automation, "api", side_effect=[[{"number": 1}], self.pr, {}]) as api, \
                     patch.object(automation, "output") as output:
                 automation.main()
-                output.assert_called_once_with(release="true", version="0.3.25", tag="v0.3.25")
+                output.assert_called_once_with(release="true", version="1.3.25", tag="v1.3.25")
                 if command == "tag":
                     self.assertIn("sha=" + self.commit, api.call_args.args)
 
@@ -168,18 +169,18 @@ class ReleaseGateTests(unittest.TestCase):
 class ReleaseVersionTests(unittest.TestCase):
     setUp = ReleaseGateTests.setUp
 
-    def test_minor_and_major_upgrades_reach_the_release_gate_without_rewriting(self):
-        for version in ("0.9.0", "1.0.0"):
+    def test_patch_and_minor_upgrades_reach_the_release_gate_without_rewriting(self):
+        for version in ("1.8.5", "1.9.0"):
             for command in ("detect", "tag"):
                 with self.subTest(version=version, command=command), \
                         patch.dict(os.environ, {"GITHUB_REPOSITORY": automation.REPOSITORY,
                                               "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
                                               "GITHUB_SHA": self.commit}), \
                         patch.object(sys, "argv", ["script", command]), \
-                        patch.object(automation, "run", side_effect=[self.commit, "v0.8.4"]), \
+                        patch.object(automation, "run", side_effect=[self.commit, "v1.8.4"]), \
                         patch.object(automation.Path, "read_text", side_effect=[
                             f'[workspace.package]\nversion = "{version}"\n',
-                            f'## [{version}](https://example.test/v0.8.4...v{version})\n']), \
+                            f'## [{version}](https://example.test/v1.8.4...v{version})\n']), \
                         patch.object(automation.Path, "write_text") as write, \
                         patch.object(automation, "api", side_effect=[[{"number": 1}], self.pr, {}]) as api, \
                         patch.object(automation, "output") as output:
@@ -194,10 +195,40 @@ class ReleaseVersionTests(unittest.TestCase):
             with self.subTest(version=version), self.assertRaises(ValueError):
                 automation.check_version(version, tags, self.commit)
 
-    def test_workspace_has_no_release_series_pin(self):
+    def test_workspace_stays_on_host_release_series(self):
         root = Path(__file__).resolve().parent.parent
         workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
-        self.assertNotIn("series", workspace.get("metadata", {}).get("release", {}))
+        automation.require_host_series(workspace["package"]["version"])
+
+    def test_disallowed_major_cannot_publish_even_on_same_commit_retry(self):
+        for version in ("2.0.0", "2.0.1", "2.9.8", "10.0.0"):
+            for existing in (None, self.commit):
+                with self.subTest(version=version, existing=existing), self.assertRaisesRegex(ValueError, "1.x"):
+                    automation.check_version(version, ["v1.1.1"], self.commit, existing)
+
+    def test_manual_binary_releases_and_previews_require_matching_1x_tags(self):
+        root = Path(__file__).resolve().parent.parent
+        workflow = (root / ".github/workflows/release-binaries.yml").read_text(encoding="utf-8")
+        script = workflow.split("      - name: Resolve version\n", 1)[1].split(
+            "        run: |\n", 1)[1].split("\n      - name:", 1)[0]
+        script = script.replace("${{ matrix.target }}", "x86_64-unknown-linux-gnu")
+        for version, tag, valid in (("1.2.0", "v1.2.0", True),
+                                    ("1.2.0-preview.3", "v1.2.0-preview.3", True),
+                                    ("1.2.0", "v2.0.0", False),
+                                    ("2.0.1", "v2.0.1", False)):
+            with self.subTest(version=version, tag=tag):
+                result = subprocess.run(["bash", "-ec", script], capture_output=True, text=True,
+                                        env=dict(os.environ, REQUESTED_VERSION=version,
+                                                 RELEASE_TAG=tag, GITHUB_OUTPUT=os.devnull))
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
+
+    def test_local_release_rejects_major_before_any_phase(self):
+        root = Path(__file__).resolve().parent.parent
+        for args in (["next-version.sh", "major"], ["release.sh", "2.0.1", "--from", "tag", "--dry-run"]):
+            result = subprocess.run(["bash", "scripts/" + args[0], *args[1:]], cwd=root,
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("1.x", result.stderr)
 
 
 class ChannelReadinessTests(unittest.TestCase):

@@ -66,6 +66,37 @@ fn resolve_connect_token(argv: &[String]) -> Option<String> {
     })
 }
 
+// A stdio owner must reach SessionShutdown on a normal process termination,
+// not just when it finishes its protocol or gets Ctrl+C.
+fn stdio_termination_signal() -> impl std::future::Future<Output = ()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, Signal, SignalKind};
+
+        async fn recv(stream: Option<Signal>) {
+            if let Some(mut stream) = stream {
+                if stream.recv().await.is_some() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        }
+
+        // Install both handlers before entering the wait. A failed registration
+        // must not suppress an otherwise working handler.
+        let term = signal(SignalKind::terminate()).ok();
+        let hup = signal(SignalKind::hangup()).ok();
+        async move {
+            tokio::select! {
+                _ = recv(term) => {},
+                _ = recv(hup) => {},
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    std::future::pending()
+}
+
 /// The v1 CLI entry point. Mirrors TS `export async function main(args)`.
 ///
 /// Returns the process exit code (0 = success). The binary wrapper
@@ -166,6 +197,13 @@ async fn run_inner() -> i32 {
     if let Some(addr) = take_flag_value(&argv, "--connect") {
         if argv
             .iter()
+            .any(|arg| arg == "--console" || arg.starts_with("--console="))
+        {
+            eprintln!("error: --console cannot be combined with --connect");
+            return EXIT_USAGE;
+        }
+        if argv
+            .iter()
             .any(|arg| arg == "--host" || arg.starts_with("--host="))
         {
             eprintln!("error: --host cannot be combined with --connect");
@@ -187,8 +225,11 @@ async fn run_inner() -> i32 {
     crate::args::normalize_offline_mode(&argv);
 
     #[cfg(target_os = "macos")]
-    if argv.is_empty() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        if let Some(code) = crate::host::area_entry::run_default_terminal().await {
+    if (argv.is_empty() || argv == ["--native-tui"])
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+    {
+        if let Some(code) = crate::host::area_entry::run_default_terminal(argv.is_empty()).await {
             return code;
         }
     }
@@ -255,6 +296,7 @@ async fn run_inner() -> i32 {
             return crate::auth::run_with_extensions(&argv[1..], extension_session.snapshot_arc())
                 .await;
         }
+        Some("trust") => return set_workspace_trust(&argv[1..]),
         Some("events") => return crate::events::run(&argv[1..]).await,
         Some("session") => return crate::session_gc::run(&argv[1..]).await,
         Some("update") => return crate::updates::run_self_update(&argv[1..]),
@@ -305,6 +347,45 @@ async fn run_inner() -> i32 {
     // ---- Parsed startup stages ----
     if let Some(code) = handle_parse_short_circuits(&parsed) {
         return code;
+    }
+
+    if parsed.rpc_startup_credential {
+        if parsed.mode != crate::args::Mode::Rpc
+            || parsed.host.is_some()
+            || parsed.api_key.is_some()
+        {
+            eprintln!("private credential handoff requires owned stdio RPC");
+            return EXIT_USAGE;
+        }
+        use std::io::{Read, Write};
+        let mut stdout = std::io::stdout().lock();
+        if writeln!(
+            stdout,
+            "{{\"type\":\"startup_credential_request\",\"protocol\":\"rpi\",\"version\":1}}"
+        )
+        .and_then(|_| stdout.flush())
+        .is_err()
+        {
+            return EXIT_USAGE;
+        }
+        drop(stdout);
+        let read = || -> Option<String> {
+            let mut stdin = std::io::stdin().lock();
+            let mut length = [0u8; 4];
+            stdin.read_exact(&mut length).ok()?;
+            let length = u32::from_be_bytes(length) as usize;
+            if !(1..=65536).contains(&length) {
+                return None;
+            }
+            let mut bytes = vec![0; length];
+            stdin.read_exact(&mut bytes).ok()?;
+            String::from_utf8(bytes).ok()
+        };
+        let Some(secret) = read() else {
+            eprintln!("invalid RPC startup credential");
+            return EXIT_USAGE;
+        };
+        parsed.api_key = Some(secret);
     }
 
     if parsed.host.is_some() {
@@ -507,6 +588,45 @@ async fn run_inner() -> i32 {
         Ok(extension) => extension,
         Err(code) => return code,
     };
+    // Keep the normal mode and writer path until an installed frontend claims
+    // stdio. The RPC child never receives this launcher-only selection.
+    if dev_options.is_none()
+        && can_auto_select_tui(
+            &parsed,
+            &argv,
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+        )
+        && crate::install::installed_tui_library().is_some()
+        && !crate::interactive_tui::has_project_appearance_overrides(&cwd, project_trusted)
+    {
+        if let (Some(project), Some(session_dir)) = (
+            cwd.to_str(),
+            parsed.session_dir.as_deref().and_then(Path::to_str),
+        ) {
+            let restoring = parsed.continue_session || parsed.session.is_some();
+            let session = restored_cwd.as_ref().and_then(|restored| {
+                restored.local_terminal_session(&launch_cwd, Path::new(session_dir))
+            });
+            if !restoring || session.is_some() {
+                // The frontend must use this frozen workspace, even if an
+                // extension changes the process cwd during registration.
+                parsed.unknown_flags.insert(
+                    "rpi-auto-tui-v2".into(),
+                    serde_json::json!({
+                        "screen": match parsed.tui_mode {
+                            crate::args::TuiMode::Regular => "regular",
+                            crate::args::TuiMode::Fullscreen => "fullscreen",
+                        },
+                        "session": session.map(|(path, _)| path),
+                        "sessionId": session.map(|(_, id)| id),
+                        "sessionDir": session_dir,
+                        "cwd": project,
+                    }),
+                );
+            }
+        }
+    }
     let extension_prepare = StartupSpan::start(Phase::ExtensionPrepare);
     let prepared =
         match prepare_cli_extensions(&parsed, &cwd, project_trusted, restored_cwd.as_ref()) {
@@ -634,7 +754,8 @@ async fn run_inner() -> i32 {
             return EXIT_RUNTIME;
         }
     }
-    let stdin_text = if wants_rpc_channel || stdio_claimed {
+    // The console reads its own input one line at a time, including pipes.
+    let stdin_text = if wants_rpc_channel || stdio_claimed || parsed.console() {
         None
     } else {
         read_piped_stdin()
@@ -778,19 +899,20 @@ async fn run_inner() -> i32 {
                 session_start.finish();
 
                 let code = if parsed.unknown_flags.contains_key("server") || stdio_claimed {
-                    // Server mode OR a plugin-claimed stdio server: the extension
-                    // owns the process's I/O. Wait for its completion or Ctrl+C,
-                    // then dispatch SessionShutdown before unloading plugins.
+                    // The extension owns the process's I/O. Dispatch
+                    // SessionShutdown before unloading it on exit.
+                    let termination = stdio_claimed.then(stdio_termination_signal);
                     eprintln!(
                         "[rpi] running in headless mode (no TUI); extension owns stdio; Ctrl+C to stop"
                     );
-                    if stdio_claimed {
+                    if let Some(termination) = termination {
                         let lifecycle = stdio_lifecycle
                             .as_ref()
                             .expect("stdio owner requires an action bridge");
                         tokio::select! {
                             code = lifecycle.wait() => code,
                             _ = tokio::signal::ctrl_c() => 0,
+                            _ = termination => 0,
                         }
                     } else {
                         let _ = tokio::signal::ctrl_c().await;
@@ -819,6 +941,7 @@ async fn run_inner() -> i32 {
                             message_updates: parsed.rpc_message_updates,
                             native_durable: parsed.native_durable,
                             home: reload_context.home.clone(),
+                            reload: Some(reload_context.clone()),
                         },
                     )
                     .await
@@ -853,6 +976,91 @@ async fn run_inner() -> i32 {
     exit_code
 }
 
+fn can_auto_select_tui(parsed: &Args, argv: &[String], stdin_tty: bool, stdout_tty: bool) -> bool {
+    if parsed.native_tui
+        || !stdin_tty
+        || !stdout_tty
+        || !matches!(
+            resolve_mode(parsed, stdin_tty, stdout_tty),
+            RunMode::Interactive
+        )
+        || !parsed.unknown_flags.is_empty()
+        || !parsed.messages.is_empty()
+        || !parsed.file_args.is_empty()
+        || !parsed.ignored.is_empty()
+        || [
+            parsed.continue_session,
+            parsed.session.is_some(),
+            parsed.no_session,
+        ]
+        .into_iter()
+        .filter(|selected| *selected)
+        .count()
+            > 1
+    {
+        return false;
+    }
+
+    // Admit only options understood by the frontend. Future native options
+    // automatically keep native behavior until the frontend supports them.
+    let mut args = argv.iter();
+    while let Some(arg) = args.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(flag, value)| (flag, Some(value)));
+        match flag {
+            "--model"
+            | "--provider"
+            | "--models"
+            | "--base-url"
+            | "--thinking"
+            | "--system-prompt"
+            | "--append-system-prompt"
+            | "--session"
+            | "--session-dir"
+            | "--tui-mode"
+            | "--tui-footer"
+            | "--tools"
+            | "-t"
+            | "--exclude-tools"
+            | "-xt" => {
+                if inline.is_none()
+                    && !args
+                        .next()
+                        .is_some_and(|value| !value.starts_with('-') || value == "-")
+                {
+                    return false;
+                }
+            }
+            "--continue"
+            | "-c"
+            | "--resume"
+            | "-r"
+            | "--offline"
+            | "--approve"
+            | "-a"
+            | "--no-approve"
+            | "-na"
+            | "--no-skills"
+            | "-ns"
+            | "--no-prompt-templates"
+            | "-np"
+            | "--no-context-files"
+            | "-nc"
+            | "--no-tools"
+            | "-nt"
+            | "--no-builtin-tools"
+            | "-nbt"
+            | "--native-durable"
+            | "--no-native-durable"
+            | "--no-session"
+                if inline.is_none() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn handle_parse_short_circuits(parsed: &Args) -> Option<i32> {
     // ---- --help / --version short-circuit (before any heavy work) ----
     if parsed.help {
@@ -882,6 +1090,37 @@ fn resolve_cwd() -> Result<std::path::PathBuf, i32> {
         eprintln!("error: could not determine the current directory: {error}");
         EXIT_USAGE
     })
+}
+
+fn set_workspace_trust(args: &[String]) -> i32 {
+    let value = match args {
+        [] => Some(true),
+        [arg] if matches!(arg.as_str(), "yes" | "y" | "true") => Some(true),
+        [arg] if matches!(arg.as_str(), "no" | "n" | "false") => Some(false),
+        [arg] if matches!(arg.as_str(), "clear" | "reset" | "none") => None,
+        [arg] if matches!(arg.as_str(), "--help" | "-h") => {
+            println!("Usage: rpi trust [yes|no|clear]");
+            return 0;
+        }
+        _ => {
+            eprintln!("Usage: rpi trust [yes|no|clear]");
+            return EXIT_USAGE;
+        }
+    };
+    let cwd = match resolve_cwd() {
+        Ok(cwd) => cwd,
+        Err(code) => return code,
+    };
+    match crate::config::set_project_trust(&cwd, value) {
+        Ok(()) => {
+            println!("{}", serde_json::json!({"trusted":value}));
+            0
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            EXIT_RUNTIME
+        }
+    }
 }
 
 fn export_if_requested(parsed: &Args) -> Option<i32> {
@@ -1281,6 +1520,97 @@ fn print_build_error(e: &BuildError) {
 mod tests {
     use super::*;
     use crate::args::Args;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_owner_observes_unix_termination_signals() {
+        use nix::sys::signal::{kill, Signal};
+        use nix::unistd::Pid;
+        use std::process::Stdio;
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::time::timeout;
+
+        const CHILD: &str = "RPI_TEST_STDIO_TERMINATION_CHILD";
+        const READY: &str = "stdio termination handlers installed";
+        if std::env::var_os(CHILD).is_some() {
+            let signal = stdio_termination_signal();
+            println!("{READY}");
+            signal.await;
+            return;
+        }
+
+        // Send real signals to an isolated test process, not the test runner.
+        for signal in [Signal::SIGTERM, Signal::SIGHUP] {
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::tests::stdio_owner_observes_unix_termination_signals",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+            timeout(Duration::from_secs(10), async {
+                loop {
+                    let line = output
+                        .next_line()
+                        .await
+                        .unwrap()
+                        .expect("missing signal listener");
+                    if line.ends_with(READY) {
+                        break;
+                    }
+                }
+                kill(Pid::from_raw(child.id().unwrap() as i32), signal).unwrap();
+                assert!(
+                    child.wait().await.unwrap().success(),
+                    "{signal} must permit shutdown"
+                );
+            })
+            .await
+            .unwrap_or_else(|_| panic!("stdio owner did not respond to {signal}"));
+        }
+    }
+
+    #[test]
+    fn auto_tui_keeps_native_modes_and_unmapped_arguments() {
+        for args in [
+            vec![],
+            vec!["--resume", "--tui-mode=regular"],
+            vec!["--continue", "--model", "test-model", "--no-approve"],
+        ] {
+            let argv: Vec<_> = args.into_iter().map(str::to_owned).collect();
+            let parsed = parse_args(&argv);
+            assert!(can_auto_select_tui(&parsed, &argv, true, true), "{argv:?}");
+            assert!(!can_auto_select_tui(&parsed, &argv, false, true));
+            assert!(!can_auto_select_tui(&parsed, &argv, true, false));
+        }
+        for args in [
+            vec!["--native-tui"],
+            vec!["--console"],
+            vec!["--mode", "rpc"],
+            vec!["--host=work"],
+            vec!["--tui"],
+            vec!["--web"],
+            vec!["--no-extensions"],
+            vec!["--resource-config", "resources.json"],
+            vec!["--project-only"],
+            vec!["--theme", "custom"],
+            vec!["hello"],
+            vec!["@notes.md"],
+            vec!["--fork", "saved"],
+            vec!["--session-id", "id"],
+            vec!["--continue", "--no-session"],
+        ] {
+            let argv: Vec<_> = args.into_iter().map(str::to_owned).collect();
+            let parsed = parse_args(&argv);
+            assert!(!can_auto_select_tui(&parsed, &argv, true, true), "{argv:?}");
+        }
+    }
 
     #[test]
     fn take_flag_value_supports_both_spellings() {

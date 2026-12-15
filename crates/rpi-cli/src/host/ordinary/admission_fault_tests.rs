@@ -100,6 +100,10 @@ async fn fault_restore(
                 binder: BindingResolver::Immediate(binder(provider, tool_gate, None)),
                 instruction_resources: None,
                 extensions: None,
+                #[cfg(unix)]
+                area_models: None,
+                #[cfg(unix)]
+                area_dialogs: None,
                 filesystem: Some(Arc::new(FaultFs {
                     inner: Arc::new(OsExecutionEnv::with_cwd(record.spec.launch.cwd.clone())),
                     fault,

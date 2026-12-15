@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use rpi_harness::agent_harness::{AgentHarness, AgentLane};
 use rpi_harness::session::types::{
-    BranchBounds, EntryOrder, EntryQuery, MessageSummaryQuery, MessageWindowQuery,
+    BranchBounds, Entry, EntryOrder, EntryQuery, MessageSummaryQuery, MessageWindowQuery,
     TranscriptPageQuery,
 };
 use serde::de::DeserializeOwned;
@@ -29,6 +29,224 @@ fn include_parent_ids(value: Option<&Value>) -> Result<bool, String> {
 
 fn query<T: DeserializeOwned>(msg: &Value) -> Result<T, String> {
     serde_json::from_value(Value::Object(request_body(msg)?)).map_err(|error| error.to_string())
+}
+
+/// Page the active branch by physical sequence. A continuation may cross
+/// internal entries, which are never copied into a display row.
+pub(crate) async fn display_page(
+    harness: &AgentHarness,
+    msg: &Value,
+    session: Option<&crate::session::ExtensionSessionCell>,
+    max_bytes: Option<usize>,
+) -> Result<Value, String> {
+    use rpi_harness::session::types::{BranchBounds, EntryCursor, EntryOrder, EntryQuery};
+    let limit = msg["limit"].as_u64().unwrap_or(80).clamp(1, 400) as usize;
+    let cursor = msg["beforeId"]
+        .as_str()
+        .map(|id| id.parse::<u64>().map(|after_seq| EntryCursor { after_seq }))
+        .transpose()
+        .map_err(|_| "invalid history sequence")?;
+    let view = harness.session().view("main");
+    let leaf = view.get_leaf_id().await.map_err(|e| e.to_string())?;
+    if let Some(id) = msg["entryId"].as_str() {
+        let entries = harness
+            .find_entries_on_branch(
+                &EntryQuery {
+                    entry_id: Some(id.to_owned()),
+                    limit: Some(1),
+                    exclude_tool_program_bodies: true,
+                    ..Default::default()
+                },
+                &BranchBounds {
+                    start: leaf,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let row = entries
+            .first()
+            .map(|entry| display_row(entry, session))
+            .transpose()?
+            .flatten();
+        let row = match (row, max_bytes) {
+            (Some(row), Some(budget)) => {
+                Some(fit_display_row(row, budget.saturating_sub(b"{\"message\":}".len()))?.0)
+            }
+            (row, _) => row,
+        };
+        return Ok(json!({"message": row}));
+    }
+    let entries = if leaf.is_some() {
+        harness
+            .find_entries_on_branch(
+                &EntryQuery {
+                    order: Some(EntryOrder::NewestFirst),
+                    cursor,
+                    limit: Some(limit + 1),
+                    exclude_tool_program_bodies: true,
+                    ..Default::default()
+                },
+                &BranchBounds {
+                    start: leaf.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
+    let pending = harness.lane("main").has_pending_resume().await;
+    let mut page = json!({
+        "messages": [], "firstId": u64::MAX.to_string(), "hasMore": false,
+        "leafId": leaf, "pendingResume": pending,
+    });
+    // Reserve the longest possible cursor and one comma per accepted row.
+    let budget = max_bytes
+        .map(|max| {
+            max.checked_sub(display_json_size(&page)?)
+                .ok_or_else(|| "Display history exceeds the Host frame budget".to_owned())
+        })
+        .transpose()?;
+    let mut remaining = budget.unwrap_or(0);
+    let mut rows = Vec::new();
+    let mut consumed: usize = 0;
+    for entry in entries.iter().take(limit) {
+        if let Some(row) = display_row(entry, session)? {
+            let row = if let Some(budget) = budget {
+                let (row, size) = fit_display_row(row, budget.saturating_sub(1))?;
+                if size + 1 > remaining {
+                    break;
+                }
+                remaining -= size + 1;
+                row
+            } else {
+                row
+            };
+            rows.push(row);
+        }
+        consumed += 1;
+    }
+    rows.reverse();
+    page["messages"] = Value::Array(rows);
+    page["firstId"] = json!(consumed
+        .checked_sub(1)
+        .map(|index| entries[index].seq().to_string()));
+    page["hasMore"] = json!(consumed < entries.len());
+    Ok(page)
+}
+
+fn fit_display_row(mut row: Value, budget: usize) -> Result<(Value, usize), String> {
+    let size = display_json_size(&row)?;
+    if size <= budget {
+        return Ok((row, size));
+    }
+    let omitted = json!({
+        "role": "entry",
+        "entryId": row["entryId"].take(),
+        "content": "Message exceeds the Host history frame limit.",
+    });
+    let size = display_json_size(&omitted)?;
+    if size > budget {
+        return Err("Display history row exceeds the Host frame budget".into());
+    }
+    Ok((omitted, size))
+}
+
+fn display_json_size(value: &Value) -> Result<usize, String> {
+    serde_json::to_vec(value)
+        .map(|json| json.len())
+        .map_err(|error| error.to_string())
+}
+
+fn display_row(
+    entry: &Entry,
+    session: Option<&crate::session::ExtensionSessionCell>,
+) -> Result<Option<Value>, String> {
+    use rpi_extensions::RegisteredRendererKind;
+    let mut row = match entry {
+        Entry::Compaction(e) => {
+            json!({"role":"compactionSummary", "data":{"summary":e.summary,"tokensBefore":e.tokens_before}})
+        }
+        Entry::BranchSummary(e) => json!({"role":"branchSummary", "data":{"summary":e.summary}}),
+        Entry::Custom(e)
+            if matches!(e.custom_type.as_str(), "plan-mode" | "todo" | "todo-state") =>
+        {
+            json!({"role":e.custom_type,"data":e.data})
+        }
+        Entry::Custom(e) => {
+            let rendered = session.and_then(|s| {
+                crate::interactive_tui::rpc_render_custom(
+                    s,
+                    RegisteredRendererKind::Entry,
+                    &json!({"customType":e.custom_type,"data":e.data}),
+                )
+            });
+            if rendered.as_ref().is_some_and(|r| r["display"] == false) {
+                return Ok(None);
+            }
+            let text = rendered.as_ref().and_then(rendered_text).or_else(|| {
+                let data = e.data.as_ref()?;
+                ["summary", "text", "output"].into_iter().find_map(|k| {
+                    data[k]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                })
+            });
+            let Some(text) = text else { return Ok(None) };
+            json!({"role":"entry","content":text,"displayType":e.custom_type,"markdown":rendered.as_ref().is_some_and(|r|r["markdown"] == true)})
+        }
+        Entry::Message(e) => {
+            let mut message = project_entry(entry, false)?.expect("message row");
+            if let rpi_agent::AgentMessage::Custom(custom) = &e.message {
+                if let Some(render)=session.and_then(|s|crate::interactive_tui::rpc_render_custom(s,RegisteredRendererKind::Message,&json!({"customType":custom.role,"content":custom.content,"details":custom.data,"expanded":false,"outputPad":1}))) {
+                    if let Some(text)=rendered_text(&render) {message=json!({"role":"entry","content":text,"displayType":custom.role,"markdown":render["markdown"] == true});}
+                }
+            }
+            message
+        }
+        Entry::ModelChange(e) => {
+            json!({"role":"entry","content":format!("Model changed to {}:{}",e.provider,e.model_id)})
+        }
+        Entry::ThinkingLevel(e) => {
+            json!({"role":"entry","content":format!("Thinking level: {}",e.thinking_level)})
+        }
+        Entry::ActiveTools(e) => {
+            json!({"role":"entry","content":format!("Active tools: {}",e.active_tool_names.join(", "))})
+        }
+    };
+    if row["role"] == "assistant" {
+        let snapshot = session.and_then(|s| s.lock().ok()?.snapshot_arc());
+        if let Some(transform) = crate::interactive_tui::build_markdown_transformer(snapshot) {
+            for block in row["content"].as_array_mut().into_iter().flatten() {
+                let kind = block["type"].as_str().unwrap_or_default();
+                if matches!(kind, "text" | "thinking") {
+                    if let Some(raw) = block[kind].as_str() {
+                        let output = transform(raw);
+                        if output != raw {
+                            block["displayText"] = json!(output);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    row["entryId"] = json!(entry.id());
+    Ok(Some(row))
+}
+
+fn rendered_text(result: &Value) -> Option<String> {
+    result["lines"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .or_else(|| result["text"].as_str().map(str::to_owned))
 }
 
 pub(crate) async fn summaries(harness: &AgentHarness, msg: &Value) -> Result<Value, String> {

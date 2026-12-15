@@ -62,7 +62,7 @@ use crate::messages::{
     convert_to_llm_incremental as harness_convert_to_llm_incremental,
     create_context_compaction_summary,
 };
-use crate::prompt_templates::format_prompt_template_invocation;
+use crate::prompt_templates::{format_prompt_template_invocation, parse_command_args};
 use crate::result::{HarnessError, HarnessResult, OperationKind};
 use crate::runtime::{recovery, SessionRuntime};
 use crate::session::context::{
@@ -830,6 +830,17 @@ struct HarnessInner {
 }
 
 impl HarnessInner {
+    fn set_thinking_level(&mut self, level: ThinkingLevel) -> HarnessResult<()> {
+        if !self.model.supported_thinking_levels().contains(&level) {
+            return Err(HarnessError::agent(format!(
+                "thinking level {level:?} is unsupported for {}/{}",
+                self.model.provider, self.model.id
+            )));
+        }
+        self.thinking_level = level;
+        Ok(())
+    }
+
     /// Resolve effective compaction settings for `self.model` by applying any
     /// exact `"provider/modelId"` override onto `self.compaction`.
     fn effective_compaction_settings(&self) -> CompactionSettings {
@@ -1857,7 +1868,7 @@ impl AgentHarness {
         message: AgentMessage,
         options: SendMessageOptions,
     ) -> HarnessResult<SendMessageResult> {
-        let message = self.expand_skill_input(message, None).await;
+        let message = self.expand_resource_input(message, None).await;
         let message = normalize_user_images(message).await?;
         let gate = self.message_writes.clone().lock_owned().await;
         let active = {
@@ -3257,7 +3268,7 @@ impl AgentHarness {
         self.inner.lock().unwrap().skill_execution_env = Some(env);
     }
 
-    async fn expand_skill_input(
+    async fn expand_resource_input(
         &self,
         mut message: AgentMessage,
         signal: Option<&CancellationToken>,
@@ -3275,7 +3286,36 @@ impl AgentHarness {
             }),
         };
         let Some(text) = text else { return message };
-        let Some((name, args)) = parse_skill_command(text) else {
+        if let Some(command) = text.strip_prefix("/template:") {
+            let (name, args) = command
+                .split_once(char::is_whitespace)
+                .unwrap_or((command, ""));
+            let template = self
+                .inner
+                .lock()
+                .unwrap()
+                .resources
+                .prompt_templates
+                .as_ref()
+                .and_then(|templates| templates.iter().find(|template| template.name == name))
+                .cloned();
+            if let Some(template) = template {
+                *text = format_prompt_template_invocation(&template, &parse_command_args(args));
+            }
+            return message;
+        }
+        // `/skills NAME` uses the loaded body just like AgentLane::skill.
+        // A direct `/skill:NAME` keeps the ordinary live-file behavior.
+        let loaded = text.strip_prefix("/skills ").map(str::trim_start);
+        let invocation = loaded
+            .map(|command| {
+                let (name, args) = command
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((command, ""));
+                (name, args.trim())
+            })
+            .or_else(|| parse_skill_command(text));
+        let Some((name, args)) = invocation else {
             return message;
         };
         let (skill, env, exact_resources) = {
@@ -3294,9 +3334,9 @@ impl AgentHarness {
             )
         };
         let Some(skill) = skill else { return message };
-        if exact_resources {
-            // Exact startup selection validated and pinned this body. Rereading
-            // here would bypass its hash/lease checks and restart-only contract.
+        if exact_resources || loaded.is_some() {
+            // Exact startup selection validated and pinned this body. A loaded
+            // invocation also consumes its snapshot, even in ordinary sessions.
             *text = format_skill_invocation(&skill, Some(args));
             return message;
         }
@@ -3329,7 +3369,7 @@ impl AgentHarness {
         message: AgentMessage,
         kind: QueueKind,
     ) -> HarnessResult<QueueResult> {
-        let message = self.expand_skill_input(message, None).await;
+        let message = self.expand_resource_input(message, None).await;
         let gate = self.message_writes.clone().lock_owned().await;
         self.enqueue_message_locked(message, kind, gate).await
     }
@@ -4142,7 +4182,7 @@ impl AgentHarness {
             ),
             parent_signal: inner.active_run.as_ref().map(|run| run.signal.clone()),
             model: inner.model.clone(),
-            thinking_level: inner.thinking_level,
+            thinking_level: inner.model.clamp_thinking_level(inner.thinking_level),
             active_tool_names: if !inner.exact_resources && inner.active_tool_names.is_empty() {
                 inner
                     .tools
@@ -4675,7 +4715,7 @@ impl AgentHarness {
                     "Operation aborted during image preparation",
                 ));
             }
-            let prompt = self.expand_skill_input(prompt, Some(&admission.1)).await;
+            let prompt = self.expand_resource_input(prompt, Some(&admission.1)).await;
             normalized.push(normalize_user_images(prompt).await?);
         }
         // Await an already-started decoder even on abort, but never persist or
@@ -4721,7 +4761,7 @@ impl AgentHarness {
                 "Expected a steering or follow-up queue",
             ));
         }
-        let message = self.expand_skill_input(message, Some(cancel)).await;
+        let message = self.expand_resource_input(message, Some(cancel)).await;
         let message = normalize_user_images(message).await?;
         let gate = self.message_writes.clone().lock_owned().await;
         let run_id = {
@@ -6408,7 +6448,7 @@ impl AgentLane for AgentHarness {
         if inner.closed {
             return Err(HarnessError::closed());
         }
-        Ok(inner.thinking_level)
+        Ok(inner.model.clamp_thinking_level(inner.thinking_level))
     }
 
     async fn set_thinking_level(&self, level: ThinkingLevel) -> HarnessResult<()> {
@@ -6416,8 +6456,7 @@ impl AgentLane for AgentHarness {
         if inner.closed {
             return Err(HarnessError::closed());
         }
-        inner.thinking_level = level;
-        Ok(())
+        inner.set_thinking_level(level)
     }
 
     async fn get_active_tools(&self) -> HarnessResult<Vec<String>> {
@@ -6773,7 +6812,7 @@ impl AgentLane for LaneHandle {
         if inner.closed {
             return Err(HarnessError::closed());
         }
-        Ok(inner.thinking_level)
+        Ok(inner.model.clamp_thinking_level(inner.thinking_level))
     }
 
     async fn set_thinking_level(&self, level: ThinkingLevel) -> HarnessResult<()> {
@@ -6781,8 +6820,7 @@ impl AgentLane for LaneHandle {
         if inner.closed {
             return Err(HarnessError::closed());
         }
-        inner.thinking_level = level;
-        Ok(())
+        inner.set_thinking_level(level)
     }
 
     async fn get_active_tools(&self) -> HarnessResult<Vec<String>> {

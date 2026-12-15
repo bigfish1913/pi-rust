@@ -163,3 +163,61 @@ fn resource_autocomplete_preserves_priority_reservations_and_default_description
     let unique: std::collections::BTreeSet<_> = items.iter().map(|item| &item.text).collect();
     assert_eq!(unique.len(), items.len());
 }
+
+#[test]
+fn production_entries_rewrite_skills_and_honor_the_setting_switch() {
+    // The production merge (startup + reload path) rewrites discovery keys to
+    // invocable commands: templates gain the `/` prefix, skills become pi's
+    // `/skill:<name>` with their discovery description intact.
+    let commands = build_builtin_registry().visible_entries();
+    let entries = resource_slash_command_entries(commands.clone(), &resources("manual"), true);
+    let find = |name: &str| {
+        entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .map(|entry| entry.description.as_str())
+    };
+    assert_eq!(find("/skill:manual"), Some("Explicit skill invocation"));
+    assert_eq!(find("/summarize"), Some("Summarize the diff"));
+    assert_eq!(find("/help"), Some("Show available commands"));
+    // Hidden builtins stay reserved: `/q` is an alias of `/quit`, never
+    // shadowed by a resource command of the same name.
+    assert!(find("/q").is_none());
+
+    // The `enable_skill_commands: false` setting strips skills while templates
+    // stay invocable — same switch the legacy helper tested above.
+    let without = resource_slash_command_entries(commands, &resources("manual"), false);
+    assert!(!without
+        .iter()
+        .any(|entry| entry.name.starts_with("/skill:")));
+    assert!(without.iter().any(|entry| entry.name == "/summarize"));
+}
+
+#[test]
+fn production_provider_keeps_extension_layers_and_skill_ordering() {
+    // The production provider stack matches the old hand-rolled startup block:
+    // extension argument + plugin providers come first so they can own the
+    // popup inside their regions, then the merged slash list, then file paths.
+    use rpi_tui::AutocompleteProvider as _;
+    let cell: crate::session::ExtensionSessionCell = Arc::new(std::sync::Mutex::new(
+        rpi_extensions::ExtensionSession::none(),
+    ));
+    let combined = build_resource_autocomplete(
+        resource_slash_command_entries(
+            build_builtin_registry().visible_entries(),
+            &resources("manual"),
+            true,
+        ),
+        cell,
+        std::path::Path::new("."),
+    );
+    let suggestions = combined
+        .get_suggestions("/skill:man", 10)
+        .expect("slash provider must answer /skill: queries");
+    assert!(suggestions
+        .items
+        .iter()
+        .any(|item| item.text == "/skill:manual"));
+    // The rewritten entry replaces the whole `/skill:…` token from position 0.
+    assert_eq!(suggestions.start, 0);
+}

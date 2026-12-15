@@ -187,6 +187,8 @@ def main():
             raise ValueError("Expected the complete SHA of the release base")
         validate_scope(base, args.head, RELEASE_FILES,
                        {"Cargo.toml", "Cargo.lock", "CHANGELOG.md"})
+        manifest = tomllib.loads(blob(args.head, "Cargo.toml"))
+        release.require_host_series(manifest["workspace"]["package"]["version"])
         return
     if args.kind == "release" and (args.number is None or args.number < 1):
         parser.error("release requires --number")

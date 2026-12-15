@@ -27,8 +27,33 @@ fn read_state(mailbox: &rpi_extensions::ExtensionStatusMailbox) -> Option<PetSta
     (state.version == 1).then_some(state)
 }
 
-pub(super) fn active(mailbox: &rpi_extensions::ExtensionStatusMailbox) -> bool {
+pub(crate) fn active(mailbox: &rpi_extensions::ExtensionStatusMailbox) -> bool {
     read_state(mailbox).is_some()
+}
+
+/// Data-only stage for an attached display. Reuse the same animation, wrapping
+/// and captions without transferring terminal escapes to the client.
+pub(crate) fn document_frame(
+    mailbox: &rpi_extensions::ExtensionStatusMailbox,
+    width: usize,
+    height: usize,
+    frame: u64,
+) -> serde_json::Value {
+    let Some(state) = read_state(mailbox) else {
+        return serde_json::Value::Null;
+    };
+    let work = state.layout == "work" && width >= 70;
+    let width = if work { 28 } else { width.clamp(1, 240) };
+    let height = height.clamp(1, 100);
+    let mut lines: Vec<String> = pet_lines(&state, width, height, frame)
+        .into_iter()
+        .map(|s| plain(&s))
+        .collect();
+    if !work && lines.len() < height && !lines.is_empty() {
+        let pad = (height - lines.len()) / 2;
+        lines.splice(1..1, std::iter::repeat_n(String::new(), pad));
+    }
+    serde_json::json!({"lines":lines,"side":work,"width":width})
 }
 
 pub(super) struct PetDocument {

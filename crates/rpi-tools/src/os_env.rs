@@ -1911,10 +1911,15 @@ mod stdin_transport_tests {
     use super::*;
     use std::time::Duration;
 
+    /// The script body must exceed the OS pipe buffer (64 KiB on Linux and
+    /// Windows) so a shell that stops reading stdin blocks the writer. ~264 KiB
+    /// is four times that; the 2 MiB this replaced made the upload itself take
+    /// ~3.4 s on Windows (measured ~630 KiB/s through a Cygwin pipe), longer
+    /// than the deadline the test used to assert against.
     fn long_script(first: &str, last: &str) -> String {
         format!(
             "{first}\n{}{last}\n",
-            "# benign stdin pipe fixture data\n".repeat(64 * 1024)
+            "# benign stdin pipe fixture data\n".repeat(8 * 1024)
         )
     }
 
@@ -1933,6 +1938,14 @@ mod stdin_transport_tests {
             .await
     }
 
+    #[test]
+    fn the_fixture_exceeds_the_stdin_pipe_buffer() {
+        // The peer tests need a writer that cannot finish before the shell
+        // reads stdin; keep the script body above the 64 KiB pipe buffer even
+        // if the fixture is trimmed again.
+        assert!(long_script("", "").len() > 64 * 1024);
+    }
+
     #[tokio::test]
     async fn stdin_transport_drains_output_while_sending_the_script() {
         let temp = tempfile::tempdir().unwrap();
@@ -1941,6 +1954,10 @@ mod stdin_transport_tests {
             "head -c 262144 /dev/zero | tr '\\0' a; head -c 262144 /dev/zero | tr '\\0' b >&2",
             "printf 'end of script'",
         );
+        // The outer deadline is the deadlock guard. Do not give the shell its
+        // own 3 s deadline: upload time is machine-dependent, and this test
+        // asserts that output drains while stdin is still being written, not a
+        // throughput bound.
         let output = tokio::time::timeout(
             Duration::from_secs(12),
             exec_stdin(
