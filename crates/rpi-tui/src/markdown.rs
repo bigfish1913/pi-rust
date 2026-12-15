@@ -1559,6 +1559,33 @@ mod tests {
     }
 
     #[test]
+    fn test_markdown_code_keeps_indentation_without_blank_row() {
+        for width in [10usize, 12] {
+            let md = Markdown::new("```\n    hello\n```", 0, 0);
+            let lines: Vec<String> = md
+                .render(width)
+                .iter()
+                .map(|line| crate::ansi::strip_ansi(line))
+                .collect();
+            assert!(
+                lines.iter().all(|line| !line.trim().is_empty()),
+                "indented code emitted a blank row at width {width}: {lines:?}"
+            );
+            let compact: String = lines.iter().map(|line| line.replace(' ', "")).collect();
+            assert!(
+                compact.contains("hello"),
+                "wrapped code lost text at width {width}: {lines:?}"
+            );
+            let first = lines[0].trim_end();
+            let leading = first.len() - first.trim_start().len();
+            assert!(
+                leading >= 7,
+                "code indentation lost at width {width}: {lines:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_markdown_task_list_checkbox() {
         let md = Markdown::new("- [x] done\n- [ ] todo", 0, 0);
         let joined = md.render(80).join("\n");

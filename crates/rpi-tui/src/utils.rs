@@ -336,18 +336,18 @@ fn escape_tail_len(after_esc: &str) -> usize {
             after_esc.len()
         }
         ']' | '_' | 'P' | '^' => {
-            let chars: Vec<(usize, char)> = after_esc.char_indices().collect();
-            let mut index = 1;
-            while index < chars.len() {
-                let (idx, c) = chars[index];
+            let mut chars = after_esc.char_indices().skip(1).peekable();
+            while let Some((idx, c)) = chars.next() {
                 if c == '\x07' || c == '\u{9c}' {
                     return idx + c.len_utf8();
                 }
-                if c == '\x1b' && chars.get(index + 1).is_some_and(|(_, n)| *n == '\\') {
-                    let (next_idx, next) = chars[index + 1];
-                    return next_idx + next.len_utf8();
+                if c == '\x1b' {
+                    if let Some(&(next_idx, next)) = chars.peek() {
+                        if next == '\\' {
+                            return next_idx + next.len_utf8();
+                        }
+                    }
                 }
-                index += 1;
             }
             after_esc.len()
         }
@@ -468,6 +468,12 @@ fn wrap_tokens(line: &str) -> Vec<WrapToken> {
             }),
         },
         None => {}
+    }
+    // Leading whitespace is indentation, not a breakable word separator.
+    if tokens.len() > 1 && tokens[0].space && !tokens[1].space {
+        let indent = tokens.remove(0);
+        tokens[0].text.insert_str(0, &indent.text);
+        tokens[0].width += indent.width;
     }
     tokens
 }
@@ -852,6 +858,33 @@ mod tests {
             lines.iter().all(|line| visible_width(line) <= 12),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn wrap_preserves_leading_indentation_without_a_blank_row() {
+        let lines = wrap_text_with_ansi("    hello", 8);
+        assert_eq!(lines, vec!["    hell", "o"]);
+        assert!(
+            lines.iter().all(|line| !line.trim().is_empty()),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| visible_width(line) <= 8),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn wrap_handles_repeated_osc_and_apc_markers() {
+        let input = "\x1b]133;A\x07a".repeat(200);
+        let lines = wrap_text_with_ansi(&input, 80);
+        assert_eq!(strip_ansi(&lines.join("")), "a".repeat(200));
+        assert!(lines.iter().all(|line| line.contains("\x1b]133;A\x07")));
+        let apc = format!("{}x12\x1b\\", "\x1b_pi:m");
+        let input = format!("{apc}a").repeat(200);
+        let lines = wrap_text_with_ansi(&input, 80);
+        assert_eq!(strip_ansi(&lines.join("")), "a".repeat(200));
+        assert!(lines.iter().all(|line| line.contains(&apc)));
     }
 
     #[test]
