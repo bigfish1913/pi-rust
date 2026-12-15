@@ -391,7 +391,7 @@ mod tests {
 
     impl SettingsScope {
         fn new() -> Self {
-            let guard = crate::config::test_support::env_lock().lock().unwrap();
+            let guard = crate::config::test_support::env_guard();
             let directory = tempfile::tempdir().unwrap();
             let previous = std::env::var_os(crate::config::CONFIG_DIR_ENV);
             std::env::set_var(crate::config::CONFIG_DIR_ENV, directory.path());

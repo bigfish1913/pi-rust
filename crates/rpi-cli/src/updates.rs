@@ -2924,7 +2924,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_http_proxy_does_not_disable_a_valid_https_update_proxy() {
-        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _guard = crate::config::test_support::env_guard();
         let agent = real_tempdir();
         let _restore_config = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let keys = [
@@ -3404,7 +3404,7 @@ mod tests {
 
     #[test]
     fn self_update_honors_env_and_early_dispatched_offline_flag() {
-        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _guard = crate::config::test_support::env_guard();
         let _restore = RestoreEnv::capture(crate::args::RPI_OFFLINE_ENV);
 
         std::env::set_var(crate::args::RPI_OFFLINE_ENV, "tRuE");
@@ -3420,7 +3420,7 @@ mod tests {
 
     #[tokio::test]
     async fn offline_skips_rpi_startup_checks_before_cache_io() {
-        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _guard = crate::config::test_support::env_guard();
         let _restore_config = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let _restore_offline = RestoreEnv::capture(crate::args::RPI_OFFLINE_ENV);
         let _restore_disabled = RestoreEnv::capture("RPI_DISABLE_UPDATE_CHECK");
@@ -3441,7 +3441,7 @@ mod tests {
 
     #[tokio::test]
     async fn inventory_refresh_preserves_self_update_failure_for_startup() {
-        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _guard = crate::config::test_support::env_guard();
         let _restore_config = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let _restore_offline = RestoreEnv::capture(crate::args::RPI_OFFLINE_ENV);
         let temp = real_tempdir();

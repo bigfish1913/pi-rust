@@ -1524,7 +1524,7 @@ mod tests {
 
     #[test]
     fn pi_offline_env_and_cli_flag_share_one_normalized_gate() {
-        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _guard = crate::config::test_support::env_guard();
         let _restore = RestoreOfflineEnv(std::env::var_os(RPI_OFFLINE_ENV));
 
         std::env::set_var(RPI_OFFLINE_ENV, "YeS");

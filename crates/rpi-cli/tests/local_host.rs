@@ -273,7 +273,7 @@ async fn one_host_runs_independent_concurrent_sessions() {
 async fn local_host_opens_sessions_after_the_installed_binary_is_replaced() {
     let root = tempfile::Builder::new()
         .prefix("rh-bin-")
-        .tempdir()
+        .tempdir_in("/tmp")
         .unwrap();
     let agent = root.path().join("agent");
     let workspace = root.path().join("project");
@@ -971,7 +971,10 @@ async fn terminal_attachment_uses_client_osc52_limit_for_copy() {
 #[tokio::test]
 async fn terminal_attachment_releases_session_writer_on_exit_and_disconnect() {
     timeout(Duration::from_secs(30), async {
-        let root = tempfile::Builder::new().prefix("rh-").tempdir().unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("rh-")
+            .tempdir_in("/tmp")
+            .unwrap();
         let agent = root.path().join("agent");
         let workspace = root.path().join("project");
         let sessions = root.path().join("sessions");

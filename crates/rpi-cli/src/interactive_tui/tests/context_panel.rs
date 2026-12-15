@@ -143,7 +143,7 @@ async fn context_command_does_not_append_chat_queue_usage_or_clear_session() {
             }
         }
     }
-    let _guard = crate::config::test_support::env_lock().lock().unwrap();
+    let _guard = crate::config::test_support::env_guard();
     let _restore = RestoreConfig(std::env::var_os(crate::config::CONFIG_DIR_ENV));
     let tmp = tempfile::tempdir().unwrap();
     std::env::set_var(crate::config::CONFIG_DIR_ENV, tmp.path());

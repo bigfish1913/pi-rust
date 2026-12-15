@@ -14,7 +14,7 @@ fn options(op: &str, kind: Kind, name: &str, source: Option<PathBuf>) -> Options
     }
 }
 fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
-    let d = tempfile::tempdir().unwrap();
+    let d = crate::config::test_support::tempdir();
     let root = d.path().join("native");
     let source = d.path().join("source");
     put(
@@ -624,4 +624,37 @@ fn package_artifact_selection_differs_from_skill() {
     // Skill selection is empty regardless of path, which the kind match encodes;
     // this guards the helper boundary the reviewer called out.
     assert!(!is_package_artifact(Path::new("assets/example.dylib")));
+}
+
+/// A fixture reached through a symlinked temp root (macOS `/var` ->
+/// `/private/var`) is resolved by the test helper, while the same location
+/// reached through the link is still refused as an owned path.
+#[test]
+fn test_temp_dirs_resolve_links_and_owned_paths_still_refuse_them() {
+    let (dir, root, source) = fixture();
+    assert!(checked_path(&root).is_ok());
+    mutate(
+        &root,
+        &options("install", Kind::Skill, "demo", Some(source.clone())),
+        None,
+    )
+    .unwrap();
+
+    let outside = crate::config::test_support::tempdir();
+    let alias = outside.path().join("alias");
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(dir.path(), &alias);
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_dir(dir.path(), &alias);
+    if linked.is_err() {
+        // Creating links needs a privilege some Windows hosts do not grant.
+        return;
+    }
+    let error = mutate(
+        &alias.join("native"),
+        &options("install", Kind::Skill, "other", Some(source)),
+        None,
+    )
+    .unwrap_err();
+    assert!(error.contains("links/reparse points"), "{error}");
 }

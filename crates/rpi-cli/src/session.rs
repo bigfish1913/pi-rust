@@ -5442,7 +5442,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _guard = crate::config::test_support::env_guard();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -5525,7 +5525,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _guard = crate::config::test_support::env_guard();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -5635,7 +5635,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _guard = crate::config::test_support::env_guard();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -5730,7 +5730,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _guard = crate::config::test_support::env_guard();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let process_home = tempfile::tempdir().unwrap();
         let selected_home = tempfile::tempdir().unwrap();
@@ -5808,7 +5808,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _guard = crate::config::test_support::env_guard();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -5841,7 +5841,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _guard = crate::config::test_support::env_guard();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -5910,7 +5910,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _guard = crate::config::test_support::env_guard();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -5939,7 +5939,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _guard = crate::config::test_support::env_guard();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -5988,7 +5988,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _guard = crate::config::test_support::env_guard();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -6171,7 +6171,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _guard = crate::config::test_support::env_guard();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -6228,7 +6228,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _guard = crate::config::test_support::env_guard();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -6913,7 +6913,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _guard = crate::config::test_support::env_guard();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");

@@ -1349,10 +1349,44 @@ pub(crate) mod test_support {
     /// the crate (config / provider / auth) share this ONE mutex so they can't
     /// race on the shared environment. Hold the returned guard for the whole
     /// test (store it in a RAII struct).
-    use std::sync::{Mutex, OnceLock};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard, OnceLock};
     pub(crate) fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    /// Take the shared env lock. A test that panicked while holding it must
+    /// not fail every later test with a `PoisonError`; each test restores the
+    /// env it changed, so the protected state is still valid.
+    pub(crate) fn env_guard() -> MutexGuard<'static, ()> {
+        env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The system temp dir with every link resolved. Owned resource paths may
+    /// not cross links, and the default temp dir often does (macOS `/var` ->
+    /// `/private/var`, Windows 8.3 names).
+    pub(crate) fn real_temp_root() -> &'static Path {
+        static ROOT: OnceLock<PathBuf> = OnceLock::new();
+        ROOT.get_or_init(|| {
+            let real = std::env::temp_dir().canonicalize().unwrap();
+            // `canonicalize` yields `\\?\C:\...` on Windows; the resource
+            // check wants the plain drive form.
+            match real.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+                Some(plain) if plain.as_bytes().get(1) == Some(&b':') => PathBuf::from(plain),
+                _ => real,
+            }
+        })
+    }
+
+    /// Create a temp dir under [`real_temp_root`] for fixtures that become
+    /// owned resource paths.
+    pub(crate) fn tempdir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .tempdir_in(real_temp_root())
+            .unwrap()
     }
 
     /// Isolate session-directory overrides while holding the shared env lock.
@@ -1364,7 +1398,7 @@ pub(crate) mod test_support {
 
     impl SessionDirEnv {
         pub(crate) fn new(directory: Option<&std::path::Path>) -> Self {
-            let guard = env_lock().lock().unwrap();
+            let guard = env_guard();
             let previous = std::env::var_os("RPI_CODING_AGENT_SESSION_DIR");
             match directory {
                 Some(directory) => std::env::set_var("RPI_CODING_AGENT_SESSION_DIR", directory),
@@ -1390,7 +1424,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::test_support::env_lock;
+    use crate::config::test_support::env_guard;
 
     /// Point `RPI_CODING_AGENT_DIR` at a fresh temp dir for the duration of the
     /// test (cleaned up on drop). Holds the prior value of the env var to
@@ -1402,7 +1436,7 @@ mod tests {
     }
     impl TempConfig {
         fn new() -> Self {
-            let guard = env_lock().lock().unwrap();
+            let guard = env_guard();
             let prev = std::env::var_os(CONFIG_DIR_ENV);
             let tmp = tempfile::TempDir::new().unwrap();
             std::env::set_var(CONFIG_DIR_ENV, tmp.path());
@@ -2093,7 +2127,7 @@ mod tests {
 
     #[test]
     fn custom_openai_provider_resolves_explicit_api_key_environment_reference() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = env_guard();
         let env_name = "RPI_FAKE_PROVIDER_API_KEY";
         std::env::set_var(env_name, "env-secret");
         let cfg = ProviderConfig {
@@ -2132,7 +2166,7 @@ mod tests {
 
     #[test]
     fn openai_protocol_ids_do_not_inherit_the_official_env_key() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = env_guard();
         let prev_openai = std::env::var_os("OPENAI_API_KEY");
         let prev_completions = std::env::var_os("OPENAI_COMPLETIONS_API_KEY");
         let prev_responses = std::env::var_os("OPENAI_RESPONSES_API_KEY");
@@ -2198,7 +2232,7 @@ mod tests {
         // With no env override, agent_dir() must end in `.../.rpi/agent`
         // (mirrors pi's `getAgentDir`). We can't assertion the home prefix
         // portably, but the leaf two segments are stable.
-        let _guard = env_lock().lock().unwrap();
+        let _guard = env_guard();
         let prev = std::env::var_os(CONFIG_DIR_ENV);
         std::env::remove_var(CONFIG_DIR_ENV);
         let dir = agent_dir().unwrap();
@@ -2294,7 +2328,7 @@ mod tests {
 
     #[test]
     fn resolve_config_value_env_var() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = env_guard();
         let prev = std::env::var_os("RPI_TEST_CFG_KEY");
         let prev2 = std::env::var_os("RPI_TEST_CFG_KEY2");
         std::env::set_var("RPI_TEST_CFG_KEY", "secret-from-env");
@@ -2325,7 +2359,7 @@ mod tests {
 
     #[test]
     fn resolve_config_value_unset_env_is_none() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = env_guard();
         let prev = std::env::var_os("RPI_TEST_CFG_ABSENT");
         std::env::remove_var("RPI_TEST_CFG_ABSENT");
         // Any referenced unset var ⇒ the whole value is None (pi semantics).
@@ -2359,7 +2393,7 @@ mod tests {
 
     #[test]
     fn resolve_headers_drops_unresolvable() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = env_guard();
         let prev = std::env::var_os("RPI_TEST_HDR_SET");
         std::env::set_var("RPI_TEST_HDR_SET", "set-value");
         let mut h = BTreeMap::new();
@@ -2379,7 +2413,7 @@ mod tests {
 
     #[test]
     fn agent_dir_respects_env_override() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = env_guard();
         let prev = std::env::var_os(CONFIG_DIR_ENV);
         let tmp = tempfile::TempDir::new().unwrap();
         std::env::set_var(CONFIG_DIR_ENV, tmp.path());
@@ -2390,7 +2424,7 @@ mod tests {
 
     #[test]
     fn relative_override_is_rejected() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = env_guard();
         let prev = std::env::var_os(CONFIG_DIR_ENV);
         std::env::set_var(CONFIG_DIR_ENV, "relative/path");
         let err = agent_dir().unwrap_err();

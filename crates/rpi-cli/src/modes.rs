@@ -5006,7 +5006,7 @@ mod tests {
 
     #[test]
     fn rpc_auth_status_shares_header_readiness_and_expired_token_state() {
-        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _guard = crate::config::test_support::env_guard();
         struct RestoreConfig(Option<std::ffi::OsString>);
         impl Drop for RestoreConfig {
             fn drop(&mut self) {
@@ -5046,7 +5046,7 @@ mod tests {
 
     #[tokio::test]
     async fn rpc_auth_writes_and_status_read_the_explicit_agent_home() {
-        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _guard = crate::config::test_support::env_guard();
         struct RestoreConfig(Option<std::ffi::OsString>);
         impl Drop for RestoreConfig {
             fn drop(&mut self) {
