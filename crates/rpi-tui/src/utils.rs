@@ -303,107 +303,327 @@ pub fn strip_ansi(s: &str) -> String {
     result
 }
 
+/// One wrap unit: a run of visible graphemes of the same kind with the ANSI
+/// escape sequences seen before them kept inline.
+struct WrapToken {
+    text: String,
+    width: usize,
+    space: bool,
+}
+
+enum WrapAtom<'a> {
+    Escape(&'a str),
+    Grapheme(&'a str),
+}
+
+/// Bytes after the ESC byte that belong to the same escape sequence.
+///
+/// Mirrors `ansi::for_each_visible_char`: CSI runs to its final byte, OSC/DCS/
+/// APC/PM/SOS runs to BEL or ST, and the two-byte designations take one more
+/// character. A terminated sequence is one zero-width atom.
+fn escape_tail_len(after_esc: &str) -> usize {
+    let mut chars = after_esc.char_indices();
+    let Some((_, first)) = chars.next() else {
+        return 0;
+    };
+    match first {
+        '[' => {
+            for (idx, c) in after_esc.char_indices().skip(1) {
+                if c.is_ascii() && (0x40..=0x7e).contains(&(c as u8)) {
+                    return idx + c.len_utf8();
+                }
+            }
+            after_esc.len()
+        }
+        ']' | '_' | 'P' | '^' => {
+            let chars: Vec<(usize, char)> = after_esc.char_indices().collect();
+            let mut index = 1;
+            while index < chars.len() {
+                let (idx, c) = chars[index];
+                if c == '\x07' || c == '\u{9c}' {
+                    return idx + c.len_utf8();
+                }
+                if c == '\x1b' && chars.get(index + 1).is_some_and(|(_, n)| *n == '\\') {
+                    let (next_idx, next) = chars[index + 1];
+                    return next_idx + next.len_utf8();
+                }
+                index += 1;
+            }
+            after_esc.len()
+        }
+        '(' | ')' => after_esc
+            .char_indices()
+            .nth(1)
+            .map(|(idx, c)| idx + c.len_utf8())
+            .unwrap_or(after_esc.len()),
+        _ => first.len_utf8(),
+    }
+}
+
+/// Split one logical line into escape sequences and visible grapheme clusters.
+/// Control characters other than the escape introducer are dropped.
+fn wrap_atoms(s: &str) -> Vec<WrapAtom<'_>> {
+    let mut atoms = Vec::new();
+    let mut offset = 0;
+    while offset < s.len() {
+        let rest = &s[offset..];
+        if rest.starts_with('\x1b') {
+            let end = offset + 1 + escape_tail_len(&rest[1..]);
+            atoms.push(WrapAtom::Escape(&s[offset..end]));
+            offset = end;
+            continue;
+        }
+        let grapheme = rest.graphemes(true).next().unwrap_or(rest);
+        if !grapheme.chars().all(|c| c < ' ' || c == '\x7f') {
+            atoms.push(WrapAtom::Grapheme(grapheme));
+        }
+        offset += grapheme.len();
+    }
+    atoms
+}
+
+/// CJK scripts that may break between any two graphemes (Pi's `cjkBreakRegex`).
+fn is_cjk_break_char(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x11FF
+        | 0x2E80..=0x2EFF
+        | 0x2F00..=0x2FDF
+        | 0x3000..=0x303F
+        | 0x3040..=0x309F
+        | 0x30A0..=0x30FF
+        | 0x3100..=0x312F
+        | 0x3130..=0x318F
+        | 0x31A0..=0x31BF
+        | 0x31F0..=0x31FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xA960..=0xA97F
+        | 0xAC00..=0xD7AF
+        | 0xD7B0..=0xD7FF
+        | 0xF900..=0xFAFF
+        | 0x1B000..=0x1B16F
+        | 0x20000..=0x2A6DF
+        | 0x2A700..=0x2EBEF
+        | 0x2F800..=0x2FA1F
+        | 0x30000..=0x3134F
+    )
+}
+
+/// Split a logical line into word, space and single-CJK-grapheme tokens.
+fn wrap_tokens(line: &str) -> Vec<WrapToken> {
+    let mut tokens: Vec<WrapToken> = Vec::new();
+    let mut pending = String::new();
+    let mut current: Option<WrapToken> = None;
+    for atom in wrap_atoms(line) {
+        match atom {
+            WrapAtom::Escape(sequence) => pending.push_str(sequence),
+            WrapAtom::Grapheme(grapheme) => {
+                let width = UnicodeWidthStr::width(grapheme);
+                let space = grapheme == " ";
+                let cjk =
+                    !space && width > 0 && grapheme.chars().next().is_some_and(is_cjk_break_char);
+                if cjk {
+                    if let Some(done) = current.take() {
+                        tokens.push(done);
+                    }
+                    let mut text = std::mem::take(&mut pending);
+                    text.push_str(grapheme);
+                    tokens.push(WrapToken {
+                        text,
+                        width,
+                        space: false,
+                    });
+                    continue;
+                }
+                let same_kind = current.as_ref().is_some_and(|t| t.space == space);
+                if !same_kind {
+                    if let Some(done) = current.take() {
+                        tokens.push(done);
+                    }
+                    current = Some(WrapToken {
+                        text: String::new(),
+                        width: 0,
+                        space,
+                    });
+                }
+                let token = current.as_mut().expect("token exists");
+                token.text.push_str(&pending);
+                pending.clear();
+                token.text.push_str(grapheme);
+                token.width += width;
+            }
+        }
+    }
+    match current.take() {
+        Some(mut token) => {
+            token.text.push_str(&pending);
+            tokens.push(token);
+        }
+        None if !pending.is_empty() => match tokens.last_mut() {
+            Some(last) => last.text.push_str(&pending),
+            None => tokens.push(WrapToken {
+                text: pending,
+                width: 0,
+                space: false,
+            }),
+        },
+        None => {}
+    }
+    tokens
+}
+
+/// Escape sequences contained in `text`, without the visible graphemes.
+fn escape_sequences(text: &str) -> String {
+    let mut out = String::new();
+    for atom in wrap_atoms(text) {
+        if let WrapAtom::Escape(sequence) = atom {
+            out.push_str(sequence);
+        }
+    }
+    out
+}
+
+/// Drop trailing spaces while keeping the escape sequences that surround them.
+fn trim_trailing_spaces(line: &str) -> String {
+    let atoms = wrap_atoms(line);
+    let last_content = atoms
+        .iter()
+        .rposition(|atom| matches!(atom, WrapAtom::Grapheme(g) if *g != " "));
+    let Some(last_content) = last_content else {
+        return escape_sequences(line);
+    };
+    let mut out = String::new();
+    for (index, atom) in atoms.iter().enumerate() {
+        match atom {
+            WrapAtom::Escape(sequence) => out.push_str(sequence),
+            WrapAtom::Grapheme(g) if index <= last_content || *g != " " => out.push_str(g),
+            WrapAtom::Grapheme(_) => {}
+        }
+    }
+    out
+}
+
+fn push_wrapped_row(out: &mut Vec<String>, current: &mut String) {
+    out.push(trim_trailing_spaces(current));
+    current.clear();
+}
+
+/// Split input into logical rows, preserving the existing contract: CRLF and LF
+/// end a row, a lone CR is dropped as a control, and a trailing LF does not add
+/// a final empty row.
+fn split_wrap_input_lines(s: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte != b'\n' {
+            continue;
+        }
+        let mut end = index;
+        if end > start && bytes[end - 1] == b'\r' {
+            end -= 1;
+        }
+        lines.push(s[start..end].to_string());
+        start = index + 1;
+    }
+    if start < s.len() || lines.is_empty() {
+        lines.push(s[start..].to_string());
+    }
+    lines
+}
+
+fn wrap_one_line(line: &str, max_width: usize, out: &mut Vec<String>) {
+    let tokens = wrap_tokens(line);
+    if tokens.is_empty() {
+        out.push(String::new());
+        return;
+    }
+    let mut current = String::new();
+    let mut current_width = 0usize;
+    let mut pushed = false;
+
+    for token in tokens {
+        if token.width == 0 {
+            current.push_str(&token.text);
+            continue;
+        }
+        if token.space {
+            if current_width + token.width <= max_width {
+                current.push_str(&token.text);
+                current_width += token.width;
+            } else if current_width > 0 {
+                // The space is the break point: close the row without it but
+                // keep the codes it carried (a style close often sits there).
+                current.push_str(&escape_sequences(&token.text));
+                push_wrapped_row(out, &mut current);
+                current_width = 0;
+                pushed = true;
+            } else {
+                // Whitespace wider than an empty row: keep only the codes.
+                current.push_str(&escape_sequences(&token.text));
+            }
+            continue;
+        }
+        if token.width > max_width {
+            // A single word longer than the row breaks at grapheme boundaries.
+            if current_width > 0 {
+                push_wrapped_row(out, &mut current);
+                pushed = true;
+            }
+            let mut piece = std::mem::take(&mut current);
+            let mut piece_width = 0usize;
+            for atom in wrap_atoms(&token.text) {
+                match atom {
+                    WrapAtom::Escape(sequence) => piece.push_str(sequence),
+                    WrapAtom::Grapheme(grapheme) => {
+                        let width = UnicodeWidthStr::width(grapheme);
+                        if piece_width > 0 && piece_width + width > max_width {
+                            out.push(std::mem::take(&mut piece));
+                            piece_width = 0;
+                            pushed = true;
+                        }
+                        piece.push_str(grapheme);
+                        piece_width += width;
+                    }
+                }
+            }
+            current = piece;
+            current_width = piece_width;
+            continue;
+        }
+        if current_width + token.width > max_width && current_width > 0 {
+            push_wrapped_row(out, &mut current);
+            current_width = 0;
+            pushed = true;
+        }
+        current.push_str(&token.text);
+        current_width += token.width;
+    }
+
+    if !current.is_empty() || current_width > 0 {
+        push_wrapped_row(out, &mut current);
+    } else if !pushed && !line.is_empty() {
+        out.push(String::new());
+    }
+}
+
 /// Wrap text to fit within a maximum width, preserving ANSI codes.
 ///
-/// Iteration is per grapheme cluster, not per scalar: a two-column sequence
-/// such as `👩‍💻` (ZWJ) or `👍🏽` (skin-tone modifier) is one display unit and
-/// must never be split across rows. Measuring its scalars individually gives
-/// 2 + 0 + 2, which used to emit `👩‍` on one row and `💻` on the next.
+/// Breaks at whitespace like Pi's `wrapTextWithAnsi`: words that fit move to
+/// the next row whole, the space at the break is dropped, trailing spaces are
+/// trimmed, and only a word longer than the row itself breaks at grapheme
+/// boundaries. CJK graphemes are individual tokens so they wrap between
+/// characters. Iteration stays per grapheme cluster, so a two-column sequence
+/// such as `👩‍💻` (ZWJ) or `👍🏽` (skin-tone modifier) is never split.
 pub fn wrap_text_with_ansi(s: &str, max_width: usize) -> Vec<String> {
     if max_width == 0 {
         return vec![String::new()];
     }
 
     let mut lines = Vec::new();
-    let mut current_line = String::new();
-    let mut current_width = 0;
-    let mut in_escape = false;
-    let mut pending_style = String::new();
-
-    for grapheme in s.graphemes(true) {
-        // CRLF segments as one grapheme but is a line break like a bare \n
-        // (a lone \r keeps the pre-existing contract: dropped as a control).
-        if grapheme == "\r\n" || grapheme == "\n" {
-            if !pending_style.is_empty() {
-                current_line.push_str(&pending_style);
-                pending_style.clear();
-            }
-            lines.push(current_line);
-            current_line = String::new();
-            current_width = 0;
-            continue;
-        }
-
-        // ESC starts its own cluster (controls segment apart), so the control
-        // filter must never swallow it; `in_escape` means the tail of a
-        // sequence is spread over the following clusters.
-        if !grapheme.starts_with('\x1b')
-            && !in_escape
-            && grapheme.chars().all(|c| c < ' ' || c == '\x7f')
-        {
-            continue;
-        }
-
-        // Split the cluster into ANSI control sequences and the printable
-        // remainder. A combining mark can share a cluster with an SGR
-        // terminator (`m` + U+0301): consuming the whole cluster at the `m`
-        // discarded the visible remainder, losing the accent.
-        let mut rest = grapheme;
-        loop {
-            if in_escape {
-                let mut consumed = 0;
-                for c in rest.chars() {
-                    consumed += c.len_utf8();
-                    pending_style.push(c);
-                    if c == '\x07' || (('@'..='~').contains(&c) && c != '[') {
-                        in_escape = false;
-                        break;
-                    }
-                }
-                rest = &rest[consumed..];
-                if in_escape {
-                    // The sequence continues in the next cluster.
-                    break;
-                }
-            }
-            if rest.starts_with('\x1b') {
-                in_escape = true;
-                pending_style.push('\x1b');
-                rest = &rest[1..];
-                continue;
-            }
-            if rest.is_empty() {
-                break;
-            }
-            // Printable remainder (zero-width marks included): it is the tail
-            // of one display unit and is never split further.
-            let cluster_width = UnicodeWidthStr::width(rest);
-            if current_width + cluster_width > max_width && current_width > 0 && cluster_width > 0 {
-                // Start a new line
-                if !pending_style.is_empty() {
-                    current_line.push_str(&pending_style);
-                }
-                lines.push(current_line);
-                current_line = String::new();
-                current_width = 0;
-            }
-            if !pending_style.is_empty() {
-                current_line.push_str(&pending_style);
-                pending_style.clear();
-            }
-            current_line.push_str(rest);
-            current_width += cluster_width;
-            break;
-        }
+    for line in split_wrap_input_lines(s) {
+        wrap_one_line(&line, max_width, &mut lines);
     }
-
-    if !current_line.is_empty() {
-        if !pending_style.is_empty() {
-            current_line.push_str(&pending_style);
-        }
-        lines.push(current_line);
-    }
-
     if lines.is_empty() {
         lines.push(String::new());
     }
@@ -618,7 +838,125 @@ mod tests {
 
     #[test]
     fn test_wrap_text() {
+        // Words that fit move to the next row whole; the break space is dropped.
         let lines = wrap_text_with_ansi("Hello World", 5);
-        assert_eq!(lines, vec!["Hello", " Worl", "d"]);
+        assert_eq!(lines, vec!["Hello", "World"]);
+    }
+
+    #[test]
+    fn wrap_breaks_at_words_instead_of_splitting_them() {
+        let text = "alpha beta gamma delta epsilon";
+        let lines = wrap_text_with_ansi(text, 12);
+        assert_eq!(lines, vec!["alpha beta", "gamma delta", "epsilon"]);
+        assert!(
+            lines.iter().all(|line| visible_width(line) <= 12),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn wrap_drops_the_break_space_and_trims_trailing_spaces() {
+        assert_eq!(
+            wrap_text_with_ansi("hello   world", 8),
+            vec!["hello", "world"]
+        );
+        assert_eq!(wrap_text_with_ansi("alpha beta  ", 12), vec!["alpha beta"]);
+        assert_eq!(wrap_text_with_ansi("  ", 1), vec![""]);
+    }
+
+    #[test]
+    fn wrap_breaks_only_a_word_longer_than_the_row() {
+        assert_eq!(
+            wrap_text_with_ansi("ab abcdefghij cd", 4),
+            vec!["ab", "abcd", "efgh", "ij", "cd"]
+        );
+    }
+
+    #[test]
+    fn wrap_breaks_cjk_runs_between_characters() {
+        let text = "This is an example 中文汉字测试段落内容中文汉字测试段落内容.";
+        let lines = wrap_text_with_ansi(text, 40);
+        assert_eq!(
+            lines,
+            vec![
+                "This is an example 中文汉字测试段落内容",
+                "中文汉字测试段落内容."
+            ]
+        );
+        assert!(lines.iter().all(|line| visible_width(line) <= 40));
+    }
+
+    #[test]
+    fn wrap_keeps_ansi_styles_across_word_breaks() {
+        let red = "\x1b[31m";
+        let reset = "\x1b[0m";
+        let input = format!("{red}hello world this is red{reset}");
+        let lines = wrap_text_with_ansi(&input, 10);
+        let plain: Vec<String> = lines.iter().map(|line| strip_ansi(line)).collect();
+        assert_eq!(plain, vec!["hello", "world this", "is red"]);
+        assert!(
+            lines.iter().all(|line| line.contains(red)),
+            "style lost on a wrapped row: {lines:?}"
+        );
+        assert!(lines
+            .iter()
+            .all(|line| line.ends_with("\x1b[0m\x1b]8;;\x07")));
+    }
+
+    #[test]
+    fn wrap_keeps_a_style_close_dropped_with_the_break_space() {
+        let lines = wrap_text_with_ansi("aaaa \x1b[31mred\x1b[39m  next", 8);
+        let plain: Vec<String> = lines.iter().map(|line| strip_ansi(line)).collect();
+        assert_eq!(plain, vec!["aaaa red", "next"]);
+        assert!(lines[0].contains("\x1b[39m"), "{lines:?}");
+        assert!(
+            !lines[1].contains("\x1b[31m"),
+            "dropped space re-opened red: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn wrap_keeps_style_state_when_breaking_a_long_word() {
+        let lines = wrap_text_with_ansi("\x1b[31mabcdefghij\x1b[0m", 4);
+        let plain: Vec<String> = lines.iter().map(|line| strip_ansi(line)).collect();
+        assert_eq!(plain, vec!["abcd", "efgh", "ij"]);
+        assert!(
+            lines.iter().all(|line| line.contains("\x1b[31m")),
+            "style lost on a broken word: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn wrap_handles_whitespace_wider_than_the_row() {
+        let input = format!("\x1b[41m{}\x1b[0m", " ".repeat(20));
+        let lines = wrap_text_with_ansi(&input, 10);
+        assert!(
+            lines.iter().all(|line| visible_width(line) <= 10),
+            "{lines:?}"
+        );
+        assert_eq!(strip_ansi(&lines.join("")), "");
+    }
+
+    #[test]
+    fn wrap_ignores_osc_markers_in_width() {
+        let input = "\x1b]133;A\x07hello world";
+        let lines = wrap_text_with_ansi(input, 5);
+        let plain: Vec<String> = lines.iter().map(|line| strip_ansi(line)).collect();
+        assert_eq!(plain, vec!["hello", "world"]);
+        assert!(lines[0].contains("\x1b]133;A\x07"), "{lines:?}");
+    }
+
+    #[test]
+    fn wrap_keeps_apc_markers_out_of_the_visible_width() {
+        let marker = format!("{}x12\x1b\\", "\x1b_pi:m");
+        let line = format!("hello world{marker}");
+        let lines = wrap_text_with_ansi(&line, 6);
+        let plain: Vec<String> = lines.iter().map(|line| strip_ansi(line)).collect();
+        assert_eq!(plain, vec!["hello", "world"]);
+        assert!(
+            lines.iter().any(|line| line.contains(&marker)),
+            "APC marker dropped: {lines:?}"
+        );
+        assert!(lines.iter().all(|line| visible_width(line) <= 6));
     }
 }
