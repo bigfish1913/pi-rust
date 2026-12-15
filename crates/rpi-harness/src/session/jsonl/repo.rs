@@ -121,7 +121,7 @@ pub fn jsonl_session_directory_name(cwd: &str) -> String {
     let replaced: String = stripped
         .chars()
         .map(|c| match c {
-            '/' | '\\' | ':' | '?' | '*' | '"' | '<' | '>' | '|' => '-',
+            '/' | '\\' | ':' => '-',
             other => other,
         })
         .collect();
