@@ -1,6 +1,43 @@
 //! Provider callback ordering/custody through the actual production binary.
 use super::*;
 
+/// Wait for the catalog to admit Close instead of sleeping a fixed interval.
+async fn wait_closing(
+    client: &mut rpi_cli::host::client::HostClient,
+    agent: execution_wire::AgentId,
+) {
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            let inspected = client.call(C::Inspect { agent_id: agent }).await.unwrap();
+            if inspected["state"].as_str() == Some("closing") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("administrative close was not admitted");
+}
+
+/// The aborted open records its assistant start frame while the before-request
+/// worker is still blocked, so seeing it proves cancellation was observed.
+async fn wait_aborted_open(session: &std::path::Path) {
+    let progress = PathBuf::from(format!("{}.progress.jsonl", session.display()));
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            let appended = std::fs::read_to_string(&progress)
+                .map(|text| text.lines().skip(1).any(|line| !line.trim().is_empty()))
+                .unwrap_or(false);
+            if appended {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("cancelled open did not emit an aborted assistant frame");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn actual_binary_provider_late_cancel_success_error_keep_ipc_owner_and_writer_until_real_finish(
 ) {
@@ -71,8 +108,12 @@ async fn actual_binary_provider_late_cancel_success_error_keep_ipc_owner_and_wri
         );
         let mut closer = administrative_client(&fixture).await;
         let command = execution_command(&intent);
+        let session = fixture.root.path().join("dynamic.jsonl");
         let closing = tokio::spawn(async move { closer.call(command).await });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        wait_closing(&mut client, agent).await;
+        if case == "before-cancel" {
+            wait_aborted_open(&session).await;
+        }
         assert!(
             !closing.is_finished(),
             "{case}: close ran ahead of callback"
@@ -81,7 +122,6 @@ async fn actual_binary_provider_late_cancel_success_error_keep_ipc_owner_and_wri
             .iter()
             .any(|line| line.starts_with("B|") || line.starts_with("U|")));
         let env = rpi_tools::OsExecutionEnv::with_cwd(fixture.root.path().to_path_buf());
-        let session = fixture.root.path().join("dynamic.jsonl");
         assert!(
             rpi_tools::FileSystem::try_acquire_writer_lease(&env, session.to_str().unwrap())
                 .await
