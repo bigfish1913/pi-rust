@@ -8,8 +8,8 @@ use rpi_harness::session::memory::SystemClock;
 use rpi_harness::session::session::DefaultIdGenerator;
 
 use super::{
-    BuildError, SessionSelection, session_root_of, session_store_backend, session_store_is_db,
-    session_store_path,
+    session_root_of, session_store_backend, session_store_is_db, session_store_path, BuildError,
+    SessionSelection,
 };
 use crate::startup_diagnostics::{Phase, StartupSpan};
 
@@ -1065,14 +1065,13 @@ mod tests {
         let all = list_session_files_in_scope_sync(&cwd, &root, SessionScope::All);
         assert_eq!(all.len(), 3);
         let own_project = own.file_name().unwrap().to_str().unwrap();
-        assert!(
-            all.iter()
-                .any(|e| e.path == own_file && e.project.as_deref() == Some(own_project))
-        );
-        assert!(
-            all.iter().any(|e| e.path == foreign_file
-                && e.project.as_deref() == Some("--some-other-project--"))
-        );
+        assert!(all
+            .iter()
+            .any(|e| e.path == own_file && e.project.as_deref() == Some(own_project)));
+        assert!(all
+            .iter()
+            .any(|e| e.path == foreign_file
+                && e.project.as_deref() == Some("--some-other-project--")));
         assert!(all.iter().any(|e| e.path == legacy && e.project.is_none()));
 
         assert_eq!(SessionScope::Project.toggled(), SessionScope::All);
