@@ -299,6 +299,7 @@ pub(crate) fn prepare_launch(name: &str, cwd: &Path) -> Result<Launch, String> {
     }
     let home = Scope::Global.root(&crate::config::AgentHome::process(), cwd)?;
     let lease = crate::resource_management::shared_lease(&home)?;
+    let _publication = crate::resource_management::publication_read_lease(&home)?;
     let record = crate::packages::selected_package_at(&home, name)?;
     let packages = home
         .join("packages")
