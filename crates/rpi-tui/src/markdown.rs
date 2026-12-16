@@ -63,11 +63,17 @@ struct MarkdownCache {
     lines: Arc<Vec<String>>,
 }
 
+/// Markdown content comes from the model, the user, and tools, so terminal
+/// control sequences in it must never reach the renderer.
+fn sanitize_markdown_content(content: String) -> String {
+    crate::ansi::sanitize_terminal_text(&content)
+}
+
 impl Markdown {
     /// Create a new markdown component.
     pub fn new(content: impl Into<String>, padding_x: usize, padding_y: usize) -> Self {
         Self {
-            content: Mutex::new(content.into()),
+            content: Mutex::new(sanitize_markdown_content(content.into())),
             options: MarkdownOptions::default(),
             padding_x,
             padding_y,
@@ -83,7 +89,7 @@ impl Markdown {
         padding_y: usize,
     ) -> Self {
         Self {
-            content: Mutex::new(content.into()),
+            content: Mutex::new(sanitize_markdown_content(content.into())),
             options,
             padding_x,
             padding_y,
@@ -111,7 +117,7 @@ impl Markdown {
     /// Set the content.
     pub fn set_content(&self, content: impl Into<String>) {
         if let Ok(mut c) = self.content.lock() {
-            *c = content.into();
+            *c = sanitize_markdown_content(content.into());
             if let Ok(mut cache) = self.cache.lock() {
                 *cache = None;
             }
@@ -444,8 +450,15 @@ impl Markdown {
         let source = format!("x {text}");
         let mut discard_prefix = true;
         let mut frames = vec![InlineFrame::root()];
+        let mut pending_text = String::new();
 
         for event in Parser::new_ext(&source, options) {
+            // pulldown-cmark can split one decoded sequence across adjacent
+            // Text events (for example an entity that decodes to ESC followed
+            // by the rest of a CSI). Sanitize the coalesced run before styling.
+            if !matches!(&event, Event::Text(_)) {
+                flush_pending_inline_text(&mut frames, &mut pending_text);
+            }
             match event {
                 Event::Start(Tag::Strong) => frames.push(InlineFrame::new(InlineKind::Bold)),
                 Event::Start(Tag::Emphasis) => frames.push(InlineFrame::new(InlineKind::Italic)),
@@ -453,10 +466,12 @@ impl Markdown {
                     frames.push(InlineFrame::new(InlineKind::Strike));
                 }
                 Event::Start(Tag::Link { dest_url, .. }) => {
-                    frames.push(InlineFrame::new(InlineKind::Link(dest_url.into_string())))
+                    let url = crate::ansi::sanitize_terminal_text(dest_url.as_ref());
+                    frames.push(InlineFrame::new(InlineKind::Link(url)))
                 }
                 Event::Start(Tag::Image { dest_url, .. }) => {
-                    frames.push(InlineFrame::new(InlineKind::Image(dest_url.into_string())))
+                    let url = crate::ansi::sanitize_terminal_text(dest_url.as_ref());
+                    frames.push(InlineFrame::new(InlineKind::Image(url)))
                 }
                 Event::End(
                     TagEnd::Strong
@@ -471,13 +486,10 @@ impl Markdown {
                         value = value.strip_prefix("x ").unwrap_or(value);
                         discard_prefix = false;
                     }
-                    frames
-                        .last_mut()
-                        .expect("root inline frame")
-                        .text
-                        .push_str(value);
+                    pending_text.push_str(value);
                 }
                 Event::Code(code) => {
+                    let code = crate::ansi::sanitize_terminal_text(code.as_ref());
                     let chip = format!(" {} ", colors.md_code.fg(code.trim()));
                     frames
                         .last_mut()
@@ -486,8 +498,9 @@ impl Markdown {
                         .push_str(&colors.md_code_bg.bg(&chip));
                 }
                 Event::InlineMath(value) => {
+                    let value = crate::ansi::sanitize_terminal_text(value.as_ref());
                     let rendered =
-                        crate::latex::render_latex(value.as_ref(), &RenderLatexOptions::default());
+                        crate::latex::render_latex(&value, &RenderLatexOptions::default());
                     let styled = colors.md_code.fg(&rendered);
                     frames
                         .last_mut()
@@ -498,11 +511,10 @@ impl Markdown {
                 Event::DisplayMath(value) => {
                     // A display-math run inside a paragraph/table cell: keep it
                     // on one line rather than breaking the enclosing layout.
-                    let rendered = crate::latex::render_latex_block(
-                        value.as_ref(),
-                        &RenderLatexOptions::default(),
-                    )
-                    .join("   ");
+                    let value = crate::ansi::sanitize_terminal_text(value.as_ref());
+                    let rendered =
+                        crate::latex::render_latex_block(&value, &RenderLatexOptions::default())
+                            .join("   ");
                     let styled = colors.md_code.fg(&rendered);
                     frames
                         .last_mut()
@@ -510,16 +522,22 @@ impl Markdown {
                         .text
                         .push_str(&styled);
                 }
-                Event::Html(value) | Event::InlineHtml(value) => frames
-                    .last_mut()
-                    .expect("root inline frame")
-                    .text
-                    .push_str(&value),
-                Event::FootnoteReference(label) => frames
-                    .last_mut()
-                    .expect("root inline frame")
-                    .text
-                    .push_str(&format!("[^{label}]")),
+                Event::Html(value) | Event::InlineHtml(value) => {
+                    let value = crate::ansi::sanitize_terminal_text(value.as_ref());
+                    frames
+                        .last_mut()
+                        .expect("root inline frame")
+                        .text
+                        .push_str(&value);
+                }
+                Event::FootnoteReference(label) => {
+                    let label = crate::ansi::sanitize_terminal_text(label.as_ref());
+                    frames
+                        .last_mut()
+                        .expect("root inline frame")
+                        .text
+                        .push_str(&format!("[^{label}]"));
+                }
                 Event::SoftBreak => frames.last_mut().expect("root inline frame").text.push(' '),
                 Event::HardBreak => frames
                     .last_mut()
@@ -535,11 +553,25 @@ impl Markdown {
             }
         }
 
+        flush_pending_inline_text(&mut frames, &mut pending_text);
         while frames.len() > 1 {
             close_inline_frame(&mut frames, &colors);
         }
         frames.pop().expect("root inline frame").text
     }
+}
+
+fn flush_pending_inline_text(frames: &mut Vec<InlineFrame>, pending: &mut String) {
+    if pending.is_empty() {
+        return;
+    }
+    let value = crate::ansi::sanitize_terminal_text(pending);
+    pending.clear();
+    frames
+        .last_mut()
+        .expect("root inline frame")
+        .text
+        .push_str(&value);
 }
 
 #[derive(Debug)]
@@ -1280,6 +1312,67 @@ mod tests {
         let refreshed = md.shared_lines(80);
         assert!(!Arc::ptr_eq(&changed, &refreshed));
         assert_eq!(changed.as_ref(), refreshed.as_ref());
+    }
+
+    #[test]
+    fn untrusted_control_sequences_are_removed_before_rendering() {
+        let md = Markdown::new(
+            "before \x1b[2J\x1b[H after \x1b]0;title\x07 done\r\x08",
+            0,
+            0,
+        );
+        let rendered = md.render(80).join("\n");
+        assert!(
+            !rendered.contains("\x1b[2J"),
+            "raw clear-screen: {rendered:?}"
+        );
+        assert!(!rendered.contains("\x1b]0;"), "raw OSC: {rendered:?}");
+        let plain = crate::ansi::strip_ansi(&rendered);
+        assert!(plain.contains("before  after  done"), "{plain:?}");
+
+        md.set_content("az\x1b[31mred\x1b[0m");
+        let changed = crate::ansi::strip_ansi(&md.render(80).join("\n"));
+        assert_eq!(changed, "azred");
+    }
+
+    #[test]
+    fn decoded_entities_and_link_destinations_are_sanitized() {
+        let lines = Markdown::new("before &#27;[2J after", 0, 0).render(80);
+        let raw = lines.join("\n");
+        assert!(
+            !raw.contains("\x1b[2J"),
+            "entity-decoded clear-screen reached rows: {raw:?}"
+        );
+        let plain = crate::ansi::strip_ansi(&raw);
+        assert!(
+            plain.contains("before") && plain.contains("after"),
+            "{plain:?}"
+        );
+        assert!(
+            !plain.contains("[2J"),
+            "control payload survived: {plain:?}"
+        );
+
+        let bold = Markdown::new("**before &#27;[2J after**", 0, 0)
+            .render(80)
+            .join("\n");
+        assert!(!bold.contains("\x1b[2J"), "{bold:?}");
+        assert!(
+            bold.contains("\x1b[1m"),
+            "renderer bold style lost: {bold:?}"
+        );
+
+        let link = Markdown::new("[label](https://example.com/&#27;[2Jtail) after", 0, 0)
+            .render(120)
+            .join("\n");
+        assert!(
+            !link.contains("\x1b[2J"),
+            "link destination leaked: {link:?}"
+        );
+        let plain = crate::ansi::strip_ansi(&link);
+        assert!(plain.contains("label"), "{plain:?}");
+        assert!(plain.contains("https://example.com/tail"), "{plain:?}");
+        assert!(plain.contains("after"), "{plain:?}");
     }
 
     #[test]
