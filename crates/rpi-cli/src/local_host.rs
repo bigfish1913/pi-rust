@@ -841,7 +841,7 @@ async fn run_mini_client(home: &AgentHome, area: &str, mut args: Args) -> Result
     match read_json::<OpenReply>(&mut input_stream).await? {
         Some(OpenReply::MiniFinished { exit_code, text, diagnostics }) => {
             for message in diagnostics {
-                eprintln!("{message}");
+                eprintln!("{}", rpi_tui::ansi::sanitize_terminal_text(&message));
             }
             if let Some(text) = text {
                 crate::mini::print_text(text);

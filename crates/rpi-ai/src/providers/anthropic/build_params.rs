@@ -805,6 +805,10 @@ pub fn transform_messages(messages: &[Message], model: &Model) -> Vec<Message> {
     let mut result: Vec<Message> = Vec::with_capacity(transformed.len());
     let mut pending_tool_calls: Vec<crate::types::ToolCall> = Vec::new();
     let mut existing_tool_result_ids: BTreeSet<String> = BTreeSet::new();
+    // Tool calls of the most recent skipped (errored/aborted) assistant. Their
+    // results — including ones synthesized upstream for interrupted calls —
+    // must be dropped with it, or Anthropic rejects the orphaned tool_result.
+    let mut skipped_tool_call_ids: BTreeSet<String> = BTreeSet::new();
 
     let flush_pending = |pending: &mut Vec<crate::types::ToolCall>,
                          existing: &BTreeSet<String>,
@@ -835,12 +839,17 @@ pub fn transform_messages(messages: &[Message], model: &Model) -> Vec<Message> {
                     &mut result,
                 );
                 existing_tool_result_ids.clear();
+                skipped_tool_call_ids.clear();
                 let a = a.as_ref();
                 // Skip errored/aborted turns entirely — they're incomplete.
                 if matches!(
                     a.stop_reason,
                     crate::types::StopReason::Error | crate::types::StopReason::Aborted
                 ) {
+                    skipped_tool_call_ids.extend(a.content.iter().filter_map(|b| match b {
+                        Content::ToolCall(tc) => Some(tc.id.clone()),
+                        _ => None,
+                    }));
                     continue;
                 }
                 let tcs: Vec<crate::types::ToolCall> = a
@@ -857,6 +866,9 @@ pub fn transform_messages(messages: &[Message], model: &Model) -> Vec<Message> {
                 result.push(msg);
             }
             Message::ToolResult(tr) => {
+                if skipped_tool_call_ids.contains(&tr.tool_call_id) {
+                    continue;
+                }
                 existing_tool_result_ids.insert(tr.tool_call_id.clone());
                 result.push(msg);
             }
@@ -2737,6 +2749,39 @@ mod tests {
             }
             _ => panic!("expected toolResult"),
         }
+    }
+
+    #[test]
+    fn transform_messages_drops_tool_results_of_aborted_assistant() {
+        // An interrupted turn: the assistant was aborted mid tool call and the
+        // harness synthesized a recovery result. Both must be dropped together.
+        let model = model_with_compat(AnthropicMessagesCompat::default());
+        let mut aborted = AssistantMessage::empty(model.api.clone(), &model.provider, &model.id, 0);
+        aborted.stop_reason = StopReason::Aborted;
+        aborted.content = vec![
+            Content::text("Now the worker."),
+            Content::tool_call("t1", "bash", json!({})),
+        ];
+        let recovery = ToolResultMessage {
+            role: crate::types::ToolResultRole,
+            tool_call_id: "t1".into(),
+            tool_name: "bash".into(),
+            content: vec![Content::text("Tool call was interrupted")],
+            details: None,
+            usage: None,
+            added_tool_names: Vec::new(),
+            is_error: true,
+            timestamp: 0,
+        };
+        let messages = vec![
+            UserMessage::new("go", 0).into(),
+            Message::Assistant(Box::new(aborted)),
+            Message::ToolResult(Box::new(recovery)),
+            UserMessage::new("wait", 0).into(),
+        ];
+        let out = transform_messages(&messages, &model);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out.iter().all(|m| matches!(m, Message::User(_))));
     }
 
     #[test]
