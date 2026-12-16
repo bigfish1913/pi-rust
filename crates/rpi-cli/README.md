@@ -69,6 +69,12 @@ rpi --model gateway/custom-claude -p "hi"
 Use `"api": "openai-completions"` for an OpenAI-compatible endpoint. Anthropic
 endpoint overrides also honour `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN`.
 
+For RPC clients, `get_available_models` returns `exactProviderMatch: true`
+alongside `models`. Send the catalog's `provider` and `id` as `provider` and
+`modelId` in `set_model` or `set_model_defaults`. An exact pair takes priority.
+A case-insensitive match must be unique. Requests without a provider retain
+the first matching model ID for compatibility.
+
 ## Sessions and resources
 
 - Sessions are JSONL v4 files under the session directory, with branching and
