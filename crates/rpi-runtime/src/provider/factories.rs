@@ -260,12 +260,27 @@ impl Provider for RoutedProvider {
         context: &Context,
         options: &SimpleStreamOptions,
     ) -> AssistantMessageEventStream {
+        let matches_scope =
+            |candidate: &Model| candidate.provider == model.provider && candidate.api == model.api;
         let route = self.routes.iter().find(|route| {
-            route.models().iter().any(|candidate| {
-                candidate.provider == model.provider
-                    && candidate.api == model.api
-                    && candidate.id.eq_ignore_ascii_case(&model.id)
-            })
+            route
+                .models()
+                .iter()
+                .any(|candidate| matches_scope(candidate) && candidate.id == model.id)
+        });
+        let route = route.or_else(|| {
+            let mut fallback = None;
+            for route in &self.routes {
+                for candidate in route.models() {
+                    if matches_scope(candidate) && candidate.id.eq_ignore_ascii_case(&model.id) {
+                        if fallback.is_some() {
+                            return None;
+                        }
+                        fallback = Some(route);
+                    }
+                }
+            }
+            fallback
         });
         match route {
             Some(route) => route.stream_simple(model, context, options).await,

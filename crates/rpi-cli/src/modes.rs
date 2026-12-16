@@ -7042,3 +7042,62 @@ mod native_durable_admission_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod model_round_trip_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn exact_rpc_selection_survives_catalog_binding_and_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let home =
+            crate::config::AgentHome::from_option(Some(directory.path().to_owned())).unwrap();
+        std::fs::write(
+            directory.path().join("models.json"),
+            r#"{
+            "providers": {"gateway": {"api":"anthropic-messages","apiKey":"fixture",
+                "models":[{"id":"foo","baseUrl":"https://lower.example.test"},
+                          {"id":"FoO","baseUrl":"https://upper.example.test"}]}}
+        }"#,
+        )
+        .unwrap();
+        let resolved =
+            crate::provider::resolve(&home, Some("gateway"), Some("foo"), None, None, None)
+                .unwrap();
+        let catalog = crate::provider::authenticated_catalog(&resolved);
+        let available = rpc_get_available_models(&catalog);
+        let models = available["models"].as_array().unwrap();
+        for id in ["foo", "FoO"] {
+            assert!(
+                models
+                    .iter()
+                    .any(|model| model["provider"] == "gateway" && model["id"] == id),
+                "{models:?}"
+            );
+        }
+        let harness = AgentHarness::create(rpi_harness::types::AgentHarnessOptions {
+            model: resolved.model,
+            models: resolved.providers,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let lane = harness.lane("main");
+        let request = serde_json::json!({"provider":"gateway","modelId":"FoO"});
+        let response = rpc_set_model_defaults(&lane, &catalog, &request, &home)
+            .await
+            .unwrap();
+        assert_eq!(response["saved"], true, "{response}");
+        let switched = lane.get_model().await.unwrap();
+        assert_eq!(switched.id, "FoO");
+        assert_eq!(switched.base_url, "https://upper.example.test");
+        let restarted = crate::provider::resolve(&home, None, None, None, None, None).unwrap();
+        assert_eq!(restarted.model.id, "FoO");
+        assert_eq!(restarted.model.base_url, "https://upper.example.test");
+        assert!(rpc_resolve_model(
+            &catalog,
+            &serde_json::json!({"provider":"gateway","modelId":"FOO"})
+        )
+        .is_err());
+    }
+}

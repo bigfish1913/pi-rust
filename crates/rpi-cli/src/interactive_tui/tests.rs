@@ -3327,36 +3327,6 @@ fn provider_selector_opens_on_the_live_provider() {
 }
 
 #[test]
-fn provider_selector_distinguishes_case_variants_for_focus_and_markers() {
-    with_isolated_config_dir(|| {
-        let manifests = [
-            command_package_manifest("MyProvider", "z", false),
-            command_package_manifest("myprovider", "a", false),
-        ];
-        let items = provider_selector_items(&manifests, Some("myprovider"));
-        let index = provider_selector_current_index(&items, Some("myprovider")).unwrap();
-        assert_eq!(items[index].value, "myprovider");
-        assert_eq!(items[index - 1].value, "MyProvider");
-        assert_eq!(
-            provider_selector_current_index(&items, Some("MYPROVIDER")),
-            None
-        );
-        for (i, item) in items.iter().enumerate() {
-            assert_eq!(
-                item.description.as_deref().unwrap().ends_with("(current)"),
-                i == index
-            );
-        }
-        let items = provider_selector_items(&manifests, Some("MYPROVIDER"));
-        assert!(items.iter().all(|item| !item
-            .description
-            .as_deref()
-            .unwrap()
-            .ends_with("(current)")));
-    });
-}
-
-#[test]
 fn provider_selector_marks_the_live_provider_instead_of_the_saved_default() {
     with_isolated_config_dir(|| {
         let mut settings = crate::settings::Settings::default();

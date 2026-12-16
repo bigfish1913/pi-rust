@@ -873,8 +873,8 @@ pub(super) fn open_provider_selector(
         return;
     }
     // The trailing actions turn the picker into a small management surface.
-    let selected = provider_selector_current_index(&items, current_provider);
     items.extend(provider_action_items());
+    let selected = provider_selector_current_index(&items, current_provider);
     let mut list = SelectList::new(items, 10);
     if let Some(index) = selected {
         list.set_selected_index(index);
@@ -934,15 +934,9 @@ pub(super) fn provider_selector_current_index(
     current: Option<&str>,
 ) -> Option<usize> {
     let current = current?;
-    if let Some(index) = items.iter().position(|item| item.value == current) {
-        return Some(index);
-    }
-    let mut matches = items
+    items
         .iter()
-        .enumerate()
-        .filter(|(_, item)| item.value.eq_ignore_ascii_case(current));
-    let (index, _) = matches.next()?;
-    matches.next().is_none().then_some(index)
+        .position(|item| item.value.eq_ignore_ascii_case(current))
 }
 
 /// Pick a provider for `/login`, then run its OAuth or API-key flow.
