@@ -236,3 +236,121 @@ async fn successful_commands_stay_successful() {
         );
     }
 }
+
+/// Windows PowerShell 5.1 serializes the error and warning streams as CLIXML
+/// whenever stderr is redirected. The envelope is a transport detail, not the
+/// command's text: forwarding it makes a successful command whose native
+/// stderr was redirected look like a failure, and hides every failing cmdlet's
+/// message behind `_x000D__x000A_` escapes.
+#[tokio::test]
+async fn clixml_envelopes_are_decoded_for_successful_commands() {
+    let result = run_result("Write-Warning 'careful'; Write-Output done")
+        .await
+        .expect("a warning is not a failure");
+    let output = text(&result);
+    assert_no_clixml(&output);
+    assert!(
+        output.contains("careful") && output.contains("done"),
+        "{output}"
+    );
+
+    let result = run_result("cmd /c \"echo warn 1>&2 & exit 0\" 2>&1")
+        .await
+        .expect("a successful native command must stay successful");
+    let output = text(&result);
+    assert_no_clixml(&output);
+    assert!(output.contains("warn"), "{output}");
+}
+
+#[tokio::test]
+async fn clixml_failures_keep_the_readable_message() {
+    let Err(AgentError::StructuredTool(result)) =
+        run_result("Get-Item C:\\rpi-missing-clixml-xyz").await
+    else {
+        panic!("a missing path must fail");
+    };
+    let output = text(&result);
+    assert_no_clixml(&output);
+    assert!(output.contains("Cannot find path"), "{output}");
+    assert_eq!(result.details["exit_code"], 1);
+
+    let Err(AgentError::StructuredTool(result)) = run_result("Write-Error 'boom'").await else {
+        panic!("Write-Error must fail");
+    };
+    let output = text(&result);
+    assert_no_clixml(&output);
+    assert!(output.contains("boom"), "{output}");
+}
+
+/// Truncation and the full-output spill happen inside the capture, so the
+/// decoder must run there too; otherwise the preview is readable while the
+/// file it advertises is still XML.
+#[tokio::test]
+async fn clixml_is_decoded_before_the_full_output_spill() {
+    let command = "1..2100 | ForEach-Object { \"line $_\" }; Get-Item C:\\rpi-missing-clixml-spill";
+    let Err(AgentError::StructuredTool(result)) = run_result(command).await else {
+        panic!("a missing path must fail");
+    };
+    let output = text(&result);
+    assert_no_clixml(&output);
+    let path = result.details["full_output_path"]
+        .as_str()
+        .expect("large output must carry its full-output path");
+    let spilled = std::fs::read_to_string(path).expect("read the full-output file");
+    let _ = std::fs::remove_file(path);
+    assert_no_clixml(&spilled);
+    assert!(spilled.contains("Cannot find path"), "{spilled}");
+}
+
+fn assert_no_clixml(output: &str) {
+    for noise in [
+        "#< CLIXML",
+        "<Objs",
+        "</Objs>",
+        "_x000D_",
+        "&gt;",
+        "&amp;",
+        // pwsh 7 embeds its VT sequences as `_x001B_` escapes; a leftover
+        // sequence means the sanitizer ran before the decoder.
+        "\u{1b}",
+        "[31;1m",
+    ] {
+        assert!(!output.contains(noise), "found {noise:?} in {output}");
+    }
+    assert!(!output.contains('\r'), "{output}");
+}
+
+/// `Write-Host` reaches stdout as text and stderr as an information record.
+/// The record carries the staged script path, so it must not survive.
+#[tokio::test]
+async fn clixml_information_records_are_not_forwarded() {
+    let result = run_result("Write-Host 'hi-host'; Write-Output done")
+        .await
+        .expect("Write-Host is not a failure");
+    let output = text(&result);
+    assert_no_clixml(&output);
+    assert!(
+        output.contains("hi-host") && output.contains("done"),
+        "{output}"
+    );
+    for noise in ["<S N=", "InformationRecord"] {
+        assert!(!output.contains(noise), "found {noise:?} in {output}");
+    }
+}
+
+/// The serializers escape characters outside the BMP as two surrogate
+/// escapes; leaving them literal puts `_xD83D__xDE00_` in the caller's text.
+#[tokio::test]
+async fn clixml_error_text_keeps_astral_characters() {
+    let Err(AgentError::StructuredTool(result)) =
+        run_result("Write-Error 'emoji \u{1F600} ok'").await
+    else {
+        panic!("Write-Error must fail");
+    };
+    let output = text(&result);
+    assert_no_clixml(&output);
+    assert!(
+        output.contains('\u{1F600}'),
+        "astral character lost: {output}"
+    );
+}

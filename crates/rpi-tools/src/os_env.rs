@@ -1457,11 +1457,32 @@ fn random_suffix() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+#[derive(Clone, Copy)]
+enum Streamed<'a> {
+    None,
+    Merged(&'a tokio::sync::mpsc::Sender<String>),
+    Tagged(&'a tokio::sync::mpsc::Sender<(bool, String)>),
+}
+impl Streamed<'_> {
+    async fn send(self, is_stderr: bool, chunk: String) {
+        match self {
+            Self::None => {}
+            Self::Merged(sender) => {
+                let _ = sender.send(chunk).await;
+            }
+            Self::Tagged(sender) => {
+                let _ = sender.send((is_stderr, chunk)).await;
+            }
+        }
+    }
+}
+
 async fn drain_shell_pipe(
     pipe: Option<impl tokio::io::AsyncRead + Unpin>,
     mut callback: Option<Box<dyn FnMut(&str) + Send + '_>>,
     retained: &mut String,
-    streamed: Option<&tokio::sync::mpsc::Sender<String>>,
+    streamed: Streamed<'_>,
+    is_stderr: bool,
     shell_exited: &CancellationToken,
     cancel: Option<&CancellationToken>,
 ) {
@@ -1513,10 +1534,10 @@ async fn drain_shell_pipe(
             if let Some(callback) = callback.as_mut() {
                 callback(&chunk);
             }
-            if let Some(sender) = streamed {
-                let _ = sender.send(chunk).await;
-            } else {
+            if matches!(streamed, Streamed::None) {
                 retained.push_str(&chunk);
+            } else {
+                streamed.send(is_stderr, chunk).await;
             }
         }
         if count == 0 {
@@ -1530,7 +1551,7 @@ impl OsExecutionEnv {
         &self,
         command: &str,
         options: ShellExecOptions<'_>,
-        streamed: Option<tokio::sync::mpsc::Sender<String>>,
+        streamed: Streamed<'_>,
     ) -> Result<ShellOutput, ExecutionError> {
         // Pre-flight abort.
         check_cancel_exec(options.cancel)?;
@@ -1562,7 +1583,7 @@ impl OsExecutionEnv {
         &self,
         command: &str,
         options: ShellExecOptions<'_>,
-        streamed: Option<tokio::sync::mpsc::Sender<String>>,
+        streamed: Streamed<'_>,
         shell_cfg: ShellConfig,
         timeout: Option<std::time::Duration>,
         cwd: PathBuf,
@@ -1708,7 +1729,8 @@ impl OsExecutionEnv {
             child.stdout.take(),
             options.on_stdout,
             &mut stdout_buf,
-            streamed.as_ref(),
+            streamed,
+            false,
             &shell_exited,
             cancel,
         );
@@ -1716,7 +1738,8 @@ impl OsExecutionEnv {
             child.stderr.take(),
             options.on_stderr,
             &mut stderr_buf,
-            streamed.as_ref(),
+            streamed,
+            true,
             &shell_exited,
             cancel,
         );
@@ -1844,7 +1867,7 @@ impl Shell for OsExecutionEnv {
         command: &str,
         options: ShellExecOptions<'a>,
     ) -> Result<ShellOutput, ExecutionError> {
-        self.exec_inner(command, options, None).await
+        self.exec_inner(command, options, Streamed::None).await
     }
 
     async fn exec_streamed<'a>(
@@ -1853,7 +1876,18 @@ impl Shell for OsExecutionEnv {
         options: ShellExecOptions<'a>,
         output: tokio::sync::mpsc::Sender<String>,
     ) -> Result<i32, ExecutionError> {
-        self.exec_inner(command, options, Some(output))
+        self.exec_inner(command, options, Streamed::Merged(&output))
+            .await
+            .map(|result| result.exit_code)
+    }
+
+    async fn exec_streamed_tagged<'a>(
+        &'a self,
+        command: &str,
+        options: ShellExecOptions<'a>,
+        output: tokio::sync::mpsc::Sender<(bool, String)>,
+    ) -> Result<i32, ExecutionError> {
+        self.exec_inner(command, options, Streamed::Tagged(&output))
             .await
             .map(|result| result.exit_code)
     }
@@ -1904,8 +1938,15 @@ mod stdin_transport_tests {
             transport: CommandTransport::Stdin,
         };
         let timeout = resolve_timeout(options.timeout)?;
-        env.exec_configured(script, options, None, config, timeout, env.cwd.clone())
-            .await
+        env.exec_configured(
+            script,
+            options,
+            Streamed::None,
+            config,
+            timeout,
+            env.cwd.clone(),
+        )
+        .await
     }
 
     #[test]

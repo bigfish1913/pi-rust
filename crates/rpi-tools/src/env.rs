@@ -544,6 +544,42 @@ pub trait Shell: Send + Sync {
         result.map(|output| output.exit_code)
     }
 
+    /// Like [`Shell::exec_streamed`], but tags each chunk with its source:
+    /// `false` for stdout and `true` for stderr. Used by capture filters that
+    /// must keep per-stream records intact while both pipes are drained.
+    async fn exec_streamed_tagged<'a>(
+        &'a self,
+        command: &str,
+        mut options: ShellExecOptions<'a>,
+        output: tokio::sync::mpsc::Sender<(bool, String)>,
+    ) -> Result<i32, ExecutionError> {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        for (is_stderr, callback) in [
+            (false, &mut options.on_stdout),
+            (true, &mut options.on_stderr),
+        ] {
+            let sender = sender.clone();
+            let mut previous = callback.take();
+            *callback = Some(Box::new(move |text| {
+                if let Some(callback) = previous.as_mut() {
+                    callback(text);
+                }
+                let _ = sender.send((is_stderr, text.to_owned()));
+            }));
+        }
+        drop(sender);
+
+        let forward = async move {
+            while let Some(chunk) = receiver.recv().await {
+                if output.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(self.exec(command, options), forward);
+        result.map(|output| output.exit_code)
+    }
+
     /// Best-effort, never returns `Err`. Mirrors TS `Shell.cleanup`.
     async fn cleanup(&self);
 }
