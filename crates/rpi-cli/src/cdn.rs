@@ -5,6 +5,7 @@ use std::{path::Path, time::Duration};
 
 const CDN_ENV: &str = "RPI_CDN_BASE_URL";
 const GITHUB_DOWNLOAD_PREFIX_ENV: &str = "RPI_GITHUB_DOWNLOAD_PREFIX";
+const GITHUB_MIRROR_TIMEOUT: Duration = Duration::from_secs(45);
 pub(crate) const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(300);
 const CLI_REPOSITORY: &str = "https://github.com/bigfish1913/pi-rust";
 const EXTENSION_REPOSITORY: &str = "https://github.com/pi-rust/rpi-extension";
@@ -247,6 +248,8 @@ pub(crate) async fn download_github_mirror(
         // Use a separate client so authenticated metadata requests and request
         // headers can never carry over to the mirror.
         let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(15))
             .referer(false)
             .user_agent(concat!("rpi/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -264,7 +267,7 @@ pub(crate) async fn download_github_mirror(
             size,
             sha256,
             "GitHub mirror archive",
-            timeout,
+            timeout.min(GITHUB_MIRROR_TIMEOUT),
         )
         .await
         .map(Some)
