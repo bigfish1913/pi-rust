@@ -20,6 +20,9 @@ pub(crate) struct Input {
 }
 
 pub(crate) fn print_text(text: String) {
+    // Mini output is written straight to the terminal (or a pipe); model text
+    // must not carry terminal control sequences.
+    let text = rpi_tui::ansi::sanitize_terminal_text(&text);
     if text.ends_with('\n') {
         print!("{text}");
     } else {
