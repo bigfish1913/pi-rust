@@ -32,7 +32,8 @@ elif args[0] == 'api':
     elif path.endswith('/winget-pkgs'):
         print('{}')
     elif '/contents/' in path:
-        if mode == 'new':
+        if mode in ('new', 'unavailable'):
+            print(json.dumps({'status': '404' if mode == 'new' else '503'}))
             sys.exit(1)
         if 'homebrew-tap' in path:
             data = b'version "9.0.0"\n'
@@ -99,7 +100,18 @@ class ChannelScriptTests(unittest.TestCase):
         sync = next(i for i, call in enumerate(calls) if call[:2] == ["repo", "sync"])
         branch = next(i for i, call in enumerate(calls) if "POST" in call)
         self.assertLess(sync, branch)
+        uploads = [call for call in calls if "PUT" in call]
+        self.assertEqual(len(uploads), 3)
+        for call in uploads:
+            self.assertIn("branch=rpi-" + self.version(), call)
+            self.assertFalse(any(arg.startswith("sha=") for arg in call))
         self.assertEqual(sum(call[:2] == ["pr", "create"] for call in calls), 1)
+
+    def test_winget_read_error_does_not_create_or_overwrite_a_manifest(self):
+        result, calls = self.execute("winget-submit.sh", "unavailable", self.version())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not read", result.stderr)
+        self.assertFalse(any("PUT" in call or call[:2] == ["pr", "create"] for call in calls))
 
     def test_another_forks_same_named_branch_is_not_reused(self):
         result, calls = self.execute("winget-submit.sh", "foreign", self.version())
@@ -135,6 +147,10 @@ class ChannelScriptTests(unittest.TestCase):
 
         result, _ = self.execute("refresh-channels.sh", "release", "9.8.7", cwd=workspace)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        formula = (workspace / "packaging/homebrew/rpi.rb").read_text(encoding="utf-8")
+        table = (workspace / "packaging/README.md").read_text(encoding="utf-8")
+        self.assertEqual(formula.count('sha256 "' + '1' * 64 + '"'), 3)
+        self.assertEqual(table.count('`' + '1' * 64 + '`'), 4)
         packages = json.loads((data / "packages.json").read_text(encoding="utf-8"))
         core = [package for package in packages if package["type"] == "crate"]
         self.assertEqual(len(core), len(original_core_names))
