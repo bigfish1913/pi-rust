@@ -105,7 +105,10 @@ async fn print_to(
         let outcome = match spawn_batch_prompt(&lane, prompt, std::mem::take(&mut images)).await {
             Ok(outcome) => outcome,
             Err(error) => {
-                eprintln!("print run task failed: {error}");
+                eprintln!(
+                    "print run task failed: {}",
+                    rpi_tui::ansi::sanitize_terminal_text(&error.to_string())
+                );
                 return 1;
             }
         };
@@ -116,7 +119,8 @@ async fn print_to(
             persistence_failed = true;
             eprintln!(
                 "session not saved: could not persist {} ({})",
-                failure.what, failure.message
+                rpi_tui::ansi::sanitize_terminal_text(&failure.what),
+                rpi_tui::ansi::sanitize_terminal_text(&failure.message)
             );
         }
         match outcome {
@@ -133,14 +137,22 @@ async fn print_to(
                         if let Some(m) = final_message {
                             if m.stop_reason == StopReason::Error {
                                 if let Some(em) = &m.error_message {
-                                    eprintln!("{em}");
+                                    eprintln!("{}", rpi_tui::ansi::sanitize_terminal_text(em));
                                 }
                             }
                         }
                         if error.code == "SessionStorage" {
-                            eprintln!("{}", session_storage_notice(&error.message));
+                            eprintln!(
+                                "{}",
+                                rpi_tui::ansi::sanitize_terminal_text(&session_storage_notice(
+                                    &error.message
+                                ))
+                            );
                         } else {
-                            eprintln!("run failed: {error:?}");
+                            eprintln!(
+                                "run failed: {}",
+                                rpi_tui::ansi::sanitize_terminal_text(&format!("{error:?}"))
+                            );
                         }
                         None
                     }
@@ -152,7 +164,10 @@ async fn print_to(
                 };
             }
             Err(e) => {
-                eprintln!("prompt rejected: {e}");
+                eprintln!(
+                    "prompt rejected: {}",
+                    rpi_tui::ansi::sanitize_terminal_text(&e.to_string())
+                );
                 return 1;
             }
         }
@@ -163,7 +178,9 @@ async fn print_to(
         match m.stop_reason {
             StopReason::Error => {
                 if let Some(em) = &m.error_message {
-                    eprintln!("{em}");
+                    // Provider errors are untrusted text and land on a
+                    // terminal too, not only in the TUI transcript.
+                    eprintln!("{}", rpi_tui::ansi::sanitize_terminal_text(em));
                 }
                 last_exit = 1;
             }
@@ -172,7 +189,10 @@ async fn print_to(
                 last_exit = 1;
             }
             _ => {
-                let text = assistant_text(m);
+                // Print/console write model text straight to stdout, so the
+                // same terminal-control filtering the TUI applies is needed
+                // here before the bytes reach the user's terminal or pipe.
+                let text = rpi_tui::ansi::sanitize_terminal_text(&assistant_text(m));
                 let newline = if text.ends_with('\n') { "" } else { "\n" };
                 if let Err(error) = write!(out, "{text}{newline}").and_then(|_| out.flush()) {
                     eprintln!("error writing output: {error}");
@@ -6759,6 +6779,39 @@ mod tests {
                 assert!(output.is_empty(), "{stop:?}: {output:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn print_output_strips_terminal_control_sequences() {
+        use rpi_ai::providers::faux::{faux_assistant_message, FauxProvider, FauxScript, FauxStep};
+
+        let script = FauxScript::new();
+        script.append_responses(vec![FauxStep::message(faux_assistant_message(
+            "before \u{1b}[2J after \u{1b}]0;title\u{7}",
+            StopReason::Stop,
+        ))]);
+        let provider = FauxProvider::new(script);
+        let harness = AgentHarness::create(rpi_harness::types::AgentHarnessOptions {
+            model: provider.default_model().clone(),
+            models: vec![provider],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut output = Vec::new();
+        let status = print_to(
+            &harness,
+            Some("prompt".into()),
+            &[],
+            Vec::new(),
+            &mut output,
+        )
+        .await;
+        assert_eq!(status, 0);
+        assert_eq!(
+            output, b"before  after \n",
+            "raw terminal controls reached stdout: {output:?}"
+        );
     }
 
     #[test]
