@@ -124,8 +124,9 @@ hosts and exclusive for replacement, removal and recovery. Native hosts retain
 it through their lifetime, including library keepalives. A first install can
 publish a new resource during an active session. It holds a shared scope lease
 and an exclusive publication lock. Startup and resource reload take a shared
-publication lock while resolving and loading resources. New installs become
-available to later loads. Actual asynchronous library cleanup
+publication lock while resolving and loading resources. Startup holds one guard
+across extension preparation and skill and prompt discovery, so a new package
+is visible to the next load as a unit. Actual asynchronous library cleanup
 retains the lease until API/library teardown is complete. If safe unload cannot be
 established, the library and lease are deliberately retained until process exit.
 They are intentionally coarse: a host

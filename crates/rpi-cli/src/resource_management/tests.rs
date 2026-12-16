@@ -132,17 +132,20 @@ fn first_install_publishes_alongside_live_hosts_but_replacement_waits() {
     }
     let reader = publication_read_lease(&root).unwrap();
     let install = options("install", Kind::Skill, "another", Some(source));
-    assert!(mutate(&root, &install, None).unwrap_err().contains("in use"));
+    assert!(mutate(&root, &install, None)
+        .unwrap_err()
+        .contains("in use"));
     drop(reader);
     let writer = publication_lease(&root, true, true).unwrap();
     let inspect = options("inspect", Kind::Skill, "demo", None);
     assert!(catalog(&root, &inspect).unwrap_err().contains("in use"));
-    assert!(publication_read_lease(&root).err().unwrap().contains("in use"));
-    assert!(
-        mutate(&root, &install, None)
-            .unwrap_err()
-            .contains("in use")
-    );
+    assert!(publication_read_lease(&root)
+        .err()
+        .unwrap()
+        .contains("in use"));
+    assert!(mutate(&root, &install, None)
+        .unwrap_err()
+        .contains("in use"));
     drop(writer);
     drop(host);
     let remove = options("remove", Kind::Skill, "demo", None);
@@ -157,9 +160,15 @@ fn first_extension_install_with_a_live_host_is_visible_to_the_catalog() {
     fs::copy("/bin/echo", &source).unwrap();
     let _host = shared_lease(&root).unwrap();
     let install = options("install", Kind::Extension, "fresh", Some(source.clone()));
-    assert_eq!(mutate(&root, &install, None).unwrap()["outcome"], "installed");
+    assert_eq!(
+        mutate(&root, &install, None).unwrap()["outcome"],
+        "installed"
+    );
     let inspect = options("inspect", Kind::Extension, "fresh", None);
-    assert_eq!(catalog(&root, &inspect).unwrap()["resources"][0]["installed"], true);
+    assert_eq!(
+        catalog(&root, &inspect).unwrap()["resources"][0]["installed"],
+        true
+    );
     let update = options("update", Kind::Extension, "fresh", Some(source));
     assert!(mutate(&root, &update, None).unwrap_err().contains("in use"));
 }
@@ -675,4 +684,54 @@ fn package_artifact_selection_differs_from_skill() {
     // Skill selection is empty regardless of path, which the kind match encodes;
     // this guards the helper boundary the reviewer called out.
     assert!(!is_package_artifact(Path::new("assets/example.dylib")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_retains_publication_guard_until_resource_discovery_finishes() {
+    let (dir, _, source) = fixture();
+    let cwd = dir.path().canonicalize().unwrap();
+    let root = cwd.join(".rpi");
+    let home = crate::config::AgentHome::from_option(Some(cwd.join("agent"))).unwrap();
+    let args = crate::args::Args {
+        no_session: true,
+        no_extensions: true,
+        project_only: true,
+        ..Default::default()
+    };
+    let resolved = crate::provider::resolve(
+        &home,
+        Some("anthropic"),
+        Some(crate::provider::DEFAULT_MODEL_ID),
+        None,
+        Some("fixture"),
+        None,
+    )
+    .unwrap();
+    let prepared = crate::session::prepare_extensions(&home, &args, &cwd, true).unwrap();
+    let install = options("install", Kind::Skill, "demo", Some(source));
+    assert!(mutate(&root, &install, None)
+        .unwrap_err()
+        .contains("in use"));
+
+    let (running, _, _reload) =
+        crate::session::build_prepared(&home, &resolved, &args, &cwd, true, prepared)
+            .await
+            .unwrap();
+    assert!(running.get_resources().await.unwrap().skills.is_none());
+    assert_eq!(
+        mutate(&root, &install, None).unwrap()["outcome"],
+        "installed"
+    );
+    assert!(running.get_resources().await.unwrap().skills.is_none());
+    let (next, _, _reload) = crate::session::build(&home, &resolved, &args, &cwd, true)
+        .await
+        .unwrap();
+    let skills = next.get_resources().await.unwrap().skills.unwrap();
+    assert_eq!(
+        skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>(),
+        ["demo"]
+    );
 }

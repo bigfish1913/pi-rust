@@ -414,6 +414,7 @@ pub struct PreparedExtensions {
     plugin_cleanup: Arc<crate::host::cli_cleanup::PluginCleanupLedger>,
     host_plugin_images: Option<HostPluginImages>,
     resource_leases: Arc<Vec<crate::resource_management::Lease>>,
+    publication_leases: Vec<crate::resource_management::Lease>,
     resource_selection: Option<crate::resource_selection::ResolvedSelection>,
     session_selection: SessionSelection,
     transition_session: Option<Session>,
@@ -666,7 +667,7 @@ fn prepare_extensions_inner(
     crate::native_durable::experimental_epoch::policy(args).map_err(BuildError::HarnessCreate)?;
     let resource_leases = crate::resource_management::host_leases_for(home, cwd)
         .map_err(BuildError::HarnessCreate)?;
-    let _publication_leases = crate::resource_management::startup_publication_leases(home, cwd)
+    let publication_leases = crate::resource_management::startup_publication_leases(home, cwd)
         .map_err(BuildError::HarnessCreate)?;
     let preflight_prepare = StartupSpan::start(Phase::PreflightPrepare);
     let (
@@ -853,6 +854,7 @@ fn prepare_extensions_inner(
         plugin_cleanup,
         host_plugin_images,
         resource_leases,
+        publication_leases,
         resource_selection,
         session_selection,
         transition_session,
@@ -988,8 +990,6 @@ pub async fn build_prepared(
 > {
     let experimental_policy = crate::native_durable::experimental_epoch::policy(args)
         .map_err(BuildError::HarnessCreate)?;
-    let publication_leases = crate::resource_management::startup_publication_leases(home, cwd)
-        .map_err(BuildError::HarnessCreate)?;
     let cwd_str = cwd.to_string_lossy().to_string();
     // Plugin tools get the session's identity injected into every call's
     // arguments (see `rpi_extensions::ToolCallContext`). It is created here,
@@ -999,6 +999,7 @@ pub async fn build_prepared(
         plugin_cleanup,
         host_plugin_images,
         resource_leases,
+        publication_leases,
         resource_selection,
         session_selection: selection,
         transition_session,
@@ -2319,7 +2320,9 @@ where
             Ok(leases) => leases,
             Err(error) => {
                 return ReloadOutcome {
-                    summary: format!("Resource reload failed: {error}. Keeping the currently loaded resources."),
+                    summary: format!(
+                        "Resource reload failed: {error}. Keeping the currently loaded resources."
+                    ),
                     had_warnings: true,
                     details: Vec::new(),
                     had_errors: true,
@@ -3111,13 +3114,14 @@ fn load_extensions_tracked(
             return ExtensionSession::none();
         }
     };
-    let _publication_leases = match crate::resource_management::startup_publication_leases(home, cwd) {
-        Ok(leases) => leases,
-        Err(error) => {
-            eprintln!("warning: refusing extension loading: {error}");
-            return ExtensionSession::none();
-        }
-    };
+    let _publication_leases =
+        match crate::resource_management::startup_publication_leases(home, cwd) {
+            Ok(leases) => leases,
+            Err(error) => {
+                eprintln!("warning: refusing extension loading: {error}");
+                return ExtensionSession::none();
+            }
+        };
     let dirs = startup_extension_dirs(home, args, cwd, project_trusted);
     load_extensions_from_dirs(
         home,
