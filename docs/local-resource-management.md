@@ -120,9 +120,12 @@ Removal verifies the recorded inventory before deleting.
 ## Publication, leases and failure
 
 A persistent `.resource-lease` OS advisory lock per scope is shared by native
-hosts and exclusive for mutations (including overlapping old installer/package
-commands). Leases are acquired before validation/loading and retained through
-host lifetime, including library keepalives. Actual asynchronous library cleanup
+hosts and exclusive for replacement, removal and recovery. Native hosts retain
+it through their lifetime, including library keepalives. A first install can
+publish a new resource during an active session. It holds a shared scope lease
+and an exclusive publication lock. Startup and resource reload take a shared
+publication lock while resolving and loading resources. New installs become
+available to later loads. Actual asynchronous library cleanup
 retains the lease until API/library teardown is complete. If safe unload cannot be
 established, the library and lease are deliberately retained until process exit.
 They are intentionally coarse: a host
@@ -143,7 +146,7 @@ exposing a mutator's half-publication. If the first persistent lock appears duri
 an initially lock-free observation, that observation is rejected for retry.
 
 The facade stages snapshots and metadata on the destination filesystem and uses
-rename/backup publication under the exclusive lease, following the existing
+rename/backup publication under the writer lock, following the existing
 native install transaction pattern. A bounded rollback journal precedes activation.
 Failure restores old bytes and receipts; a crash leaves a journal and blocks new
 host startup until `rpi package recover` rolls it back under the same exclusion.

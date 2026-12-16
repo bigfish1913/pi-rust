@@ -333,11 +333,20 @@ impl Lease {
         exclusive: bool,
         create: bool,
     ) -> std::result::Result<Option<Self>, LeaseError> {
+        Self::acquire_named(root, LEASE, exclusive, create)
+    }
+
+    fn acquire_named(
+        root: &Path,
+        name: &str,
+        exclusive: bool,
+        create: bool,
+    ) -> std::result::Result<Option<Self>, LeaseError> {
         checked_path(root)?;
         if create {
             fs::create_dir_all(root).map_err(err)?;
         }
-        let path = root.join(LEASE);
+        let path = root.join(name);
         checked_path(&path)?;
         let file = match OpenOptions::new()
             .read(true)
@@ -395,17 +404,49 @@ pub(crate) fn host_leases_for(
     home: &crate::config::AgentHome,
     cwd: &Path,
 ) -> Result<Arc<Vec<Lease>>> {
+    resource_roots(home, cwd)?
+        .iter()
+        .map(|root| shared_lease(root))
+        .collect::<Result<Vec<_>>>()
+        .map(Arc::new)
+}
+
+fn resource_roots(home: &crate::config::AgentHome, cwd: &Path) -> Result<Vec<PathBuf>> {
     let mut roots = vec![
         Scope::Project.root(home, cwd)?,
         Scope::Global.root(home, cwd)?,
     ];
     roots.sort();
     roots.dedup();
-    let mut leases = Vec::new();
-    for root in roots {
-        leases.push(shared_lease(&root)?);
-    }
-    Ok(Arc::new(leases))
+    Ok(roots)
+}
+
+fn publication_lease(root: &Path, exclusive: bool, create: bool) -> Result<Option<Lease>> {
+    Lease::acquire_named(
+        root,
+        crate::install::NATIVE_PACKAGES_LOCK_FILE,
+        exclusive,
+        create,
+    )
+    .map_err(Into::into)
+}
+
+pub(crate) fn publication_read_lease(root: &Path) -> Result<Lease> {
+    let lease = publication_lease(root, false, true)?.ok_or("missing resource publication lock")?;
+    ensure_complete(root)?;
+    Ok(lease)
+}
+
+// Startup takes a short read guard while resolving and loading resources. Active
+// sessions retain only the lifetime guards that protect existing resource bytes.
+pub(crate) fn startup_publication_leases(
+    home: &crate::config::AgentHome,
+    cwd: &Path,
+) -> Result<Vec<Lease>> {
+    resource_roots(home, cwd)?
+        .iter()
+        .map(|root| publication_read_lease(root))
+        .collect()
 }
 fn observation_lease(root: &Path) -> Result<(Option<Lease>, bool)> {
     // Retain the idle exclusive probe, or a shared lease alongside hosts.
@@ -1218,8 +1259,10 @@ pub(crate) fn preflight_published_update(name: &str) -> Result<()> {
     let cwd = std::env::current_dir().map_err(err)?;
     let root = Scope::Global.root(&crate::config::AgentHome::process(), &cwd)?;
     let (_lease, _) = observation_lease(&root)?;
+    let publication = publication_lease(&root, false, false)?;
     ensure_complete(&root)?;
     let inventory = receipts(&root)?;
+    confirm_publication_observation(&root, &publication)?;
     let previous = inventory
         .resources
         .iter()
@@ -1240,7 +1283,23 @@ fn require_published_release<'a>(previous: Option<&'a Receipt>, name: &str) -> R
 }
 
 fn mutate(root: &Path, o: &Options, release: Option<&str>) -> Result<Value> {
-    let _lease = mutation_lease(root)?;
+    let installing = o.op == "install";
+    let _lease = if installing {
+        shared_lease(root)?
+    } else {
+        mutation_lease(root)?
+    };
+    let _publication = if installing {
+        publication_lease(root, true, true)?
+    } else {
+        None
+    };
+    ensure_complete(root)?;
+    let _package_registry = if installing && o.kind == Some(Kind::Package) {
+        Lease::acquire_named(root, "packages.lock", true, true)?
+    } else {
+        None
+    };
     let mut r = receipts(root)?;
     let mut p = packages(root)?;
     let native: Vec<crate::install::InstalledNativePackage> =
@@ -1500,9 +1559,23 @@ fn selectable(root: &Path, scope: Scope, r: &Receipt) -> Value {
         Kind::Extension => json!({"extensions":[root.join(&r.target)]}),
     }
 }
+fn confirm_publication_observation(root: &Path, guard: &Option<Lease>) -> Result<()> {
+    // If the persistent lock was created during traversal, retry under it.
+    if guard.is_none()
+        && root
+            .join(crate::install::NATIVE_PACKAGES_LOCK_FILE)
+            .try_exists()
+            .map_err(err)?
+    {
+        return Err("resource publication initialized during observation; retry".into());
+    }
+    Ok(())
+}
+
 fn catalog(root: &Path, o: &Options) -> Result<Value> {
     checked_path(root)?;
     let (_observation_lease, busy) = observation_lease(root)?;
+    let publication = publication_lease(root, false, false)?;
     let r = receipts(root)?;
     let p = if o.kind.is_none_or(|kind| kind == Kind::Package) {
         packages(root)?
@@ -1583,6 +1656,7 @@ fn catalog(root: &Path, o: &Options) -> Result<Value> {
             items.push(json!({"kind":kind,"scope":scope,"identity":format!("{}:{}:{}",if scope==Scope::Project{"project"}else{"global"},kind.dir(),name),"name":name,"source":pkg.map(|p|p.source.clone()).or_else(||ext.and_then(|p|p.source.clone())),"version":pkg.and_then(|p|if p.version.is_empty(){None}else{Some(&p.version)}).or_else(||ext.filter(|p|!p.version.trim().is_empty()).map(|p|&p.version)),"ownership":if pkg.is_some()||ext.is_some(){"legacy-native"}else{"unmanaged"},"installed":pkg.is_some()||ext.is_some(),"inUse":busy,"loaded":null,"applied":null,"path":entry.path(),"observed":inv.ok(),"diagnostics":diagnostics}));
         }
     }
+    confirm_publication_observation(root, &publication)?;
     if o.op == "inspect" && items.is_empty() {
         return Err("resource not found".into());
     }

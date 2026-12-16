@@ -114,6 +114,57 @@ fn published_package_update_requires_an_owned_release_and_a_newer_version() {
 }
 
 #[test]
+fn first_install_publishes_alongside_live_hosts_but_replacement_waits() {
+    let (_dir, root, source) = fixture();
+    let host = shared_lease(&root).unwrap();
+    for kind in [Kind::Package, Kind::Skill] {
+        let install = options("install", kind, "demo", Some(source.clone()));
+        assert_eq!(
+            mutate(&root, &install, None).unwrap()["outcome"],
+            "installed"
+        );
+        assert_eq!(
+            mutate(&root, &install, None).unwrap()["outcome"],
+            "unchanged"
+        );
+        let remove = options("remove", kind, "demo", None);
+        assert!(mutate(&root, &remove, None).unwrap_err().contains("in use"));
+    }
+    let reader = publication_read_lease(&root).unwrap();
+    let install = options("install", Kind::Skill, "another", Some(source));
+    assert!(mutate(&root, &install, None).unwrap_err().contains("in use"));
+    drop(reader);
+    let writer = publication_lease(&root, true, true).unwrap();
+    let inspect = options("inspect", Kind::Skill, "demo", None);
+    assert!(catalog(&root, &inspect).unwrap_err().contains("in use"));
+    assert!(publication_read_lease(&root).err().unwrap().contains("in use"));
+    assert!(
+        mutate(&root, &install, None)
+            .unwrap_err()
+            .contains("in use")
+    );
+    drop(writer);
+    drop(host);
+    let remove = options("remove", Kind::Skill, "demo", None);
+    assert_eq!(mutate(&root, &remove, None).unwrap()["outcome"], "removed");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn first_extension_install_with_a_live_host_is_visible_to_the_catalog() {
+    let (dir, root, _) = fixture();
+    let source = dir.path().join("fixture.dylib");
+    fs::copy("/bin/echo", &source).unwrap();
+    let _host = shared_lease(&root).unwrap();
+    let install = options("install", Kind::Extension, "fresh", Some(source.clone()));
+    assert_eq!(mutate(&root, &install, None).unwrap()["outcome"], "installed");
+    let inspect = options("inspect", Kind::Extension, "fresh", None);
+    assert_eq!(catalog(&root, &inspect).unwrap()["resources"][0]["installed"], true);
+    let update = options("update", Kind::Extension, "fresh", Some(source));
+    assert!(mutate(&root, &update, None).unwrap_err().contains("in use"));
+}
+
+#[test]
 fn leases_distinguish_contention_from_errors_and_keep_observation_guard() {
     let (_dir, root, _) = fixture();
     let (guard, busy) = observation_lease(&root).unwrap();
