@@ -146,6 +146,8 @@ pub enum Command {
     },
     /// List extension slash commands (name and description).
     GetCommands,
+    /// List the names of skills loaded in this session.
+    GetAvailableSkills,
     /// Invoke an extension handler and return its JSON result as response data.
     /// `command` accepts a registered name with or without a leading slash.
     #[serde(rename = "execute_command")]
@@ -416,6 +418,7 @@ pub const SUPPORTED_COMMANDS: &[&str] = &[
     "get_changelog",
     "set_session_name",
     "get_commands",
+    "get_available_skills",
     "list_package_commands",
     "invoke_package_command",
     "execute_command",
