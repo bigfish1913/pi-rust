@@ -117,12 +117,19 @@ impl ExecutionBinding {
     }
 
     fn bound_model(&self, requested: &Model) -> Option<&Model> {
-        self.models.iter().find(|model| {
-            requested.provider == self.provider_id
-                && model.provider == requested.provider
+        if requested.provider != self.provider_id {
+            return None;
+        }
+        let mut matches = self.models.iter().filter(|model| {
+            model.provider == requested.provider
                 && model.api == requested.api
                 && model.id.eq_ignore_ascii_case(&requested.id)
-        })
+        });
+        if let Some(exact) = matches.clone().find(|model| model.id == requested.id) {
+            return Some(exact);
+        }
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
     }
 
     pub fn binds(&self, requested: &Model) -> bool {
@@ -284,4 +291,32 @@ mod tests {
             .unwrap()
             .contains("secret"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn case_distinct_models_keep_their_bound_endpoints() {
+    let models = vec![
+        Model::new(
+            "foo",
+            "Lower",
+            rpi_ai::Api::AnthropicMessages,
+            "gateway",
+            "https://lower.example.test",
+        ),
+        Model::new(
+            "FoO",
+            "Upper",
+            rpi_ai::Api::AnthropicMessages,
+            "gateway",
+            "https://upper.example.test",
+        ),
+    ];
+    let binding = ExecutionBinding::new("gateway", models, RequestAuth::None, None);
+    let selected = &binding.descriptors()[1];
+    let (bound, _) = binding
+        .prepare(selected, &SimpleStreamOptions::default())
+        .unwrap();
+    assert_eq!(bound.id, "FoO");
+    assert_eq!(bound.base_url, "https://upper.example.test");
 }
