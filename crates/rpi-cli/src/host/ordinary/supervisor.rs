@@ -1228,6 +1228,7 @@ impl Backend {
             "get_history" => crate::modes::rpc_get_history(&lane, harness, msg).await,
             "get_session_tree" => crate::rpc::session_tree::page(harness, msg).await,
             "get_available_models" => Ok(crate::modes::rpc_get_available_models(&self.area_models)),
+            "get_available_skills" => crate::modes::rpc_get_available_skills(harness).await,
             "get_commands" => {
                 let scope = self
                     .extensions
