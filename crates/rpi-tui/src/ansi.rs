@@ -24,6 +24,23 @@ pub fn strip_ansi(s: &str) -> String {
     result
 }
 
+/// Sanitize untrusted text before it is rendered.
+///
+/// Removes ANSI escape sequences and non-printable control characters so model
+/// output, tool arguments, and file contents cannot drive the terminal (clear
+/// the screen, move the cursor, set the title, write the clipboard). Newlines
+/// and tabs survive: markdown blocks and code indentation rely on them, and the
+/// UI adds its own SGR styling after this pass.
+pub fn sanitize_terminal_text(s: &str) -> String {
+    let mut result = String::with_capacity(s.len());
+    for_each_visible_char(s, |_, ch| {
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            result.push(ch);
+        }
+    });
+    result
+}
+
 /// Visit visible characters with their byte offsets in the original line.
 pub(crate) fn for_each_visible_char(s: &str, mut visit: impl FnMut(usize, char)) {
     let mut chars = s.char_indices().peekable();
@@ -208,6 +225,27 @@ mod tests {
         assert_eq!(strip_ansi("hello"), "hello");
         assert_eq!(strip_ansi("\x1b[31mhello\x1b[0m"), "hello");
         assert_eq!(strip_ansi("\x1b[1;31mhello\x1b[0m"), "hello");
+    }
+
+    #[test]
+    fn sanitize_removes_terminal_control_sequences() {
+        assert_eq!(sanitize_terminal_text("before\x1b[2Jafter"), "beforeafter");
+        assert_eq!(
+            sanitize_terminal_text("a\x1b]0;title\x07b"),
+            "ab",
+            "OSC must not reach the terminal"
+        );
+        assert_eq!(sanitize_terminal_text("a\rb\x08c\x07d"), "abcd");
+        assert_eq!(sanitize_terminal_text("csi\u{9b}31m"), "csi31m");
+    }
+
+    #[test]
+    fn sanitize_keeps_layout_whitespace() {
+        assert_eq!(sanitize_terminal_text("one\ntwo\tthree"), "one\ntwo\tthree");
+        assert_eq!(
+            sanitize_terminal_text("keep \u{4f60}\u{597d}"),
+            "keep \u{4f60}\u{597d}"
+        );
     }
 
     #[test]

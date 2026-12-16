@@ -462,6 +462,15 @@ impl SelectList {
         width: usize,
         primary_column_width: usize,
     ) -> String {
+        // Labels come from session names, model catalogs, and extension UIs;
+        // any of them can contain terminal control sequences. Sanitize the
+        // rendered copy while keeping the raw value for selection/filtering.
+        let label =
+            normalize_single_line(&crate::ansi::sanitize_terminal_text(item.display_value()));
+        let description = item
+            .description
+            .as_deref()
+            .map(crate::ansi::sanitize_terminal_text);
         let prefix = if self.multi_select {
             let marker = if self.is_selected_value(&item.value) {
                 "x"
@@ -481,14 +490,14 @@ impl SelectList {
         let prefix_width = visible_width(&prefix);
 
         // Handle description
-        if let Some(ref description) = item.description {
+        if let Some(ref description) = description {
             if width > 40 {
                 let effective_primary =
                     primary_column_width.min(width.saturating_sub(prefix_width + 4));
                 let max_primary = effective_primary.saturating_sub(PRIMARY_COLUMN_GAP).max(1);
 
                 let truncated_value =
-                    self.truncate_primary(item, is_selected, max_primary, effective_primary);
+                    self.truncate_primary(&label, is_selected, max_primary, effective_primary);
                 let value_width = visible_width(&truncated_value);
                 let spacing = " ".repeat(effective_primary.saturating_sub(value_width).max(1));
 
@@ -513,7 +522,7 @@ impl SelectList {
 
         // No description or not enough space
         let max_width = width.saturating_sub(prefix_width + 2);
-        let truncated = self.truncate_primary(item, is_selected, max_width, max_width);
+        let truncated = self.truncate_primary(&label, is_selected, max_width, max_width);
 
         if is_selected {
             (self.theme.selected_text)(&format!("{}{}", prefix, truncated))
@@ -525,13 +534,11 @@ impl SelectList {
     /// Truncate primary text.
     fn truncate_primary(
         &self,
-        item: &SelectItem,
+        display: &str,
         _is_selected: bool,
         max_width: usize,
         column_width: usize,
     ) -> String {
-        let display = item.display_value();
-
         if let Some(ref truncate_fn) = self.layout.truncate_primary {
             truncate_fn(display, max_width, column_width)
         } else {
@@ -603,12 +610,25 @@ impl Component for SelectList {
 
 /// Normalize text to a single line.
 fn normalize_single_line(text: &str) -> String {
-    text.replace(['\r', '\n'], " ").trim().to_string()
+    text.replace(['\r', '\n', '\t'], " ").trim().to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_and_descriptions_cannot_drive_the_terminal() {
+        use crate::ansi::strip_ansi;
+        let items = vec![SelectItem::new("v", "PWNED \u{1b}[2J\nline\tlabel")
+            .with_description("desc \u{1b}]0;title\u{7}")];
+        let list = SelectList::new(items, 5);
+        let rendered = list.render(80).join("\n");
+        assert!(!rendered.contains("\u{1b}[2J"), "raw CSI: {rendered:?}");
+        assert!(!rendered.contains("\u{1b}]0;"), "raw OSC: {rendered:?}");
+        assert!(strip_ansi(&rendered).contains("PWNED"), "{rendered:?}");
+        assert!(strip_ansi(&rendered).contains("desc"), "{rendered:?}");
+    }
 
     #[test]
     fn test_select_list_new() {

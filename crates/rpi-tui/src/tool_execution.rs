@@ -358,12 +358,13 @@ impl ToolExecutionComponent {
                 rows.push(colors.muted.fg("   No tasks"));
             }
             for (text, status) in todos {
+                let text = crate::ansi::sanitize_terminal_text(text);
                 let (mark, color) = match status.as_str() {
                     "completed" => ("[✓]", colors.muted),
                     "in_progress" => ("[•]", colors.accent),
                     _ => ("[ ]", colors.tool_output),
                 };
-                for (index, line) in wrap_text_with_ansi(text, width.saturating_sub(7).max(1))
+                for (index, line) in wrap_text_with_ansi(&text, width.saturating_sub(7).max(1))
                     .into_iter()
                     .enumerate()
                 {
@@ -442,11 +443,13 @@ impl ToolExecutionComponent {
         // instead of the raw `{"path":"..."}` blob — see `parse_args_summary`.
         // The verbose JSON still shows in the expanded args block below.
         let chevron = if *expanded { "▾" } else { "▸" };
-        let label = display_title
-            .as_deref()
-            .map(str::to_string)
-            .unwrap_or_else(|| tools::tool_label(&name));
-        let summary = tools::parse_args_summary(&name, &args);
+        let label = crate::ansi::sanitize_terminal_text(
+            &display_title
+                .as_deref()
+                .map(str::to_string)
+                .unwrap_or_else(|| tools::tool_label(&name)),
+        );
+        let summary = crate::ansi::sanitize_terminal_text(&tools::parse_args_summary(&name, &args));
         // Calculate elapsed time
         let elapsed_str = if *status == ToolStatus::Running {
             // Regular-mode transcript headers must stay stable when they enter
@@ -515,11 +518,8 @@ impl ToolExecutionComponent {
         // compact summary already lives in the header, so this is the
         // "show me everything" path for debugging a tool call.
         if *expanded && !args.is_empty() && args.trim() != "{}" {
-            let args_line = format!(
-                "{} {}",
-                colors.muted.fg("args:"),
-                colors.dim.fg(&pretty_args(&args))
-            );
+            let pretty = crate::ansi::sanitize_terminal_text(&pretty_args(&args));
+            let args_line = format!("{} {}", colors.muted.fg("args:"), colors.dim.fg(&pretty));
             for part in wrap_text_with_ansi(&args_line, content_width) {
                 lines.push(panel.line(&part));
             }
@@ -685,6 +685,7 @@ fn render_skill(
     width: usize,
 ) -> Vec<String> {
     let bg = colors.custom_message_bg;
+    let name = crate::ansi::sanitize_terminal_text(name);
     let label = crate::ansi::bold("[skill]");
     // Upstream's `Box(1, 1, bg)` — one column of horizontal padding on each
     // side, one blank background row top and bottom.
@@ -699,7 +700,7 @@ fn render_skill(
         let line = format!(
             "{pad}{} {} {}",
             colors.custom_message_label.fg(&label),
-            colors.custom_message_text.fg(name),
+            colors.custom_message_text.fg(&name),
             colors.dim.fg("(Ctrl+O to expand)"),
         );
         out.push(apply_background_to_line(&line, width, |s| bg.bg(s)));
@@ -717,7 +718,7 @@ fn render_skill(
         |s| bg.bg(s),
     ));
 
-    let header = format!("{pad}{}", colors.custom_message_text.fg(&bold(name)));
+    let header = format!("{pad}{}", colors.custom_message_text.fg(&bold(&name)));
     out.push(apply_background_to_line(&header, width, |s| bg.bg(s)));
     out.push(apply_background_to_line("", width, |s| bg.bg(s)));
 
@@ -1686,6 +1687,26 @@ mod tests {
             assert_eq!(crate::utils::visible_width(line), 16);
             assert!(plain.starts_with("  ") && plain.ends_with("  "));
         }
+    }
+
+    #[test]
+    fn tool_call_arguments_cannot_drive_the_terminal() {
+        // A model controls the arguments. The compact header parses the JSON
+        // value, so an OSC/CSI there must be stripped instead of reaching the
+        // terminal (title changes, clear-screen, clipboard writes).
+        // The value contains a raw ESC (what the host sees after decoding the
+        // provider's JSON escapes); the display-only parser keeps it verbatim.
+        let args = "{\"command\":\"echo \u{1b}]0;PWNED\u{7} \u{1b}[2J hi\"}";
+        let tool = ToolExecutionComponent::new("bash", args);
+        tool.set_result("plain output", false);
+        let rendered = tool.render(80).join("\n");
+        assert!(!rendered.contains("\u{1b}]0;"), "raw OSC: {rendered:?}");
+        assert!(!rendered.contains("\u{1b}[2J"), "raw CSI: {rendered:?}");
+        assert!(
+            !rendered.contains("PWNED"),
+            "payload survived: {rendered:?}"
+        );
+        assert!(strip_ansi(&rendered).contains("echo"), "{rendered:?}");
     }
 
     #[test]
