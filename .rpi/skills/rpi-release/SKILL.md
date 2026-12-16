@@ -1,184 +1,67 @@
 ---
 name: rpi-release
-description: 发布 rpi Rust workspace 的版本，包含预检、版本递增、Git tag、GitHub Release、crates.io、安装渠道、官网部署，以及发布后合并 main 和创建下一个版本分支。用于用户请求发布新版本、打 tag、发布 crates 或整理 release 流程时。
+description: 准备和核验 rpi Rust workspace 的正式版 Release PR、预览版和发布失败恢复。用于发布新版本、打 tag、检查 crates.io、GitHub Release、npm、安装渠道和官网部署，或整理发布流程。
 ---
 
 # rpi 发布流程
 
-## 目标
+## 先确认发布目标
 
-日常发布使用 Release PR：普通 PR（包括 fork PR）不修改版本号；合并 main 并通过 CI 后，
-release-plz 自动准备统一版本和 CHANGELOG。维护者合并 Release PR 后，CI 自动发布九个
-crate、五个平台二进制、Homebrew/Scoop，并向 Microsoft winget 提交 PR。
-实现入口为 `.github/workflows/release.yml`，配置及凭据见 `docs/maintaining/releasing.md`。
-不要把普通 PR 的合并当作直接发布许可，也不要在 fork/PR 事件中使用发布密钥。
-
-以下 Task 命令保留为手动发布与失败恢复工具；不要与正在进行的自动发布重复执行。
-
-本项目的标准发布入口是根目录的 `Taskfile.yml`：
-
-```bash
-task publish
-```
-
-它会按依赖顺序完成版本更新、测试/校验、提交、tag、推送、GitHub Release 资产、安装渠道、crates.io 和官网部署。
-
-## 发布前检查
-
-1. 确认当前分支、远端和工作区：
-
-   ```bash
-   git status --short --branch
-   git remote -v
-   git log -5 --oneline --decorate
-   ```
-
-2. 不要擅自丢弃未提交修改。若用户要求“全部提交并发布”，先检查 diff，再运行测试，最后统一提交。
-3. 确认版本和 tag：
-
-   ```bash
-   grep '^version' Cargo.toml | head -1
-   git tag --sort=-version:refname | head
-   ```
-
-4. 预览发布计划，不产生修改：
-
-   ```bash
-   task publish -- --dry-run
-   ```
-
-## 常用发布命令
-
-自动递增 patch 版本：
-
-```bash
-task publish
-```
-
-指定版本：
-
-```bash
-task publish RELEASE_VERSION=0.3.16
-```
-
-递增 minor/major：
-
-```bash
-task publish RELEASE_BUMP=minor
-task publish RELEASE_BUMP=major
-```
-
-跳过交互确认（只有用户明确授权时使用）：
-
-```bash
-task publish RELEASE_VERSION=0.3.16 -- --yes
-```
-
-`--` 后的参数会转发给 `scripts/release.sh`。可用阶段参数：
-
-- `--dry-run`：只打印计划
-- `--yes`：跳过 crates/site 确认
-- `--only a,b`：只执行指定阶段
-- `--from phase`：从指定阶段恢复
-- `--skip a,b`：跳过阶段
-- `--date YYYY-MM-DD`：指定 changelog/release 日期
-
-## 标准阶段
-
-发布脚本通常按以下顺序执行：
-
-1. `preflight`：要求工作区干净、版本/tag 未占用
-2. `bump`：更新 workspace 版本和内部依赖
-3. `changelog`：切分 Unreleased changelog
-4. `docs`：同步 embedded docs
-5. `validate`：校验所有 crate 版本
-6. `commit`：提交 release commit
-7. `tag`：创建 `vX.Y.Z`
-8. `push`：推送分支和 tag
-9. `wait`：等待 GitHub Release 二进制资产及 checksum
-10. `channels`：刷新 Homebrew/Scoop/winget/site manifest
-11. `commit-channels`：提交渠道更新
-12. `taps`：推送 Homebrew/Scoop 渠道
-13. `winget`：创建 winget PR
-14. `crates`：按依赖顺序发布 crates.io
-15. `site`：部署官网
-
-## 发布失败恢复
-
-不要重复 bump 版本；使用当前已经准备好的版本从失败阶段继续。并非所有阶段都能直接重跑：`tag` 已存在时不可重建，winget 的文件 PUT 重跑需要现有文件的 SHA。
-
-```bash
-task publish RELEASE_BUMP=none -- --from push --yes
-```
-
-或：
-
-```bash
-task publish RELEASE_VERSION=0.3.16 -- --from channels --yes
-task publish RELEASE_VERSION=0.3.16 -- --only crates,site --yes
-```
-
-## 本次发布经验（0.3.16）
-
-- 长时间发布建议输出到 `.deploy/release-X.Y.Z-resume.log`，完成后检查退出码和各阶段日志；不要把命令超时当成测试通过。
-- `winget-submit.sh` 可能因 fork 尚未包含 upstream master 的提交而创建分支失败，并被误报为“branch may already exist”。先用 `gh api repos/<owner>/winget-pkgs/git/refs/heads/rpi-X.Y.Z` 确认分支真的存在；更新 fork 后使用有效的 commit SHA 创建分支。必要时从 fork 的 master 创建，但必须检查 PR diff 仅包含预期 manifests。
-- 已存在的 winget manifest 再次 PUT 时需要 SHA；已存在的 PR 不要重复创建。winget 成功后可从 `crates` 阶段继续。
-- `commit-channels` 之后脚本没有再次推送主仓库分支。发布结束必须执行 `git push origin HEAD`，确保安装渠道提交也在远端。
-- 发布 skill 中的版本号是示例；每次按当前 workspace、tag 和用户要求重新确认版本，不要机械复用。
-
-## 发布后合并与创建下一分支
-
-假设发布分支是 `feature-0.3.16`，发布成功后：
-
-```bash
-# 更新本地远端引用
-git fetch origin
-
-# 切换 main 并快进到远端最新状态
-git switch main
-git pull --ff-only origin main
-
-# 合并发布分支
-git merge --no-ff feature-0.3.16 -m "merge release 0.3.16"
-git push origin main
-
-# 从 main 创建下一个版本分支
-git switch -c feature-0.3.17
-git push -u origin feature-0.3.17
-```
-
-如果仓库约定使用 fast-forward 合并，先确认后再省略 `--no-ff`。若 main 有新的远端提交，先停止并处理冲突，不要强推。
-
-## 权限和凭据
-
-发布需要：
-
-- GitHub `gh auth status` 可写仓库权限
-- git push 权限
-- crates.io 的 `cargo login` token
-- 官网部署所需 SSH 权限
-- Homebrew/Scoop/winget 渠道操作权限
-
-检查：
-
-```bash
-gh auth status
-cargo login --help
-```
-
-不要把 token、API key 或 SSH 私钥写入仓库。
-
-## 交付检查
-
-发布结束后确认：
+- 日常正式版走 GitHub Actions 的 Release PR 流程。查询流程或排查状态时只读检查。手动触发 `main` 的 CI 可能自动合并并发布，先确认用户已授权发布。
+- 普通 PR（包括 fork PR）不改版本。纯文档更新无需发版，内嵌文档有变化时运行 `sh scripts/sync-embedded-docs.sh`。不要在 PR 或 fork 中使用发布密钥。
+- 宿主正式版和预览版均限 `1.x`。若 release-plz 要求升主版本，先恢复 Rust API 兼容性再重试，不能把破坏性变更改标为 minor 或 patch。独立扩展自行管理版本。
+- 从仓库根目录检查分支、远端稳定 tag、待合并的 Release PR 和正在执行的工作流。保留未提交修改，避免重复发布。旧分支或浅克隆可能缺少最新流程和 tag。
 
 ```bash
 git status --short --branch
-git tag --list 'v0.3.16'
-git ls-remote --tags origin v0.3.16
-git ls-remote --heads origin main feature-0.3.17
-cargo install rpi-cli --version 0.3.16
-rpi --version
+git log -1 --oneline --decorate
+git ls-remote --heads origin main
+git ls-remote --tags --refs origin 'v*' | grep -E 'refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V -k2 | tail -5
+gh pr list -R bigfish1913/pi-rust --base main --search 'head:release-plz-'
+gh run list -R bigfish1913/pi-rust --workflow ci.yml --branch main --limit 5
+gh release list -R bigfish1913/pi-rust --limit 5
 ```
 
-如果 winget 只是提交 PR，不要声称它已经进入 winget 主仓库；需要等待微软仓库审核合并。
+以最新 `main` 的 `docs/maintaining/releasing.md`、`.github/workflows/ci.yml`、`.github/workflows/release.yml` 和 `scripts/release-automation.py` 为准。凭据配置见发布文档，不在日志、提交或 PR 中写入密钥。
+
+## 正式版
+
+1. CI 每天北京时间 00:00 在 `main` 运行。从 2026-12-08 起每隔三个上海自然日允许定时准备 Release PR，按原始工作流创建时间判断。普通 PR 合并只触发常规 CI。要提前准备，在 **Actions → CI → Run workflow** 选择 `main`，启用 `prepare_release`，保持 `publish_preview` 关闭。
+2. CI 通过后，release-plz 根据 `release-plz.toml` 创建或更新同仓库的 `release-plz-*` 草稿 PR，统一版本并生成根目录 CHANGELOG。没有可发布变更时不新建发布。`scripts/sync-release-pr.sh` 同步内嵌文档、校验并将 PR 标为 ready。准备失败时修复并重跑，不要手动把未完成的草稿改为 ready。
+3. 配置 `RPI_AUTOMERGE_APP_ID` 时，定时和手动准备都通过 **Merge automation PR** 校验 PR 来源、变更范围、完整 head SHA 和最新 `main` 基线后 squash 合并。基线过期时重新准备。未配置 App 时，定时任务申请 GitHub Auto-merge，手动准备的 PR 由维护者合并。
+4. 合并后等待 `main` 的完整 CI 通过。发布脚本核实受测提交正是上游 Release PR 的合并提交，并检查 CHANGELOG、版本和 tag。新版本须高于已有稳定 tag，同一提交可重试，禁止移动已有 tag。
+5. `release-helper.rs` 按依赖顺序校验并发布 11 个核心 crate 到 crates.io，然后在受测提交创建 `vX.Y.Z`。`release.yml` 直接调用 `release-binaries.yml`，构建并验证 6 个目标（Linux x64 GNU、x64 musl、ARM64 GNU，macOS ARM64、x64，Windows x64）。GitHub Release 先上传归档和 `.sha256`，最后发布 `rpi-release.json`。
+6. npm 通过 OIDC 发布 `@bigfishnpm/rpi`，安装渠道更新 Homebrew、Scoop 并提交 Microsoft winget PR。配置 RustFS 后另行镜像到 CDN。逐项核对结果，winget 提交后仍需上游审核。官网单独使用 `task rpi-deploy` 部署。
+
+如需指定正式版本且已配置合并 App，从最新 `main` 创建同仓库 `release-plz-*` 分支。按发布文档同步版本、锁文件、CHANGELOG、README 徽章和内嵌文档，提交并校验后创建面向 `main` 的 ready PR。在 `main` 运行 **Merge automation PR**，传入 `number` 和完整的 `head` SHA。后续仍由 `main` CI 发布。
+
+## 预览版
+
+推送到 `preview` 只做校验。发布时在 **Actions → CI → Run workflow** 选择 `preview`，启用 `publish_preview`。默认将 workspace 的 patch 加一，也可用 `preview_version` 指定 `1.x` 的 `X.Y.Z` 基础版本。生成 `vX.Y.Z-preview.N` GitHub 预发布版，跳过 release-plz、crates.io、npm、Homebrew、Scoop 和 winget。通过 `rpi update preview` 安装。
+
+## 失败恢复与验收
+
+先检查原运行的失败步骤、已发布版本与 tag 指向。优先重试失败环节，避免重复递增版本。重跑旧 CI 使用原提交的工作流，需要新版修复时用 `main` 上的对应恢复入口。
+
+| 失败环节 | 恢复方式 |
+| --- | --- |
+| crates.io 或建 tag | 在 Release PR 合并后的原始 `main` CI 中重跑失败任务。已发布的 crate 会跳过，已有 tag 必须指向同一提交。 |
+| 二进制或 GitHub Release | 在 `main` 运行 **Release binaries**，传入已有正式 `tag`。成功后也会触发 npm 和安装渠道。 |
+| 仅 RustFS 镜像 | 在 **Release binaries** 传入已有 `tag` 并启用 `mirror_only`。 |
+| npm | 在 `main` 运行 **Release npm package**，传入已有正式 `tag`。 |
+| Homebrew、Scoop 或 winget | 在 `main` 运行 **Release install channels**，传入已有正式 `tag`。检查已有 winget PR，已关闭的提交需人工核实。 |
+
+核对远端 tag、GitHub Release 的归档、校验文件和清单，以及各 crate 和安装渠道的实际版本。**Release channel drift** 每日或手动检查渠道差异，查看对应 issue 和 winget PR 状态。报告已完成、失败和等待审核的项目。
+
+## 本地手动发布工具
+
+仅在明确需要本地发布或恢复时使用 `Taskfile.yml` 和 `scripts/release.sh`。先同步稳定 tag 并检查工作区，脚本会执行 `git add -A`。推送 `v*` tag 也会触发二进制和渠道工作流，避免重复写入渠道。完整本地流程还包含官网部署，按授权范围选择阶段。
+
+```bash
+git fetch origin --tags
+task publish -- --dry-run
+task publish RELEASE_BUMP=none -- --from push --dry-run
+task publish RELEASE_BUMP=none -- --only crates --dry-run
+```
+
+默认递增 patch，可指定 `RELEASE_BUMP=minor` 或 `RELEASE_VERSION=X.Y.Z`。workspace 已领先稳定 tag 时会复用准备好的版本，恢复时从未完成阶段开始。`--from`、`--only`、`--skip` 控制阶段，确认计划后去掉 `--dry-run`。只有明确授权才用 `--yes` 跳过 crates 和官网确认。`commit-channels` 位于推送之后，检查是否还有本地渠道提交需要通过正常 PR 流程同步。
