@@ -1278,22 +1278,7 @@ impl Backend {
                     }
                     Ok(result)
                 } else if kind == "set_model" {
-                    let id = msg
-                        .get("modelId")
-                        .or_else(|| msg.get("model"))
-                        .and_then(serde_json::Value::as_str)
-                        .ok_or("set_model requires `modelId`")?;
-                    let provider = msg.get("provider").and_then(serde_json::Value::as_str);
-                    let model = self
-                        .area_models
-                        .iter()
-                        .find(|model| {
-                            model.id.eq_ignore_ascii_case(id)
-                                && provider.is_none_or(|provider| {
-                                    model.provider.eq_ignore_ascii_case(provider)
-                                })
-                        })
-                        .ok_or_else(|| format!("unknown model: {id}"))?;
+                    let model = crate::modes::rpc_resolve_model(&self.area_models, msg)?;
                     lane.set_model(model.clone())
                         .await
                         .map_err(|error| error.to_string())?;
