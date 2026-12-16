@@ -35,6 +35,10 @@ use crate::utils::{truncate_to_width, visible_width};
 /// shared left edge (the old `+123 content` format let the content column
 /// drift with line-number width) and gives +/- a consistent glyph column.
 pub fn render_diff(diff_text: &str, width: usize) -> Vec<String> {
+    // Diff bodies are file contents: strip terminal controls before they can
+    // drive the renderer (a repository file may contain ESC/OSC sequences).
+    let diff_text = crate::ansi::sanitize_terminal_text(diff_text);
+    let diff_text = diff_text.as_str();
     let colors = &theme().colors;
     let removed_color = colors.tool_diff_removed; // red
     let added_color = colors.tool_diff_added; // green
@@ -330,6 +334,18 @@ fn inverse(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_body_cannot_drive_the_terminal() {
+        let diff = "+before \u{1b}]0;PWNED\u{7} after\n+target\n";
+        let rendered = render_diff(diff, 80).join("\n");
+        assert!(!rendered.contains("\u{1b}]0;"), "raw OSC: {rendered:?}");
+        assert!(
+            !rendered.contains("PWNED"),
+            "payload survived: {rendered:?}"
+        );
+        assert!(strip_ansi(&rendered).contains("before"), "{rendered:?}");
+    }
 
     #[test]
     fn expired_word_diff_budget_preserves_unhighlighted_text() {
