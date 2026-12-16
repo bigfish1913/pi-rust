@@ -2200,6 +2200,7 @@ where
             "get_reclaimed_draft" => reclaimed.read(&msg),
             "release_reclaimed_drafts" => reclaimed.release(&msg),
             "list_package_commands" => Ok(package_commands.list()),
+            "get_available_skills" => rpc_get_available_skills(harness).await,
             "get_commands" => {
                 let current = extension_session.as_ref().and_then(|cell| cell.lock().ok()?.snapshot_arc());
                 let mut data = rpc_get_commands(current.as_deref().or(oauth_snapshot.as_deref()));
@@ -2480,6 +2481,30 @@ impl Drop for RpcOwner<'_> {
             self.harness.session().set_entry_commit_publisher(None);
         }
     }
+}
+
+pub(crate) async fn rpc_get_available_skills(
+    harness: &AgentHarness,
+) -> Result<serde_json::Value, String> {
+    let resources = harness
+        .get_resources()
+        .await
+        .map_err(|error| error.to_string())?;
+    let skills: Vec<_> = resources
+        .skills
+        .unwrap_or_default()
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect();
+    let data = serde_json::json!({"skills": skills});
+    if serde_json::to_vec(&data)
+        .map_err(|error| error.to_string())?
+        .len()
+        > 64 * 1024
+    {
+        return Err("session skill names exceed 64 KiB".into());
+    }
+    Ok(data)
 }
 
 pub(crate) fn rpc_get_commands(
@@ -4933,6 +4958,47 @@ mod tests {
             let response = messages.iter().find(|m| m["id"] == index).unwrap();
             assert_eq!(response["success"], false, "{response}");
         }
+    }
+
+    #[tokio::test]
+    async fn rpc_available_skills_returns_loaded_names_only() {
+        use rpi_harness::types::{AgentHarnessOptions, AgentHarnessResources, Skill};
+
+        let harness = AgentHarness::create(AgentHarnessOptions {
+            resources: AgentHarnessResources {
+                skills: Some(vec![Skill {
+                    name: "manual".into(),
+                    description: "Manual invocation only".into(),
+                    content: "Skill body".into(),
+                    file_path: "skills/manual/SKILL.md".into(),
+                    disable_model_invocation: Some(true),
+                }]),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let output = RpcOutput::default();
+        let request = b"{\"id\":1,\"type\":\"get_available_skills\"}\n";
+        assert_eq!(
+            rpc_with_io(
+                &harness,
+                None,
+                vec![],
+                rpi_extensions::UiDialogMailbox::new(),
+                None,
+                crate::args::RpcMessageUpdates::default(),
+                tokio::io::BufReader::new(request.as_slice()),
+                output.clone(),
+            )
+            .await,
+            0
+        );
+        let messages = output.messages();
+        let response = messages.iter().find(|message| message["id"] == 1).unwrap();
+        assert_eq!(response["success"], true);
+        assert_eq!(response["data"], serde_json::json!({"skills": ["manual"]}));
     }
 
     #[tokio::test]
