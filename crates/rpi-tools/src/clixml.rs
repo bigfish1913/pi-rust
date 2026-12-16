@@ -100,6 +100,10 @@ impl ChunkFilter for ClixmlFilter {
         }
         out
     }
+
+    fn requires_stream_tags(&self) -> bool {
+        true
+    }
 }
 
 /// Process complete and trailing lines. A marker is withheld across

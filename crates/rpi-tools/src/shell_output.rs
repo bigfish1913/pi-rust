@@ -319,6 +319,14 @@ pub(crate) trait ChunkFilter: Send {
     fn push(&mut self, stream: CaptureStream, chunk: String) -> String;
     /// Flush bytes buffered across chunks at end of stream.
     fn finish(&mut self) -> String;
+    /// Whether the filter needs per-stream chunk framing. Filters that keep
+    /// stdout and stderr records separate return `true` and run over
+    /// [`crate::env::Shell::exec_streamed_tagged`]; ordinary capture keeps
+    /// [`crate::env::Shell::exec_streamed`] so custom shells that override it
+    /// are not bypassed.
+    fn requires_stream_tags(&self) -> bool {
+        false
+    }
 }
 
 struct PassThrough;
@@ -341,6 +349,57 @@ pub async fn execute_shell_with_capture(
     execute_shell_with_capture_filtered(env, command, options, &mut PassThrough).await
 }
 
+/// Chunk receiver for either streamed dispatch mode.
+enum ChunkStream {
+    Tagged(mpsc::Receiver<(bool, String)>),
+    Untagged(mpsc::Receiver<String>),
+}
+
+impl ChunkStream {
+    async fn recv(&mut self) -> Option<(bool, String)> {
+        match self {
+            Self::Tagged(receiver) => receiver.recv().await,
+            // Merged chunks have no stream tag; only tag-aware filters read it.
+            Self::Untagged(receiver) => receiver.recv().await.map(|chunk| (false, chunk)),
+        }
+    }
+}
+
+async fn collect_chunks(
+    env: &Arc<dyn ExecutionEnv>,
+    mut chunks: ChunkStream,
+    mut on_chunk: Option<Box<dyn FnMut(&str, &dyn Fn() -> ShellCaptureProgress) + Send + '_>>,
+    filter: &mut dyn ChunkFilter,
+) -> ShellCaptureProgress {
+    let mut state = CaptureState::default();
+    let mut spill = OutputSpill {
+        env: env.clone(),
+        path: None,
+        pending: String::new(),
+        failed: false,
+    };
+    while let Some((is_stderr, chunk)) = chunks.recv().await {
+        let text = sanitize_and_strip_cr(&chunk);
+        let stream = if is_stderr {
+            CaptureStream::Stderr
+        } else {
+            CaptureStream::Stdout
+        };
+        let text = filter.push(stream, text);
+        state.ingest_chunk(&text);
+        spill.record(&text, state.is_truncated()).await;
+        if let Some(callback) = on_chunk.as_mut() {
+            callback(&chunk, &|| state.create_progress(None));
+        }
+    }
+    let tail = filter.finish();
+    if !tail.is_empty() {
+        state.ingest_chunk(&tail);
+        spill.record(&tail, state.is_truncated()).await;
+    }
+    state.create_progress(spill.finish().await)
+}
+
 /// [`execute_shell_with_capture`] with a crate-private [`ChunkFilter`].
 pub(crate) async fn execute_shell_with_capture_filtered(
     env: &Arc<dyn ExecutionEnv>,
@@ -348,60 +407,44 @@ pub(crate) async fn execute_shell_with_capture_filtered(
     options: ShellCaptureOptions<'_>,
     filter: &mut dyn ChunkFilter,
 ) -> Result<ShellCaptureResult, ExecutionError> {
-    let (sender, mut receiver) = mpsc::channel::<(bool, String)>(NATIVE_OUTPUT_QUEUE);
-    let exec = env.exec_streamed_tagged(
-        command,
-        ShellExecOptions {
-            shell: options.shell,
-            cwd: options.cwd,
-            env: options.env,
-            inherit_env: options.inherit_env,
-            timeout: options.timeout,
-            cancel: options.cancel,
-            ..Default::default()
-        },
-        sender,
-    );
-    let collect = async {
-        let mut state = CaptureState::default();
-        let mut spill = OutputSpill {
-            env: env.clone(),
-            path: None,
-            pending: String::new(),
-            failed: false,
-        };
-        let mut on_chunk = options.on_chunk;
-        while let Some((is_stderr, chunk)) = receiver.recv().await {
-            let text = sanitize_and_strip_cr(&chunk);
-            let stream = if is_stderr {
-                CaptureStream::Stderr
-            } else {
-                CaptureStream::Stdout
-            };
-            let text = filter.push(stream, text);
-            state.ingest_chunk(&text);
-            spill.record(&text, state.is_truncated()).await;
-            if let Some(callback) = on_chunk.as_mut() {
-                callback(&chunk, &|| state.create_progress(None));
-            }
-        }
-        let tail = filter.finish();
-        if !tail.is_empty() {
-            state.ingest_chunk(&tail);
-            spill.record(&tail, state.is_truncated()).await;
-        }
-        state.create_progress(spill.finish().await)
+    let ShellCaptureOptions {
+        shell,
+        cwd,
+        env: env_vars,
+        inherit_env,
+        timeout,
+        cancel,
+        on_chunk,
+        return_execution_errors,
+    } = options;
+    let exec_options = ShellExecOptions {
+        shell,
+        cwd,
+        env: env_vars,
+        inherit_env,
+        timeout,
+        cancel,
+        ..Default::default()
     };
-
-    let (exec_result, progress) = tokio::join!(exec, collect);
-    let cancelled = options.cancel.is_some_and(CancellationToken::is_cancelled)
+    let (exec_result, progress) = if filter.requires_stream_tags() {
+        let (sender, receiver) = mpsc::channel::<(bool, String)>(NATIVE_OUTPUT_QUEUE);
+        let exec = env.exec_streamed_tagged(command, exec_options, sender);
+        let collect = collect_chunks(env, ChunkStream::Tagged(receiver), on_chunk, filter);
+        tokio::join!(exec, collect)
+    } else {
+        let (sender, receiver) = mpsc::channel::<String>(NATIVE_OUTPUT_QUEUE);
+        let exec = env.exec_streamed(command, exec_options, sender);
+        let collect = collect_chunks(env, ChunkStream::Untagged(receiver), on_chunk, filter);
+        tokio::join!(exec, collect)
+    };
+    let cancelled = cancel.is_some_and(CancellationToken::is_cancelled)
         || exec_result
             .as_ref()
             .is_err_and(|error| error.code == ExecutionErrorCode::Aborted);
     let (exit_code, execution_error) = match exec_result {
         _ if cancelled => (None, None),
         Ok(code) => (Some(code), None),
-        Err(error) if options.return_execution_errors => (None, Some(error)),
+        Err(error) if return_execution_errors => (None, Some(error)),
         Err(error) => {
             if let Some(path) = progress.full_output_path {
                 let _ = env.remove(&path.to_string_lossy(), false, true, None).await;
@@ -463,6 +506,186 @@ mod tests {
     fn sanitize_strips_osc_sequences() {
         assert_eq!(sanitize_and_strip_cr("a\x1b]0;title\x07b"), "ab");
         assert_eq!(sanitize_and_strip_cr("a\x1b]8;;http://x\x1b\\b"), "ab");
+    }
+
+    /// A custom shell that overrides only `exec_streamed`; `exec` emits a
+    /// different callback stream. Ordinary capture must call the streaming
+    /// override instead of falling back to `exec`.
+    struct StreamOverrideEnv {
+        inner: Arc<crate::in_memory::InMemoryExecutionEnv>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::env::FileSystem for StreamOverrideEnv {
+        fn cwd(&self) -> &std::path::Path {
+            self.inner.cwd()
+        }
+        async fn absolute_path(
+            &self,
+            p: &str,
+            c: Option<&CancellationToken>,
+        ) -> Result<PathBuf, crate::error::FileError> {
+            self.inner.absolute_path(p, c).await
+        }
+        async fn join_path(
+            &self,
+            p: &[&str],
+            c: Option<&CancellationToken>,
+        ) -> Result<PathBuf, crate::error::FileError> {
+            self.inner.join_path(p, c).await
+        }
+        async fn read_text_file(
+            &self,
+            p: &str,
+            c: Option<&CancellationToken>,
+        ) -> Result<String, crate::error::FileError> {
+            self.inner.read_text_file(p, c).await
+        }
+        async fn read_text_lines(
+            &self,
+            p: &str,
+            m: Option<usize>,
+            c: Option<&CancellationToken>,
+        ) -> Result<Vec<String>, crate::error::FileError> {
+            self.inner.read_text_lines(p, m, c).await
+        }
+        async fn read_binary_file(
+            &self,
+            p: &str,
+            c: Option<&CancellationToken>,
+        ) -> Result<Vec<u8>, crate::error::FileError> {
+            self.inner.read_binary_file(p, c).await
+        }
+        async fn write_file(
+            &self,
+            p: &str,
+            content: FileContent,
+            c: Option<&CancellationToken>,
+        ) -> Result<(), crate::error::FileError> {
+            self.inner.write_file(p, content, c).await
+        }
+        async fn append_file(
+            &self,
+            p: &str,
+            content: FileContent,
+            c: Option<&CancellationToken>,
+        ) -> Result<(), crate::error::FileError> {
+            self.inner.append_file(p, content, c).await
+        }
+        async fn rename_file(
+            &self,
+            from: &str,
+            to: &str,
+            c: Option<&CancellationToken>,
+        ) -> Result<(), crate::error::FileError> {
+            self.inner.rename_file(from, to, c).await
+        }
+        async fn file_info(
+            &self,
+            p: &str,
+            c: Option<&CancellationToken>,
+        ) -> Result<crate::env::FileInfo, crate::error::FileError> {
+            self.inner.file_info(p, c).await
+        }
+        async fn list_dir(
+            &self,
+            p: &str,
+            c: Option<&CancellationToken>,
+        ) -> Result<Vec<crate::env::FileInfo>, crate::error::FileError> {
+            self.inner.list_dir(p, c).await
+        }
+        async fn canonical_path(
+            &self,
+            p: &str,
+            c: Option<&CancellationToken>,
+        ) -> Result<PathBuf, crate::error::FileError> {
+            self.inner.canonical_path(p, c).await
+        }
+        async fn exists(
+            &self,
+            p: &str,
+            c: Option<&CancellationToken>,
+        ) -> Result<bool, crate::error::FileError> {
+            self.inner.exists(p, c).await
+        }
+        async fn create_dir(
+            &self,
+            p: &str,
+            recursive: bool,
+            c: Option<&CancellationToken>,
+        ) -> Result<(), crate::error::FileError> {
+            self.inner.create_dir(p, recursive, c).await
+        }
+        async fn remove(
+            &self,
+            p: &str,
+            recursive: bool,
+            force: bool,
+            c: Option<&CancellationToken>,
+        ) -> Result<(), crate::error::FileError> {
+            self.inner.remove(p, recursive, force, c).await
+        }
+        async fn create_temp_dir(
+            &self,
+            prefix: Option<&str>,
+            c: Option<&CancellationToken>,
+        ) -> Result<PathBuf, crate::error::FileError> {
+            self.inner.create_temp_dir(prefix, c).await
+        }
+        async fn create_temp_file(
+            &self,
+            prefix: &str,
+            suffix: &str,
+            c: Option<&CancellationToken>,
+        ) -> Result<PathBuf, crate::error::FileError> {
+            self.inner.create_temp_file(prefix, suffix, c).await
+        }
+        async fn cleanup(&self) {
+            let inner: &dyn crate::env::FileSystem = &*self.inner;
+            inner.cleanup().await;
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::env::Shell for StreamOverrideEnv {
+        async fn exec<'a>(
+            &'a self,
+            _command: &str,
+            mut options: ShellExecOptions<'a>,
+        ) -> Result<crate::env::ShellOutput, ExecutionError> {
+            if let Some(callback) = options.on_stdout.as_mut() {
+                callback("line-0\n");
+            }
+            Ok(crate::env::ShellOutput {
+                stdout: "line-0\n".into(),
+                stderr: String::new(),
+                exit_code: 0,
+            })
+        }
+        async fn exec_streamed<'a>(
+            &'a self,
+            _command: &str,
+            _options: ShellExecOptions<'a>,
+            output: mpsc::Sender<String>,
+        ) -> Result<i32, ExecutionError> {
+            let _ = output.send("stream override\n".to_owned()).await;
+            Ok(0)
+        }
+        async fn cleanup(&self) {}
+    }
+
+    impl ExecutionEnv for StreamOverrideEnv {}
+
+    #[tokio::test]
+    async fn ordinary_capture_uses_the_exec_streamed_override() {
+        let inner = Arc::new(crate::in_memory::InMemoryExecutionEnv::with_cwd(
+            "/tmp/work".into(),
+        ));
+        let env: Arc<dyn ExecutionEnv> = Arc::new(StreamOverrideEnv { inner });
+        let capture = execute_shell_with_capture(&env, "probe", ShellCaptureOptions::default())
+            .await
+            .expect("capture");
+        assert_eq!(capture.output, "stream override\n");
     }
 
     #[test]
