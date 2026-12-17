@@ -414,6 +414,7 @@ pub struct PreparedExtensions {
     plugin_cleanup: Arc<crate::host::cli_cleanup::PluginCleanupLedger>,
     host_plugin_images: Option<HostPluginImages>,
     resource_leases: Arc<Vec<crate::resource_management::Lease>>,
+    publication_leases: Vec<crate::resource_management::Lease>,
     resource_selection: Option<crate::resource_selection::ResolvedSelection>,
     session_selection: SessionSelection,
     transition_session: Option<Session>,
@@ -435,21 +436,17 @@ pub struct PreparedExtensions {
 /// Validate native durable resource ownership BEFORE loading any executable code.
 /// The synchronous public prepare_extensions API is retained: a scoped reader
 /// thread uses its own runtime so this also works inside current-thread Tokio.
-/// It does no registration, provider callbacks, session creation, or lock claiming.
+/// It reads under a publication guard without registering extensions or creating a session.
 pub(crate) fn preflight_extension_startup(
     args: &Args,
     cwd: &Path,
     trusted: bool,
     restored: Option<&RestoredSessionCwd>,
 ) -> Result<(), BuildError> {
-    preflight_extension_startup_with_restore(
-        &crate::config::AgentHome::process(),
-        args,
-        cwd,
-        trusted,
-        false,
-        restored,
-    )?;
+    let home = crate::config::AgentHome::process();
+    let _publication_leases = crate::resource_management::startup_publication_leases(&home, cwd)
+        .map_err(BuildError::HarnessCreate)?;
+    preflight_extension_startup_with_restore(&home, args, cwd, trusted, false, restored)?;
     Ok(())
 }
 
@@ -670,6 +667,8 @@ fn prepare_extensions_inner(
     crate::native_durable::experimental_epoch::policy(args).map_err(BuildError::HarnessCreate)?;
     let resource_leases = crate::resource_management::host_leases_for(home, cwd)
         .map_err(BuildError::HarnessCreate)?;
+    let publication_leases = crate::resource_management::startup_publication_leases(home, cwd)
+        .map_err(BuildError::HarnessCreate)?;
     let preflight_prepare = StartupSpan::start(Phase::PreflightPrepare);
     let (
         resource_selection,
@@ -855,6 +854,7 @@ fn prepare_extensions_inner(
         plugin_cleanup,
         host_plugin_images,
         resource_leases,
+        publication_leases,
         resource_selection,
         session_selection,
         transition_session,
@@ -999,6 +999,7 @@ pub async fn build_prepared(
         plugin_cleanup,
         host_plugin_images,
         resource_leases,
+        publication_leases,
         resource_selection,
         session_selection: selection,
         transition_session,
@@ -1209,6 +1210,8 @@ pub async fn build_prepared(
         prompt_diags = result.diagnostics;
         resource_diags.extend(result.resource_diagnostics);
     }
+
+    drop(publication_leases);
 
     let context_block = if args.no_context_files || !project_trusted || resource_selection.is_some()
     {
@@ -2312,6 +2315,21 @@ where
             };
         }
     }
+    let publication_leases =
+        match crate::resource_management::startup_publication_leases(&ctx.home, &ctx.cwd) {
+            Ok(leases) => leases,
+            Err(error) => {
+                return ReloadOutcome {
+                    summary: format!(
+                        "Resource reload failed: {error}. Keeping the currently loaded resources."
+                    ),
+                    had_warnings: true,
+                    details: Vec::new(),
+                    had_errors: true,
+                    project_trusted: None,
+                };
+            }
+        };
     let cwd_str = ctx.cwd.to_string_lossy().to_string();
     let project_trusted = resolve_project_trust_for(&ctx.home, &effective_args, &ctx.cwd);
     if !project_trusted {
@@ -2577,6 +2595,8 @@ where
         prompt_diags = result.diagnostics;
         resource_diags.extend(result.resource_diagnostics);
     }
+
+    drop(publication_leases);
 
     let context_files = if effective_args.no_context_files || !project_trusted {
         Vec::new()
@@ -3087,7 +3107,6 @@ fn load_extensions_tracked(
     if args.no_extensions {
         return ExtensionSession::none();
     }
-    let dirs = startup_extension_dirs(home, args, cwd, project_trusted);
     let leases = match crate::resource_management::host_leases_for(home, cwd) {
         Ok(leases) => leases,
         Err(error) => {
@@ -3095,6 +3114,15 @@ fn load_extensions_tracked(
             return ExtensionSession::none();
         }
     };
+    let _publication_leases =
+        match crate::resource_management::startup_publication_leases(home, cwd) {
+            Ok(leases) => leases,
+            Err(error) => {
+                eprintln!("warning: refusing extension loading: {error}");
+                return ExtensionSession::none();
+            }
+        };
+    let dirs = startup_extension_dirs(home, args, cwd, project_trusted);
     load_extensions_from_dirs(
         home,
         args,

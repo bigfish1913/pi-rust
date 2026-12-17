@@ -11,6 +11,22 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
+## [1.3.0](https://github.com/bigfish1913/pi-rust/compare/v1.2.1...v1.3.0)
+
+### Added
+
+- RPC clients can list skill names loaded in the current session with `get_available_skills` ([#662](https://github.com/bigfish1913/pi-rust/pull/662)).
+
+### Fixed
+
+- Local Host workers start in the session workspace, including when reopening a session from another project ([#668](https://github.com/bigfish1913/pi-rust/pull/668)).
+- Preserve exact provider and model identity when switching models over RPC and restoring saved defaults ([#663](https://github.com/bigfish1913/pi-rust/pull/663)).
+- Keep resource discovery consistent during startup when another process installs a new package ([#666](https://github.com/bigfish1913/pi-rust/pull/666)).
+- Avoid abort deadlocks during synchronous provider callbacks and omit tool results from skipped Anthropic turns ([#640](https://github.com/bigfish1913/pi-rust/pull/640), [#653](https://github.com/bigfish1913/pi-rust/pull/653)).
+- Preserve multiline formatting in HTML session exports and decode PowerShell CLIXML output ([#657](https://github.com/bigfish1913/pi-rust/pull/657), [#638](https://github.com/bigfish1913/pi-rust/pull/638)).
+- Strip terminal controls from host output and shared TUI widgets, wrap text at word boundaries, and support OSC 52 on Linux without an X11 display ([#642](https://github.com/bigfish1913/pi-rust/pull/642), [#659](https://github.com/bigfish1913/pi-rust/pull/659), [#646](https://github.com/bigfish1913/pi-rust/pull/646), [#649](https://github.com/bigfish1913/pi-rust/pull/649)).
+- Cap optional GitHub mirror attempts and harden channel refresh and Winget submission ([#665](https://github.com/bigfish1913/pi-rust/pull/665), [#661](https://github.com/bigfish1913/pi-rust/pull/661)).
+
 ## [1.2.1](https://github.com/bigfish1913/pi-rust/compare/v1.2.0...v1.2.1)
 
 ### Fixed

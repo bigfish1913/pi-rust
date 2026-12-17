@@ -21,7 +21,7 @@ const INSTALLER_MANIFEST: &str = "rpi-extension-installer";
 const NATIVE_PACKAGES_FILE: &str = "native-packages.json";
 const TUI_PACKAGE: &str = "rpi-tui";
 const TUI_REPOSITORY: &str = "pi-rust/rpi-extension";
-const NATIVE_PACKAGES_LOCK_FILE: &str = "native-packages.lock";
+pub(crate) const NATIVE_PACKAGES_LOCK_FILE: &str = "native-packages.lock";
 const CDYLIB_EXTENSION_HINT: &str = "hint: the crate must declare `crate-type = [\"cdylib\"]` and export `rpi_plugin_register` (the unified ABI; legacy `rpi_plugin_register_v2` and `rpi_plugin_register_v3` remain supported for migration)";
 
 /// A Rust-native extension installed through `rpi install`.

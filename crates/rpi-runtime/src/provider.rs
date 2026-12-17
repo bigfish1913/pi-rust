@@ -590,6 +590,7 @@ pub(crate) fn resolve_with_factories(
             selected_openai_key.as_deref(),
         ),
         cli_api_key.is_none().then_some(auth_store),
+        models_cfg.providers.get(&selected_provider),
         settings,
         values,
         factories,
@@ -652,6 +653,7 @@ pub(crate) fn resolve_with_factories(
                 &full_catalog,
                 (anth.as_ref(), openai_key.as_deref()),
                 Some(auth_store),
+                models_cfg.providers.get(&candidate.provider),
                 settings,
                 values,
                 factories,
@@ -672,9 +674,7 @@ pub(crate) fn resolve_with_factories(
     model = execution
         .descriptors()
         .iter()
-        .find(|candidate| {
-            candidate.api == model.api && candidate.id.eq_ignore_ascii_case(&model.id)
-        })
+        .find(|candidate| candidate.api == model.api && candidate.id == model.id)
         .expect("selected model is bound")
         .clone();
     let ids: std::collections::BTreeSet<_> = full_catalog
@@ -757,6 +757,7 @@ fn build_runtime(
     catalog: &[Model],
     credentials: (Option<&AnthropicCredential>, Option<&str>),
     auth_store: Option<&config::AuthStore>,
+    config: Option<&config::ProviderConfig>,
     settings: &RuntimeSettings,
     values: &dyn ValueSource,
     factories: &RuntimeFactories,
@@ -780,8 +781,22 @@ fn build_runtime(
     };
     let has_provider_key = matches!(auth, RequestAuth::ApiKey(_)) || anonymous;
     let oauth = auth_store.and_then(|store| factories.oauth_lease(provider_id, store, &auth));
-    let (provider, binding) =
-        factories.configure_with_oauth(provider_id, api, models, auth, oauth, settings, values)?;
+    let summary_models = config
+        .filter(|config| {
+            *api == rpi_ai::Api::OpenaiResponses && config::provider_is_openai_responses(config)
+        })
+        .map(config::responses_reasoning_summary_models)
+        .unwrap_or_default();
+    let (provider, binding) = factories.configure_with_oauth(
+        provider_id,
+        api,
+        models,
+        auth,
+        oauth,
+        summary_models,
+        settings,
+        values,
+    )?;
     Ok((provider, binding, has_provider_key))
 }
 
@@ -799,7 +814,7 @@ pub fn available_catalog(resolved: &ResolvedModel) -> Vec<Model> {
         // and gateway providers can expose a broader catalog. The selector
         // must only offer models the current lane can actually route to.
         .filter(|m| m.api == *selected_api && m.provider == *selected_provider)
-        .filter(|m| seen.insert((m.api.clone(), m.provider.clone(), m.id.to_ascii_lowercase())))
+        .filter(|m| seen.insert((m.api.clone(), m.provider.clone(), m.id.clone())))
         .cloned()
         .collect()
 }
@@ -812,7 +827,7 @@ pub fn authenticated_catalog(resolved: &ResolvedModel) -> Vec<Model> {
         .providers
         .iter()
         .flat_map(|provider| provider.models())
-        .filter(|m| seen.insert((m.api.clone(), m.provider.clone(), m.id.to_ascii_lowercase())))
+        .filter(|m| seen.insert((m.api.clone(), m.provider.clone(), m.id.clone())))
         .cloned()
         .collect()
 }
@@ -942,9 +957,7 @@ fn merge_user_catalog(
         };
         for m in models {
             if let Some(existing) = catalog.iter_mut().find(|candidate| {
-                candidate.api == m.api
-                    && candidate.provider == m.provider
-                    && candidate.id.eq_ignore_ascii_case(&m.id)
+                candidate.api == m.api && candidate.provider == m.provider && candidate.id == m.id
             }) {
                 *existing = m;
             } else {
@@ -1207,20 +1220,28 @@ fn valid_requested_level(model: &Model, level: ThinkingLevel) -> bool {
     !matches!(level, ThinkingLevel::Provider(_)) || model.clamp_thinking_level(level) == level
 }
 
-/// Case-insensitive exact id match, optionally scoped to a provider.
+/// Resolve a saved ID, preferring an exact ID within the requested provider.
 fn find_model(
     pattern: &str,
     provider: Option<&str>,
     catalog: &[Model],
     cfg: &config::ModelsConfig,
 ) -> Option<Model> {
-    catalog
-        .iter()
-        .find(|model| {
-            model.id.eq_ignore_ascii_case(pattern)
-                && provider.map_or(true, |requested| provider_matches(model, requested, cfg))
-        })
-        .cloned()
+    let mut matches = catalog.iter().filter(|model| {
+        model.id.eq_ignore_ascii_case(pattern)
+            && provider.map_or(true, |requested| provider_matches(model, requested, cfg))
+    });
+    if let Some(provider) = provider {
+        if let Some(exact) = matches
+            .clone()
+            .find(|model| model.provider == provider && model.id == pattern)
+        {
+            return Some(exact.clone());
+        }
+        let first = matches.next()?;
+        return matches.next().is_none().then(|| first.clone());
+    }
+    matches.next().cloned()
 }
 
 /// Resolve an exact CLI model reference without silently choosing the first
@@ -1244,6 +1265,16 @@ fn find_cli_model(
                 && provider.map_or(true, |requested| provider_matches(model, requested, cfg))
         })
         .collect();
+
+    if let Some(provider) = provider {
+        let mut exact = exact_matches
+            .iter()
+            .copied()
+            .filter(|model| model.provider == provider && model.id == pattern);
+        if let (Some(model), None) = (exact.next(), exact.next()) {
+            return Ok(Some(model.clone()));
+        }
+    }
 
     match exact_matches.as_slice() {
         [] => Ok(None),

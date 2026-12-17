@@ -2200,6 +2200,7 @@ where
             "get_reclaimed_draft" => reclaimed.read(&msg),
             "release_reclaimed_drafts" => reclaimed.release(&msg),
             "list_package_commands" => Ok(package_commands.list()),
+            "get_available_skills" => rpc_get_available_skills(harness).await,
             "get_commands" => {
                 let current = extension_session.as_ref().and_then(|cell| cell.lock().ok()?.snapshot_arc());
                 let mut data = rpc_get_commands(current.as_deref().or(oauth_snapshot.as_deref()));
@@ -2480,6 +2481,30 @@ impl Drop for RpcOwner<'_> {
             self.harness.session().set_entry_commit_publisher(None);
         }
     }
+}
+
+pub(crate) async fn rpc_get_available_skills(
+    harness: &AgentHarness,
+) -> Result<serde_json::Value, String> {
+    let resources = harness
+        .get_resources()
+        .await
+        .map_err(|error| error.to_string())?;
+    let skills: Vec<_> = resources
+        .skills
+        .unwrap_or_default()
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect();
+    let data = serde_json::json!({"skills": skills});
+    if serde_json::to_vec(&data)
+        .map_err(|error| error.to_string())?
+        .len()
+        > 64 * 1024
+    {
+        return Err("session skill names exceed 64 KiB".into());
+    }
+    Ok(data)
 }
 
 pub(crate) fn rpc_get_commands(
@@ -3815,7 +3840,7 @@ pub(crate) fn rpc_get_available_models(catalog: &[rpi_ai::Model]) -> serde_json:
         .iter()
         .map(crate::rpc::protocol::model_descriptor)
         .collect::<Vec<_>>();
-    serde_json::json!({"models": models})
+    serde_json::json!({"models": models, "exactProviderMatch": true})
 }
 
 pub(crate) async fn rpc_get_available_thinking_levels(
@@ -3944,26 +3969,55 @@ async fn rpc_get_available_tools(
     }))
 }
 
+fn rpc_model_id(msg: &serde_json::Value) -> Option<&str> {
+    msg.get("modelId")
+        .or_else(|| msg.get("model"))
+        .and_then(serde_json::Value::as_str)
+}
+
+pub(crate) fn rpc_resolve_model<'a>(
+    catalog: &'a [rpi_ai::Model],
+    msg: &serde_json::Value,
+) -> Result<&'a rpi_ai::Model, String> {
+    let id = rpc_model_id(msg).ok_or("set_model requires `modelId`")?;
+    let provider = msg.get("provider").and_then(serde_json::Value::as_str);
+    let mut matches = catalog.iter().filter(|model| {
+        model.id.eq_ignore_ascii_case(id)
+            && provider.is_none_or(|name| model.provider.eq_ignore_ascii_case(name))
+    });
+    let first = matches
+        .next()
+        .ok_or_else(|| format!("unknown model: {id}"))?;
+    // Unqualified RPC requests historically select the first matching id.
+    let Some(provider) = provider else {
+        return Ok(first);
+    };
+    if matches.next().is_none() {
+        return Ok(first);
+    }
+    // Case variants can refer to distinct endpoints. Only an exact pair
+    // can disambiguate them, including when the model ids also differ in case.
+    let mut exact = catalog
+        .iter()
+        .filter(|model| model.provider == provider && model.id == id);
+    match (exact.next(), exact.next()) {
+        (Some(model), None) => Ok(model),
+        _ => Err(format!("ambiguous model: {provider}/{id}")),
+    }
+}
+
 async fn rpc_set_model(
     lane: &Arc<dyn AgentLane>,
     catalog: &[rpi_ai::Model],
     msg: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let id = msg
-        .get("modelId")
-        .or_else(|| msg.get("model"))
-        .and_then(|v| v.as_str())
-        .ok_or("set_model requires `modelId`")?;
-    let provider = msg.get("provider").and_then(|v| v.as_str());
-    let model = catalog
-        .iter()
-        .find(|m| {
-            m.id.eq_ignore_ascii_case(id)
-                && provider.is_none_or(|provider| m.provider.eq_ignore_ascii_case(provider))
-        })
-        .cloned()
-        .ok_or_else(|| format!("unknown model: {id}"))?;
-    lane.set_model(model).await.map_err(|e| e.to_string())?;
+    let model = rpc_resolve_model(catalog, msg)?;
+    lane.set_model(model.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    // Preserve the stdio response, including a null provider for bare ids.
+    let id = rpc_model_id(msg);
+    let provider = msg.get("provider").and_then(serde_json::Value::as_str);
     Ok(serde_json::json!({"modelId": id, "provider": provider}))
 }
 
@@ -4355,6 +4409,61 @@ mod tests {
         request["modelId"] = json!("another-model");
         rpc_update_provider_config(&request, &home).unwrap();
         assert_eq!(saved_input(), None);
+    }
+
+    #[test]
+    fn rpc_model_selection_disambiguates_provider_and_id_by_exact_case() {
+        use rpi_ai::{Api, Model};
+        use serde_json::json;
+        let model = |provider: &str, id: &str, url: &str| {
+            Model::new(id, id, Api::AnthropicMessages, provider, url)
+        };
+        let catalog = [
+            model("MyProvider", "foomodel", "https://a.test"),
+            model("myprovider", "FooModel", "https://b.test"),
+            model("myprovider", "foomodel", "https://c.test"),
+        ];
+        let available = rpc_get_available_models(&catalog);
+        assert_eq!(available["exactProviderMatch"], true);
+        let descriptors = available["models"].as_array().unwrap();
+        assert_eq!(descriptors.len(), catalog.len());
+        for (model, descriptor) in catalog.iter().zip(descriptors) {
+            let request = json!({"provider":descriptor["provider"], "modelId":descriptor["id"]});
+            assert_eq!(rpc_resolve_model(&catalog, &request).unwrap(), model);
+        }
+        for request in [
+            json!({"provider":"MYPROVIDER", "modelId":"foomodel"}),
+            json!({"provider":"myprovider", "modelId":"FOOMODEL"}),
+        ] {
+            assert!(rpc_resolve_model(&catalog, &request)
+                .unwrap_err()
+                .contains("ambiguous"));
+        }
+        let duplicate = [catalog[0].clone(), catalog[0].clone()];
+        let request = json!({"provider":"MyProvider", "modelId":"foomodel"});
+        assert!(rpc_resolve_model(&duplicate, &request)
+            .unwrap_err()
+            .contains("ambiguous"));
+    }
+
+    #[test]
+    fn rpc_model_selection_keeps_unique_case_insensitive_and_legacy_bare_matches() {
+        use rpi_ai::{Api, Model};
+        use serde_json::json;
+        let catalog = [
+            Model::new("Foo", "A", Api::AnthropicMessages, "first", ""),
+            Model::new("foo", "B", Api::AnthropicMessages, "second", ""),
+        ];
+        let request = json!({"provider":"SECOND", "model":"FOO"});
+        assert_eq!(rpc_resolve_model(&catalog, &request).unwrap(), &catalog[1]);
+        let bare = json!({"modelId":"foo"});
+        assert_eq!(rpc_resolve_model(&catalog, &bare).unwrap(), &catalog[0]);
+        let unknown = json!({"provider":"other", "modelId":"foo"});
+        assert_eq!(
+            rpc_resolve_model(&catalog, &unknown).unwrap_err(),
+            "unknown model: foo"
+        );
+        assert!(rpc_resolve_model(&catalog, &json!({})).is_err());
     }
 
     #[test]
@@ -4933,6 +5042,47 @@ mod tests {
             let response = messages.iter().find(|m| m["id"] == index).unwrap();
             assert_eq!(response["success"], false, "{response}");
         }
+    }
+
+    #[tokio::test]
+    async fn rpc_available_skills_returns_loaded_names_only() {
+        use rpi_harness::types::{AgentHarnessOptions, AgentHarnessResources, Skill};
+
+        let harness = AgentHarness::create(AgentHarnessOptions {
+            resources: AgentHarnessResources {
+                skills: Some(vec![Skill {
+                    name: "manual".into(),
+                    description: "Manual invocation only".into(),
+                    content: "Skill body".into(),
+                    file_path: "skills/manual/SKILL.md".into(),
+                    disable_model_invocation: Some(true),
+                }]),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let output = RpcOutput::default();
+        let request = b"{\"id\":1,\"type\":\"get_available_skills\"}\n";
+        assert_eq!(
+            rpc_with_io(
+                &harness,
+                None,
+                vec![],
+                rpi_extensions::UiDialogMailbox::new(),
+                None,
+                crate::args::RpcMessageUpdates::default(),
+                tokio::io::BufReader::new(request.as_slice()),
+                output.clone(),
+            )
+            .await,
+            0
+        );
+        let messages = output.messages();
+        let response = messages.iter().find(|message| message["id"] == 1).unwrap();
+        assert_eq!(response["success"], true);
+        assert_eq!(response["data"], serde_json::json!({"skills": ["manual"]}));
     }
 
     #[tokio::test]
@@ -6956,5 +7106,64 @@ mod native_durable_admission_tests {
             capacity.available_permits(),
             crate::native_durable::MAX_IN_FLIGHT
         );
+    }
+}
+
+#[cfg(test)]
+mod model_round_trip_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn exact_rpc_selection_survives_catalog_binding_and_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let home =
+            crate::config::AgentHome::from_option(Some(directory.path().to_owned())).unwrap();
+        std::fs::write(
+            directory.path().join("models.json"),
+            r#"{
+            "providers": {"gateway": {"api":"anthropic-messages","apiKey":"fixture",
+                "models":[{"id":"foo","baseUrl":"https://lower.example.test"},
+                          {"id":"FoO","baseUrl":"https://upper.example.test"}]}}
+        }"#,
+        )
+        .unwrap();
+        let resolved =
+            crate::provider::resolve(&home, Some("gateway"), Some("foo"), None, None, None)
+                .unwrap();
+        let catalog = crate::provider::authenticated_catalog(&resolved);
+        let available = rpc_get_available_models(&catalog);
+        let models = available["models"].as_array().unwrap();
+        for id in ["foo", "FoO"] {
+            assert!(
+                models
+                    .iter()
+                    .any(|model| model["provider"] == "gateway" && model["id"] == id),
+                "{models:?}"
+            );
+        }
+        let harness = AgentHarness::create(rpi_harness::types::AgentHarnessOptions {
+            model: resolved.model,
+            models: resolved.providers,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let lane = harness.lane("main");
+        let request = serde_json::json!({"provider":"gateway","modelId":"FoO"});
+        let response = rpc_set_model_defaults(&lane, &catalog, &request, &home)
+            .await
+            .unwrap();
+        assert_eq!(response["saved"], true, "{response}");
+        let switched = lane.get_model().await.unwrap();
+        assert_eq!(switched.id, "FoO");
+        assert_eq!(switched.base_url, "https://upper.example.test");
+        let restarted = crate::provider::resolve(&home, None, None, None, None, None).unwrap();
+        assert_eq!(restarted.model.id, "FoO");
+        assert_eq!(restarted.model.base_url, "https://upper.example.test");
+        assert!(rpc_resolve_model(
+            &catalog,
+            &serde_json::json!({"provider":"gateway","modelId":"FOO"})
+        )
+        .is_err());
     }
 }

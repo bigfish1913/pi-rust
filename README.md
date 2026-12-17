@@ -301,6 +301,10 @@ instead places thinking in ordinary text content. Unknown compat fields and
 invalid values produce warnings naming the provider and model; invalid compat
 objects are ignored. Other pi thinking formats are not currently supported.
 
+For providers with `"api": "openai-responses"`, `"compat": { "requestReasoningSummary": true }`
+adds `"summary": "auto"` to the request's `reasoning` object so the endpoint streams reasoning
+summaries. It is off by default and has no effect when thinking is off.
+
 ### The SDK
 
 Build an agent against a deterministic in-process provider — no API key, no
@@ -623,7 +627,7 @@ machine. See [`docs/remote/user-guide.md`](docs/remote/user-guide.md).
 
 | | |
 | --- | --- |
-| Current release | **[1.2.1](https://github.com/bigfish1913/pi-rust/releases)** (eleven workspace crates, one shared version) |
+| Current release | **[1.3.0](https://github.com/bigfish1913/pi-rust/releases)** (eleven workspace crates, one shared version) |
 | Stability | `rpi-ai`, `rpi-agent`, `rpi-tools`, `rpi-harness`, `rpi-plugin-sdk` are the intended stable surface |
 | MSRV | 1.88 |
 | Platforms | Linux (GNU and musl), macOS, Windows (CI runs the suite on Linux) |
@@ -702,7 +706,7 @@ Join us to ask questions, share ideas and try early builds.
 <table>
   <tr>
     <td align="center" width="50%">
-      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-16"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-16" width="230" alt="WeChat group QR code"></a><br>
+      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-17"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-17" width="230" alt="WeChat group QR code"></a><br>
       <sub><b>WeChat</b> — Scan to join</sub>
     </td>
     <td align="center" width="50%">
