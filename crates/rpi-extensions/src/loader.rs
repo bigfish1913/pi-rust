@@ -1548,6 +1548,19 @@ pub extern "C" fn rpi_plugin_register(_: *const std::ffi::c_void) -> i32 {
     }
 
     #[test]
+    fn load_dir_unreadable_path_still_warns() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("extensions");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let diag = Arc::new(CapturingDiag::default());
+        let empty = load_dir(&file, diag.clone(), None);
+        assert!(empty.is_empty());
+        let warns = diag.warns.lock().unwrap();
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert!(warns[0].contains("unreadable"), "{warns:?}");
+    }
+
+    #[test]
     fn load_one_missing_file_reports_open_error() {
         let diag: Arc<dyn PluginDiagnostics> = Arc::new(CapturingDiag::default());
         let res = load_one("definitely_not_a_plugin.dll", diag, None);
