@@ -37,6 +37,8 @@ Options (pass after `sh -s --`):
   --cdn <url>       Download from a trusted HTTPS release mirror (requires curl)
   --without-tui     Skip terminal usage tips
   --dry-run         Print what would be downloaded, then exit
+
+If you would rather build from source, use `cargo install rpi-cli`.
 EOF
 }
 
