@@ -154,8 +154,6 @@ pub struct OpenaiResponsesCompat {
     /// when this is unset or false.
     #[serde(rename = "supportsOpenAIGrammarTools")]
     pub supports_openai_grammar_tools: Option<bool>,
-    /// Whether to request an automatic reasoning summary when reasoning is enabled.
-    pub request_reasoning_summary: Option<bool>,
 }
 
 /// Compatibility flags for Bedrock.

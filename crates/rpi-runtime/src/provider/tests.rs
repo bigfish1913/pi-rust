@@ -90,29 +90,145 @@ fn extension_api_defaults_are_resolved_before_compat_diagnostics() {
     assert_eq!(compat.requires_reasoning_content, Some(true));
 }
 
-#[test]
-fn reasoning_summary_opt_in_decodes_from_responses_model_config() {
-    let cfg: config::ModelsConfig = serde_json::from_value(serde_json::json!({
-        "providers": {"gateway": {"api": "openai-responses", "models": [{
-            "id": "m", "reasoning": true, "compat": {"requestReasoningSummary": true}
-        }]}}
-    }))
-    .unwrap();
-    let warnings = config::model_compat_warnings(&cfg);
-    assert!(warnings.is_empty(), "{warnings:?}");
-    let models = config::provider_to_models(
-        "gateway",
-        &cfg.providers["gateway"],
-        &crate::test_host::TestValues,
-    )
-    .unwrap();
-    let Some(rpi_ai::StreamingProtocolCompat::OpenaiResponses(compat)) = &models[0].compat else {
-        panic!("OpenAI Responses compat must reach the model");
-    };
-    assert_eq!(
-        serde_json::to_value(compat).unwrap()["requestReasoningSummary"],
-        true
+async fn capture_responses_request(listener: &tokio::net::TcpListener) -> serde_json::Value {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut socket = BufReader::new(socket);
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = Some(value.trim().parse().unwrap());
+            }
+        }
+    }
+    let mut body = vec![0; length.unwrap()];
+    socket.read_exact(&mut body).await.unwrap();
+    let response = concat!(
+        "event: response.completed\r\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\r\n\r\n",
     );
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        response.len()
+    );
+    socket
+        .get_mut()
+        .write_all(headers.as_bytes())
+        .await
+        .unwrap();
+    socket
+        .get_mut()
+        .write_all(response.as_bytes())
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn reasoning_summary_opt_in_is_scoped_to_the_configured_provider_and_model() {
+    use serde_json::json;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let inputs = crate::RuntimeConfig {
+        models: serde_json::from_value(json!({
+            "providers": {
+                "gateway": {"api": "openai-responses", "baseUrl": endpoint, "apiKey": "fixture-only", "models": [
+                    {"id": "plain", "reasoning": true},
+                    {"id": "summary", "reasoning": true, "compat": {"requestReasoningSummary": true, "supportsStrictMode": false}},
+                    {"id": "Summary", "reasoning": true, "compat": {"requestReasoningSummary": false}},
+                    {"id": "duplicate", "reasoning": true, "compat": {"requestReasoningSummary": true}},
+                    {"id": "duplicate", "reasoning": true},
+                    {"id": "invalid", "reasoning": true, "compat": {"requestReasoningSummary": "true"}}
+                ]},
+                "other": {"api": "openai-responses", "baseUrl": endpoint, "apiKey": "fixture-only", "models": [
+                    {"id": "summary", "reasoning": true}
+                ]}
+            }
+        }))
+        .unwrap(),
+        ..Default::default()
+    };
+    let resolved = inputs
+        .resolve(
+            &crate::ModelRequest {
+                provider: Some("gateway"),
+                model: Some("plain"),
+                ..Default::default()
+            },
+            &RuntimeFactories::default(),
+            &crate::test_host::TestValues,
+        )
+        .unwrap();
+    assert_eq!(
+        resolved.compat_warnings.len(),
+        1,
+        "{:?}",
+        resolved.compat_warnings
+    );
+    assert!(resolved.compat_warnings[0].contains("invalid configuration"));
+    let options = SimpleStreamOptions {
+        reasoning: Some(ThinkingLevel::High),
+        ..Default::default()
+    };
+    let context = Context::new(Vec::new());
+    for (provider_id, model_id, has_summary) in [
+        ("gateway", "plain", false),
+        ("gateway", "summary", true),
+        ("gateway", "Summary", false),
+        ("gateway", "duplicate", false),
+        ("gateway", "invalid", false),
+        ("other", "summary", false),
+    ] {
+        let provider = resolved
+            .providers
+            .iter()
+            .find(|provider| provider.id() == provider_id)
+            .unwrap();
+        let model = provider
+            .models()
+            .iter()
+            .find(|model| model.id == model_id)
+            .unwrap();
+        if has_summary {
+            let Some(rpi_ai::StreamingProtocolCompat::OpenaiResponses(compat)) = &model.compat
+            else {
+                panic!("the existing compat fields must reach the model");
+            };
+            assert_eq!(compat.supports_strict_mode, Some(false));
+        }
+        let (body, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(capture_responses_request(&listener), async {
+                provider
+                    .stream_simple(model, &context, &options)
+                    .await
+                    .result()
+                    .await
+                    .unwrap()
+            })
+        })
+        .await
+        .unwrap_or_else(|_| panic!("request timed out for {provider_id}/{model_id}"));
+        assert_eq!(
+            result.stop_reason,
+            rpi_ai::types::StopReason::Stop,
+            "{result:?}"
+        );
+        assert_eq!(body["model"], model_id);
+        let expected = if has_summary {
+            json!({"effort": "high", "summary": "auto"})
+        } else {
+            json!({"effort": "high"})
+        };
+        assert_eq!(body["reasoning"], expected, "{provider_id}/{model_id}");
+    }
 }
 
 #[test]

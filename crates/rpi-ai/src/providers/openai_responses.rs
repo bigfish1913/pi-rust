@@ -28,6 +28,7 @@ pub struct OpenAiResponsesProvider {
     allow_env_api_key: bool,
     http: reqwest::Client,
     models: Vec<Model>,
+    reasoning_summary_models: HashSet<String>,
 }
 pub fn openai_responses_models() -> Vec<Model> {
     let mut model = Model::new(
@@ -46,7 +47,6 @@ pub fn openai_responses_models() -> Vec<Model> {
             supports_long_cache_retention: Some(true),
             supports_strict_mode: Some(true),
             supports_openai_grammar_tools: Some(true),
-            request_reasoning_summary: None,
         },
     ));
     vec![model]
@@ -66,6 +66,7 @@ impl OpenAiResponsesProvider {
             allow_env_api_key,
             http,
             models,
+            reasoning_summary_models: HashSet::new(),
         }
     }
 
@@ -83,7 +84,14 @@ impl OpenAiResponsesProvider {
             allow_env_api_key: false,
             http,
             models,
+            reasoning_summary_models: HashSet::new(),
         }
+    }
+
+    /// Request reasoning summaries for these exact model IDs on this provider.
+    pub fn with_reasoning_summary_models(mut self, models: HashSet<String>) -> Self {
+        self.reasoning_summary_models = models;
+        self
     }
 }
 struct PreparedRequest {
@@ -151,7 +159,16 @@ impl Provider for OpenAiResponsesProvider {
         // Prepare headers while the caller's Context is borrowed. The helper
         // returns an error result for the producer task, so auth failure still
         // follows the original terminal Error event path without a dummy body.
-        let preparation = prepare_request(model, ctx, opts, &key, allow_env_api_key, build_request);
+        let request_summary =
+            self.id == model.provider && self.reasoning_summary_models.contains(&model.id);
+        let preparation = prepare_request(
+            model,
+            ctx,
+            opts,
+            &key,
+            allow_env_api_key,
+            |model, ctx, opts| build_request_with_summary(model, ctx, opts, request_summary),
+        );
         let model = model.clone();
         let mut opts = opts.clone();
         opts.signal = producer.cancellation_token();
@@ -1691,7 +1708,17 @@ impl ToolCallIndex {
 /// to chat-completions, Responses requires a `function_call` item before every
 /// `function_call_output`; sending only the latter is the source of the
 /// "No tool output found for function call ..." 400 error.
+#[cfg(test)]
 fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Value {
+    build_request_with_summary(model, ctx, opts, false)
+}
+
+fn build_request_with_summary(
+    model: &Model,
+    ctx: &Context,
+    opts: &SimpleStreamOptions,
+    request_summary: bool,
+) -> Value {
     let grammar_tool_properties = grammar_tool_properties(model, &ctx.tools);
     let mut index = ToolCallIndex::default();
 
@@ -1910,13 +1937,9 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
         let level = super::request_reasoning_level(model, requested);
         if let Some(effort) = super::openai_reasoning_effort(model, level) {
             body["reasoning"] = json!({"effort": effort});
-            if requested != ThinkingLevel::Off
+            if request_summary
+                && requested != ThinkingLevel::Off
                 && !matches!(effort, "none" | "off")
-                && matches!(
-                    &model.compat,
-                    Some(StreamingProtocolCompat::OpenaiResponses(compat))
-                        if compat.request_reasoning_summary == Some(true)
-                )
             {
                 body["reasoning"]["summary"] = json!("auto");
             }
@@ -2558,30 +2581,23 @@ mod tests {
     }
 
     fn reasoning_request(
-        summary_compat: Value,
+        request_summary: bool,
         level: ThinkingLevel,
         thinking_level_map: Option<crate::ThinkingLevelMap>,
     ) -> Value {
         let mut model = model();
         model.reasoning = true;
-        model.compat = Some(StreamingProtocolCompat::OpenaiResponses(
-            serde_json::from_value(summary_compat).unwrap(),
-        ));
         model.thinking_level_map = thinking_level_map;
         let opts = SimpleStreamOptions {
             reasoning: Some(level),
             ..Default::default()
         };
-        build_request(&model, &Context::new(Vec::new()), &opts)
+        build_request_with_summary(&model, &Context::new(Vec::new()), &opts, request_summary)
     }
 
     #[test]
     fn reasoning_summary_follows_explicit_model_opt_in() {
-        let body = reasoning_request(
-            json!({"requestReasoningSummary": true}),
-            ThinkingLevel::High,
-            None,
-        );
+        let body = reasoning_request(true, ThinkingLevel::High, None);
         assert_eq!(
             body["reasoning"],
             json!({"effort": "high", "summary": "auto"})
@@ -2589,39 +2605,27 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_summary_is_omitted_without_the_compat_flag() {
-        let body = reasoning_request(json!({}), ThinkingLevel::High, None);
-        assert_eq!(body["reasoning"], json!({"effort": "high"}));
-    }
-
-    #[test]
-    fn reasoning_summary_is_omitted_when_the_compat_flag_is_false() {
-        let body = reasoning_request(
-            json!({"requestReasoningSummary": false}),
-            ThinkingLevel::High,
-            None,
-        );
+    fn reasoning_summary_is_omitted_without_opt_in() {
+        let body = reasoning_request(false, ThinkingLevel::High, None);
         assert_eq!(body["reasoning"], json!({"effort": "high"}));
     }
 
     #[test]
     fn reasoning_summary_is_omitted_when_thinking_is_off() {
-        let body = reasoning_request(
-            json!({"requestReasoningSummary": true}),
-            ThinkingLevel::Off,
-            None,
-        );
+        let body = reasoning_request(true, ThinkingLevel::Off, None);
         assert!(body.get("reasoning").is_none());
     }
 
     #[test]
-    fn reasoning_summary_is_omitted_when_effort_maps_to_none() {
-        let body = reasoning_request(
-            json!({"requestReasoningSummary": true}),
-            ThinkingLevel::Low,
-            Some(BTreeMap::from([(ThinkingLevel::Low, Some("none".into()))])),
-        );
-        assert_eq!(body["reasoning"], json!({"effort": "none"}));
+    fn reasoning_summary_is_omitted_when_effort_maps_to_none_or_off() {
+        for effort in ["none", "off"] {
+            let body = reasoning_request(
+                true,
+                ThinkingLevel::Low,
+                Some(BTreeMap::from([(ThinkingLevel::Low, Some(effort.into()))])),
+            );
+            assert_eq!(body["reasoning"], json!({"effort": effort}));
+        }
     }
 
     fn strict_model() -> Model {
