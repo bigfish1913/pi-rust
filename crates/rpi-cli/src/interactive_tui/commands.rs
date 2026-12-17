@@ -834,9 +834,17 @@ impl SlashCommand for SkillsCommand {
         let state = ctx.state.clone();
         let name = name.to_string();
         let additional = additional.map(str::to_string);
-        let streaming = ctx.streaming;
+        let event_barrier = ctx.event_barrier.clone();
         state.session_write_tasks.clone().spawn(async move {
-            run_skill_streaming(&lane, &name, additional.as_deref(), &tui, &state, streaming).await;
+            run_skill_streaming(
+                &lane,
+                &name,
+                additional.as_deref(),
+                &tui,
+                &state,
+                event_barrier.as_ref(),
+            )
+            .await;
         });
     }
 }
