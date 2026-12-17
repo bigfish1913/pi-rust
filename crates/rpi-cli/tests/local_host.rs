@@ -4,6 +4,7 @@
 #[path = "support/resource_fixture.rs"]
 mod resource_fixture;
 
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
@@ -11,6 +12,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::process::Command;
@@ -322,6 +324,59 @@ async fn local_host_opens_sessions_after_the_installed_binary_is_replaced() {
     .await
     .expect("local Host did not survive the executable replacement");
     assert!(!agent.join("local-host-v1/worker-rpi").exists());
+}
+
+#[tokio::test]
+async fn long_agent_directory_uses_a_short_host_socket() {
+    let root = tempfile::Builder::new()
+        .prefix("rh-long-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let long = root.path().join("d".repeat(80));
+    let agent = long.join("agent");
+    let workspace = root.path().join("project");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    write_fixture(&agent, "127.0.0.1:1".parse().unwrap());
+    let sessions = root.path().join("sessions");
+    let mut daemon = spawn_daemon(root.path(), &agent, None, &sessions);
+
+    let directory = agent.canonicalize().unwrap().join("local-host-v1");
+    let local = directory.join("rpc.sock");
+    assert!(
+        local.as_os_str().as_bytes().len() > 100,
+        "test directory must exceed the Unix socket path limit"
+    );
+    let digest = Sha256::digest(directory.as_os_str().as_bytes());
+    let token: String = digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let socket = Path::new("/tmp")
+        .join(format!("rpi-host-{}", nix::unistd::geteuid().as_raw()))
+        .join(format!("{token}.sock"));
+
+    let pid = daemon.id().unwrap();
+    timeout(Duration::from_secs(20), async {
+        let (mut client, opened) = Client::open(&socket, &workspace).await;
+        assert_eq!(opened["host_pid"].as_u64(), Some(u64::from(pid)));
+        client.send(json!({"type":"ping", "id":"long-path"})).await;
+        let pong = client.until(|frame| frame["id"] == "long-path").await;
+        assert_eq!(pong["success"], true, "{pong}");
+        drop(client);
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid.try_into().unwrap()),
+            nix::sys::signal::Signal::SIGTERM,
+        )
+        .unwrap();
+        assert!(daemon.wait().await.unwrap().success());
+    })
+    .await
+    .expect("long agent directory Host did not serve requests");
+    assert!(
+        !socket.exists(),
+        "daemon must remove its fallback socket on shutdown"
+    );
 }
 
 #[tokio::test]

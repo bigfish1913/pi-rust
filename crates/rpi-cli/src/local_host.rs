@@ -340,7 +340,7 @@ fn ensure_private_directory(directory: &Path) -> Result<(), String> {
     let metadata = fs::symlink_metadata(directory).map_err(|error| error.to_string())?;
     if !metadata.is_dir() || metadata.uid() != current_uid() || metadata.mode() & 0o077 != 0 {
         return Err(format!(
-            "local Host directory must be private: {}",
+            "local Host directory {} must be owned by the current user with no group or world access",
             directory.display()
         ));
     }
