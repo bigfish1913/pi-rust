@@ -2,7 +2,8 @@
 use rpi_ai::{
     Api, InputModality, Model, ModelCost, StreamingProtocolCompat, ThinkingLevel, ThinkingLevelMap,
 };
-use std::collections::BTreeMap;
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 pub const DEFAULT_PROVIDER_ID: &str = "anthropic";
 #[derive(Debug, thiserror::Error)]
@@ -129,6 +130,32 @@ pub struct ModelDefinition {
     pub compat: Option<serde_json::Value>,
 }
 
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ResponsesModelCompat {
+    #[serde(flatten)]
+    compat: rpi_ai::model::OpenaiResponsesCompat,
+    request_reasoning_summary: Option<bool>,
+}
+
+pub(super) fn responses_reasoning_summary_models(config: &ProviderConfig) -> HashSet<String> {
+    // The catalog keeps the last definition for each exact model ID.
+    let mut seen = HashSet::new();
+    config
+        .models
+        .iter()
+        .rev()
+        .filter(|model| seen.insert(model.id.as_str()))
+        .filter(|model| {
+            model.compat.as_ref().is_some_and(|value| {
+                ResponsesModelCompat::deserialize(value)
+                    .is_ok_and(|compat| compat.request_reasoning_summary == Some(true))
+            })
+        })
+        .map(|model| model.id.clone())
+        .collect()
+}
+
 pub fn model_compat_warnings(config: &ModelsConfig) -> Vec<String> {
     let mut warnings = Vec::new();
     for (provider, cfg) in &config.providers {
@@ -137,10 +164,8 @@ pub fn model_compat_warnings(config: &ModelsConfig) -> Vec<String> {
                 serde_json::to_value(rpi_ai::model::OpenaiCompletionsCompat::default())
                     .expect("compat defaults serialize")
             }
-            Some("openai-responses") => {
-                serde_json::to_value(rpi_ai::model::OpenaiResponsesCompat::default())
-                    .expect("compat defaults serialize")
-            }
+            Some("openai-responses") => serde_json::to_value(ResponsesModelCompat::default())
+                .expect("compat defaults serialize"),
             _ if provider_is_anthropic_compatible(cfg) => {
                 serde_json::to_value(rpi_ai::model::AnthropicMessagesCompat::default())
                     .expect("compat defaults serialize")
@@ -178,8 +203,7 @@ pub fn model_compat_warnings(config: &ModelsConfig) -> Vec<String> {
                 serde_json::from_value::<rpi_ai::model::AnthropicMessagesCompat>(value.clone())
                     .map(|_| ())
             } else {
-                serde_json::from_value::<rpi_ai::model::OpenaiResponsesCompat>(value.clone())
-                    .map(|_| ())
+                serde_json::from_value::<ResponsesModelCompat>(value.clone()).map(|_| ())
             };
             if let Err(error) = parsed {
                 // Serde's full error may echo a malformed value, including a
@@ -295,8 +319,8 @@ pub fn provider_to_models(
         if let Some(value) = def.compat.clone() {
             match api {
                 Api::OpenaiResponses => {
-                    if let Ok(compat) = serde_json::from_value(value) {
-                        m.compat = Some(StreamingProtocolCompat::OpenaiResponses(compat));
+                    if let Ok(compat) = serde_json::from_value::<ResponsesModelCompat>(value) {
+                        m.compat = Some(StreamingProtocolCompat::OpenaiResponses(compat.compat));
                     }
                 }
                 Api::OpenaiCompletions => {

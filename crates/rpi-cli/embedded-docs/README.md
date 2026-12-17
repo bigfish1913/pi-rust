@@ -169,6 +169,10 @@ instead places thinking in ordinary text content. Unknown compat fields and
 invalid values produce warnings naming the provider and model; invalid compat
 objects are ignored. Other pi thinking formats are not currently supported.
 
+For providers with `"api": "openai-responses"`, `"compat": { "requestReasoningSummary": true }`
+adds `"summary": "auto"` to the request's `reasoning` object so the endpoint streams reasoning
+summaries. It is off by default and has no effect when thinking is off.
+
 ### The SDK
 
 Build an agent against a deterministic in-process provider — no API key, no

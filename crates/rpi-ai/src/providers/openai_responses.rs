@@ -14,8 +14,8 @@ use crate::providers::{DELTA_FLUSH_BYTES, DELTA_FLUSH_INTERVAL};
 use crate::strict_schema::strict_tool_parameters;
 use crate::types::{
     Api, AssistantMessage, AssistantMessageEvent, ConstrainedSamplingConfig, Content, Context,
-    DoneReason, ErrorReason, ImageContent, InputModality, Message, StopReason, Tool, ToolCall,
-    ToolCallType, Usage, UserContent,
+    DoneReason, ErrorReason, ImageContent, InputModality, Message, StopReason, ThinkingLevel, Tool,
+    ToolCall, ToolCallType, Usage, UserContent,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -28,6 +28,7 @@ pub struct OpenAiResponsesProvider {
     allow_env_api_key: bool,
     http: reqwest::Client,
     models: Vec<Model>,
+    reasoning_summary_models: HashSet<String>,
 }
 pub fn openai_responses_models() -> Vec<Model> {
     let mut model = Model::new(
@@ -65,6 +66,7 @@ impl OpenAiResponsesProvider {
             allow_env_api_key,
             http,
             models,
+            reasoning_summary_models: HashSet::new(),
         }
     }
 
@@ -82,7 +84,14 @@ impl OpenAiResponsesProvider {
             allow_env_api_key: false,
             http,
             models,
+            reasoning_summary_models: HashSet::new(),
         }
+    }
+
+    /// Request reasoning summaries for these exact model IDs on this provider.
+    pub fn with_reasoning_summary_models(mut self, models: HashSet<String>) -> Self {
+        self.reasoning_summary_models = models;
+        self
     }
 }
 struct PreparedRequest {
@@ -150,7 +159,16 @@ impl Provider for OpenAiResponsesProvider {
         // Prepare headers while the caller's Context is borrowed. The helper
         // returns an error result for the producer task, so auth failure still
         // follows the original terminal Error event path without a dummy body.
-        let preparation = prepare_request(model, ctx, opts, &key, allow_env_api_key, build_request);
+        let request_summary =
+            self.id == model.provider && self.reasoning_summary_models.contains(&model.id);
+        let preparation = prepare_request(
+            model,
+            ctx,
+            opts,
+            &key,
+            allow_env_api_key,
+            |model, ctx, opts| build_request_with_summary(model, ctx, opts, request_summary),
+        );
         let model = model.clone();
         let mut opts = opts.clone();
         opts.signal = producer.cancellation_token();
@@ -1690,7 +1708,17 @@ impl ToolCallIndex {
 /// to chat-completions, Responses requires a `function_call` item before every
 /// `function_call_output`; sending only the latter is the source of the
 /// "No tool output found for function call ..." 400 error.
+#[cfg(test)]
 fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Value {
+    build_request_with_summary(model, ctx, opts, false)
+}
+
+fn build_request_with_summary(
+    model: &Model,
+    ctx: &Context,
+    opts: &SimpleStreamOptions,
+    request_summary: bool,
+) -> Value {
     let grammar_tool_properties = grammar_tool_properties(model, &ctx.tools);
     let mut index = ToolCallIndex::default();
 
@@ -1905,9 +1933,16 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
         body["max_output_tokens"] = Value::from(max.max(16));
     }
     if model.reasoning {
-        let level = super::request_reasoning_level(model, opts.reasoning_level());
-        if let Some(e) = super::openai_reasoning_effort(model, level) {
-            body["reasoning"] = json!({"effort":e});
+        let requested = opts.reasoning_level();
+        let level = super::request_reasoning_level(model, requested);
+        if let Some(effort) = super::openai_reasoning_effort(model, level) {
+            body["reasoning"] = json!({"effort": effort});
+            if request_summary
+                && requested != ThinkingLevel::Off
+                && !matches!(effort, "none" | "off")
+            {
+                body["reasoning"]["summary"] = json!("auto");
+            }
         }
     }
     if !ctx.tools.is_empty() {
@@ -2543,6 +2578,54 @@ mod tests {
             "openai",
             "https://example.test/v1",
         )
+    }
+
+    fn reasoning_request(
+        request_summary: bool,
+        level: ThinkingLevel,
+        thinking_level_map: Option<crate::ThinkingLevelMap>,
+    ) -> Value {
+        let mut model = model();
+        model.reasoning = true;
+        model.thinking_level_map = thinking_level_map;
+        let opts = SimpleStreamOptions {
+            reasoning: Some(level),
+            ..Default::default()
+        };
+        build_request_with_summary(&model, &Context::new(Vec::new()), &opts, request_summary)
+    }
+
+    #[test]
+    fn reasoning_summary_follows_explicit_model_opt_in() {
+        let body = reasoning_request(true, ThinkingLevel::High, None);
+        assert_eq!(
+            body["reasoning"],
+            json!({"effort": "high", "summary": "auto"})
+        );
+    }
+
+    #[test]
+    fn reasoning_summary_is_omitted_without_opt_in() {
+        let body = reasoning_request(false, ThinkingLevel::High, None);
+        assert_eq!(body["reasoning"], json!({"effort": "high"}));
+    }
+
+    #[test]
+    fn reasoning_summary_is_omitted_when_thinking_is_off() {
+        let body = reasoning_request(true, ThinkingLevel::Off, None);
+        assert!(body.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn reasoning_summary_is_omitted_when_effort_maps_to_none_or_off() {
+        for effort in ["none", "off"] {
+            let body = reasoning_request(
+                true,
+                ThinkingLevel::Low,
+                Some(BTreeMap::from([(ThinkingLevel::Low, Some(effort.into()))])),
+            );
+            assert_eq!(body["reasoning"], json!({"effort": effort}));
+        }
     }
 
     fn strict_model() -> Model {
