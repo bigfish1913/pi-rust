@@ -609,6 +609,20 @@ async fn serve_session(
         Some(request) => request.apply(&mut args, cwd).await,
         None => (cwd, None),
     };
+    // This worker serves one session. Native extensions and the processes they
+    // spawn must start in its effective workspace, even after a restore.
+    if let Err(error) = std::env::set_current_dir(&cwd) {
+        return write_json(
+            &mut output,
+            &OpenReply::Error {
+                message: format!(
+                    "could not enter local Host workspace {}: {error}",
+                    cwd.display()
+                ),
+            },
+        )
+        .await;
+    }
     for directory in &mut args.extensions_dir {
         *directory = cwd.join(&*directory);
     }
