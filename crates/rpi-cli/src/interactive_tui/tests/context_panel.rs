@@ -208,7 +208,7 @@ async fn context_command_does_not_append_chat_queue_usage_or_clear_session() {
         startup_context: None,
         reload_context: Arc::new(reload_context),
         session: session.clone(),
-        streaming: false,
+        event_barrier: None,
         state: state.clone(),
     };
     let registry = build_builtin_registry();
