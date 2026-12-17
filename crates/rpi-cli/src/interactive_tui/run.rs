@@ -129,6 +129,32 @@ pub(super) fn reconcile_streamed_assistant_completion(
     }
 }
 
+/// Detaching a live assistant while a MessageUpdate is queued would make
+/// the drain create a second assistant, possibly after history has remounted.
+/// Finish applying the published events before touching the live slot or
+/// reporting completion, even for rejected runs that emit no AgentEnd.
+pub(super) async fn settle_streamed_run(
+    barrier: &EventBarrier,
+    state: &TuiState,
+    outcome: &rpi_harness::result::HarnessResult<rpi_harness::agent_harness::RunResult>,
+) {
+    barrier.flush().await;
+    let final_message = match outcome {
+        Ok(result) => match &result.outcome {
+            HarnessRunOutcome::Completed { final_message, .. }
+            | HarnessRunOutcome::Aborted { final_message, .. } => Some(final_message),
+            HarnessRunOutcome::Failed { final_message, .. } => final_message.as_ref(),
+            HarnessRunOutcome::Suspended { .. } => None,
+        },
+        Err(_) => None,
+    };
+    reconcile_streamed_assistant_completion(
+        &state.current_assistant,
+        &state.last_assistant_text,
+        final_message,
+    );
+}
+
 /// The TUI message for a refused session write.
 ///
 /// Refusing to save is not a provider problem: retrying fails the same way, and
@@ -164,7 +190,7 @@ pub(super) async fn run_prompt_streaming(
     resume: bool,
     tui: &Arc<TuiAltScreen>,
     state: &Arc<TuiState>,
-    streaming: bool,
+    event_barrier: Option<&EventBarrier>,
     images: Vec<rpi_ai::types::ImageContent>,
 ) {
     state.set_program_run(ProgramState::Working);
@@ -190,25 +216,9 @@ pub(super) async fn run_prompt_streaming(
         lane.prompt_text(prompt, images).await
     };
 
-    if streaming {
-        // Broadcast delivery is asynchronous: the harness result can resolve
-        // before the drain task processes MessageEnd. Reconcile from the
-        // authoritative outcome before detaching the component so the final
-        // streamed tail cannot be left at an earlier partial snapshot.
-        let final_message = match &outcome {
-            Ok(result) => match &result.outcome {
-                HarnessRunOutcome::Completed { final_message, .. }
-                | HarnessRunOutcome::Aborted { final_message, .. } => Some(final_message),
-                HarnessRunOutcome::Failed { final_message, .. } => final_message.as_ref(),
-                HarnessRunOutcome::Suspended { .. } => None,
-            },
-            Err(_) => None,
-        };
-        reconcile_streamed_assistant_completion(
-            &state.current_assistant,
-            &state.last_assistant_text,
-            final_message,
-        );
+    let streaming = event_barrier.is_some();
+    if let Some(barrier) = event_barrier {
+        settle_streamed_run(barrier, state, &outcome).await;
     }
 
     report_run_outcome(state, &outcome);
@@ -337,27 +347,15 @@ pub(super) async fn run_skill_streaming(
     additional_instructions: Option<&str>,
     tui: &Arc<TuiAltScreen>,
     state: &Arc<TuiState>,
-    streaming: bool,
+    event_barrier: Option<&EventBarrier>,
 ) {
     state.set_program_run(ProgramState::Working);
     state.set_status(RunStatus::Working);
     tui.request_render(false);
     let outcome = lane.skill(name, additional_instructions).await;
-    if streaming {
-        let final_message = match &outcome {
-            Ok(result) => match &result.outcome {
-                HarnessRunOutcome::Completed { final_message, .. }
-                | HarnessRunOutcome::Aborted { final_message, .. } => Some(final_message),
-                HarnessRunOutcome::Failed { final_message, .. } => final_message.as_ref(),
-                HarnessRunOutcome::Suspended { .. } => None,
-            },
-            Err(_) => None,
-        };
-        reconcile_streamed_assistant_completion(
-            &state.current_assistant,
-            &state.last_assistant_text,
-            final_message,
-        );
+    let streaming = event_barrier.is_some();
+    if let Some(barrier) = event_barrier {
+        settle_streamed_run(barrier, state, &outcome).await;
     }
 
     report_run_outcome(state, &outcome);
