@@ -14,8 +14,8 @@ use crate::providers::{DELTA_FLUSH_BYTES, DELTA_FLUSH_INTERVAL};
 use crate::strict_schema::strict_tool_parameters;
 use crate::types::{
     Api, AssistantMessage, AssistantMessageEvent, ConstrainedSamplingConfig, Content, Context,
-    DoneReason, ErrorReason, ImageContent, InputModality, Message, StopReason, Tool, ToolCall,
-    ToolCallType, Usage, UserContent,
+    DoneReason, ErrorReason, ImageContent, InputModality, Message, StopReason, ThinkingLevel, Tool,
+    ToolCall, ToolCallType, Usage, UserContent,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -46,6 +46,7 @@ pub fn openai_responses_models() -> Vec<Model> {
             supports_long_cache_retention: Some(true),
             supports_strict_mode: Some(true),
             supports_openai_grammar_tools: Some(true),
+            request_reasoning_summary: None,
         },
     ));
     vec![model]
@@ -1905,9 +1906,20 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
         body["max_output_tokens"] = Value::from(max.max(16));
     }
     if model.reasoning {
-        let level = super::request_reasoning_level(model, opts.reasoning_level());
-        if let Some(e) = super::openai_reasoning_effort(model, level) {
-            body["reasoning"] = json!({"effort":e});
+        let requested = opts.reasoning_level();
+        let level = super::request_reasoning_level(model, requested);
+        if let Some(effort) = super::openai_reasoning_effort(model, level) {
+            body["reasoning"] = json!({"effort": effort});
+            if requested != ThinkingLevel::Off
+                && !matches!(effort, "none" | "off")
+                && matches!(
+                    &model.compat,
+                    Some(StreamingProtocolCompat::OpenaiResponses(compat))
+                        if compat.request_reasoning_summary == Some(true)
+                )
+            {
+                body["reasoning"]["summary"] = json!("auto");
+            }
         }
     }
     if !ctx.tools.is_empty() {
@@ -2543,6 +2555,73 @@ mod tests {
             "openai",
             "https://example.test/v1",
         )
+    }
+
+    fn reasoning_request(
+        summary_compat: Value,
+        level: ThinkingLevel,
+        thinking_level_map: Option<crate::ThinkingLevelMap>,
+    ) -> Value {
+        let mut model = model();
+        model.reasoning = true;
+        model.compat = Some(StreamingProtocolCompat::OpenaiResponses(
+            serde_json::from_value(summary_compat).unwrap(),
+        ));
+        model.thinking_level_map = thinking_level_map;
+        let opts = SimpleStreamOptions {
+            reasoning: Some(level),
+            ..Default::default()
+        };
+        build_request(&model, &Context::new(Vec::new()), &opts)
+    }
+
+    #[test]
+    fn reasoning_summary_follows_explicit_model_opt_in() {
+        let body = reasoning_request(
+            json!({"requestReasoningSummary": true}),
+            ThinkingLevel::High,
+            None,
+        );
+        assert_eq!(
+            body["reasoning"],
+            json!({"effort": "high", "summary": "auto"})
+        );
+    }
+
+    #[test]
+    fn reasoning_summary_is_omitted_without_the_compat_flag() {
+        let body = reasoning_request(json!({}), ThinkingLevel::High, None);
+        assert_eq!(body["reasoning"], json!({"effort": "high"}));
+    }
+
+    #[test]
+    fn reasoning_summary_is_omitted_when_the_compat_flag_is_false() {
+        let body = reasoning_request(
+            json!({"requestReasoningSummary": false}),
+            ThinkingLevel::High,
+            None,
+        );
+        assert_eq!(body["reasoning"], json!({"effort": "high"}));
+    }
+
+    #[test]
+    fn reasoning_summary_is_omitted_when_thinking_is_off() {
+        let body = reasoning_request(
+            json!({"requestReasoningSummary": true}),
+            ThinkingLevel::Off,
+            None,
+        );
+        assert!(body.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn reasoning_summary_is_omitted_when_effort_maps_to_none() {
+        let body = reasoning_request(
+            json!({"requestReasoningSummary": true}),
+            ThinkingLevel::Low,
+            Some(BTreeMap::from([(ThinkingLevel::Low, Some("none".into()))])),
+        );
+        assert_eq!(body["reasoning"], json!({"effort": "none"}));
     }
 
     fn strict_model() -> Model {

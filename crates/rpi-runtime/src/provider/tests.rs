@@ -91,6 +91,31 @@ fn extension_api_defaults_are_resolved_before_compat_diagnostics() {
 }
 
 #[test]
+fn reasoning_summary_opt_in_decodes_from_responses_model_config() {
+    let cfg: config::ModelsConfig = serde_json::from_value(serde_json::json!({
+        "providers": {"gateway": {"api": "openai-responses", "models": [{
+            "id": "m", "reasoning": true, "compat": {"requestReasoningSummary": true}
+        }]}}
+    }))
+    .unwrap();
+    let warnings = config::model_compat_warnings(&cfg);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let models = config::provider_to_models(
+        "gateway",
+        &cfg.providers["gateway"],
+        &crate::test_host::TestValues,
+    )
+    .unwrap();
+    let Some(rpi_ai::StreamingProtocolCompat::OpenaiResponses(compat)) = &models[0].compat else {
+        panic!("OpenAI Responses compat must reach the model");
+    };
+    assert_eq!(
+        serde_json::to_value(compat).unwrap()["requestReasoningSummary"],
+        true
+    );
+}
+
+#[test]
 fn anthropic_messages_models_keep_their_compat() {
     let cfg: config::ModelsConfig = serde_json::from_value(serde_json::json!({
         "providers": {"gateway": {"api": "anthropic-messages", "models": [{"id": "m", "compat": {
