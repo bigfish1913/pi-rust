@@ -2,6 +2,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -10,6 +11,7 @@ use std::time::Duration;
 
 use rpi_harness::agent_harness::AgentLane;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
@@ -36,6 +38,9 @@ const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const DEFAULT_MAX_AGENTS: usize = 32;
 const MAX_CONFIGURED_AGENTS: usize = 256;
 const MAX_CAPACITY_REJECTIONS: usize = 8;
+// Linux `sun_path` is 108 bytes (104 on macOS/BSD); keep room for the NUL.
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
+const SHORT_SOCKET_ROOT: &str = "/tmp";
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -342,6 +347,32 @@ fn ensure_private_directory(directory: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The socket lives beside the area state when the OS accepts that path.
+/// A long agent directory or area name exceeds `sun_path`, so those areas use
+/// a private per-user directory under `/tmp`. The file name is a digest of the
+/// canonical area directory, so clients and the daemon derive the same path.
+fn socket_path(directory: &Path) -> Result<PathBuf, String> {
+    let local = directory.join("rpc.sock");
+    if local.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+        return Ok(local);
+    }
+    let root = Path::new(SHORT_SOCKET_ROOT).join(format!("rpi-host-{}", current_uid()));
+    ensure_private_directory(&root)?;
+    let digest = Sha256::digest(directory.as_os_str().as_bytes());
+    let token: String = digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let short = root.join(format!("{token}.sock"));
+    if short.as_os_str().as_bytes().len() > MAX_UNIX_SOCKET_PATH_BYTES {
+        return Err(format!(
+            "local Host socket path is too long: {}",
+            short.display()
+        ));
+    }
+    Ok(short)
+}
+
 fn check_peer(stream: &UnixStream) -> io::Result<()> {
     if stream.peer_cred()?.uid() != current_uid() {
         return Err(io::Error::new(
@@ -353,7 +384,7 @@ fn check_peer(stream: &UnixStream) -> io::Result<()> {
 }
 
 async fn connect(area: &str, directory: &Path) -> Result<UnixStream, String> {
-    let socket = directory.join("rpc.sock");
+    let socket = socket_path(directory)?;
     let mut child: Option<Child> = None;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -428,7 +459,7 @@ async fn run_daemon(
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
         Err(error) => return Err(format!("could not acquire local Host lock: {error}")),
     }
-    let socket = directory.join("rpc.sock");
+    let socket = socket_path(&directory)?;
     match fs::symlink_metadata(&socket) {
         Ok(metadata) if metadata.file_type().is_socket() && metadata.uid() == current_uid() => {
             fs::remove_file(&socket).map_err(|error| error.to_string())?;
@@ -512,6 +543,7 @@ async fn run_daemon(
     drop(listener);
     shutdown.cancel();
     while connections.join_next().await.is_some() {}
+    let _ = fs::remove_file(&socket);
     accept_result
 }
 
@@ -899,7 +931,36 @@ async fn run_client(home: &AgentHome, area: &str, args: &Args) -> Result<i32, St
 
 #[cfg(test)]
 mod tests {
-    use super::valid_area;
+    use super::{socket_path, valid_area, MAX_UNIX_SOCKET_PATH_BYTES};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn long_host_directories_fall_back_to_a_bindable_short_socket() {
+        let root = tempfile::Builder::new()
+            .prefix("rh-long-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let long = root.path().join("d".repeat(80));
+        std::fs::create_dir_all(&long).unwrap();
+        let directory = long.canonicalize().unwrap();
+        assert!(
+            directory.join("rpc.sock").as_os_str().as_bytes().len() > MAX_UNIX_SOCKET_PATH_BYTES
+        );
+
+        let socket = socket_path(&directory).unwrap();
+        assert!(
+            socket.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES,
+            "fallback socket is still too long: {}",
+            socket.display()
+        );
+        assert!(socket.starts_with("/tmp"));
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        drop(listener);
+        std::fs::remove_file(&socket).unwrap();
+
+        let short_dir = root.path().canonicalize().unwrap();
+        assert_eq!(socket_path(&short_dir).unwrap(), short_dir.join("rpc.sock"));
+    }
 
     #[test]
     fn area_names_follow_the_documented_grammar() {
