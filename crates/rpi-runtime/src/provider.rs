@@ -590,6 +590,7 @@ pub(crate) fn resolve_with_factories(
             selected_openai_key.as_deref(),
         ),
         cli_api_key.is_none().then_some(auth_store),
+        models_cfg.providers.get(&selected_provider),
         settings,
         values,
         factories,
@@ -652,6 +653,7 @@ pub(crate) fn resolve_with_factories(
                 &full_catalog,
                 (anth.as_ref(), openai_key.as_deref()),
                 Some(auth_store),
+                models_cfg.providers.get(&candidate.provider),
                 settings,
                 values,
                 factories,
@@ -755,6 +757,7 @@ fn build_runtime(
     catalog: &[Model],
     credentials: (Option<&AnthropicCredential>, Option<&str>),
     auth_store: Option<&config::AuthStore>,
+    config: Option<&config::ProviderConfig>,
     settings: &RuntimeSettings,
     values: &dyn ValueSource,
     factories: &RuntimeFactories,
@@ -778,8 +781,22 @@ fn build_runtime(
     };
     let has_provider_key = matches!(auth, RequestAuth::ApiKey(_)) || anonymous;
     let oauth = auth_store.and_then(|store| factories.oauth_lease(provider_id, store, &auth));
-    let (provider, binding) =
-        factories.configure_with_oauth(provider_id, api, models, auth, oauth, settings, values)?;
+    let summary_models = config
+        .filter(|config| {
+            *api == rpi_ai::Api::OpenaiResponses && config::provider_is_openai_responses(config)
+        })
+        .map(config::responses_reasoning_summary_models)
+        .unwrap_or_default();
+    let (provider, binding) = factories.configure_with_oauth(
+        provider_id,
+        api,
+        models,
+        auth,
+        oauth,
+        summary_models,
+        settings,
+        values,
+    )?;
     Ok((provider, binding, has_provider_key))
 }
 
