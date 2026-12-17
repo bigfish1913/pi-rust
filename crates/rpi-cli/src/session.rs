@@ -827,6 +827,7 @@ fn prepare_extensions_inner(
         load_extensions_from_dirs(
             home,
             args,
+            cwd,
             &dirs,
             Some(Arc::clone(&action_bridge)),
             Some(resource_leases.clone()),
@@ -2383,6 +2384,7 @@ where
             load_extensions_from_dirs(
                 &ctx.home,
                 &effective_args,
+                &ctx.cwd,
                 &extension_dirs,
                 Some(Arc::clone(&fresh_bridge)),
                 Some(reload_permit.host_guard()),
@@ -3126,6 +3128,7 @@ fn load_extensions_tracked(
     load_extensions_from_dirs(
         home,
         args,
+        cwd,
         &dirs,
         action_bridge,
         Some(leases),
@@ -3197,15 +3200,43 @@ fn same_extension_dir(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Missing conventional extension directories are optional and skipped
+/// silently by the loader, but a path named explicitly in settings or
+/// `--extensions-dir` that does not exist is worth telling the user about.
+fn warn_missing_explicit_extension_dirs(
+    home: &crate::config::AgentHome,
+    args: &Args,
+    cwd: &Path,
+    dirs: &[PathBuf],
+    diagnostics: &dyn PluginDiagnostics,
+) {
+    let mut explicit = args.extensions_dir.clone();
+    explicit.extend(crate::resource_dirs::configured_extension_dirs(home, cwd));
+    let mut seen = std::collections::HashSet::new();
+    for dir in explicit {
+        if !seen.insert(dir.clone()) || !dirs.contains(&dir) {
+            continue;
+        }
+        if matches!(
+            std::fs::symlink_metadata(&dir),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        ) {
+            diagnostics.warn(&format!("extensions dir {} does not exist", dir.display()));
+        }
+    }
+}
+
 fn load_extensions_from_dirs(
     home: &crate::config::AgentHome,
     args: &Args,
+    cwd: &Path,
     dirs: &[PathBuf],
     action_bridge: Option<Arc<rpi_extensions::ActionBridge>>,
     host_guard: Option<Arc<dyn Send + Sync>>,
     diagnostics: Arc<dyn PluginDiagnostics>,
     _host_plugin_images: Option<&HostPluginImages>,
 ) -> ExtensionSession {
+    warn_missing_explicit_extension_dirs(home, args, cwd, dirs, diagnostics.as_ref());
     let agent_dir = home.root().ok();
     let (dirs, files) =
         registry_aware_extension_inputs(dirs, &args.extension, agent_dir.as_deref());
@@ -5854,6 +5885,46 @@ mod tests {
             "a corrupt registry must not disable every global extension"
         );
         assert!(files.is_empty());
+    }
+
+    #[test]
+    fn missing_explicit_extension_dir_warns_while_conventional_dir_is_silent() {
+        struct RestoreConfigDir(Option<std::ffi::OsString>);
+
+        impl Drop for RestoreConfigDir {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var(crate::config::CONFIG_DIR_ENV, value),
+                    None => std::env::remove_var(crate::config::CONFIG_DIR_ENV),
+                }
+            }
+        }
+
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join("agent");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::env::set_var(crate::config::CONFIG_DIR_ENV, &agent);
+
+        let missing = tmp.path().join("missing-extensions");
+        let args = Args {
+            trust_override: Some(true),
+            extensions_dir: vec![missing.clone()],
+            ..Args::default()
+        };
+        let home = crate::config::AgentHome::process();
+        let dirs = startup_extension_dirs(&home, &args, &cwd, true);
+        let diagnostics = crate::host::cli_cleanup::PluginLoadDiagnostics::new(
+            crate::host::cli_cleanup::PluginCleanupLedger::new(),
+        );
+        warn_missing_explicit_extension_dirs(&home, &args, &cwd, &dirs, diagnostics.as_ref());
+        let warnings = diagnostics.take();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("missing-extensions"), "{warnings:?}");
+        assert!(!warnings[0].contains(".rpi/extensions"), "{warnings:?}");
     }
 
     #[test]
