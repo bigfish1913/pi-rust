@@ -198,6 +198,10 @@ impl AppendFile for OsAppendFile {
     }
 }
 
+pub(super) fn open_file_matches_path(file: &File, path: &Path) -> io::Result<bool> {
+    Ok(identity_from_file(file)? == identity_at_path(path)?)
+}
+
 #[cfg(unix)]
 fn identity_from_file(file: &File) -> io::Result<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
@@ -251,6 +255,19 @@ fn identity_at_path(_path: &Path) -> io::Result<FileIdentity> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn open_lock_file_does_not_match_its_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl.lock");
+        std::fs::write(&path, "1").unwrap();
+        let contender = File::open(&path).unwrap();
+        assert!(open_file_matches_path(&contender, &path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "1").unwrap();
+        assert!(!open_file_matches_path(&contender, &path).unwrap());
+    }
 
     #[cfg(windows)]
     #[test]

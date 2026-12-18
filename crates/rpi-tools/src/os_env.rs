@@ -745,6 +745,18 @@ impl FileSystem for OsExecutionEnv {
                 .with_path(lock_path.to_string_lossy())
                 .with_source(Box::new(error))
             })?;
+            // A deleter can unlink the lock while a contender holds an open
+            // descriptor but has not yet locked it. Only the current inode
+            // can grant a lease for this path.
+            if !append::open_file_matches_path(&file, &lock_path)
+                .map_err(|error| io_to_file_error(error, Some(&lock_path.to_string_lossy())))?
+            {
+                return Err(FileError::new(
+                    FileErrorCode::PermissionDenied,
+                    "writer lease file was replaced; reopen the session",
+                )
+                .with_path(lock_path.to_string_lossy()));
+            }
             file.seek(SeekFrom::Start(0))
                 .map_err(|error| io_to_file_error(error, Some(&lock_path.to_string_lossy())))?;
             let mut contents = String::new();

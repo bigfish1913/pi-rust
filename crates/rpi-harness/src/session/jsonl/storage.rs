@@ -441,10 +441,25 @@ impl JsonlSessionStorage {
         {
             return Ok(());
         }
+        self.check_writer_session_exists().await?;
         let lease = file_result(
             self.fs.try_acquire_writer_lease(&self.metadata.path).await,
             &format!("Failed to acquire writer lease for {}", self.metadata.path),
         )?;
+        // Deletion can finish between the existence probe and acquisition.
+        // A loaded storage must never recreate a deleted session by appending.
+        if lease.is_some() {
+            if let Err(error) = self.check_writer_session_exists().await {
+                if error.code == crate::error::SessionErrorCode::NotFound {
+                    let lock_path = format!("{}.lock", self.metadata.path);
+                    file_result(
+                        self.fs.remove(&lock_path, false, true, None).await,
+                        "remove writer lease for a deleted session",
+                    )?;
+                }
+                return Err(error);
+            }
+        }
         let mut held = self
             .writer_lease
             .lock()
@@ -453,6 +468,19 @@ impl JsonlSessionStorage {
         // lease. Drop that capability instead of publishing it to a retired binding.
         ensure_not_revoked()?;
         *held = lease;
+        Ok(())
+    }
+
+    async fn check_writer_session_exists(&self) -> SessionResult<()> {
+        let path = &self.metadata.path;
+        if !file_result(
+            self.fs.exists(path, None).await,
+            "Check session before acquiring writer lease",
+        )? {
+            return Err(SessionError::not_found(format!(
+                "Session not found: {path}"
+            )));
+        }
         Ok(())
     }
 
