@@ -1181,6 +1181,21 @@ impl SettlingEmitter {
             .diagnostics
             .record(SettlePhase::EmitHandle, handle_started);
         Box::pin(async move {
+            // Close active-only prompt admission before AgentEnd can reach
+            // listeners. A retry reopens admission on its own AgentStart.
+            match &event {
+                AgentEvent::AgentStart => {
+                    harness
+                        .set_active_prompt_admission(&state.run_id, true)
+                        .await;
+                }
+                AgentEvent::AgentEnd { .. } => {
+                    harness
+                        .set_active_prompt_admission(&state.run_id, false)
+                        .await;
+                }
+                _ => {}
+            }
             if state.identity_error().is_some() {
                 return;
             }

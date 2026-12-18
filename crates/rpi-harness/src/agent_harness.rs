@@ -608,6 +608,8 @@ pub trait AgentLane: Send + Sync {
 /// to abort. `idle` fires when the guard is released.
 struct ActiveRun {
     preserve_injected_queues: bool,
+    /// Set only while the current agent-loop attempt can receive prompts.
+    accepting_active_prompts: bool,
     /// The durable operation ended, but its final callbacks still own admission.
     finishing: bool,
     /// Recovery can replay external tools, so it cannot hold message_writes.
@@ -3199,6 +3201,7 @@ impl AgentHarness {
             .map(|observer| crate::execution::ExecutionLease::new(observer, &self.lane));
         inner.active_run = Some(ActiveRun {
             preserve_injected_queues: false,
+            accepting_active_prompts: false,
             finishing: false,
             recovering: true,
             run_id: run_id.clone(),
@@ -4746,6 +4749,47 @@ impl AgentHarness {
         };
         self.run_core_with_admission(Vec::new(), true, admission, None)
             .await
+    }
+
+    pub(crate) async fn set_active_prompt_admission(&self, run_id: &str, open: bool) {
+        let _gate = self.message_writes.lock().await;
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(active) = inner.active_run.as_mut().filter(|run| run.run_id == run_id) {
+            active.accepting_active_prompts = open;
+        }
+    }
+
+    /// Queue an active-only prompt without reserving an independent run.
+    pub async fn queue_prompt_for_active_attempt(
+        &self,
+        message: AgentMessage,
+        queue: QueueKind,
+    ) -> HarnessResult<QueueResult> {
+        if !matches!(queue, QueueKind::Steer | QueueKind::FollowUp) {
+            return Err(HarnessError::agent(
+                "Expected a steering or follow-up queue",
+            ));
+        }
+        let message = self.expand_resource_input(message, None).await;
+        let message = normalize_user_images(message).await?;
+        let gate = self.message_writes.clone().lock_owned().await;
+        let accepts_prompt = self
+            .inner
+            .lock()
+            .unwrap()
+            .active_run
+            .as_ref()
+            .is_some_and(|active| {
+                active.lane == self.lane
+                    && active.kind == OperationKind::Run
+                    && active.accepting_active_prompts
+                    && !active.preserve_injected_queues
+                    && !active.signal.is_cancelled()
+            });
+        if !accepts_prompt {
+            return Err(HarnessError::agent("no active run to steer"));
+        }
+        self.enqueue_message_locked(message, queue, gate).await
     }
 
     /// Prepare a prompt, then choose a durable queue or reserve the run slot
