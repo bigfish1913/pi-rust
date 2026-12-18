@@ -27,7 +27,7 @@ use std::sync::LazyLock;
 use serde_json::Value;
 
 use crate::oklab::{okhsl_to_rgb, oklch_to_rgb};
-use crate::theme::{Color, Theme, ThemeColors};
+use crate::theme::{BorderStyle, Color, CornerStyle, Theme, ThemeColors};
 
 /// Every color token of the pi theme schema, in schema order, paired with the
 /// [`ThemeColors`] field it feeds (`None` = no rendering consumer yet, see the
@@ -163,6 +163,19 @@ impl fmt::Display for ThemeJsonError {
 
 impl std::error::Error for ThemeJsonError {}
 
+/// Layout overrides parsed from the `layout` block.
+#[derive(Debug, Clone, Default)]
+pub struct ThemeLayout {
+    /// Horizontal tool-panel padding (terminal columns).
+    pub tool_panel_padding_x: Option<usize>,
+    /// Vertical tool-panel padding (terminal rows).
+    pub tool_panel_padding_y: Option<usize>,
+    /// Override border style from the theme default.
+    pub border_style: Option<BorderStyle>,
+    /// Override corner style from the theme default.
+    pub corner_style: Option<CornerStyle>,
+}
+
 /// A parsed pi theme file (`ThemeJson`).
 #[derive(Debug, Clone)]
 pub struct ThemeJson {
@@ -172,6 +185,8 @@ pub struct ThemeJson {
     pub vars: BTreeMap<String, JsonColorValue>,
     /// Color tokens (`colors`), restricted to known pi tokens.
     pub colors: BTreeMap<String, JsonColorValue>,
+    /// Layout overrides (`layout`), optional.
+    pub layout: ThemeLayout,
 }
 
 impl ThemeJson {
@@ -186,7 +201,7 @@ impl ThemeJson {
         for key in obj.keys() {
             if !matches!(
                 key.as_str(),
-                "$schema" | "name" | "appearance" | "vars" | "colors" | "export"
+                "$schema" | "name" | "appearance" | "vars" | "colors" | "export" | "layout"
             ) {
                 return Err(ThemeJsonError::new(format!("unknown theme key \"{key}\"")));
             }
@@ -268,11 +283,57 @@ impl ThemeJson {
             }
         }
 
+        let layout = Self::parse_layout(obj.get("layout"))?;
+
         Ok(Self {
             name: name.to_string(),
             vars,
             colors,
+            layout,
         })
+    }
+
+    /// Parse the optional `layout` block into [`ThemeLayout`].
+    fn parse_layout(layout: Option<&Value>) -> Result<ThemeLayout, ThemeJsonError> {
+        let Some(layout) = layout else {
+            return Ok(ThemeLayout::default());
+        };
+        let obj = layout
+            .as_object()
+            .ok_or_else(|| ThemeJsonError::new("\"layout\" must be an object"))?;
+        let mut out = ThemeLayout::default();
+        for key in obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "toolPanelPaddingX"
+                    | "toolPanelPaddingY"
+                    | "borderStyle"
+                    | "cornerStyle"
+            ) {
+                return Err(ThemeJsonError::new(format!(
+                    "unknown layout key \"{key}\""
+                )));
+            }
+        }
+        if let Some(v) = obj.get("toolPanelPaddingX") {
+            out.tool_panel_padding_x = Some(parse_layout_usize("layout.toolPanelPaddingX", v)?);
+        }
+        if let Some(v) = obj.get("toolPanelPaddingY") {
+            out.tool_panel_padding_y = Some(parse_layout_usize("layout.toolPanelPaddingY", v)?);
+        }
+        if let Some(v) = obj.get("borderStyle") {
+            let s = v
+                .as_str()
+                .ok_or_else(|| ThemeJsonError::new("\"layout.borderStyle\" must be a string"))?;
+            out.border_style = Some(parse_border_style("layout.borderStyle", s)?);
+        }
+        if let Some(v) = obj.get("cornerStyle") {
+            let s = v
+                .as_str()
+                .ok_or_else(|| ThemeJsonError::new("\"layout.cornerStyle\" must be a string"))?;
+            out.corner_style = Some(parse_corner_style("layout.cornerStyle", s)?);
+        }
+        Ok(out)
     }
 
     /// Read and parse a theme file from disk.
@@ -322,12 +383,23 @@ impl ThemeJson {
         Ok(colors)
     }
 
-    /// Convert into a complete [`Theme`] (spacing/border styles stay default).
+    /// Convert into a complete [`Theme`], applying `layout` overrides.
     pub fn to_theme(&self) -> Result<Theme, ThemeJsonError> {
-        Ok(Theme {
-            colors: self.to_theme_colors()?,
-            ..Default::default()
-        })
+        let mut theme = Theme::default();
+        theme.colors = self.to_theme_colors()?;
+        if let Some(x) = self.layout.tool_panel_padding_x {
+            theme.spacing.tool_panel_padding_x = x;
+        }
+        if let Some(y) = self.layout.tool_panel_padding_y {
+            theme.spacing.tool_panel_padding_y = y;
+        }
+        if let Some(bs) = self.layout.border_style {
+            theme.border_style = bs;
+        }
+        if let Some(cs) = self.layout.corner_style {
+            theme.corner_style = cs;
+        }
+        Ok(theme)
     }
 
     /// Resolve one value through `vars` to a concrete [`Color`].
@@ -462,6 +534,41 @@ fn rgb_color(rgb: [u8; 3]) -> Color {
     Color::Rgb(rgb[0], rgb[1], rgb[2])
 }
 
+/// Parse a non-negative integer layout value (padding columns/rows).
+fn parse_layout_usize(field: &str, value: &Value) -> Result<usize, ThemeJsonError> {
+    let n = value
+        .as_u64()
+        .ok_or_else(|| ThemeJsonError::new(format!("{field}: must be a non-negative integer, got {value}")))?;
+    usize::try_from(n).map_err(|_| {
+        ThemeJsonError::new(format!("{field}: value too large: {n}"))
+    })
+}
+
+/// Parse a border style name into [`BorderStyle`].
+fn parse_border_style(field: &str, s: &str) -> Result<BorderStyle, ThemeJsonError> {
+    match s {
+        "rounded" => Ok(BorderStyle::Rounded),
+        "sharp" => Ok(BorderStyle::Sharp),
+        "double" => Ok(BorderStyle::Double),
+        "thick" => Ok(BorderStyle::Thick),
+        "none" => Ok(BorderStyle::None),
+        _ => Err(ThemeJsonError::new(format!(
+            "{field}: must be \"rounded\", \"sharp\", \"double\", \"thick\", or \"none\", got \"{s}\""
+        ))),
+    }
+}
+
+/// Parse a corner style name into [`CornerStyle`].
+fn parse_corner_style(field: &str, s: &str) -> Result<CornerStyle, ThemeJsonError> {
+    match s {
+        "rounded" => Ok(CornerStyle::Rounded),
+        "sharp" => Ok(CornerStyle::Sharp),
+        _ => Err(ThemeJsonError::new(format!(
+            "{field}: must be \"rounded\" or \"sharp\", got \"{s}\""
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,6 +588,7 @@ mod tests {
             name: "t".into(),
             vars: BTreeMap::new(),
             colors: [("accent".to_string(), value)].into_iter().collect(),
+            layout: ThemeLayout::default(),
         };
         assert!(matches!(
             theme.to_theme_colors().unwrap().accent,
@@ -703,5 +811,98 @@ mod tests {
             .map(|(name, _)| *name)
             .collect::<BTreeSet<_>>();
         assert_eq!(unique.len(), TOKENS.len());
+    }
+
+    // ── layout block tests ──
+
+    #[test]
+    fn layout_block_applies_padding() {
+        let theme = ThemeJson::parse(
+            r##"{"name":"t","colors":{},"layout":{"toolPanelPaddingX":4,"toolPanelPaddingY":2}}"##,
+        )
+        .unwrap();
+        let t = theme.to_theme().unwrap();
+        assert_eq!(t.spacing.tool_panel_padding_x, 4);
+        assert_eq!(t.spacing.tool_panel_padding_y, 2);
+    }
+
+    #[test]
+    fn layout_block_applies_border_style() {
+        let theme = ThemeJson::parse(
+            r##"{"name":"t","colors":{},"layout":{"borderStyle":"sharp"}}"##,
+        )
+        .unwrap();
+        let t = theme.to_theme().unwrap();
+        assert_eq!(t.border_style, BorderStyle::Sharp);
+    }
+
+    #[test]
+    fn layout_block_applies_corner_style() {
+        let theme = ThemeJson::parse(
+            r##"{"name":"t","colors":{},"layout":{"cornerStyle":"sharp"}}"##,
+        )
+        .unwrap();
+        let t = theme.to_theme().unwrap();
+        assert_eq!(t.corner_style, CornerStyle::Sharp);
+    }
+
+    #[test]
+    fn layout_block_applies_all_fields() {
+        let theme = ThemeJson::parse(
+            r##"{"name":"t","colors":{},"layout":{"toolPanelPaddingX":1,"toolPanelPaddingY":0,"borderStyle":"double","cornerStyle":"rounded"}}"##,
+        )
+        .unwrap();
+        let t = theme.to_theme().unwrap();
+        assert_eq!(t.spacing.tool_panel_padding_x, 1);
+        assert_eq!(t.spacing.tool_panel_padding_y, 0);
+        assert_eq!(t.border_style, BorderStyle::Double);
+        assert_eq!(t.corner_style, CornerStyle::Rounded);
+    }
+
+    #[test]
+    fn layout_block_absent_keeps_defaults() {
+        let theme = ThemeJson::parse(r#"{"name":"t","colors":{}}"#).unwrap();
+        let t = theme.to_theme().unwrap();
+        assert_eq!(t.spacing.tool_panel_padding_x, 2); // default
+        assert_eq!(t.spacing.tool_panel_padding_y, 1); // default
+        assert_eq!(t.border_style, BorderStyle::Sharp); // default
+        assert_eq!(t.corner_style, CornerStyle::Sharp); // default
+    }
+
+    #[test]
+    fn layout_unknown_key_rejected() {
+        let err = ThemeJson::parse(
+            r##"{"name":"t","colors":{},"layout":{"bogus":1}}"##,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("bogus"), "{err}");
+    }
+
+    #[test]
+    fn layout_bad_border_style_rejected() {
+        let err = ThemeJson::parse(
+            r##"{"name":"t","colors":{},"layout":{"borderStyle":"wavy"}}"##,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("borderStyle"), "{err}");
+        assert!(err.to_string().contains("wavy"), "{err}");
+    }
+
+    #[test]
+    fn layout_bad_corner_style_rejected() {
+        let err = ThemeJson::parse(
+            r##"{"name":"t","colors":{},"layout":{"cornerStyle":"bevel"}}"##,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cornerStyle"), "{err}");
+    }
+
+    #[test]
+    fn layout_negative_padding_rejected() {
+        let err = ThemeJson::parse(
+            r##"{"name":"t","colors":{},"layout":{"toolPanelPaddingX":-1}}"##,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("toolPanelPaddingX"), "{err}");
     }
 }

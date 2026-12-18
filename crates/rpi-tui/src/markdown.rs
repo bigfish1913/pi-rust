@@ -982,6 +982,7 @@ fn render_table<F>(rows: &[&str], pad: &str, cwidth: usize, out: &mut Vec<String
 where
     F: Fn(&str) -> String,
 {
+    let chars = theme().border_chars();
     // Split each row into trimmed cells.
     let parse = |row: &str| -> Vec<String> {
         split_table_cells(row)
@@ -1151,18 +1152,25 @@ where
                     }
                 })
                 .collect();
-            rendered.push(format!("│ {} │", parts.join(" │ ")));
+            rendered.push(format!(
+                "{} {} {}",
+                chars.vertical,
+                parts.join(&format!(" {} ", chars.vertical)),
+                chars.vertical
+            ));
         }
         rendered
     };
 
     out.push(format!(
-        "{pad}┌{}┐",
+        "{pad}{}{}{}",
+        chars.top_left,
         col_w
             .iter()
             .map(|w| "─".repeat(*w + 2))
             .collect::<Vec<_>>()
-            .join("┬")
+            .join("┬"),
+        chars.top_right
     ));
     for line in render_row(&header).into_iter().skip(1) {
         out.push(format!("{pad}{line}"));
@@ -1175,12 +1183,14 @@ where
         }
     }
     out.push(format!(
-        "{pad}└{}┘",
+        "{pad}{}{}{}",
+        chars.bottom_left,
         col_w
             .iter()
             .map(|w| "─".repeat(*w + 2))
             .collect::<Vec<_>>()
-            .join("┴")
+            .join("┴"),
+        chars.bottom_right
     ));
 }
 

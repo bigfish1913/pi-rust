@@ -267,14 +267,48 @@ impl Default for Theme {
         Self {
             colors: ThemeColors::default(),
             spacing: ThemeSpacing::default(),
-            border_style: BorderStyle::Rounded,
-            corner_style: CornerStyle::Rounded,
+            border_style: BorderStyle::Sharp,
+            corner_style: CornerStyle::Sharp,
         }
     }
 }
 
+impl Theme {
+    /// Resolve the effective [`BorderChars`] for this theme.
+    ///
+    /// Starts from [`Self::border_style`]'s character set, then overrides
+    /// the four corners with [`Self::corner_style`] when it differs from the
+    /// border style's default corners. This lets a theme pick e.g. a sharp
+    /// border with rounded corners (`borderStyle: "sharp"` +
+    /// `cornerStyle: "rounded"`).
+    pub fn border_chars(&self) -> BorderChars {
+        let mut chars = self.border_style.chars();
+        let corner_override = match self.corner_style {
+            CornerStyle::Rounded => BorderChars {
+                top_left: "╭",
+                top_right: "╮",
+                bottom_left: "╰",
+                bottom_right: "╯",
+                ..chars
+            },
+            CornerStyle::Sharp => BorderChars {
+                top_left: "┌",
+                top_right: "┐",
+                bottom_left: "└",
+                bottom_right: "┘",
+                ..chars
+            },
+        };
+        chars.top_left = corner_override.top_left;
+        chars.top_right = corner_override.top_right;
+        chars.bottom_left = corner_override.bottom_left;
+        chars.bottom_right = corner_override.bottom_right;
+        chars
+    }
+}
+
 /// Border style for boxes.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum BorderStyle {
     #[default]
     Rounded,
@@ -343,7 +377,7 @@ pub struct BorderChars {
 }
 
 /// Corner style.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum CornerStyle {
     #[default]
     Rounded,

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use super::component::Component;
 use super::tui::{OverlayAnchor, OverlayOptions, SizeValue};
 use crate::ansi::{bold, dim, visible_width};
+use crate::theme::theme;
 
 pub(crate) struct RenderedOverlay {
     pub lines: Vec<String>,
@@ -553,15 +554,22 @@ impl Component for Dialog {
         let buttons = self.buttons.lock().map(|b| b.clone()).unwrap_or_default();
         let selected = self.selected.lock().map(|s| *s).unwrap_or(0);
 
+        let chars = theme().border_chars();
         let mut lines = Vec::new();
 
         // Border top
         let border_width = width.min(60);
-        lines.push(format!("┌{}┐", "─".repeat(border_width.saturating_sub(2))));
+        lines.push(format!(
+            "{}{}{}",
+            chars.top_left,
+            "─".repeat(border_width.saturating_sub(2)),
+            chars.top_right
+        ));
 
         // Title
         lines.push(format!(
-            "│ {} {}│",
+            "{} {} {}│",
+            chars.vertical,
             bold(&title),
             " ".repeat(border_width.saturating_sub(4) - title.len())
         ));
@@ -572,7 +580,8 @@ impl Component for Dialog {
         // Message
         for line in message.lines() {
             let padded = format!(
-                "│ {}{}",
+                "{} {}{}",
+                chars.vertical,
                 line,
                 " ".repeat(border_width.saturating_sub(3) - visible_width(line))
             );
@@ -583,7 +592,7 @@ impl Component for Dialog {
         lines.push(format!("├{}┤", "─".repeat(border_width.saturating_sub(2))));
 
         // Buttons
-        let mut button_line = "│ ".to_string();
+        let mut button_line = format!("{} ", chars.vertical);
         for (i, button) in buttons.iter().enumerate() {
             if i == selected {
                 button_line.push_str(&format!("[{}] ", bold(button)));
@@ -593,11 +602,16 @@ impl Component for Dialog {
         }
         button_line
             .push_str(&" ".repeat(border_width.saturating_sub(3) - visible_width(&button_line)));
-        button_line.push('│');
+        button_line.push_str(chars.vertical);
         lines.push(button_line);
 
         // Border bottom
-        lines.push(format!("└{}┘", "─".repeat(border_width.saturating_sub(2))));
+        lines.push(format!(
+            "{}{}{}",
+            chars.bottom_left,
+            "─".repeat(border_width.saturating_sub(2)),
+            chars.bottom_right
+        ));
 
         lines
     }
