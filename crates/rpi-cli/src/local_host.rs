@@ -2,7 +2,9 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -10,6 +12,7 @@ use std::time::Duration;
 
 use rpi_harness::agent_harness::AgentLane;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
@@ -36,6 +39,7 @@ const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const DEFAULT_MAX_AGENTS: usize = 32;
 const MAX_CONFIGURED_AGENTS: usize = 256;
 const MAX_CAPACITY_REJECTIONS: usize = 8;
+const SHORT_SOCKET_ROOT: &str = "/tmp";
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -335,11 +339,38 @@ fn ensure_private_directory(directory: &Path) -> Result<(), String> {
     let metadata = fs::symlink_metadata(directory).map_err(|error| error.to_string())?;
     if !metadata.is_dir() || metadata.uid() != current_uid() || metadata.mode() & 0o077 != 0 {
         return Err(format!(
-            "local Host directory must be private: {}",
+            "local Host directory {} must be owned by the current user with no group or world access",
             directory.display()
         ));
     }
     Ok(())
+}
+
+/// The socket lives beside the area state when the OS accepts that path.
+/// A long agent directory or area name exceeds `sun_path`, so those areas use
+/// a private per-user directory under `/tmp`. The file name is a digest of the
+/// canonical area directory, so clients and the daemon derive the same path.
+fn socket_path(directory: &Path) -> Result<PathBuf, String> {
+    let local = directory.join("rpc.sock");
+    // Use the platform's pathname limit so existing brokers remain reachable.
+    if SocketAddr::from_pathname(&local).is_ok() {
+        return Ok(local);
+    }
+    let root = Path::new(SHORT_SOCKET_ROOT).join(format!("rpi-host-{}", current_uid()));
+    ensure_private_directory(&root)?;
+    let digest = Sha256::digest(directory.as_os_str().as_bytes());
+    let token: String = digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let short = root.join(format!("{token}.sock"));
+    if SocketAddr::from_pathname(&short).is_err() {
+        return Err(format!(
+            "local Host socket path is too long: {}",
+            short.display()
+        ));
+    }
+    Ok(short)
 }
 
 fn check_peer(stream: &UnixStream) -> io::Result<()> {
@@ -353,7 +384,7 @@ fn check_peer(stream: &UnixStream) -> io::Result<()> {
 }
 
 async fn connect(area: &str, directory: &Path) -> Result<UnixStream, String> {
-    let socket = directory.join("rpc.sock");
+    let socket = socket_path(directory)?;
     let mut child: Option<Child> = None;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -428,7 +459,7 @@ async fn run_daemon(
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
         Err(error) => return Err(format!("could not acquire local Host lock: {error}")),
     }
-    let socket = directory.join("rpc.sock");
+    let socket = socket_path(&directory)?;
     match fs::symlink_metadata(&socket) {
         Ok(metadata) if metadata.file_type().is_socket() && metadata.uid() == current_uid() => {
             fs::remove_file(&socket).map_err(|error| error.to_string())?;
@@ -447,6 +478,8 @@ async fn run_daemon(
         Arc::new(worker::pin_executable(&directory).map_err(|error| {
             format!("could not snapshot local Host worker executable: {error}")
         })?);
+    let mut termination = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|error| error.to_string())?;
     let listener = UnixListener::bind(&socket)
         .map_err(|error| format!("could not bind local Host socket: {error}"))?;
     let startup = Arc::new(worker::Startup {
@@ -457,8 +490,6 @@ async fn run_daemon(
     let capacity = Arc::new(Semaphore::new(max_agents));
     let rejections = Arc::new(Semaphore::new(MAX_CAPACITY_REJECTIONS));
     let shutdown = CancellationToken::new();
-    let mut termination = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|error| error.to_string())?;
     let mut connections = JoinSet::new();
     let accept_result = loop {
         let accepted = tokio::select! {
@@ -512,6 +543,7 @@ async fn run_daemon(
     drop(listener);
     shutdown.cancel();
     while connections.join_next().await.is_some() {}
+    let _ = fs::remove_file(&socket);
     accept_result
 }
 
@@ -899,7 +931,29 @@ async fn run_client(home: &AgentHome, area: &str, args: &Args) -> Result<i32, St
 
 #[cfg(test)]
 mod tests {
-    use super::valid_area;
+    use super::{socket_path, valid_area};
+    use std::os::unix::net::SocketAddr;
+
+    #[test]
+    fn long_host_directories_fall_back_to_a_bindable_short_socket() {
+        let root = tempfile::Builder::new()
+            .prefix("rh-long-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let long = root.path().join("d".repeat(80));
+        std::fs::create_dir_all(&long).unwrap();
+        let directory = long.canonicalize().unwrap();
+        assert!(SocketAddr::from_pathname(directory.join("rpc.sock")).is_err());
+
+        let socket = socket_path(&directory).unwrap();
+        assert!(socket.starts_with("/tmp"));
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        drop(listener);
+        std::fs::remove_file(&socket).unwrap();
+
+        let short_dir = root.path().canonicalize().unwrap();
+        assert_eq!(socket_path(&short_dir).unwrap(), short_dir.join("rpc.sock"));
+    }
 
     #[test]
     fn area_names_follow_the_documented_grammar() {
