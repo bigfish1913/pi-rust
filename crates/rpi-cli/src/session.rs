@@ -26,7 +26,7 @@
 //!   journal. These launches enable `allow_existing_session` and replay its
 //!   active branch before appending new messages. See [`SessionSelection`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -2258,12 +2258,24 @@ pub async fn reload_extension_resources(
     harness: &AgentHarness,
     ctx: &ReloadContext,
 ) -> ReloadOutcome {
-    reload_extension_resources_inner(harness, ctx, || {}).await
+    reload_extension_resources_inner(harness, ctx, None, || {}).await
+}
+
+/// Reload for an RPC session, preserving controller tool bindings and the
+/// client's selection for tools that remain registered. Reject collisions and
+/// selections that cannot be represented before retiring any live bindings.
+pub async fn reload_extension_resources_preserving(
+    harness: &AgentHarness,
+    ctx: &ReloadContext,
+    preserved: &[String],
+) -> ReloadOutcome {
+    reload_extension_resources_inner(harness, ctx, Some(preserved), || {}).await
 }
 
 async fn reload_extension_resources_inner<F>(
     harness: &AgentHarness,
     ctx: &ReloadContext,
+    controller_tools: Option<&[String]>,
     after_prepare: F,
 ) -> ReloadOutcome
 where
@@ -2487,6 +2499,47 @@ where
         None
     };
 
+    // Build and validate the complete tool registry while the old bindings
+    // are still live. Extension tool registration is fixed by the candidate
+    // snapshot, so this does not depend on the resource discovery event.
+    let env_dyn: Arc<dyn rpi_tools::ExecutionEnv> = env.clone();
+    let mut_env: Arc<dyn rpi_tools::MutatingEnv> = env.clone();
+    let tool_ctx = rpi_tools::ExecutionToolContext::new(env_dyn.clone(), Some(mut_env))
+        .with_file_io(ctx.file_io.clone());
+    // Reuse the binding installed in the durable context hook at startup;
+    // constructing a fresh OnceLock here would register a durable tool that
+    // can never resolve its owning harness.
+    let mut tools = build_tools_bound(
+        &ctx.home,
+        &tool_ctx,
+        &effective_args,
+        ctx.durable_binding.clone(),
+    );
+    merge_extension_tools(
+        &mut tools,
+        &extension_session,
+        &effective_args,
+        &ctx.tool_context,
+    );
+    let active = if let Some(controller_tools) = controller_tools {
+        match prepare_rpc_reload_tools(harness, &extension_session, &mut tools, controller_tools)
+            .await
+        {
+            Ok(active) => active,
+            Err(error) => {
+                return ReloadOutcome {
+                    summary: format!("Reload rejected: {error}"),
+                    had_warnings: true,
+                    details: Vec::new(),
+                    had_errors: true,
+                    project_trusted: None,
+                };
+            }
+        }
+    } else {
+        active_tool_names(&tools, &effective_args)
+    };
+
     // Candidate loading and provider resolution above are not yet published to
     // the live session. Do not tell existing extensions that their session is
     // shutting down until every rejectable preparation step has
@@ -2508,6 +2561,9 @@ where
             project_trusted: None,
         };
     }
+
+    ctx.tool_context
+        .set_project_resources_allowed(project_trusted);
 
     // ---- 2. Invalidate the old session + bridge BEFORE the swap ----
     // The old registry's `active` flag flips false so any in-flight
@@ -2556,8 +2612,6 @@ where
     }
 
     // ---- 4. Re-run the Part-A loaders (same precedence + --no-* gates) ----
-    let env_dyn: Arc<dyn rpi_tools::ExecutionEnv> = env.clone();
-
     let mut skills: Vec<rpi_harness::types::Skill> = Vec::new();
     let mut skill_diags: Vec<rpi_harness::skills::SkillDiagnostic> = Vec::new();
     let mut resource_diags: Vec<rpi_harness::diagnostics::ResourceDiagnostic> = Vec::new();
@@ -2656,34 +2710,15 @@ where
         }
     }
 
-    // ---- Re-compose the system prompt (same precedence as build) ----
-    // Same working-state wording rule as `build`; a mid-session `/model` switch
-    // re-composes the prompt on the next reload, which is the same staleness the
-    // rest of this path already has (provider resolution is a startup concern).
-    // Re-merge extension tools (a reloaded plugin may have added/removed a
-    // tool). The built-in set is rebuilt from scratch + extension tools merged
-    // on top, mirroring `build`. Built before the
-    // prompt so the prompt lists exactly the active tools.
-    let mut_env: Arc<dyn rpi_tools::MutatingEnv> = env.clone();
-    let tool_ctx = rpi_tools::ExecutionToolContext::new(env_dyn.clone(), Some(mut_env))
-        .with_file_io(ctx.file_io.clone());
-    // Reuse the binding installed in the durable context hook at startup;
-    // constructing a fresh OnceLock here would register a durable tool that
-    // can never resolve its owning harness.
-    let mut tools = build_tools_bound(
-        &ctx.home,
-        &tool_ctx,
-        &effective_args,
-        ctx.durable_binding.clone(),
-    );
-    merge_extension_tools(
-        &mut tools,
-        &extension_session,
-        &effective_args,
-        &ctx.tool_context,
-    );
-    let mut active = active_tool_names(&tools, &effective_args);
-    active = filter_active_tool_names(active, &effective_args);
+    // Re-compose the system prompt against the candidate's effective tools.
+    let prompt_tools = if active.is_empty() {
+        tools
+            .iter()
+            .map(|tool| tool.tool.schema().name.clone())
+            .collect()
+    } else {
+        active.clone()
+    };
     let prompt_metadata = extension_tool_prompt_metadata(&extension_session);
     let prior_reasoning_replayed = rpi_ai::model::prior_reasoning_is_replayed(&ctx.resolved_model);
     let mut prompt_sources = PromptSources::resolve(
@@ -2696,7 +2731,7 @@ where
             default_system_prompt_with_tool_prompts(
                 &cwd_str,
                 prior_reasoning_replayed,
-                &active,
+                &prompt_tools,
                 &prompt_metadata,
             )
         },
@@ -2766,8 +2801,6 @@ where
         let _ = harness.lane("main").set_model(resolved.model.clone()).await;
     }
 
-    ctx.tool_context
-        .set_project_resources_allowed(project_trusted);
     if harness.set_tools(tools, Some(active)).await.is_ok() {
         harness.set_skill_execution_env(env.clone());
         *ctx.execution_env.lock().unwrap() = env;
@@ -2788,6 +2821,64 @@ where
         had_errors: false,
         project_trusted: Some(project_trusted),
     }
+}
+
+/// Prepare the legacy RPC selection for the candidate registry. An empty
+/// selection is the legacy all-tools sentinel, so an explicit selection must
+/// retain at least one registered tool to keep its meaning across reloads.
+async fn prepare_rpc_reload_tools(
+    harness: &AgentHarness,
+    session: &ExtensionSession,
+    tools: &mut Vec<HarnessTool>,
+    controller_tools: &[String],
+) -> Result<Vec<String>, String> {
+    let plugin_tools = session
+        .snapshot()
+        .into_iter()
+        .flat_map(|snapshot| snapshot.tools().iter().map(|tool| &tool.tool.name));
+    let collisions: Vec<&str> = tools
+        .iter()
+        .map(|tool| &tool.tool.schema().name)
+        .chain(plugin_tools)
+        .filter(|name| controller_tools.contains(name))
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !collisions.is_empty() {
+        return Err(format!(
+            "tool name(s) already used by the controller: {}",
+            collisions.join(", ")
+        ));
+    }
+
+    let prior_tools = harness
+        .get_tools()
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut active = harness
+        .lane("main")
+        .get_active_tools()
+        .await
+        .map_err(|error| error.to_string())?;
+    tools.extend(
+        prior_tools
+            .iter()
+            .filter(|tool| controller_tools.contains(&tool.tool.schema().name))
+            .cloned(),
+    );
+    if !active.is_empty() {
+        active.retain(|name| {
+            prior_tools
+                .iter()
+                .any(|tool| &tool.tool.schema().name == name)
+                && tools.iter().any(|tool| &tool.tool.schema().name == name)
+        });
+        if active.is_empty() {
+            return Err("no explicitly selected tool would remain available (an empty selection enables all tools)".into());
+        }
+    }
+    Ok(active)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6136,7 +6227,7 @@ mod tests {
         .await
         .unwrap();
 
-        let outcome = reload_extension_resources_inner(&harness, &context, || {
+        let outcome = reload_extension_resources_inner(&harness, &context, None, || {
             std::fs::write(agent.join("settings.json"), "{ malformed").unwrap();
         })
         .await;

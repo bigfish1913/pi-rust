@@ -769,6 +769,7 @@ where
     let external_tools =
         crate::rpc::external_tools::ExternalTools::new(stdout.clone(), Arc::downgrade(&lane));
     let mut external_names = Vec::new();
+    let mut controller_selected_tools = false;
     let mut reclaimed = crate::rpc::reclaimed_drafts::ReclaimedDrafts::default();
     let mut exports = crate::rpc::session_export::Exports::default();
     let file_io_router = crate::session::file_io_router(harness);
@@ -1144,10 +1145,9 @@ where
                 None
             };
             // Keep reading frames (including aborts and UI replies) while the
-            // plugin that requested the reload is still running. As with the
-            // explicit reload_resources command, don't replace external tools.
+            // plugin that requested the reload is still running. Controller
+            // tools survive the reload, so they never block it.
             let can_reload = reload_pending
-                && external_names.is_empty()
                 && !run_active.load(std::sync::atomic::Ordering::Acquire)
                 && command_tasks.iter().all(|task| task.is_finished())
                 && !user_shell
@@ -1167,6 +1167,8 @@ where
                 let outcome = rpc_reload_resources(
                     harness,
                     plugin_reload.expect("pending plugin reload has a context"),
+                    (controller_selected_tools || !external_names.is_empty())
+                        .then_some(external_names.as_slice()),
                     &mut oauth_snapshot,
                     &mut model_catalog,
                 )
@@ -1215,7 +1217,7 @@ where
                     break 'requests;
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_millis(50)),
-                    if reload_pending && external_names.is_empty() && idle => {}
+                    if reload_pending && idle => {}
             }
         };
         let line = match line {
@@ -1595,7 +1597,30 @@ where
                         continue;
                     }
                 };
+                #[cfg(test)]
+                steer_gap_test::pause(id.as_str().unwrap_or_default()).await;
                 let mut submitted = submitted_prompts.lock().await;
+                // `requireActive`: a steer meant for the running turn must
+                // not start a run of its own when the turn ended an instant ago, between
+                // the inactive mark and `agent_settled`. The run task clears `run_active`
+                // while holding `submitted`, so only a check made under that lock cannot
+                // be overtaken by the clear and then start a run with the swap below.
+                if kind == "prompt"
+                    && msg.get("requireActive").and_then(|v| v.as_bool()) == Some(true)
+                    && !run_active.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    drop(submitted);
+                    write_line(
+                        &stdout,
+                        &rpc_protocol::response(
+                            Some(id),
+                            &kind,
+                            Err("no active run to steer".into()),
+                        ),
+                    )
+                    .await;
+                    continue;
+                }
                 if run_active.swap(true, std::sync::atomic::Ordering::AcqRel) {
                     let result = if let ("prompt", Some(behavior), Some(entries)) =
                         (kind.as_str(), behavior, submitted.as_mut())
@@ -2104,13 +2129,13 @@ where
                             .map_or(true, |state| state.active.is_some())
                     {
                         Err("wait for active operations before reloading resources".into())
-                    } else if !external_names.is_empty() {
-                        Err("remove configured external tools before reloading resources".into())
                     } else {
                         reload_pending = false;
                         reload_rx.borrow_and_update();
                         let outcome = rpc_reload_resources(
-                            harness, context, &mut oauth_snapshot, &mut model_catalog,
+                            harness, context,
+                            (controller_selected_tools || !external_names.is_empty()).then_some(external_names.as_slice()),
+                            &mut oauth_snapshot, &mut model_catalog,
                         ).await;
                         Ok(serde_json::json!({"summary":outcome.summary,
                             "details":outcome.details,"hadWarnings":outcome.had_warnings,
@@ -2293,7 +2318,11 @@ where
             "get_available_thinking_levels" => Ok(rpc_get_available_thinking_levels(&lane).await),
             "set_thinking_level" => rpc_set_thinking_level(&lane, &msg).await,
             "get_available_tools" => rpc_get_available_tools(&lane, harness).await,
-            "set_active_tools" => rpc_set_active_tools(&lane, &msg).await,
+            "set_active_tools" => {
+                let result = rpc_set_active_tools(&lane, &msg).await;
+                controller_selected_tools |= result.is_ok();
+                result
+            }
             "ping" => Ok(serde_json::json!({"pong": true})),
             other => Err(format!("unknown command type: {other}")),
         };
@@ -2385,12 +2414,17 @@ impl Drop for RpcReloadMailbox {
 async fn rpc_reload_resources(
     harness: &AgentHarness,
     context: &crate::session::ReloadContext,
+    controller_tools: Option<&[String]>,
     oauth_snapshot: &mut Option<Arc<rpi_extensions::RegistrySnapshot>>,
     model_catalog: &mut Vec<rpi_ai::Model>,
 ) -> crate::session::ReloadOutcome {
     // The old snapshot can hold DLL residency through retirement.
     drop(oauth_snapshot.take());
-    let outcome = crate::session::reload_extension_resources(harness, context).await;
+    let outcome = if let Some(tools) = controller_tools {
+        crate::session::reload_extension_resources_preserving(harness, context, tools).await
+    } else {
+        crate::session::reload_extension_resources(harness, context).await
+    };
     *oauth_snapshot = context.extension_session.lock().unwrap().snapshot_arc();
     if !outcome.had_errors {
         *model_catalog = context
@@ -4267,6 +4301,24 @@ mod native_dispatch_tests;
 #[path = "modes/transcript_page_tests.rs"]
 mod transcript_page_tests;
 
+/// Test gap between a prompt's arrival and the run-slot lock, to force the ordering of the `requireActive` check.
+#[cfg(test)]
+mod steer_gap_test {
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+    pub(super) static GAP: Mutex<Option<(Arc<Notify>, Arc<Notify>)>> = Mutex::new(None);
+    pub(super) async fn pause(id: &str) {
+        if id != "steer-gap" {
+            return;
+        }
+        let gap = GAP.lock().unwrap().take();
+        if let Some((entered, release)) = gap {
+            entered.notify_one();
+            release.notified().await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4383,6 +4435,266 @@ mod tests {
             Err(()),
             "receiver cleared when the loop ends"
         );
+    }
+
+    /// An RPC session over a real reload context with no plugins, skills or
+    /// prompt templates, so a reload can be observed through the wire.
+    struct ReloadRpc {
+        client: tokio::io::DuplexStream,
+        output: RpcOutput,
+        task: tokio::task::JoinHandle<i32>,
+        mailbox: rpi_extensions::ReloadMailbox,
+        bridge: crate::session::ActionBridgeCell,
+        original_bridge: Arc<rpi_extensions::ActionBridge>,
+        _temp: tempfile::TempDir,
+    }
+
+    impl ReloadRpc {
+        async fn start() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let agent = temp.path().join("agent");
+            std::fs::create_dir(&agent).unwrap();
+            let home = crate::config::AgentHome::from_option(Some(agent)).unwrap();
+            let args = crate::args::Args {
+                trust_override: Some(false),
+                no_session: true,
+                no_extensions: true,
+                no_skills: true,
+                no_prompt_templates: true,
+                no_context_files: true,
+                ..crate::args::Args::default()
+            };
+            let resolved = crate::provider::resolve(
+                &home,
+                Some("anthropic"),
+                Some(crate::provider::DEFAULT_MODEL_ID),
+                None,
+                Some("test-key"),
+                None,
+            )
+            .unwrap();
+            let (harness, _, context) =
+                crate::session::build(&home, &resolved, &args, temp.path(), false)
+                    .await
+                    .unwrap();
+            let mailbox = context.mailbox.clone();
+            let bridge = context.action_bridge.clone();
+            let original_bridge = bridge.lock().unwrap().clone().expect("startup bridge");
+            let (client, input) = tokio::io::duplex(4096);
+            let output = RpcOutput::default();
+            let captured = output.clone();
+            let ui = context.ui_dialog.clone();
+            let session = context.extension_session.clone();
+            let task = tokio::spawn(async move {
+                rpc_with_native_durable_io(
+                    &harness,
+                    None,
+                    vec![],
+                    RpcOptions {
+                        ui_dialog: ui,
+                        oauth_snapshot: None,
+                        extension_session: Some(session),
+                        message_updates: crate::args::RpcMessageUpdates::default(),
+                        native_durable: false,
+                        home,
+                        reload: Some(context),
+                    },
+                    true,
+                    RpcLifetime::default(),
+                    tokio::io::BufReader::new(input),
+                    captured,
+                )
+                .await
+            });
+            Self {
+                client,
+                output,
+                task,
+                mailbox,
+                bridge,
+                original_bridge,
+                _temp: temp,
+            }
+        }
+
+        async fn command(&mut self, id: u64, mut frame: serde_json::Value) -> serde_json::Value {
+            use tokio::io::AsyncWriteExt;
+            frame["id"] = serde_json::json!(id);
+            self.client
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+            self.output.wait_for(|m| m["id"] == id).await
+        }
+
+        /// Configure one controller tool and narrow the active selection to
+        /// `read` plus that tool, as a client that replaces `bash` would.
+        async fn configure_controller_tool(&mut self) {
+            let tool = serde_json::json!({
+                "name": "remote_lookup",
+                "description": "Remote lookup",
+                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+            });
+            let configured = self
+                .command(
+                    1,
+                    serde_json::json!({"type": "configure_external_tools", "tools": [tool]}),
+                )
+                .await;
+            assert_eq!(configured["success"], true, "{configured}");
+            let narrowed = self
+                .command(2, serde_json::json!({"type": "set_active_tools", "tools": ["read", "remote_lookup"]}))
+                .await;
+            assert_eq!(narrowed["success"], true, "{narrowed}");
+        }
+
+        fn bridge_was_replaced(&self) -> bool {
+            let current = self.bridge.lock().unwrap().clone().expect("bridge");
+            !Arc::ptr_eq(&self.original_bridge, &current) && !self.original_bridge.is_active()
+        }
+
+        async fn assert_controller_tool_kept(&mut self, id: u64) {
+            let available = self
+                .command(id, serde_json::json!({"type": "get_available_tools"}))
+                .await;
+            assert_eq!(available["success"], true, "{available}");
+            let registered: Vec<&str> = available["data"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|name| name.as_str())
+                .collect();
+            assert!(registered.contains(&"remote_lookup"), "{available}");
+            assert_eq!(
+                available["data"]["activeTools"],
+                serde_json::json!(["read", "remote_lookup"]),
+                "the client's tool selection must survive the reload"
+            );
+        }
+
+        async fn finish(self) {
+            drop(self.client);
+            assert_eq!(self.task.await.unwrap(), 0);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_plugin_reload_runs_while_controller_tools_are_configured() {
+        let mut rpc = ReloadRpc::start().await;
+        rpc.configure_controller_tool().await;
+        assert_eq!(rpc.mailbox.signal(), Ok(()));
+        // The pending reload is applied before the next frame is read.
+        let pong = rpc.command(3, serde_json::json!({"type": "ping"})).await;
+        assert_eq!(pong["success"], true);
+        assert!(
+            rpc.bridge_was_replaced(),
+            "plugin reload stayed pending while controller tools were configured"
+        );
+        rpc.assert_controller_tool_kept(4).await;
+        rpc.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_explicit_reload_keeps_controller_tools() {
+        let mut rpc = ReloadRpc::start().await;
+        rpc.configure_controller_tool().await;
+        let reloaded = rpc
+            .command(3, serde_json::json!({"type": "reload_resources"}))
+            .await;
+        assert_eq!(reloaded["success"], true, "{reloaded}");
+        assert_eq!(reloaded["data"]["hadErrors"], false, "{reloaded}");
+        assert!(rpc.bridge_was_replaced());
+        rpc.assert_controller_tool_kept(4).await;
+        rpc.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_reload_without_controller_selection_applies_new_defaults() {
+        let mut rpc = ReloadRpc::start().await;
+        std::fs::write(
+            rpc._temp.path().join("agent/settings.json"),
+            r#"{"defaultTools":["bash"]}"#,
+        )
+        .unwrap();
+        let reload = rpc
+            .command(3, serde_json::json!({"type": "reload_resources"}))
+            .await;
+        assert_eq!(reload["data"]["hadErrors"], false, "{reload}");
+        let tools = rpc
+            .command(4, serde_json::json!({"type": "get_available_tools"}))
+            .await;
+        let effective = tools["data"]["effectiveActiveTools"].as_array().unwrap();
+        assert!(effective.iter().any(|name| name == "bash"), "{tools}");
+        assert!(!effective.iter().any(|name| name == "read"), "{tools}");
+        rpc.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_reload_rejects_losing_the_last_selected_tool() {
+        for use_mailbox in [false, true] {
+            let mut rpc = ReloadRpc::start().await;
+            rpc.configure_controller_tool().await;
+            let selected = rpc
+                .command(
+                    3,
+                    serde_json::json!({"type": "set_active_tools", "tools": ["read"]}),
+                )
+                .await;
+            assert_eq!(selected["success"], true, "{selected}");
+            std::fs::write(
+                rpc._temp.path().join("agent/settings.json"),
+                r#"{"defaultTools":["bash"]}"#,
+            )
+            .unwrap();
+            if use_mailbox {
+                assert_eq!(rpc.mailbox.signal(), Ok(()));
+                let pong = rpc.command(4, serde_json::json!({"type": "ping"})).await;
+                assert_eq!(pong["success"], true, "{pong}");
+            } else {
+                let outcome = rpc
+                    .command(4, serde_json::json!({"type": "reload_resources"}))
+                    .await;
+                assert_eq!(outcome["data"]["hadErrors"], true, "{outcome}");
+                assert!(
+                    outcome["data"]["summary"]
+                        .as_str()
+                        .unwrap()
+                        .contains("no explicitly selected tool"),
+                    "{outcome}"
+                );
+            }
+            assert!(rpc.original_bridge.is_active());
+            assert!(!rpc.bridge_was_replaced());
+            let available = rpc
+                .command(5, serde_json::json!({"type": "get_available_tools"}))
+                .await;
+            assert_eq!(
+                available["data"]["activeTools"],
+                serde_json::json!(["read"]),
+                "{available}"
+            );
+            assert_eq!(
+                available["data"]["effectiveActiveTools"],
+                serde_json::json!(["read"]),
+                "{available}"
+            );
+            let selected = rpc
+                .command(
+                    6,
+                    serde_json::json!({"type": "set_active_tools", "tools": ["remote_lookup"]}),
+                )
+                .await;
+            assert_eq!(selected["success"], true, "{selected}");
+            let available = rpc
+                .command(7, serde_json::json!({"type": "get_available_tools"}))
+                .await;
+            assert_eq!(
+                available["data"]["effectiveActiveTools"],
+                serde_json::json!(["remote_lookup"]),
+                "{available}"
+            );
+            rpc.finish().await;
+        }
     }
 
     #[test]
@@ -5834,6 +6146,131 @@ mod tests {
             .await;
         client
             .write_all(b"{\"type\":\"stop\",\"id\":2}\n")
+            .await
+            .unwrap();
+        assert_eq!(task.await.unwrap(), 0);
+    }
+
+    /// The turn settles after the steer was received but before the run slot is locked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_require_active_steer_is_refused_when_the_run_ends_before_the_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncWriteExt;
+        #[derive(Default)]
+        struct EndBarrier {
+            seen: AtomicBool,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl rpi_agent::AgentEmitter for EndBarrier {
+            fn emit(
+                &self,
+                event: rpi_agent::AgentEvent,
+            ) -> futures::future::BoxFuture<'static, ()> {
+                if matches!(event, rpi_agent::AgentEvent::AgentEnd { .. })
+                    && !self.seen.swap(true, Ordering::SeqCst)
+                {
+                    self.entered.notify_one();
+                    let release = self.release.clone();
+                    return Box::pin(async move { release.notified().await });
+                }
+                Box::pin(async {})
+            }
+        }
+        let provider = rpi_ai::providers::faux::FauxProvider::new(
+            rpi_ai::providers::faux::FauxScript::new()
+                .with_text("first")
+                .with_text("extra"),
+        );
+        let harness = AgentHarness::create(rpi_harness::types::AgentHarnessOptions {
+            model: provider.default_model().clone(),
+            models: vec![provider.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let barrier = Arc::new(EndBarrier::default());
+        harness
+            .set_agent_emitter(Some(barrier.clone()))
+            .await
+            .unwrap();
+        let (entered, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        *steer_gap_test::GAP.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let (mut client, output, task) =
+            start_test_rpc(harness.clone(), rpi_extensions::UiDialogMailbox::new());
+        client
+            .write_all(b"{\"type\":\"prompt\",\"id\":\"first\",\"message\":\"first\",\"streamingBehavior\":\"followUp\"}\n")
+            .await
+            .unwrap();
+        output
+            .wait_for(|f| f["type"] == "response" && f["id"] == "first")
+            .await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            barrier.entered.notified(),
+        )
+        .await
+        .unwrap();
+        // The run is still active: the steer arrives, and waits in the gap before the lock.
+        client
+            .write_all(b"{\"type\":\"prompt\",\"id\":\"steer-gap\",\"message\":\"late\",\"streamingBehavior\":\"steer\",\"requireActive\":true}\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered.notified())
+            .await
+            .unwrap();
+        barrier.release.notify_one();
+        output.wait_for(|f| f["type"] == "agent_settled").await;
+        release.notify_one();
+        let reply = output
+            .wait_for(|f| f["type"] == "response" && f["id"] == "steer-gap")
+            .await;
+        assert_eq!(reply["status"], "error", "{reply}");
+        assert!(
+            reply["error"].as_str().unwrap().contains("no active run"),
+            "{reply}"
+        );
+        client
+            .write_all(b"{\"type\":\"stop\",\"id\":\"s\"}\n")
+            .await
+            .unwrap();
+        assert_eq!(task.await.unwrap(), 0);
+    }
+
+    /// A steer marked `requireActive` is refused, and starts no run, once the turn ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_require_active_steer_is_refused_when_idle() {
+        use tokio::io::AsyncWriteExt;
+        let provider = rpi_ai::providers::faux::FauxProvider::new(
+            rpi_ai::providers::faux::FauxScript::new().with_text("reply"),
+        );
+        let harness = AgentHarness::create(rpi_harness::types::AgentHarnessOptions {
+            model: provider.default_model().clone(),
+            models: vec![provider.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let (mut client, output, task) =
+            start_test_rpc(harness.clone(), rpi_extensions::UiDialogMailbox::new());
+        output.wait_for(|frame| frame["type"] == "ready").await;
+        client
+            .write_all(b"{\"type\":\"prompt\",\"id\":\"late\",\"message\":\"late\",\"streamingBehavior\":\"steer\",\"requireActive\":true}\n")
+            .await
+            .unwrap();
+        let reply = output
+            .wait_for(|frame| frame["type"] == "response" && frame["id"] == "late")
+            .await;
+        assert_eq!(reply["status"], "error", "{reply}");
+        assert!(
+            reply["error"].as_str().unwrap().contains("no active run"),
+            "{reply}"
+        );
+        client
+            .write_all(b"{\"type\":\"stop\",\"id\":\"s\"}\n")
             .await
             .unwrap();
         assert_eq!(task.await.unwrap(), 0);
