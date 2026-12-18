@@ -168,6 +168,16 @@ fn entry(id: &str, text: &str) -> ProvisionedEntry {
     }
 }
 async fn enqueue(store: &dyn SessionStorage, id: &str, lane: &str, kind: QueueKind, text: &str) {
+    append_enqueue(store, id, lane, kind, text, None).await;
+}
+async fn append_enqueue(
+    store: &dyn SessionStorage,
+    id: &str,
+    lane: &str,
+    kind: QueueKind,
+    text: &str,
+    attempt: Option<&str>,
+) {
     let full = provisioned_into_entry(entry(id, text), 0, None, 0);
     let mut target = full.to_flat_json();
     let object = target.as_object_mut().unwrap();
@@ -179,6 +189,7 @@ async fn enqueue(store: &dyn SessionStorage, id: &str, lane: &str, kind: QueueKi
             base: base(&format!("enqueue-{lane}-{id}"), lane),
             queue: kind,
             run_id: None,
+            active_prompt_attempt: attempt.map(str::to_owned),
             target,
         }))
         .await
@@ -395,4 +406,50 @@ async fn restore_jsonl_selects_only_pending_payloads() {
     .await
     .unwrap();
     check(Arc::new(store)).await;
+}
+
+#[tokio::test]
+async fn reopen_does_not_restore_active_only_prompts_without_an_expiration_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs: Arc<dyn FileSystem> = Arc::new(OsExecutionEnv::with_cwd(dir.path().into()));
+    let store = JsonlSessionStorage::create(
+        fs.clone(),
+        "session.jsonl",
+        JsonlV4Header::new("queue".into(), 1, "/".into(), None, None, None),
+        Arc::new(SystemClock),
+        Arc::new(DefaultIdGenerator::new()),
+    )
+    .await
+    .unwrap();
+    enqueue(&store, "ordinary", "main", QueueKind::Steer, "restore this").await;
+    append_enqueue(
+        &store,
+        "active-only",
+        "main",
+        QueueKind::Steer,
+        "expired",
+        Some("prior-attempt"),
+    )
+    .await;
+    store.drain().await;
+    drop(store);
+
+    let reopened = JsonlSessionStorage::load(
+        fs,
+        "session.jsonl",
+        Arc::new(SystemClock),
+        Arc::new(DefaultIdGenerator::new()),
+    )
+    .await
+    .unwrap();
+    let harness = AgentHarness::create(AgentHarnessOptions {
+        session: Session::new(Arc::new(reopened), None),
+        allow_existing_session: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let queued = harness.queued_messages().await.unwrap();
+    assert_eq!(queued.steering.len(), 1);
+    assert_eq!(queued.steering[0].text, "restore this");
 }

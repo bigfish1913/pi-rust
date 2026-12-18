@@ -11,6 +11,15 @@ impl QueueReservation {
     /// Keep pending items in their original positions until their entry ACK.
     /// A dropped handoff only releases reservations; it cannot lose the input.
     pub(super) fn reserve(queue: SharedMessageQueue, lane: &str, all: bool) -> Self {
+        Self::reserve_for_attempt(queue, lane, all, None)
+    }
+
+    pub(super) fn reserve_for_attempt(
+        queue: SharedMessageQueue,
+        lane: &str,
+        all: bool,
+        attempt: Option<&str>,
+    ) -> Self {
         let items = {
             let mut q = queue.lock().unwrap();
             let limit = if all || matches!(q.mode, QueueMode::All) {
@@ -21,7 +30,14 @@ impl QueueReservation {
             let items: Vec<_> = q
                 .pending
                 .iter()
-                .filter(|item| item.lane == lane && !q.reserved.contains(&item.entry_id))
+                .filter(|item| {
+                    item.lane == lane
+                        && !q.reserved.contains(&item.entry_id)
+                        && item
+                            .active_prompt_attempt
+                            .as_deref()
+                            .is_none_or(|id| Some(id) == attempt)
+                })
                 .take(limit)
                 .cloned()
                 .collect();
@@ -234,6 +250,7 @@ mod reservation_tests {
                 entry_id: id.into(),
                 lane: lane.into(),
                 message: UserMessage::new(id, 0).into(),
+                active_prompt_attempt: None,
             });
         }
         Arc::new(Mutex::new(queue))

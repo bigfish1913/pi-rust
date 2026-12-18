@@ -183,6 +183,9 @@ pub(crate) async fn read_pending_queue(
         let LaneRecord::QueueEnqueued(enqueued) = record else {
             continue;
         };
+        if enqueued.active_prompt_attempt.is_some() {
+            continue;
+        }
         let Some(entry_id) = queue_target_entry_id(&enqueued.target) else {
             continue;
         };

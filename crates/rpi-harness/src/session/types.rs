@@ -1067,6 +1067,10 @@ pub struct QueueEnqueuedRecord {
     /// and leave this unset, so acceptance can precede or outlive a run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// Active-only prompts expire when this in-process attempt ends. They are
+    /// never restored as lane-wide pending prompts after reopen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_prompt_attempt: Option<String>,
     pub target: ProvisionedEntryJSON,
 }
 

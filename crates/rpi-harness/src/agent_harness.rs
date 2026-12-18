@@ -608,6 +608,8 @@ pub trait AgentLane: Send + Sync {
 /// to abort. `idle` fires when the guard is released.
 struct ActiveRun {
     preserve_injected_queues: bool,
+    /// Set only while the current agent-loop attempt can receive prompts.
+    active_prompt_attempt: Option<String>,
     /// The durable operation ended, but its final callbacks still own admission.
     finishing: bool,
     /// Recovery can replay external tools, so it cannot hold message_writes.
@@ -631,6 +633,7 @@ struct QueuedMessage {
     entry_id: String,
     lane: String,
     message: AgentMessage,
+    active_prompt_attempt: Option<String>,
 }
 
 struct MessageQueue {
@@ -1839,7 +1842,7 @@ impl AgentHarness {
             let entry_id = self.next_entry_id();
             // Not tied to the operation: accepted context must survive aborts,
             // retries and the operation finishing before its final drain.
-            self.write_queue_enqueued(QueueKind::Context, &entry_id, &message)
+            self.write_queue_enqueued(QueueKind::Context, &entry_id, &message, None)
                 .await?;
             self.inner
                 .lock()
@@ -1894,7 +1897,9 @@ impl AgentHarness {
         if let Some(queue) = queue {
             // Sends can arrive before operation_started or after abort/finish.
             // Their acceptance belongs to the lane, not the current operation.
-            let queued = self.enqueue_message_locked(message, queue, gate).await?;
+            let queued = self
+                .enqueue_message_locked(message, queue, gate, None)
+                .await?;
             return Ok(SendMessageResult::Queued {
                 entry_id: queued.entry_id,
                 queue,
@@ -3199,6 +3204,7 @@ impl AgentHarness {
             .map(|observer| crate::execution::ExecutionLease::new(observer, &self.lane));
         inner.active_run = Some(ActiveRun {
             preserve_injected_queues: false,
+            active_prompt_attempt: None,
             finishing: false,
             recovering: true,
             run_id: run_id.clone(),
@@ -3228,6 +3234,9 @@ impl AgentHarness {
                     // execute futures before this lease releases admission.
                     a.signal.cancel();
                     a.children.cancel();
+                    if let Some(attempt) = &a.active_prompt_attempt {
+                        Self::remove_attempt_prompts(&inner, attempt);
+                    }
                     if let Some(execution) = a.execution {
                         // Internal nonblocking enqueue under the admission lock
                         // orders this release before a successor's admission.
@@ -3371,7 +3380,7 @@ impl AgentHarness {
     ) -> HarnessResult<QueueResult> {
         let message = self.expand_resource_input(message, None).await;
         let gate = self.message_writes.clone().lock_owned().await;
-        self.enqueue_message_locked(message, kind, gate).await
+        self.enqueue_message_locked(message, kind, gate, None).await
     }
 
     /// Publish to the in-memory queue only after the durable enqueue succeeds.
@@ -3381,6 +3390,7 @@ impl AgentHarness {
         message: AgentMessage,
         kind: QueueKind,
         gate: tokio::sync::OwnedMutexGuard<()>,
+        active_prompt_attempt: Option<String>,
     ) -> HarnessResult<QueueResult> {
         let harness = self.clone();
         tokio::spawn(async move {
@@ -3399,12 +3409,24 @@ impl AgentHarness {
                 (harness.session.id_generator().next(), queue)
             };
             harness
-                .write_queue_enqueued(kind, &entry_id, &message)
+                .write_queue_enqueued(kind, &entry_id, &message, active_prompt_attempt.as_deref())
                 .await?;
+            let inner = harness.inner.lock().unwrap();
+            if let Some(attempt) = active_prompt_attempt.as_deref() {
+                // A dropped run can release its lease while the write is in flight.
+                if !inner
+                    .active_run
+                    .as_ref()
+                    .is_some_and(|run| run.active_prompt_attempt.as_deref() == Some(attempt))
+                {
+                    return Ok(QueueResult { entry_id });
+                }
+            }
             queue.lock().unwrap().pending.push_back(QueuedMessage {
                 entry_id: entry_id.clone(),
                 lane: harness.lane.clone(),
                 message,
+                active_prompt_attempt,
             });
             Ok(QueueResult { entry_id })
         })
@@ -3418,6 +3440,7 @@ impl AgentHarness {
         kind: QueueKind,
         entry_id: &str,
         message: &AgentMessage,
+        active_prompt_attempt: Option<&str>,
     ) -> HarnessResult<()> {
         let target = Self::provisioned_target(&ProvisionedEntry {
             id: entry_id.to_string(),
@@ -3433,6 +3456,7 @@ impl AgentHarness {
                 // Queue acceptance belongs to the lane. It can precede the
                 // operation's durable start or survive its completion.
                 run_id: None,
+                active_prompt_attempt: active_prompt_attempt.map(str::to_owned),
                 target,
             }))
             .await
@@ -3481,7 +3505,11 @@ impl AgentHarness {
             {
                 return Vec::new();
             }
-            QueueReservation::reserve(queue, &self.lane, false)
+            let attempt = inner
+                .active_run
+                .as_ref()
+                .and_then(|run| run.active_prompt_attempt.as_deref());
+            QueueReservation::reserve_for_attempt(queue, &self.lane, false, attempt)
         };
         let mut messages = Vec::with_capacity(reservation.items.len());
         for item in &reservation.items {
@@ -3509,6 +3537,7 @@ impl AgentHarness {
                         entry_id: item.entry_id,
                         lane: lane.to_string(),
                         message: item.message,
+                        active_prompt_attempt: None,
                     },
                 )
             })
@@ -4748,6 +4777,111 @@ impl AgentHarness {
             .await
     }
 
+    pub(crate) async fn open_active_prompt_attempt(&self, run_id: &str) {
+        let _gate = self.message_writes.lock().await;
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(active) = inner.active_run.as_mut().filter(|run| run.run_id == run_id) {
+            active.active_prompt_attempt = Some(self.session.id_generator().next());
+        }
+    }
+
+    pub(crate) async fn close_active_prompt_attempt(&self, run_id: &str) {
+        let _gate = self.message_writes.lock().await;
+        let cancelled = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(attempt) = inner
+                .active_run
+                .as_mut()
+                .filter(|run| run.run_id == run_id)
+                .and_then(|run| run.active_prompt_attempt.take())
+            else {
+                return;
+            };
+            Self::remove_attempt_prompts(&inner, &attempt)
+        };
+        if !cancelled.is_empty() {
+            let records = cancelled
+                .into_iter()
+                .map(|entry_id| {
+                    LaneRecord::QueueCancelled(QueueCancelledRecord {
+                        base: self.record_base(),
+                        run_id: None,
+                        entry_id,
+                    })
+                })
+                .collect();
+            if let Err(error) = self.session.append_queue_cancellations(records).await {
+                // The attempt marker also prevents recovery after an unacknowledged cancellation.
+                tracing::warn!(%error, "could not record expiration of active-only prompts");
+            }
+        }
+    }
+
+    fn remove_attempt_prompts(inner: &HarnessInner, attempt: &str) -> Vec<String> {
+        let mut cancelled = Vec::new();
+        for queue in [&inner.steering_queue, &inner.follow_up_queue] {
+            let mut queue = queue.lock().unwrap();
+            let MessageQueue {
+                pending, reserved, ..
+            } = &mut *queue;
+            pending.retain(|item| {
+                if item.active_prompt_attempt.as_deref() != Some(attempt) {
+                    return true;
+                }
+                // The attempt still owns any reserved delivery until it commits or drops it.
+                if !reserved.contains(&item.entry_id) {
+                    cancelled.push(item.entry_id.clone());
+                }
+                false
+            });
+        }
+        cancelled
+    }
+
+    /// Whether an attempt-scoped enqueue can still be delivered or committed.
+    pub fn active_prompt_attempt(&self, attempt: &str, entry_id: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .active_run
+            .as_ref()
+            .is_some_and(|run| run.active_prompt_attempt.as_deref() == Some(attempt))
+            || [&inner.steering_queue, &inner.follow_up_queue]
+                .iter()
+                .any(|queue| queue.lock().unwrap().reserved.contains(entry_id))
+    }
+
+    /// Queue an active-only prompt without reserving an independent run.
+    pub async fn queue_prompt_for_active_attempt(
+        &self,
+        message: AgentMessage,
+        queue: QueueKind,
+    ) -> HarnessResult<QueueResult> {
+        if !matches!(queue, QueueKind::Steer | QueueKind::FollowUp) {
+            return Err(HarnessError::agent(
+                "Expected a steering or follow-up queue",
+            ));
+        }
+        let message = self.expand_resource_input(message, None).await;
+        let message = normalize_user_images(message).await?;
+        let gate = self.message_writes.clone().lock_owned().await;
+        let attempt = self
+            .inner
+            .lock()
+            .unwrap()
+            .active_run
+            .as_ref()
+            .filter(|active| {
+                active.lane == self.lane
+                    && active.kind == OperationKind::Run
+                    && !active.preserve_injected_queues
+                    && !active.signal.is_cancelled()
+            })
+            .and_then(|active| active.active_prompt_attempt.clone())
+            .ok_or_else(|| HarnessError::agent("no active run to steer"))?;
+        self.enqueue_message_locked(message, queue, gate, Some(attempt))
+            .await
+    }
+
     /// Prepare a prompt, then choose a durable queue or reserve the run slot
     /// under the same write gate used by all native execution entry points.
     pub async fn admit_streaming_prompt(
@@ -4789,7 +4923,9 @@ impl AgentHarness {
             }
         };
         if let Some(run_id) = run_id {
-            let queued = self.enqueue_message_locked(message, queue, gate).await?;
+            let queued = self
+                .enqueue_message_locked(message, queue, gate, None)
+                .await?;
             return Ok(StreamingPromptAdmission::Queued {
                 entry_id: queued.entry_id,
                 run_id,
@@ -5578,6 +5714,7 @@ impl AgentHarness {
                 .await
             };
 
+            self.close_active_prompt_attempt(&run_id).await;
             if let Some(error) = settle_state.identity_error() {
                 return Err(HarnessError::io(error));
             }
@@ -7032,11 +7169,13 @@ mod queue_tests {
             entry_id: "a".into(),
             lane: "main".into(),
             message: user("first"),
+            active_prompt_attempt: None,
         });
         queue.pending.push_back(QueuedMessage {
             entry_id: "b".into(),
             lane: "main".into(),
             message: user("second"),
+            active_prompt_attempt: None,
         });
         assert_eq!(queue.drain_for_lane("main").len(), 1);
         assert_eq!(
@@ -7052,11 +7191,13 @@ mod queue_tests {
             entry_id: "a".into(),
             lane: "main".into(),
             message: user("first"),
+            active_prompt_attempt: None,
         });
         queue.pending.push_back(QueuedMessage {
             entry_id: "b".into(),
             lane: "main".into(),
             message: user("second"),
+            active_prompt_attempt: None,
         });
         assert!(queue.remove("a"));
         assert!(!queue.remove("missing"));
@@ -7073,11 +7214,13 @@ mod queue_tests {
             entry_id: "main-1".into(),
             lane: "main".into(),
             message: user("main"),
+            active_prompt_attempt: None,
         });
         queue.pending.push_back(QueuedMessage {
             entry_id: "side-1".into(),
             lane: "side".into(),
             message: user("side"),
+            active_prompt_attempt: None,
         });
         assert_eq!(queue.drain_for_lane("main").len(), 1);
         assert_eq!(
@@ -7095,16 +7238,19 @@ mod queue_tests {
             entry_id: "a".into(),
             lane: "main".into(),
             message: user("first"),
+            active_prompt_attempt: None,
         });
         queue.pending.push_back(QueuedMessage {
             entry_id: "b".into(),
             lane: "side".into(),
             message: user("other"),
+            active_prompt_attempt: None,
         });
         queue.pending.push_back(QueuedMessage {
             entry_id: "c".into(),
             lane: "main".into(),
             message: user("second"),
+            active_prompt_attempt: None,
         });
         let peeked = queue.peek_for_lane("main");
         assert_eq!(
@@ -7122,16 +7268,19 @@ mod queue_tests {
             entry_id: "a".into(),
             lane: "main".into(),
             message: user("first"),
+            active_prompt_attempt: None,
         });
         queue.pending.push_back(QueuedMessage {
             entry_id: "b".into(),
             lane: "side".into(),
             message: user("other"),
+            active_prompt_attempt: None,
         });
         queue.pending.push_back(QueuedMessage {
             entry_id: "c".into(),
             lane: "main".into(),
             message: user("second"),
+            active_prompt_attempt: None,
         });
         // Unlike `drain_for_lane` (which honours `QueueMode`), the dequeue
         // action clears the lane completely regardless of mode. It returns items

@@ -1597,6 +1597,8 @@ where
                         continue;
                     }
                 };
+                let require_active = kind == "prompt"
+                    && msg.get("requireActive").and_then(|v| v.as_bool()) == Some(true);
                 #[cfg(test)]
                 steer_gap_test::pause(id.as_str().unwrap_or_default()).await;
                 let mut submitted = submitted_prompts.lock().await;
@@ -1605,10 +1607,7 @@ where
                 // the inactive mark and `agent_settled`. The run task clears `run_active`
                 // while holding `submitted`, so only a check made under that lock cannot
                 // be overtaken by the clear and then start a run with the swap below.
-                if kind == "prompt"
-                    && msg.get("requireActive").and_then(|v| v.as_bool()) == Some(true)
-                    && !run_active.load(std::sync::atomic::Ordering::Acquire)
-                {
+                if require_active && !run_active.load(std::sync::atomic::Ordering::Acquire) {
                     drop(submitted);
                     write_line(
                         &stdout,
@@ -1630,7 +1629,15 @@ where
                         } else {
                             match rpc_validate_prompt(&lane, msg, &run_cancel).await {
                                 Ok(content) => {
-                                    rpc_queue_prompt(&lane, content, behavior, entries).await
+                                    rpc_queue_prompt(
+                                        &lane,
+                                        harness,
+                                        content,
+                                        behavior,
+                                        require_active,
+                                        entries,
+                                    )
+                                    .await
                                 }
                                 Err(error) => Err(error),
                             }
@@ -2657,18 +2664,28 @@ async fn rpc_validate_prompt(
 
 async fn rpc_queue_prompt(
     lane: &Arc<dyn AgentLane>,
+    harness: &AgentHarness,
     content: crate::rpc::prompt_content::ParsedPrompt,
     behavior: rpc_protocol::PromptStreamingBehavior,
-    submitted: &mut std::collections::HashSet<String>,
+    require_active: bool,
+    continuation_entries: &mut std::collections::HashSet<String>,
 ) -> Result<serde_json::Value, String> {
     use rpc_protocol::PromptStreamingBehavior;
     let user = rpc_prompt_message(content);
-    let queued = match behavior {
-        PromptStreamingBehavior::Steer => lane.steer(user).await,
-        PromptStreamingBehavior::FollowUp => lane.follow_up(user).await,
+    let queued = if require_active {
+        harness
+            .queue_prompt_for_active_attempt(user, behavior.queue())
+            .await
+    } else {
+        match behavior {
+            PromptStreamingBehavior::Steer => lane.steer(user).await,
+            PromptStreamingBehavior::FollowUp => lane.follow_up(user).await,
+        }
     }
     .map_err(|error| error.to_string())?;
-    submitted.insert(queued.entry_id.clone());
+    if !require_active {
+        continuation_entries.insert(queued.entry_id.clone());
+    }
     Ok(queued_prompt_receipt(&queued.entry_id, behavior.queue()))
 }
 
@@ -3252,10 +3269,18 @@ async fn rpc_get_queue(
         let Some(entry_id) = record.target.get("id").and_then(|value| value.as_str()) else {
             continue;
         };
+        // Check attempt liveness before looking up the committed entry. Delivery
+        // releases the reservation only after its entry is visible in storage.
+        let expired = record
+            .active_prompt_attempt
+            .as_deref()
+            .is_some_and(|attempt| !harness.active_prompt_attempt(attempt, entry_id));
         let (status, completed_seq) = if let Some(seq) = cancelled.get(entry_id) {
             ("cancelled", Some(*seq))
         } else if let Some(entry) = harness.get_entry(entry_id).await.ok().flatten() {
             ("consumed", Some(entry.base().seq))
+        } else if expired {
+            ("cancelled", None)
         } else {
             ("queued", None)
         };
@@ -6278,37 +6303,52 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rpc_streaming_prompt_continues_after_agent_end() {
-        rpc_streaming_prompt_at_end(false, false).await;
+        rpc_streaming_prompt_at_attempt_boundary(false, false, "followUp", false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rpc_stop_preserves_streaming_prompt_queued_at_agent_end() {
-        rpc_streaming_prompt_at_end(true, false).await;
+        rpc_streaming_prompt_at_attempt_boundary(true, false, "followUp", false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rpc_streaming_prompt_continues_after_autonomous_agent_end() {
-        rpc_streaming_prompt_at_end(false, true).await;
+        rpc_streaming_prompt_at_attempt_boundary(false, true, "followUp", false, false).await;
     }
 
-    async fn rpc_streaming_prompt_at_end(stop: bool, autonomous: bool) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_ordinary_steer_continues_after_agent_end() {
+        rpc_streaming_prompt_at_attempt_boundary(false, false, "steer", false, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_require_active_steer_cannot_continue_after_agent_end() {
+        rpc_streaming_prompt_at_attempt_boundary(false, false, "steer", true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_require_active_steer_queues_during_an_attempt() {
+        rpc_streaming_prompt_at_attempt_boundary(false, false, "steer", true, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_active_only_steer_expires_when_the_attempt_stops() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::io::AsyncWriteExt;
 
         #[derive(Default)]
-        struct EndBarrier {
+        struct AttemptBarrier {
             seen: AtomicBool,
             entered: Arc<tokio::sync::Notify>,
             release: Arc<tokio::sync::Notify>,
         }
-        impl rpi_agent::AgentEmitter for EndBarrier {
+        impl rpi_agent::AgentEmitter for AttemptBarrier {
             fn emit(
                 &self,
                 event: rpi_agent::AgentEvent,
             ) -> futures::future::BoxFuture<'static, ()> {
-                if matches!(event, rpi_agent::AgentEvent::AgentEnd { .. })
-                    && !self.seen.swap(true, Ordering::SeqCst)
-                {
+                let at_boundary = matches!(event, rpi_agent::AgentEvent::TurnEnd { .. });
+                if at_boundary && !self.seen.swap(true, Ordering::SeqCst) {
                     self.entered.notify_one();
                     let release = self.release.clone();
                     return Box::pin(async move { release.notified().await });
@@ -6329,7 +6369,134 @@ mod tests {
         })
         .await
         .unwrap();
-        let barrier = Arc::new(EndBarrier::default());
+        let barrier = Arc::new(AttemptBarrier::default());
+        harness
+            .set_agent_emitter(Some(barrier.clone()))
+            .await
+            .unwrap();
+        let (mut client, output, task) =
+            start_test_rpc(harness.clone(), rpi_extensions::UiDialogMailbox::new());
+        client.write_all(b"{\"type\":\"prompt\",\"id\":\"first\",\"message\":\"first\",\"streamingBehavior\":\"followUp\"}\n").await.unwrap();
+        let first = output
+            .wait_for(|frame| frame["type"] == "response" && frame["id"] == "first")
+            .await;
+        assert_eq!(first["success"], true);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            barrier.entered.notified(),
+        )
+        .await
+        .unwrap();
+        harness.request_stop_round();
+        let late_prompt = serde_json::json!({
+            "type": "prompt",
+            "id": "late",
+            "message": "late",
+            "streamingBehavior": "steer",
+            "requireActive": true,
+        });
+        client
+            .write_all(format!("{late_prompt}\n").as_bytes())
+            .await
+            .unwrap();
+        let reply = output
+            .wait_for(|frame| frame["type"] == "response" && frame["id"] == "late")
+            .await;
+        assert_eq!(reply["success"], true, "{reply}");
+        assert_eq!(reply["data"]["disposition"], "queued");
+        let entry_id = reply["data"]["entryId"].as_str().unwrap();
+        barrier.release.notify_one();
+        output
+            .wait_for(|frame| frame["type"] == "agent_settled" && frame["requestId"] == "first")
+            .await;
+        assert_eq!(provider.state().call_count.load(Ordering::SeqCst), 1);
+        let lane = harness.lane("main");
+        assert!(lane.queued_messages().await.unwrap().steering.is_empty());
+        let queue = rpc_get_queue(
+            &lane,
+            &harness,
+            &serde_json::json!({"includeCompleted":true}),
+        )
+        .await
+        .unwrap();
+        let expired = queue["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["entryId"] == entry_id)
+            .unwrap();
+        assert_eq!(expired["status"], "cancelled", "{expired}");
+        assert!(expired["completedSeq"].is_number(), "{expired}");
+        client
+            .write_all(b"{\"type\":\"prompt\",\"id\":\"next\",\"message\":\"new explicit run\"}\n")
+            .await
+            .unwrap();
+        output
+            .wait_for(|frame| frame["type"] == "agent_settled" && frame["requestId"] == "next")
+            .await;
+        let entries = harness
+            .session()
+            .find_entries_on_branch(&Default::default(), &Default::default())
+            .await
+            .unwrap();
+        assert!(!entries.iter().any(|entry| entry.base().id == entry_id));
+        assert_eq!(provider.state().call_count.load(Ordering::SeqCst), 2);
+        client.write_all(b"{\"type\":\"stop\"}\n").await.unwrap();
+        assert_eq!(task.await.unwrap(), 0);
+    }
+
+    async fn rpc_streaming_prompt_at_attempt_boundary(
+        stop: bool,
+        autonomous: bool,
+        behavior: &str,
+        require_active: bool,
+        at_start: bool,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        #[derive(Default)]
+        struct AttemptBarrier {
+            at_start: bool,
+            seen: AtomicBool,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl rpi_agent::AgentEmitter for AttemptBarrier {
+            fn emit(
+                &self,
+                event: rpi_agent::AgentEvent,
+            ) -> futures::future::BoxFuture<'static, ()> {
+                let at_boundary = if self.at_start {
+                    matches!(event, rpi_agent::AgentEvent::AgentStart)
+                } else {
+                    matches!(event, rpi_agent::AgentEvent::AgentEnd { .. })
+                };
+                if at_boundary && !self.seen.swap(true, Ordering::SeqCst) {
+                    self.entered.notify_one();
+                    let release = self.release.clone();
+                    return Box::pin(async move { release.notified().await });
+                }
+                Box::pin(async {})
+            }
+        }
+
+        let provider = rpi_ai::providers::faux::FauxProvider::new(
+            rpi_ai::providers::faux::FauxScript::new()
+                .with_text("first reply")
+                .with_text("second reply"),
+        );
+        let harness = AgentHarness::create(rpi_harness::types::AgentHarnessOptions {
+            model: provider.default_model().clone(),
+            models: vec![provider.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let barrier = Arc::new(AttemptBarrier {
+            at_start,
+            ..Default::default()
+        });
         harness
             .set_agent_emitter(Some(barrier.clone()))
             .await
@@ -6356,18 +6523,32 @@ mod tests {
         )
         .await
         .unwrap();
+        let late_prompt = serde_json::json!({
+            "type": "prompt",
+            "id": "late",
+            "message": "late",
+            "streamingBehavior": behavior,
+            "requireActive": require_active,
+        });
         client
-            .write_all(
-                br#"{"type":"prompt","id":"late","message":"late","streamingBehavior":"followUp"}
-"#,
-            )
+            .write_all(format!("{late_prompt}\n").as_bytes())
             .await
             .unwrap();
         let reply = output
             .wait_for(|frame| frame["type"] == "response" && frame["id"] == "late")
             .await;
-        assert_eq!(reply["data"]["disposition"], "queued");
-        let entry_id = reply["data"]["entryId"].as_str().unwrap();
+        let rejected = require_active && !at_start;
+        let entry_id = if rejected {
+            assert_eq!(reply["success"], false, "{reply}");
+            assert!(reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("no active run to steer"));
+            None
+        } else {
+            assert_eq!(reply["data"]["disposition"], "queued");
+            Some(reply["data"]["entryId"].as_str().unwrap())
+        };
         if stop {
             client
                 .write_all(b"{\"type\":\"stop_run\",\"id\":\"stop\"}\n")
@@ -6398,9 +6579,10 @@ mod tests {
         if !stop {
             assert_eq!(settlement["outcome"], "completed");
         }
+        let delivered = !stop && !rejected;
         assert_eq!(
             provider.state().call_count.load(Ordering::SeqCst),
-            if stop { 1 } else { 2 }
+            if delivered && !at_start { 2 } else { 1 }
         );
         let entries = harness
             .session()
@@ -6411,9 +6593,9 @@ mod tests {
             rpi_harness::session::types::Entry::Message(entry)
                 if matches!(&entry.message, rpi_agent::AgentMessage::User(message) if message.content.as_text() == Some("late"))
         )).collect();
-        assert_eq!(late.len(), usize::from(!stop));
+        assert_eq!(late.len(), usize::from(delivered));
         if let Some(entry) = late.first() {
-            assert_eq!(entry.base().id, entry_id);
+            assert_eq!(Some(entry.base().id.as_str()), entry_id);
         }
         let reply = rpc_get_queue(
             &harness.lane("main"),
@@ -6422,12 +6604,16 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(reply["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["entryId"] == entry_id
-                && item["status"] == if stop { "queued" } else { "consumed" }));
+        let items = reply["items"].as_array().unwrap();
+        if let Some(entry_id) = entry_id {
+            assert!(items.iter().any(|item| item["entryId"] == entry_id
+                && item["status"] == if delivered { "consumed" } else { "queued" }));
+        } else {
+            assert!(
+                items.is_empty(),
+                "a rejected steer must not persist a queued message"
+            );
+        }
         assert_eq!(
             output
                 .messages()
