@@ -283,26 +283,14 @@ impl Theme {
     /// `cornerStyle: "rounded"`).
     pub fn border_chars(&self) -> BorderChars {
         let mut chars = self.border_style.chars();
-        let corner_override = match self.corner_style {
-            CornerStyle::Rounded => BorderChars {
-                top_left: "╭",
-                top_right: "╮",
-                bottom_left: "╰",
-                bottom_right: "╯",
-                ..chars
-            },
-            CornerStyle::Sharp => BorderChars {
-                top_left: "┌",
-                top_right: "┐",
-                bottom_left: "└",
-                bottom_right: "┘",
-                ..chars
-            },
+        let (top_left, top_right, bottom_left, bottom_right) = match self.corner_style {
+            CornerStyle::Rounded => ("╭", "╮", "╰", "╯"),
+            CornerStyle::Sharp => ("┌", "┐", "└", "┘"),
         };
-        chars.top_left = corner_override.top_left;
-        chars.top_right = corner_override.top_right;
-        chars.bottom_left = corner_override.bottom_left;
-        chars.bottom_right = corner_override.bottom_right;
+        chars.top_left = top_left;
+        chars.top_right = top_right;
+        chars.bottom_left = bottom_left;
+        chars.bottom_right = bottom_right;
         chars
     }
 }
@@ -630,5 +618,72 @@ mod tests {
             1
         );
         assert_eq!(theme_revision(), global_revision);
+    }
+
+    // ── border_chars probes ──
+
+    #[test]
+    fn border_chars_default_matches_old_hardcoded_sharp() {
+        // The pre-wiring render sites hardcoded ┌┐└┘ + │ + ─; the default
+        // theme must therefore resolve to the sharp set so no theme file keeps
+        // the old rendering.
+        let chars = Theme::default().border_chars();
+        assert_eq!(chars.top_left, "┌");
+        assert_eq!(chars.top_right, "┐");
+        assert_eq!(chars.bottom_left, "└");
+        assert_eq!(chars.bottom_right, "┘");
+        assert_eq!(chars.vertical, "│");
+        assert_eq!(chars.horizontal, "─");
+    }
+
+    #[test]
+    fn border_chars_sharp_border_with_rounded_corners() {
+        let theme = Theme {
+            border_style: BorderStyle::Sharp,
+            corner_style: CornerStyle::Rounded,
+            ..Default::default()
+        };
+        let chars = theme.border_chars();
+        assert_eq!(chars.top_left, "╭");
+        assert_eq!(chars.top_right, "╮");
+        assert_eq!(chars.bottom_left, "╰");
+        assert_eq!(chars.bottom_right, "╯");
+        // Non-corner characters keep the border style's own set.
+        assert_eq!(chars.vertical, "│");
+        assert_eq!(chars.horizontal, "─");
+    }
+
+    #[test]
+    fn border_chars_rounded_border_with_sharp_corners() {
+        let theme = Theme {
+            border_style: BorderStyle::Rounded,
+            corner_style: CornerStyle::Sharp,
+            ..Default::default()
+        };
+        let chars = theme.border_chars();
+        assert_eq!(chars.top_left, "┌");
+        assert_eq!(chars.top_right, "┐");
+        assert_eq!(chars.bottom_left, "└");
+        assert_eq!(chars.bottom_right, "┘");
+        assert_eq!(chars.vertical, "│");
+        assert_eq!(chars.horizontal, "─");
+    }
+
+    #[test]
+    fn border_chars_none_border_keeps_non_corner_spaces() {
+        // A none border has space verticals/horizontals; only the corners
+        // follow the corner override.
+        let theme = Theme {
+            border_style: BorderStyle::None,
+            corner_style: CornerStyle::Sharp,
+            ..Default::default()
+        };
+        let chars = theme.border_chars();
+        assert_eq!(chars.top_left, "┌");
+        assert_eq!(chars.top_right, "┐");
+        assert_eq!(chars.bottom_left, "└");
+        assert_eq!(chars.bottom_right, "┘");
+        assert_eq!(chars.vertical, " ");
+        assert_eq!(chars.horizontal, " ");
     }
 }

@@ -305,14 +305,9 @@ impl ThemeJson {
         for key in obj.keys() {
             if !matches!(
                 key.as_str(),
-                "toolPanelPaddingX"
-                    | "toolPanelPaddingY"
-                    | "borderStyle"
-                    | "cornerStyle"
+                "toolPanelPaddingX" | "toolPanelPaddingY" | "borderStyle" | "cornerStyle"
             ) {
-                return Err(ThemeJsonError::new(format!(
-                    "unknown layout key \"{key}\""
-                )));
+                return Err(ThemeJsonError::new(format!("unknown layout key \"{key}\"")));
             }
         }
         if let Some(v) = obj.get("toolPanelPaddingX") {
@@ -536,12 +531,12 @@ fn rgb_color(rgb: [u8; 3]) -> Color {
 
 /// Parse a non-negative integer layout value (padding columns/rows).
 fn parse_layout_usize(field: &str, value: &Value) -> Result<usize, ThemeJsonError> {
-    let n = value
-        .as_u64()
-        .ok_or_else(|| ThemeJsonError::new(format!("{field}: must be a non-negative integer, got {value}")))?;
-    usize::try_from(n).map_err(|_| {
-        ThemeJsonError::new(format!("{field}: value too large: {n}"))
-    })
+    let n = value.as_u64().ok_or_else(|| {
+        ThemeJsonError::new(format!(
+            "{field}: must be a non-negative integer, got {value}"
+        ))
+    })?;
+    usize::try_from(n).map_err(|_| ThemeJsonError::new(format!("{field}: value too large: {n}")))
 }
 
 /// Parse a border style name into [`BorderStyle`].
@@ -828,20 +823,18 @@ mod tests {
 
     #[test]
     fn layout_block_applies_border_style() {
-        let theme = ThemeJson::parse(
-            r##"{"name":"t","colors":{},"layout":{"borderStyle":"sharp"}}"##,
-        )
-        .unwrap();
+        let theme =
+            ThemeJson::parse(r##"{"name":"t","colors":{},"layout":{"borderStyle":"sharp"}}"##)
+                .unwrap();
         let t = theme.to_theme().unwrap();
         assert_eq!(t.border_style, BorderStyle::Sharp);
     }
 
     #[test]
     fn layout_block_applies_corner_style() {
-        let theme = ThemeJson::parse(
-            r##"{"name":"t","colors":{},"layout":{"cornerStyle":"sharp"}}"##,
-        )
-        .unwrap();
+        let theme =
+            ThemeJson::parse(r##"{"name":"t","colors":{},"layout":{"cornerStyle":"sharp"}}"##)
+                .unwrap();
         let t = theme.to_theme().unwrap();
         assert_eq!(t.corner_style, CornerStyle::Sharp);
     }
@@ -871,38 +864,51 @@ mod tests {
 
     #[test]
     fn layout_unknown_key_rejected() {
-        let err = ThemeJson::parse(
-            r##"{"name":"t","colors":{},"layout":{"bogus":1}}"##,
-        )
-        .unwrap_err();
+        let err =
+            ThemeJson::parse(r##"{"name":"t","colors":{},"layout":{"bogus":1}}"##).unwrap_err();
         assert!(err.to_string().contains("bogus"), "{err}");
     }
 
     #[test]
     fn layout_bad_border_style_rejected() {
-        let err = ThemeJson::parse(
-            r##"{"name":"t","colors":{},"layout":{"borderStyle":"wavy"}}"##,
-        )
-        .unwrap_err();
+        let err = ThemeJson::parse(r##"{"name":"t","colors":{},"layout":{"borderStyle":"wavy"}}"##)
+            .unwrap_err();
         assert!(err.to_string().contains("borderStyle"), "{err}");
         assert!(err.to_string().contains("wavy"), "{err}");
     }
 
     #[test]
     fn layout_bad_corner_style_rejected() {
-        let err = ThemeJson::parse(
-            r##"{"name":"t","colors":{},"layout":{"cornerStyle":"bevel"}}"##,
-        )
-        .unwrap_err();
+        let err =
+            ThemeJson::parse(r##"{"name":"t","colors":{},"layout":{"cornerStyle":"bevel"}}"##)
+                .unwrap_err();
         assert!(err.to_string().contains("cornerStyle"), "{err}");
     }
 
     #[test]
     fn layout_negative_padding_rejected() {
-        let err = ThemeJson::parse(
-            r##"{"name":"t","colors":{},"layout":{"toolPanelPaddingX":-1}}"##,
-        )
-        .unwrap_err();
+        let err =
+            ThemeJson::parse(r##"{"name":"t","colors":{},"layout":{"toolPanelPaddingX":-1}}"##)
+                .unwrap_err();
         assert!(err.to_string().contains("toolPanelPaddingX"), "{err}");
+    }
+
+    #[test]
+    fn layout_roundtrips_border_chars_combo() {
+        // double border + rounded corners must resolve through border_chars
+        // to ╭/╮/╰/╯ corners with ║ verticals and ═ horizontals.
+        let theme = ThemeJson::parse(
+            r##"{"name":"t","colors":{},"layout":{"borderStyle":"double","cornerStyle":"rounded"}}"##,
+        )
+        .unwrap()
+        .to_theme()
+        .unwrap();
+        let chars = theme.border_chars();
+        assert_eq!(chars.top_left, "╭");
+        assert_eq!(chars.top_right, "╮");
+        assert_eq!(chars.bottom_left, "╰");
+        assert_eq!(chars.bottom_right, "╯");
+        assert_eq!(chars.vertical, "║");
+        assert_eq!(chars.horizontal, "═");
     }
 }
