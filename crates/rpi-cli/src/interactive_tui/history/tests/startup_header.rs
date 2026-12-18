@@ -42,6 +42,7 @@ async fn first_and_second_reply_keep_startup_logo_tools_and_notes_in_scroll_hist
                 message: AgentMessage::User(UserMessage {
                     role: Default::default(),
                     client_surface: None,
+                    client_version: None,
                     timestamp: turn as i64,
                     content: rpi_ai::types::UserContent::Text(prompt),
                 }),

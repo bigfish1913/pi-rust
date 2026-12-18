@@ -686,6 +686,8 @@ pub struct UserMessage {
     pub timestamp: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_surface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -714,6 +716,7 @@ impl UserMessage {
             content: content.into(),
             timestamp,
             client_surface: None,
+            client_version: None,
         }
     }
 }

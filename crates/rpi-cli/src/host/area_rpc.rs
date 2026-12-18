@@ -375,7 +375,7 @@ impl Session {
         }
         let ready = json!({"type":"ready","protocol":"rpi","version":1,
             "hostId":self.host_id,"agentId":self.agent_id,"sessionId":state["sessionId"],
-            "state":state,"supportedCommands":commands,"clientSurfaceVersion":1});
+            "state":state,"supportedCommands":commands,"clientSurfaceVersion":1,"clientVersion":true});
         send(&mut write, &ready).await?;
         if state["activeOperation"].is_object() {
             send(&mut write, &json!({"type":"agent_start"})).await?;
@@ -517,7 +517,7 @@ impl Session {
                     rpi_ai::types::UserContent::Text(text.to_owned())
                 };
                 let mut message = rpi_ai::UserMessage::new(prompt, crate::modes::rpc_now_ms());
-                message.client_surface = crate::rpc::prompt_content::client_surface(msg)?;
+                crate::rpc::prompt_content::ClientTurn::parse(msg)?.apply(&mut message);
                 let ticket = self
                     .client
                     .submit_admitted(

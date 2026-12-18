@@ -21,23 +21,48 @@ impl ParsedPrompt {
     }
 }
 
-pub fn client_surface(command: &Value) -> Result<Option<String>, String> {
-    command
-        .get("clientSurface")
-        .map(|value| {
-            value
-                .as_str()
-                .filter(|surface| {
-                    !surface.is_empty()
-                        && surface.len() <= 32
-                        && surface.bytes().all(|byte| {
-                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+#[derive(Default)]
+pub struct ClientTurn {
+    surface: Option<String>,
+    version: Option<String>,
+}
+
+impl ClientTurn {
+    pub fn parse(command: &Value) -> Result<Self, String> {
+        let parse = |field: &'static str, allowed: fn(u8) -> bool| {
+            command
+                .get(field)
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|text| {
+                            !text.is_empty() && text.len() <= 32 && text.bytes().all(allowed)
                         })
+                        .map(str::to_owned)
+                        .ok_or_else(|| format!("invalid {field}"))
                 })
-                .map(str::to_owned)
-                .ok_or_else(|| "invalid clientSurface".into())
-        })
-        .transpose()
+                .transpose()
+        };
+        let surface = parse("clientSurface", |byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+        })?;
+        let version = parse("clientVersion", |byte| {
+            byte.is_ascii_alphanumeric() || b".-+".contains(&byte)
+        })?;
+        if version.is_some() && surface.is_none() {
+            return Err("clientVersion requires clientSurface".into());
+        }
+        Ok(Self { surface, version })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.surface.is_none()
+    }
+
+    pub fn apply(self, message: &mut rpi_ai::types::UserMessage) {
+        message.client_surface = self.surface;
+        message.client_version = self.version;
+    }
 }
 
 /// Cheap structural validation for the public serde schema. No image decode,

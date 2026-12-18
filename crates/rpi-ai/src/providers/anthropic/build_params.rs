@@ -2309,6 +2309,7 @@ mod tests {
                                 Message::User(UserMessage {
                                     role: crate::types::UserRole,
                                     client_surface: None,
+                                    client_version: None,
                                     content: crate::types::UserContent::Blocks(vec![image.clone()]),
                                     timestamp: 0,
                                 }),

@@ -279,6 +279,7 @@ async fn completed_running_and_empty_views_retire_on_parent_session_switch() {
                 UserMessage {
                     role: UserRole,
                     client_surface: None,
+                    client_version: None,
                     content: "next".into(),
                     timestamp: 0,
                 }

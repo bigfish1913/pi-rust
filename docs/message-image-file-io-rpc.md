@@ -46,6 +46,13 @@ entrance. It is persisted on the user message, including when admitted through
 a queue, and appears in the `before_agent_start` event. Existing messages
 without the field use the default surface.
 
+When `ready.clientVersion` is `true`, the caller can also supply an optional
+`clientVersion` next to `clientSurface`. The version is at most 32 ASCII
+alphanumeric, dot, hyphen or plus characters. It follows the user message
+through storage and queue delivery. Native tools receive it in the host-owned
+`__rpi` for that invocation when the running turn supplied a version.
+Use it for client guidance and capability reporting.
+
 A native extension can set `clientSurfaces` through `register_tool_prompt`.
 A nonempty array limits the registered tool to those surfaces. Use `default`
 for turns with no tag. The model's tool list and its direct tool-call dispatch

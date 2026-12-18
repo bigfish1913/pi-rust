@@ -340,7 +340,7 @@ async fn cancelling_prompt_allows_the_message_write_gate_to_release() {
             &lane,
             (
                 crate::rpc::prompt_content::ParsedPrompt::Legacy("test".into()),
-                None,
+                crate::rpc::prompt_content::ClientTurn::default(),
             ),
             cancel.clone(),
             &execution_request,

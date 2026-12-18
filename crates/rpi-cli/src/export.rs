@@ -515,6 +515,7 @@ mod tests {
         let message = rpi_agent::AgentMessage::User(rpi_ai::types::UserMessage {
             role: rpi_ai::types::UserRole,
             client_surface: None,
+            client_version: None,
             content: rpi_ai::types::UserContent::Text("only on screen".into()),
             timestamp: 0,
         });

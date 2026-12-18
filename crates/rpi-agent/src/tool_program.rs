@@ -96,6 +96,19 @@ pub struct ToolProgram {
     pub(crate) signal: CancellationToken,
 }
 impl ToolProgram {
+    /// Report the version attached to the latest user message in this invocation.
+    pub fn client_version(&self) -> Option<&str> {
+        self.context
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                crate::AgentMessage::User(user) => Some(user.client_version.as_deref()),
+                _ => None,
+            })
+            .flatten()
+    }
+
     pub(crate) fn capture(
         context: &Arc<AgentContext>,
         assistant: &Arc<AssistantMessage>,

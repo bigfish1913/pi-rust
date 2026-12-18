@@ -22,6 +22,7 @@ fn user(text: &str) -> Message {
     Message::User(UserMessage {
         role: rpi_ai::types::UserRole,
         client_surface: None,
+        client_version: None,
         content: UserContent::Text(text.to_string()),
         timestamp: 0,
     })

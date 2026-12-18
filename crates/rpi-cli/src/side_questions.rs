@@ -676,6 +676,7 @@ async fn worker(thread: Arc<Thread>, _permit: OwnedSemaphorePermit) {
                         UserMessage {
                             role: UserRole,
                             client_surface: None,
+                            client_version: None,
                             content: question.into(),
                             timestamp: 0,
                         }

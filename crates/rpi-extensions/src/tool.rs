@@ -598,7 +598,14 @@ mod context_tests;
 /// no-parameter tool call arrives in) is promoted to an object so such a tool
 /// still receives the context.
 fn inject_tool_context(params: Value, context: &ToolCallContext) -> Value {
-    let Some(context_json) = context.to_json() else {
+    let mut context_json = context.to_json();
+    if let Some(invocation) = rpi_agent::tool_program::current() {
+        if let Some(version) = invocation.client_version() {
+            context_json.get_or_insert_with(|| serde_json::json!({}))["clientVersion"] =
+                version.into();
+        }
+    }
+    let Some(context_json) = context_json else {
         return params;
     };
     match params {
