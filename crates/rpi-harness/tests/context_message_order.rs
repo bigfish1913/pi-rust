@@ -2188,6 +2188,7 @@ async fn restored_legacy_run_bound_queues_can_be_cancelled_after_their_run_finis
                     base: base("legacy-enqueue"),
                     queue: kind,
                     run_id: Some("legacy-run".into()),
+                    active_prompt_attempt: None,
                     target,
                 }))
                 .await
