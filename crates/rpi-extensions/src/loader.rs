@@ -452,6 +452,9 @@ fn scan_dir(dir: &Path, diagnostics: &dyn PluginDiagnostics) -> Vec<PathBuf> {
             .map(|entry| entry.path())
             .filter(|path| is_cdylib(path))
             .collect(),
+        // Standard extension directories are optional; only a directory that
+        // exists but cannot be read is worth a startup warning.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => {
             diagnostics.warn(&format!(
                 "extensions dir {} unreadable: {error}",
@@ -1545,6 +1548,19 @@ pub extern "C" fn rpi_plugin_register(_: *const std::ffi::c_void) -> i32 {
     }
 
     #[test]
+    fn load_dir_unreadable_path_still_warns() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("extensions");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let diag = Arc::new(CapturingDiag::default());
+        let empty = load_dir(&file, diag.clone(), None);
+        assert!(empty.is_empty());
+        let warns = diag.warns.lock().unwrap();
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert!(warns[0].contains("unreadable"), "{warns:?}");
+    }
+
+    #[test]
     fn load_one_missing_file_reports_open_error() {
         let diag: Arc<dyn PluginDiagnostics> = Arc::new(CapturingDiag::default());
         let res = load_one("definitely_not_a_plugin.dll", diag, None);
@@ -1552,13 +1568,15 @@ pub extern "C" fn rpi_plugin_register(_: *const std::ffi::c_void) -> i32 {
     }
 
     #[test]
-    fn load_dir_missing_dir_returns_empty_and_warns() {
-        let empty = load_dir(
-            "no_such_dir_xyz",
-            Arc::new(CapturingDiag::default()) as Arc<dyn PluginDiagnostics>,
-            None,
-        );
+    fn load_dir_missing_dir_returns_empty_without_warning() {
+        let diag = Arc::new(CapturingDiag::default());
+        let empty = load_dir("no_such_dir_xyz", diag.clone(), None);
         assert!(empty.is_empty());
+        assert!(
+            diag.warns.lock().unwrap().is_empty(),
+            "an absent optional extensions dir must not warn: {:?}",
+            diag.warns.lock().unwrap()
+        );
     }
 
     /// Prelude shared by the OAuth ABI fixtures. A foreign plugin sees the host

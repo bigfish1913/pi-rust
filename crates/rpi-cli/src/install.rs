@@ -51,7 +51,7 @@ pub struct InstalledNativePackage {
 }
 
 impl InstalledNativePackage {
-    fn artifact_names(&self) -> impl Iterator<Item = String> + '_ {
+    pub(crate) fn artifact_names(&self) -> impl Iterator<Item = String> + '_ {
         self.artifacts
             .iter()
             .cloned()
@@ -1035,6 +1035,7 @@ fn install_native_package_at_with_hook(
         .iter()
         .find(|candidate| candidate.name == record.name)
         .cloned();
+    crate::resource_management::legacy_unowned(metadata_parent, "extension", &record.name)?;
 
     if !should_install_version(
         &record.name,
@@ -1443,7 +1444,7 @@ fn prune_empty_dirs(root: &Path, removed: &[PathBuf]) {
     }
 }
 
-fn normalized_library_stem(path: &Path) -> Option<String> {
+pub(crate) fn normalized_library_stem(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_str()?;
     Some(normalize_name(stem.trim_start_matches("lib")))
 }
@@ -1604,7 +1605,10 @@ fn artifact_file_name(path: &Path) -> Result<String, String> {
     Ok(name.to_string())
 }
 
-fn checked_registered_artifact_path(destination: &Path, name: &str) -> Result<PathBuf, String> {
+pub(crate) fn checked_registered_artifact_path(
+    destination: &Path,
+    name: &str,
+) -> Result<PathBuf, String> {
     let relative = Path::new(name);
     let is_single_component = relative.components().count() == 1
         && relative.file_name().and_then(|value| value.to_str()) == Some(name);
@@ -1614,7 +1618,7 @@ fn checked_registered_artifact_path(destination: &Path, name: &str) -> Result<Pa
     Ok(destination.join(relative))
 }
 
-fn native_artifact_identity(name: &str) -> String {
+pub(crate) fn native_artifact_identity(name: &str) -> String {
     if cfg!(windows) {
         name.to_ascii_lowercase()
     } else {
@@ -2437,7 +2441,7 @@ fn find_artifacts(release_dir: &Path, targets: &[&CargoTarget]) -> Result<Vec<Pa
     Ok(artifacts)
 }
 
-fn normalize_name(name: &str) -> String {
+pub(crate) fn normalize_name(name: &str) -> String {
     name.replace('-', "_").to_ascii_lowercase()
 }
 

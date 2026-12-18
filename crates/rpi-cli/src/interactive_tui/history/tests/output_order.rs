@@ -305,7 +305,7 @@ async fn commands_and_extension_messages_use_the_visible_transcript_slot() {
         startup_context: None,
         reload_context: Arc::new(reload),
         session,
-        streaming: false,
+        event_barrier: None,
         state: initial_state,
     };
     let registry = build_builtin_registry();

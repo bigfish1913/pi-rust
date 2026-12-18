@@ -146,8 +146,74 @@ pub(super) fn abort_run_restoring_queue(
     });
 }
 
+/// One per native TUI. Prompt and skill producers only wait after their lane
+/// call returns. The drain runs on its own task and never waits on the input
+/// mailbox. Dropping that task closes pending and future requests.
+#[derive(Clone)]
+pub(super) struct EventBarrier(mpsc::Sender<tokio::sync::oneshot::Sender<()>>);
+
+impl EventBarrier {
+    pub(super) async fn flush(&self) {
+        let (done, applied) = tokio::sync::oneshot::channel();
+        if self.0.send(done).await.is_ok() {
+            let _ = applied.await;
+        }
+    }
+}
+
+pub(super) struct EventDrain<T> {
+    events: broadcast::Receiver<T>,
+    requests: mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
+    pending: Option<(usize, tokio::sync::oneshot::Sender<()>)>,
+}
+
+impl<T: Clone> EventDrain<T> {
+    pub(super) fn new(events: broadcast::Receiver<T>) -> (EventBarrier, Self) {
+        let (tx, requests) = mpsc::channel(1);
+        (
+            EventBarrier(tx),
+            Self {
+                events,
+                requests,
+                pending: None,
+            },
+        )
+    }
+
+    /// Called again only after the previous handler has returned. Acknowledge
+    /// here, never when yielding the last event to its still-pending handler.
+    async fn recv(&mut self) -> Result<T, broadcast::error::RecvError> {
+        use broadcast::error::RecvError;
+        loop {
+            if let Some((remaining, done)) = self.pending.take() {
+                if remaining == 0 {
+                    let _ = done.send(());
+                    continue;
+                }
+                let event = self.events.recv().await;
+                // Receiver::len includes overwritten messages. Advance by their
+                // count and still let the caller perform its normal lag repair.
+                let consumed = match &event {
+                    Ok(_) => 1,
+                    Err(RecvError::Lagged(n)) => *n as usize,
+                    Err(RecvError::Closed) => return event,
+                };
+                self.pending = Some((remaining.saturating_sub(consumed), done));
+                return event;
+            }
+            tokio::select! {
+                biased;
+                // The producer already emitted the entire run. Snapshot the
+                // backlog once so subsequent traffic cannot delay this receipt.
+                Some(done) = self.requests.recv() => self.pending = Some((self.events.len(), done)),
+                event = self.events.recv() => return event,
+            }
+        }
+    }
+}
+
 pub(super) async fn drain_agent_events(
-    mut rx: broadcast::Receiver<AgentEvent>,
+    mut rx: EventDrain<AgentEvent>,
     tui: Arc<TuiAltScreen>,
     state: Arc<TuiState>,
     lane: Arc<dyn AgentLane>,
@@ -631,4 +697,93 @@ pub(super) fn report_write_failures(chat: &Arc<Container>, lane: &Arc<dyn AgentL
         );
     }
     true
+}
+
+#[cfg(test)]
+mod event_barrier_tests {
+    use super::*;
+    use broadcast::error::RecvError;
+
+    #[tokio::test]
+    async fn late_assistant_update_finishes_before_the_slot_is_detached() {
+        let state = super::super::tests::test_tui_state();
+        let view = state.transcript_view();
+        view.apply(
+            &UiEvent::AssistantStart {
+                blocks: vec![AssistantBlock::Text("partial".into())],
+            },
+            80,
+        );
+        let (tx, rx) = broadcast::channel(2);
+        let (barrier, mut drain) = EventDrain::new(rx);
+        tx.send(UiEvent::AssistantUpdate {
+            blocks: vec![AssistantBlock::Text("delayed".into())],
+            tool_calls: vec![],
+        })
+        .unwrap();
+
+        let mut message = AssistantMessage::empty(rpi_ai::Api::Faux, "faux", "faux", 0);
+        message.content = vec![Content::text("authoritative reply")];
+        let result = Ok(rpi_harness::agent_harness::RunResult {
+            run_id: "run".into(),
+            outcome: HarnessRunOutcome::Completed {
+                leaf_id: "leaf".into(),
+                final_entry_id: "leaf".into(),
+                final_message: message,
+            },
+        });
+        let settle = settle_streamed_run(&barrier, &state, &result);
+        tokio::pin!(settle);
+        assert!(futures::poll!(&mut settle).is_pending());
+        let update = drain.recv().await.unwrap();
+        // Delivery alone cannot release the producer before the handler runs.
+        assert!(futures::poll!(&mut settle).is_pending());
+        view.apply(&update, 80);
+        drop(tx);
+        assert!(matches!(drain.recv().await, Err(RecvError::Closed)));
+        assert!(futures::poll!(&mut settle).is_ready());
+        assert!(state.current_assistant.lock().unwrap().is_none());
+        assert_eq!(state.chat_container.child_count(), 1);
+        let text = strip_ansi(&state.chat_container.render(80).join("\n"));
+        assert_eq!(text.trim(), "authoritative reply");
+    }
+
+    #[tokio::test]
+    async fn lagged_events_advance_the_snapshot_without_waiting_for_later_traffic() {
+        let (tx, rx) = broadcast::channel(2);
+        let (barrier, mut drain) = EventDrain::new(rx);
+        for n in 0..4 {
+            tx.send(n).unwrap();
+        }
+        let flush = barrier.flush();
+        tokio::pin!(flush);
+        assert!(futures::poll!(&mut flush).is_pending());
+        assert_eq!(drain.recv().await, Err(RecvError::Lagged(2)));
+        assert_eq!(drain.recv().await, Ok(2));
+        tx.send(4).unwrap();
+        assert_eq!(drain.recv().await, Ok(3));
+        assert!(futures::poll!(&mut flush).is_pending());
+        assert_eq!(drain.recv().await, Ok(4));
+        assert!(futures::poll!(&mut flush).is_ready());
+    }
+
+    #[tokio::test]
+    async fn barrier_closure_preserves_events_and_releases_waiters() {
+        let (tx, rx) = broadcast::channel(1);
+        let (barrier, mut drain) = EventDrain::new(rx);
+        drop(barrier);
+        tx.send(1).unwrap();
+        drop(tx);
+        assert_eq!(drain.recv().await, Ok(1));
+        assert_eq!(drain.recv().await, Err(RecvError::Closed));
+
+        let (_tx, rx) = broadcast::channel::<u8>(1);
+        let (barrier, drain) = EventDrain::new(rx);
+        let flush = barrier.flush();
+        tokio::pin!(flush);
+        assert!(futures::poll!(&mut flush).is_pending());
+        drop(drain);
+        assert!(futures::poll!(&mut flush).is_ready());
+        barrier.flush().await;
+    }
 }
