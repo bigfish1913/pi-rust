@@ -762,6 +762,7 @@ async fn production_file_io_dispatch_reads_unsaved_client_text_and_rejects_activ
         crate::rpc::prompt_content::prompt_capabilities()
     );
     assert_eq!(ready["semantics"]["messageIds"], "sessionEntryId-v1");
+    assert_eq!(ready["semantics"]["promptRequireActive"], "v1");
     send(
         &mut client,
         json!({"type":"configure_file_io","id":1,"readText":true,"writeText":false}),

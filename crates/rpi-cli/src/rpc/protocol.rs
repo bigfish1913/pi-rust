@@ -555,6 +555,7 @@ pub fn ready(mode: crate::args::RpcMessageUpdates) -> Value {
             "transcriptParentIds": true,
             "promptResponse": "accepted",
             "promptStreamingBehavior": "v1",
+            "promptRequireActive": "v1",
             "settlementEvent": "agent_settled",
             "executionLifecycle": "correlated-v1",
             "executionLifecycleOptIn": {
