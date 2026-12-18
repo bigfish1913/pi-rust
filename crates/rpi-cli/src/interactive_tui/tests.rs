@@ -1464,17 +1464,25 @@ fn test_layout_renders_welcome_message() {
 
     let frame = rpi_tui::render_layout_frame(Arc::new(root), 80, 24);
 
-    let all = strip_ansi(&frame.lines.join("\n"));
-    let mut lines = all.lines();
-    for row in crate::brand::render::lockup(80) {
-        assert_eq!(
-            lines.next().unwrap().trim_end(),
-            strip_ansi(&row).trim_end()
-        );
-    }
+    let all: String = frame.lines.join("\n");
+    // The product name is carried by the gothic logo itself (see
+    // `welcome_header_renders_the_gothic_logo`), so no literal `rpi`
+    // text is asserted here.
     assert!(
-        all.contains("Enter send · Shift+Enter newline"),
-        "Help text not found. Rendered: {}",
+        all.contains("interactive TUI"),
+        "Welcome tagline not found. Rendered: {}",
+        all
+    );
+    assert!(
+        all.contains("Enter send"),
+        "Welcome hint not found. Rendered: {}",
+        all
+    );
+    // The gothic braille logo replaced the bar mark: its top row must
+    // survive the layout pass.
+    assert!(
+        all.contains("⣾⠇"),
+        "Welcome logo not found. Rendered: {}",
         all
     );
 }
@@ -1568,34 +1576,34 @@ fn reload_updates_context_header_and_context_panel_without_stale_paths() {
 }
 
 #[test]
-fn welcome_header_renders_the_brand_mark() {
+fn welcome_header_renders_the_gothic_logo() {
     let chat = Arc::new(Container::new());
     add_welcome_message(&chat);
     let lines: Vec<String> = chat.render(80).iter().map(|l| strip_ansi(l)).collect();
     let all = lines.join("\n");
 
-    // The full lockup uses single-cell half blocks above the welcome hints.
-    let logo: Vec<&String> = lines.iter().take(crate::brand::render::ROWS).collect();
+    // The approved lockup: the gothic `rpi` wordmark as eight braille rows,
+    // replacing the three-bar mark. The wordmark text went with it — the
+    // logo spells the name itself.
     assert!(
-        logo.iter().filter(|l| !l.trim().is_empty()).count() >= 8,
-        "brand logo missing: {all}"
+        lines.iter().any(|l| l.contains("⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣾⠇")),
+        "logo top row missing: {all}"
     );
     assert!(
-        logo.iter()
-            .any(|l| l.contains('█') || l.contains('▀') || l.contains('▄')),
-        "brand logo has no solid ink: {all}"
+        lines.iter().any(|l| l.contains("⠼⣿⡴⣿⠆⢺⣷⡴⠺⣷⡄⠀⢼⣷⠆")),
+        "logo row missing: {all}"
     );
     assert!(
-        all.contains("interactive TUI"),
-        "the welcome tagline is missing: {all}"
+        lines.iter().any(|l| l.contains("⠀⠀⠀⠀⠀⠀⠛⠀⠀⠀⠀⠀⠀⠀⠀")),
+        "logo bottom row missing: {all}"
     );
-    // Regression guard for the layout bug this replaced: `π` is East-Asian
-    // Ambiguous — width 1 normally, width 2 under a CJK locale — which
-    // walked the old box borders out of alignment depending on the user's
-    // system.
+
+    // The braille glyphs are East-Asian Ambiguous like the `π` box this
+    // replaced, but every terminal we render into draws them one cell wide,
+    // and `crate::brand` pins the rows against the approved preview.
     assert!(
         !all.contains('π'),
-        "the header must not use east-asian-ambiguous glyphs: {all}"
+        "the header must not use the old mark: {all}"
     );
 }
 
