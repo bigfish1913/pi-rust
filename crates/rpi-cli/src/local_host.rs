@@ -4,6 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -38,8 +39,6 @@ const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const DEFAULT_MAX_AGENTS: usize = 32;
 const MAX_CONFIGURED_AGENTS: usize = 256;
 const MAX_CAPACITY_REJECTIONS: usize = 8;
-// Linux `sun_path` is 108 bytes (104 on macOS/BSD); keep room for the NUL.
-const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
 const SHORT_SOCKET_ROOT: &str = "/tmp";
 
 #[derive(Default, Deserialize)]
@@ -353,7 +352,8 @@ fn ensure_private_directory(directory: &Path) -> Result<(), String> {
 /// canonical area directory, so clients and the daemon derive the same path.
 fn socket_path(directory: &Path) -> Result<PathBuf, String> {
     let local = directory.join("rpc.sock");
-    if local.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+    // Use the platform's pathname limit so existing brokers remain reachable.
+    if SocketAddr::from_pathname(&local).is_ok() {
         return Ok(local);
     }
     let root = Path::new(SHORT_SOCKET_ROOT).join(format!("rpi-host-{}", current_uid()));
@@ -364,7 +364,7 @@ fn socket_path(directory: &Path) -> Result<PathBuf, String> {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let short = root.join(format!("{token}.sock"));
-    if short.as_os_str().as_bytes().len() > MAX_UNIX_SOCKET_PATH_BYTES {
+    if SocketAddr::from_pathname(&short).is_err() {
         return Err(format!(
             "local Host socket path is too long: {}",
             short.display()
@@ -478,6 +478,8 @@ async fn run_daemon(
         Arc::new(worker::pin_executable(&directory).map_err(|error| {
             format!("could not snapshot local Host worker executable: {error}")
         })?);
+    let mut termination = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|error| error.to_string())?;
     let listener = UnixListener::bind(&socket)
         .map_err(|error| format!("could not bind local Host socket: {error}"))?;
     let startup = Arc::new(worker::Startup {
@@ -488,8 +490,6 @@ async fn run_daemon(
     let capacity = Arc::new(Semaphore::new(max_agents));
     let rejections = Arc::new(Semaphore::new(MAX_CAPACITY_REJECTIONS));
     let shutdown = CancellationToken::new();
-    let mut termination = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|error| error.to_string())?;
     let mut connections = JoinSet::new();
     let accept_result = loop {
         let accepted = tokio::select! {
@@ -931,8 +931,8 @@ async fn run_client(home: &AgentHome, area: &str, args: &Args) -> Result<i32, St
 
 #[cfg(test)]
 mod tests {
-    use super::{socket_path, valid_area, MAX_UNIX_SOCKET_PATH_BYTES};
-    use std::os::unix::ffi::OsStrExt;
+    use super::{socket_path, valid_area};
+    use std::os::unix::net::SocketAddr;
 
     #[test]
     fn long_host_directories_fall_back_to_a_bindable_short_socket() {
@@ -943,16 +943,9 @@ mod tests {
         let long = root.path().join("d".repeat(80));
         std::fs::create_dir_all(&long).unwrap();
         let directory = long.canonicalize().unwrap();
-        assert!(
-            directory.join("rpc.sock").as_os_str().as_bytes().len() > MAX_UNIX_SOCKET_PATH_BYTES
-        );
+        assert!(SocketAddr::from_pathname(directory.join("rpc.sock")).is_err());
 
         let socket = socket_path(&directory).unwrap();
-        assert!(
-            socket.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES,
-            "fallback socket is still too long: {}",
-            socket.display()
-        );
         assert!(socket.starts_with("/tmp"));
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         drop(listener);
