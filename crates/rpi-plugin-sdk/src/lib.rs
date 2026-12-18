@@ -1149,7 +1149,12 @@ pub enum RuntimeActionId {
     /// details) or `text`. Options `triggerTurn` and `deliverAs` can be flat or
     /// nested under `options`. Default: idle append, active steer. Use explicit
     /// `triggerTurn: true` to start an idle run. `nextTurn` always defers.
+    /// A top-level `expected: {sessionId}` rejects delivery if the session
+    /// changed before admission. Require `GetSessionBranch` to report
+    /// `scopedSend: true` before using this guard.
     SendMessage = 0,
+    /// Send user `text`, starting an idle run by default. Accepts the same
+    /// delivery options and top-level session guard as [`Self::SendMessage`].
     SendUserMessage = 1,
     /// Append without starting a run. `{"customType": ..., "data": ...}` stores
     /// extension data; `{"message": ...}` queues context until the active turn
