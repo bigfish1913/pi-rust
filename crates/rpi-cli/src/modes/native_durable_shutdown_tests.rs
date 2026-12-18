@@ -338,7 +338,10 @@ async fn cancelling_prompt_allows_the_message_write_gate_to_release() {
         let prompt = rpc_prompt_cancellable(
             &fixture.harness,
             &lane,
-            crate::rpc::prompt_content::ParsedPrompt::Legacy("test".into()),
+            (
+                crate::rpc::prompt_content::ParsedPrompt::Legacy("test".into()),
+                None,
+            ),
             cancel.clone(),
             &execution_request,
         );

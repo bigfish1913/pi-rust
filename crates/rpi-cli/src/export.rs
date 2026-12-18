@@ -514,6 +514,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let message = rpi_agent::AgentMessage::User(rpi_ai::types::UserMessage {
             role: rpi_ai::types::UserRole,
+            client_surface: None,
             content: rpi_ai::types::UserContent::Text("only on screen".into()),
             timestamp: 0,
         });

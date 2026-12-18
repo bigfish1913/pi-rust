@@ -30,6 +30,11 @@ pub trait AgentTool: Send + Sync {
     /// The provider-facing tool definition (name, description, parameters schema).
     fn schema(&self) -> &Tool;
 
+    /// A client can narrow a tool set that the session already made available.
+    fn available_for_client(&self, _client: Option<&str>) -> bool {
+        true
+    }
+
     /// Human-readable label for UI display.
     fn label(&self) -> &str;
 

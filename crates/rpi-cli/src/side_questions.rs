@@ -675,6 +675,7 @@ async fn worker(thread: Arc<Thread>, _permit: OwnedSemaphorePermit) {
                     .append_message(
                         UserMessage {
                             role: UserRole,
+                            client_surface: None,
                             content: question.into(),
                             timestamp: 0,
                         }

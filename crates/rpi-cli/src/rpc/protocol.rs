@@ -507,6 +507,7 @@ pub fn ready(mode: crate::args::RpcMessageUpdates) -> Value {
         "supportedCommands": SUPPORTED_COMMANDS,
         "supportedEvents": SUPPORTED_EVENTS,
         "promptContent": super::prompt_content::prompt_capabilities(),
+        "clientSurfaceVersion": 1,
         "fileIO": super::file_io::capabilities(),
         "externalTools": {"maxAppendSystemPromptBytes": MAX_CLIENT_PROMPT_BYTES},
         "durable": crate::native_durable::capabilities(false),

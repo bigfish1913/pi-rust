@@ -631,6 +631,7 @@ fn inject_tool_context(params: Value, context: &ToolCallContext) -> Value {
 /// last drop — which can only happen once the harness's tool vec drops — unloads.
 pub struct PluginToolAdapter {
     schema: Tool,
+    client_surfaces: Vec<String>,
     label: String,
     handle: PluginToolHandle,
     /// Injected into every call's arguments under
@@ -655,11 +656,17 @@ impl PluginToolAdapter {
         let label = schema.name.clone();
         Self {
             schema,
+            client_surfaces: Vec::new(),
             label,
             handle,
             context: ToolCallContext::default(),
             keepalive,
         }
+    }
+
+    pub fn with_client_surfaces(mut self, surfaces: Vec<String>) -> Self {
+        self.client_surfaces = surfaces;
+        self
     }
 
     /// Attach the session's context, so each call carries `cwd` + `sessionId`.
@@ -717,6 +724,14 @@ impl Drop for CancelOnDrop {
 impl AgentTool for PluginToolAdapter {
     fn schema(&self) -> &Tool {
         &self.schema
+    }
+
+    fn available_for_client(&self, client: Option<&str>) -> bool {
+        self.client_surfaces.is_empty()
+            || self
+                .client_surfaces
+                .iter()
+                .any(|surface| surface == client.unwrap_or("default"))
     }
 
     fn label(&self) -> &str {

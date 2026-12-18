@@ -37,6 +37,7 @@ async fn fixture(
             ProvisionedKind::Message {
                 message: AgentMessage::User(UserMessage {
                     role: Default::default(),
+                    client_surface: None,
                     timestamp: index as i64,
                     content: rpi_ai::types::UserContent::Text(format!("history-entry-{index:03}")),
                 }),
@@ -190,6 +191,7 @@ async fn latest_append_settlement_is_bounded_and_old_pages_keep_their_snapshot()
             ProvisionedKind::Message {
                 message: AgentMessage::User(UserMessage {
                     role: Default::default(),
+                    client_surface: None,
                     timestamp: index as i64,
                     content: rpi_ai::types::UserContent::Text(format!("history-entry-{index:03}")),
                 }),

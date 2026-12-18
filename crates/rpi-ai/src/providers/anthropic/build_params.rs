@@ -2308,6 +2308,7 @@ mod tests {
                             let mut messages = vec![
                                 Message::User(UserMessage {
                                     role: crate::types::UserRole,
+                                    client_surface: None,
                                     content: crate::types::UserContent::Blocks(vec![image.clone()]),
                                     timestamp: 0,
                                 }),

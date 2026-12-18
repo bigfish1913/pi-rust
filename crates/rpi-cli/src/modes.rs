@@ -1694,8 +1694,9 @@ where
                         let validation_timing =
                             RpcPhaseTiming::start(phase_diagnostics, "validation");
                         let content = if resume || compact {
-                            Ok(crate::rpc::prompt_content::ParsedPrompt::Legacy(
-                                String::new(),
+                            Ok((
+                                crate::rpc::prompt_content::ParsedPrompt::Legacy(String::new()),
+                                None,
                             ))
                         } else {
                             rpc_validate_prompt(&lane_task, msg, &cancel_task).await
@@ -2617,8 +2618,9 @@ async fn rpc_validate_prompt(
     lane: &Arc<dyn AgentLane>,
     command: serde_json::Value,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<crate::rpc::prompt_content::ParsedPrompt, String> {
-    use crate::rpc::prompt_content::parse_prompt_content;
+) -> Result<(crate::rpc::prompt_content::ParsedPrompt, Option<String>), String> {
+    use crate::rpc::prompt_content::{client_surface, parse_prompt_content};
+    let surface = client_surface(&command)?;
     if cancel.is_cancelled() {
         return Err("Operation aborted during prompt validation".into());
     }
@@ -2652,12 +2654,12 @@ async fn rpc_validate_prompt(
             return Err("selected model does not support image input".into());
         }
     }
-    Ok(result)
+    Ok((result, surface))
 }
 
 async fn rpc_queue_prompt(
     lane: &Arc<dyn AgentLane>,
-    content: crate::rpc::prompt_content::ParsedPrompt,
+    content: (crate::rpc::prompt_content::ParsedPrompt, Option<String>),
     behavior: rpc_protocol::PromptStreamingBehavior,
     submitted: &mut std::collections::HashSet<String>,
 ) -> Result<serde_json::Value, String> {
@@ -2673,16 +2675,18 @@ async fn rpc_queue_prompt(
 }
 
 fn rpc_prompt_message(
-    content: crate::rpc::prompt_content::ParsedPrompt,
+    content: (crate::rpc::prompt_content::ParsedPrompt, Option<String>),
 ) -> rpi_agent::AgentMessage {
     use crate::rpc::prompt_content::ParsedPrompt;
-    match content {
+    let (content, surface) = content;
+    let mut message = match content {
         ParsedPrompt::Legacy(text) => UserMessage::new(text, rpc_now_ms()),
         ParsedPrompt::Blocks(blocks) => {
             UserMessage::new(rpi_ai::types::UserContent::Blocks(blocks), rpc_now_ms())
         }
-    }
-    .into()
+    };
+    message.client_surface = surface;
+    message.into()
 }
 
 fn queued_prompt_receipt(
@@ -2788,7 +2792,7 @@ async fn rpc_run_cancellable<T>(
 async fn rpc_prompt_cancellable(
     harness: &AgentHarness,
     lane: &Arc<dyn AgentLane>,
-    content: crate::rpc::prompt_content::ParsedPrompt,
+    content: (crate::rpc::prompt_content::ParsedPrompt, Option<String>),
     cancel: tokio_util::sync::CancellationToken,
     execution_request: &rpi_harness::execution::ExecutionRequest,
 ) -> Result<serde_json::Value, String> {
@@ -2939,18 +2943,12 @@ pub(crate) fn rpc_outcome_str(
 
 async fn rpc_prompt_content(
     lane: &Arc<dyn AgentLane>,
-    content: crate::rpc::prompt_content::ParsedPrompt,
+    content: (crate::rpc::prompt_content::ParsedPrompt, Option<String>),
 ) -> Result<serde_json::Value, String> {
     use crate::rpc::prompt_content::ParsedPrompt;
     let result = match content {
-        ParsedPrompt::Legacy(text) => lane.prompt_text(&text, Vec::new()).await,
-        ParsedPrompt::Blocks(blocks) => {
-            lane.prompt_message(rpi_agent::AgentMessage::User(UserMessage::new(
-                rpi_ai::types::UserContent::Blocks(blocks),
-                rpc_now_ms(),
-            )))
-            .await
-        }
+        (ParsedPrompt::Legacy(text), None) => lane.prompt_text(&text, Vec::new()).await,
+        content => lane.prompt_message(rpc_prompt_message(content)).await,
     }
     .map_err(|e| e.to_string())?;
     Ok(prompt_run_json(result))
@@ -3303,7 +3301,9 @@ async fn rpc_queue_message(
         .and_then(serde_json::Value::as_str)
         .filter(|text| !text.trim().is_empty())
         .ok_or_else(|| "queue_message requires a non-empty string `message`".to_string())?;
-    let message = rpi_agent::message::AgentMessage::User(UserMessage::new(text, rpc_now_ms()));
+    let mut message = UserMessage::new(text, rpc_now_ms());
+    message.client_surface = crate::rpc::prompt_content::client_surface(msg)?;
+    let message = rpi_agent::message::AgentMessage::User(message);
     let queue = msg
         .get("deliverAs")
         .and_then(serde_json::Value::as_str)

@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 fn user(text: &str) -> Message {
     Message::User(UserMessage {
         role: rpi_ai::types::UserRole,
+        client_surface: None,
         content: UserContent::Text(text.to_string()),
         timestamp: 0,
     })

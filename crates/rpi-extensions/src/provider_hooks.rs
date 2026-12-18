@@ -19,6 +19,8 @@ use rpi_ai::{ContextPatch, Model, ProviderHooks, SimpleStreamOptions, SimpleStre
 use rpi_plugin_sdk::EventTag;
 
 use crate::loader::ExtensionSession;
+type ClientPromptIdentity = (i64, Option<String>);
+
 use crate::prompt_transform::emit_before_agent_start;
 use crate::registry::RegistrySnapshot;
 use crate::translate::dispatch_data_event;
@@ -57,7 +59,7 @@ pub struct ExtensionProviderHooks {
     /// Timestamp of the last user message we emitted `BeforeAgentStart` for.
     /// The hook fires once per provider call, but `before_agent_start` must
     /// fire once per prompt, so the prompt timestamp is the dedupe key.
-    last_before_agent_start: Mutex<Option<i64>>,
+    last_before_agent_start: Mutex<Option<ClientPromptIdentity>>,
     /// The prompt transform result for the prompt identified by the timestamp,
     /// cached so it is computed **once per prompt** rather than once per
     /// provider call. pi computes it once before the run and reuses it
@@ -68,7 +70,7 @@ pub struct ExtensionProviderHooks {
     ///
     /// `Some((timestamp, None))` reserves a turn during dispatch and also
     /// caches a completed no-change result.
-    last_forced_prompt: Mutex<Option<(i64, Option<String>)>>,
+    last_forced_prompt: Mutex<Option<(ClientPromptIdentity, Option<String>)>>,
 }
 
 impl ExtensionProviderHooks {
@@ -142,7 +144,7 @@ impl ProviderHooks for ExtensionProviderHooks {
         // what identifies a turn, and it is stable across the run's provider
         // calls. With no user message (a continuation) there is nothing to key
         // on, so the transform is skipped rather than applied to an unknown turn.
-        let (timestamp, prompt, image_count) = session_user_prompt(&ctx.messages)?;
+        let (identity, prompt, image_count) = session_user_prompt(&ctx.messages)?;
 
         let patch = |system_prompt| ContextPatch {
             system_prompt: Some(system_prompt),
@@ -150,13 +152,13 @@ impl ProviderHooks for ExtensionProviderHooks {
         {
             let mut cache = self.last_forced_prompt.lock().unwrap();
             if let Some((ts, forced)) = cache.as_ref() {
-                if *ts == timestamp {
+                if ts == &identity {
                     return forced.clone().map(patch);
                 }
             }
             // Claim the turn before calling foreign code. A reentrant lookup
             // must neither wait for its own callback nor run it a second time.
-            *cache = Some((timestamp, None));
+            *cache = Some((identity.clone(), None));
         }
         let event = before_agent_start_event(&prompt, image_count, ctx, self.context.as_ref());
         let forced = emit_before_agent_start(
@@ -168,7 +170,7 @@ impl ProviderHooks for ExtensionProviderHooks {
         // publish if another prompt has not replaced this turn in the meantime.
         let mut cache = self.last_forced_prompt.lock().unwrap();
         if let Some((ts, cached)) = cache.as_mut() {
-            if *ts == timestamp {
+            if ts == &identity {
                 *cached = forced.clone();
             }
         }
@@ -193,10 +195,10 @@ impl ProviderHooks for ExtensionProviderHooks {
         // first place the prompt is visible, so it emits the pi-equivalent
         // event. Dedupe by prompt timestamp: one run can make several provider
         // calls, but `before_agent_start` fires once per prompt.
-        if let Some((timestamp, prompt, image_count)) = session_user_prompt(&ctx.messages) {
+        if let Some((identity, prompt, image_count)) = session_user_prompt(&ctx.messages) {
             let mut last = self.last_before_agent_start.lock().unwrap();
-            if *last != Some(timestamp) {
-                *last = Some(timestamp);
+            if last.as_ref() != Some(&identity) {
+                *last = Some(identity);
                 drop(last);
                 let event =
                     before_agent_start_event(&prompt, image_count, ctx, self.context.as_ref());
@@ -294,6 +296,16 @@ fn before_agent_start_event(
         "sessionId": session_id,
         "host": host_identity(),
     });
+    if let Some(Message::User(user)) = ctx
+        .messages
+        .iter()
+        .rev()
+        .find(|message| matches!(message, Message::User(_)))
+    {
+        if let Some(surface) = &user.client_surface {
+            event["clientSurface"] = surface.as_str().into();
+        }
+    }
     if let Some(identity) = identity {
         identity.decorate(&mut event);
     }
@@ -317,13 +329,13 @@ fn host_identity() -> serde_json::Value {
 /// Only the owning session can start a turn on this extension binding.
 /// Delegated runs and side questions share the provider hooks, but their
 /// prompts must never reach the parent's start observers, transforms or caches.
-fn session_user_prompt(messages: &[Message]) -> Option<(i64, String, usize)> {
+fn session_user_prompt(messages: &[Message]) -> Option<(ClientPromptIdentity, String, usize)> {
     if rpi_agent::tool_execution_scope::is_child_execution() {
         return None;
     }
     messages.iter().rev().find_map(|message| match message {
         Message::User(user) => Some((
-            user.timestamp,
+            (user.timestamp, user.client_surface.clone()),
             user_content_text(&user.content),
             user_content_image_count(&user.content),
         )),

@@ -42,6 +42,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+fn client_surface(messages: &[AgentMessage]) -> Option<&str> {
+    messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            AgentMessage::User(message) => Some(message.client_surface.as_deref()),
+            _ => None,
+        })
+        .flatten()
+}
+
 /// The messages a single `run_agent_loop` invocation added (prompt + assistant
 /// + tool results + injected steering/follow-ups). Returned to the caller.
 pub type NewMessages = Vec<AgentMessage>;
@@ -738,6 +749,7 @@ async fn stream_assistant_response(
     diagnostics.llm_messages = llm_messages.len();
 
     let context_build_started = diagnostics.enabled.then(Instant::now);
+    let client = client_surface(&context.messages);
     let mut llm_context = rpi_ai::types::Context {
         system_prompt: if context.system_prompt.is_empty() {
             None
@@ -745,7 +757,12 @@ async fn stream_assistant_response(
             Some(context.system_prompt.clone())
         },
         messages: llm_messages,
-        tools: context.tools.iter().map(|t| t.schema().clone()).collect(),
+        tools: context
+            .tools
+            .iter()
+            .filter(|tool| tool.available_for_client(client))
+            .map(|tool| tool.schema().clone())
+            .collect(),
     };
     if let Some(started) = context_build_started {
         diagnostics.context_build_ns = AssistantRequestDiagnostics::elapsed_ns(started);
@@ -1397,7 +1414,10 @@ async fn prepare_tool_call(
     let tool = current_context
         .tools
         .iter()
-        .find(|t| t.schema().name == tool_call.name)
+        .find(|t| {
+            t.schema().name == tool_call.name
+                && t.available_for_client(client_surface(&current_context.messages))
+        })
         .cloned();
     let tool = match tool {
         Some(t) => t,

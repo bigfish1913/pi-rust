@@ -102,6 +102,7 @@ fn active_tool_guidance_does_not_require_a_prompt_snippet() {
     let metadata = BTreeMap::from([(
         "todo".to_owned(),
         ToolPromptMetadata {
+            client_surfaces: Vec::new(),
             prompt_snippet: None,
             prompt_guidelines: vec!["Track work with the todo tool".to_owned()],
         },
@@ -129,6 +130,7 @@ fn explicit_metadata_is_trimmed_filtered_and_deduplicated_in_active_order() {
         (
             "first".to_owned(),
             ToolPromptMetadata {
+                client_surfaces: Vec::new(),
                 prompt_snippet: Some(" \r\n First\t  summary  \n".into()),
                 prompt_guidelines: vec![
                     " Shared rule ".into(),
@@ -141,6 +143,7 @@ fn explicit_metadata_is_trimmed_filtered_and_deduplicated_in_active_order() {
         (
             "second".to_owned(),
             ToolPromptMetadata {
+                client_surfaces: Vec::new(),
                 prompt_snippet: Some("Second summary".into()),
                 prompt_guidelines: vec!["Shared rule".into(), "Second rule".into()],
             },
@@ -148,6 +151,7 @@ fn explicit_metadata_is_trimmed_filtered_and_deduplicated_in_active_order() {
         (
             "inactive".to_owned(),
             ToolPromptMetadata {
+                client_surfaces: Vec::new(),
                 prompt_snippet: Some("Inactive summary".into()),
                 prompt_guidelines: vec!["Inactive rule".into()],
             },
@@ -179,6 +183,7 @@ fn extension_metadata_replaces_builtin_metadata_even_when_empty() {
         let metadata = BTreeMap::from([(
             "read".to_owned(),
             ToolPromptMetadata {
+                client_surfaces: Vec::new(),
                 prompt_snippet: snippet.clone(),
                 prompt_guidelines: vec![" Custom reader rule ".into()],
             },

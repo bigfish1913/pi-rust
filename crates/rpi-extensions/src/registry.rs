@@ -54,6 +54,7 @@ fn requires_auth_default() -> bool {
 pub struct ToolPromptMetadata {
     pub prompt_snippet: Option<String>,
     pub prompt_guidelines: Vec<String>,
+    pub client_surfaces: Vec<String>,
 }
 
 impl ToolPromptMetadata {
@@ -62,6 +63,7 @@ impl ToolPromptMetadata {
     pub fn normalized(self) -> Self {
         let mut seen = std::collections::HashSet::new();
         Self {
+            client_surfaces: self.client_surfaces,
             prompt_snippet: self
                 .prompt_snippet
                 .map(|snippet| snippet.split_whitespace().collect::<Vec<_>>().join(" "))

@@ -86,6 +86,7 @@ fn tool_prompt_metadata_follows_the_winning_tool_and_does_not_leak_between_snaps
     assert!(first.register_tool_prompt(
         "example",
         ToolPromptMetadata {
+            client_surfaces: Vec::new(),
             prompt_snippet: Some("first".into()),
             prompt_guidelines: vec!["First rule".into()],
         }
@@ -94,6 +95,7 @@ fn tool_prompt_metadata_follows_the_winning_tool_and_does_not_leak_between_snaps
     assert!(second.register_tool_prompt(
         "example",
         ToolPromptMetadata {
+            client_surfaces: Vec::new(),
             prompt_snippet: Some("losing registration".into()),
             prompt_guidelines: vec!["Losing rule".into()],
         }

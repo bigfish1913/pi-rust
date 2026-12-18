@@ -345,11 +345,13 @@ fn side_reference_is_utf8_bounded_and_excludes_non_text_blocks() {
     let messages = vec![
         AgentMessage::User(UserMessage {
             role: rpi_ai::types::UserRole,
+            client_surface: None,
             content: UserContent::Text("old-secret-marker".into()),
             timestamp: 0,
         }),
         AgentMessage::User(UserMessage {
             role: rpi_ai::types::UserRole,
+            client_surface: None,
             content: UserContent::Text("中".repeat(30_000)),
             timestamp: 0,
         }),

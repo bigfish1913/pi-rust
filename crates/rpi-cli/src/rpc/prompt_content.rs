@@ -21,6 +21,25 @@ impl ParsedPrompt {
     }
 }
 
+pub fn client_surface(command: &Value) -> Result<Option<String>, String> {
+    command
+        .get("clientSurface")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|surface| {
+                    !surface.is_empty()
+                        && surface.len() <= 32
+                        && surface.bytes().all(|byte| {
+                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                        })
+                })
+                .map(str::to_owned)
+                .ok_or_else(|| "invalid clientSurface".into())
+        })
+        .transpose()
+}
+
 /// Cheap structural validation for the public serde schema. No image decode,
 /// URI lookup, filesystem access or model/session mutation occurs here.
 pub fn validate_prompt_shape(command: &Value) -> Result<(), String> {

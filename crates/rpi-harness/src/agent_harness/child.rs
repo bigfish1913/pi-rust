@@ -19,6 +19,9 @@ impl rpi_agent::AgentTool for ChildTool {
     fn schema(&self) -> &rpi_ai::types::Tool {
         self.tool.schema()
     }
+    fn available_for_client(&self, client: Option<&str>) -> bool {
+        self.tool.available_for_client(client)
+    }
     fn label(&self) -> &str {
         self.tool.label()
     }

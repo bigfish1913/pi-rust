@@ -91,6 +91,7 @@ async fn update_card_survives_history_rebuilds_once_before_the_page_and_live_slo
         ProvisionedKind::Message {
             message: AgentMessage::User(UserMessage {
                 role: Default::default(),
+                client_surface: None,
                 timestamp: 80,
                 content: rpi_ai::types::UserContent::Text("settled-user-after-update".into()),
             }),

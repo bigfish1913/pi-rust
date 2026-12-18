@@ -37,6 +37,21 @@ text/thinking. It does not add live user echoes or IDs to every tool/plan/config
 usage update. Core validates advertised assistant identity and final-text
 reconciliation rather than assigning an adapter UUID or matching by text.
 
+## Client surface on a user turn
+
+When `ready.clientSurfaceVersion` is `1`, `prompt` and `queue_message` accept
+an optional top-level `clientSurface` tag of 1–32 lowercase ASCII letters,
+digits or hyphens. A gateway should assign the tag from its authenticated
+entrance. It is persisted on the user message, including when admitted through
+a queue, and appears in the `before_agent_start` event. Existing messages
+without the field use the default surface.
+
+A native extension can set `clientSurfaces` through `register_tool_prompt`.
+A nonempty array limits the registered tool to those surfaces. Use `default`
+for turns with no tag. The model's tool list and its direct tool-call dispatch
+use this filter after the configured tool selection. The tag does not grant
+new tools or change the session's resource selection.
+
 ## Ordered inline image prompts
 
 `ready.promptContent` advertises `contentBlocksVersion: 1`, `image: true`, exact

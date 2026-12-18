@@ -100,6 +100,7 @@ async fn restored_plan_stays_in_history_and_does_not_follow_every_page() {
             ProvisionedKind::Message {
                 message: AgentMessage::User(UserMessage {
                     role: Default::default(),
+                    client_surface: None,
                     timestamp: index as i64,
                     content: rpi_ai::types::UserContent::Text(format!("after-plan-{index}")),
                 }),
@@ -137,6 +138,7 @@ async fn restored_plan_stays_in_history_and_does_not_follow_every_page() {
             ProvisionedKind::Message {
                 message: AgentMessage::User(UserMessage {
                     role: Default::default(),
+                    client_surface: None,
                     timestamp: index as i64,
                     content: rpi_ai::types::UserContent::Text(format!("later-message-{index}")),
                 }),

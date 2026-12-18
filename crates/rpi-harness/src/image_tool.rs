@@ -18,6 +18,9 @@ impl AgentTool for ImageTool {
     fn schema(&self) -> &Tool {
         self.0.schema()
     }
+    fn available_for_client(&self, client: Option<&str>) -> bool {
+        self.0.available_for_client(client)
+    }
     fn label(&self) -> &str {
         self.0.label()
     }

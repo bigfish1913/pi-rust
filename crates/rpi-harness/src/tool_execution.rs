@@ -23,6 +23,9 @@ impl AgentTool for ToolExecutionBarrier {
     fn schema(&self) -> &Tool {
         self.tool.schema()
     }
+    fn available_for_client(&self, client: Option<&str>) -> bool {
+        self.tool.available_for_client(client)
+    }
     fn label(&self) -> &str {
         self.tool.label()
     }

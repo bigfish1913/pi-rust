@@ -172,6 +172,7 @@ pub fn default_system_prompt_with_tool_prompts(
                 .get(name)
                 .cloned()
                 .unwrap_or_else(|| ToolPromptMetadata {
+                    client_surfaces: Vec::new(),
                     prompt_snippet: builtin_tool_snippet(name).map(str::to_owned),
                     prompt_guidelines: Vec::new(),
                 })
@@ -3394,6 +3395,7 @@ fn merge_extension_tools(
             continue;
         }
         let adapter = PluginToolAdapter::new(et.tool.clone(), et.handle(), session.keepalive())
+            .with_client_surfaces(et.prompt.client_surfaces.clone())
             .with_context(tool_context.clone());
         let harness_tool = HarnessTool::new(Arc::new(adapter));
         match tools.iter_mut().find(|t| t.tool.schema().name == *name) {
