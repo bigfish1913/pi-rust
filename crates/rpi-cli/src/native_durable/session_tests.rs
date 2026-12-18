@@ -194,7 +194,7 @@ async fn native_durable_reload_reuses_session_binding_and_preserves_durable_stat
         target_revision
     );
     let mut prepared = false;
-    let outcome = reload_extension_resources_inner(&harness, &context, &[], || {
+    let outcome = reload_extension_resources_inner(&harness, &context, None, || {
         prepared = true;
     })
     .await;

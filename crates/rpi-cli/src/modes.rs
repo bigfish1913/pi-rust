@@ -769,6 +769,7 @@ where
     let external_tools =
         crate::rpc::external_tools::ExternalTools::new(stdout.clone(), Arc::downgrade(&lane));
     let mut external_names = Vec::new();
+    let mut controller_selected_tools = false;
     let mut reclaimed = crate::rpc::reclaimed_drafts::ReclaimedDrafts::default();
     let mut exports = crate::rpc::session_export::Exports::default();
     let file_io_router = crate::session::file_io_router(harness);
@@ -1166,7 +1167,8 @@ where
                 let outcome = rpc_reload_resources(
                     harness,
                     plugin_reload.expect("pending plugin reload has a context"),
-                    &external_names,
+                    (controller_selected_tools || !external_names.is_empty())
+                        .then_some(external_names.as_slice()),
                     &mut oauth_snapshot,
                     &mut model_catalog,
                 )
@@ -2131,8 +2133,9 @@ where
                         reload_pending = false;
                         reload_rx.borrow_and_update();
                         let outcome = rpc_reload_resources(
-                            harness, context, &external_names, &mut oauth_snapshot,
-                            &mut model_catalog,
+                            harness, context,
+                            (controller_selected_tools || !external_names.is_empty()).then_some(external_names.as_slice()),
+                            &mut oauth_snapshot, &mut model_catalog,
                         ).await;
                         Ok(serde_json::json!({"summary":outcome.summary,
                             "details":outcome.details,"hadWarnings":outcome.had_warnings,
@@ -2315,7 +2318,11 @@ where
             "get_available_thinking_levels" => Ok(rpc_get_available_thinking_levels(&lane).await),
             "set_thinking_level" => rpc_set_thinking_level(&lane, &msg).await,
             "get_available_tools" => rpc_get_available_tools(&lane, harness).await,
-            "set_active_tools" => rpc_set_active_tools(&lane, &msg).await,
+            "set_active_tools" => {
+                let result = rpc_set_active_tools(&lane, &msg).await;
+                controller_selected_tools |= result.is_ok();
+                result
+            }
             "ping" => Ok(serde_json::json!({"pong": true})),
             other => Err(format!("unknown command type: {other}")),
         };
@@ -2407,15 +2414,17 @@ impl Drop for RpcReloadMailbox {
 async fn rpc_reload_resources(
     harness: &AgentHarness,
     context: &crate::session::ReloadContext,
-    controller_tools: &[String],
+    controller_tools: Option<&[String]>,
     oauth_snapshot: &mut Option<Arc<rpi_extensions::RegistrySnapshot>>,
     model_catalog: &mut Vec<rpi_ai::Model>,
 ) -> crate::session::ReloadOutcome {
     // The old snapshot can hold DLL residency through retirement.
     drop(oauth_snapshot.take());
-    let outcome =
-        crate::session::reload_extension_resources_preserving(harness, context, controller_tools)
-            .await;
+    let outcome = if let Some(tools) = controller_tools {
+        crate::session::reload_extension_resources_preserving(harness, context, tools).await
+    } else {
+        crate::session::reload_extension_resources(harness, context).await
+    };
     *oauth_snapshot = context.extension_session.lock().unwrap().snapshot_arc();
     if !outcome.had_errors {
         *model_catalog = context
@@ -4597,6 +4606,97 @@ mod tests {
         assert!(rpc.bridge_was_replaced());
         rpc.assert_controller_tool_kept(4).await;
         rpc.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_reload_without_controller_selection_applies_new_defaults() {
+        let mut rpc = ReloadRpc::start().await;
+        std::fs::write(
+            rpc._temp.path().join("agent/settings.json"),
+            r#"{"defaultTools":["bash"]}"#,
+        )
+        .unwrap();
+        let reload = rpc
+            .command(3, serde_json::json!({"type": "reload_resources"}))
+            .await;
+        assert_eq!(reload["data"]["hadErrors"], false, "{reload}");
+        let tools = rpc
+            .command(4, serde_json::json!({"type": "get_available_tools"}))
+            .await;
+        assert_eq!(
+            tools["data"]["effectiveActiveTools"],
+            serde_json::json!(["bash"]),
+            "{tools}"
+        );
+        rpc.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_reload_rejects_losing_the_last_selected_tool() {
+        for use_mailbox in [false, true] {
+            let mut rpc = ReloadRpc::start().await;
+            rpc.configure_controller_tool().await;
+            let selected = rpc
+                .command(
+                    3,
+                    serde_json::json!({"type": "set_active_tools", "tools": ["read"]}),
+                )
+                .await;
+            assert_eq!(selected["success"], true, "{selected}");
+            std::fs::write(
+                rpc._temp.path().join("agent/settings.json"),
+                r#"{"defaultTools":["bash"]}"#,
+            )
+            .unwrap();
+            if use_mailbox {
+                assert_eq!(rpc.mailbox.signal(), Ok(()));
+                let pong = rpc.command(4, serde_json::json!({"type": "ping"})).await;
+                assert_eq!(pong["success"], true, "{pong}");
+            } else {
+                let outcome = rpc
+                    .command(4, serde_json::json!({"type": "reload_resources"}))
+                    .await;
+                assert_eq!(outcome["data"]["hadErrors"], true, "{outcome}");
+                assert!(
+                    outcome["data"]["summary"]
+                        .as_str()
+                        .unwrap()
+                        .contains("no explicitly selected tool"),
+                    "{outcome}"
+                );
+            }
+            assert!(rpc.original_bridge.is_active());
+            assert!(!rpc.bridge_was_replaced());
+            let available = rpc
+                .command(5, serde_json::json!({"type": "get_available_tools"}))
+                .await;
+            assert_eq!(
+                available["data"]["activeTools"],
+                serde_json::json!(["read"]),
+                "{available}"
+            );
+            assert_eq!(
+                available["data"]["effectiveActiveTools"],
+                serde_json::json!(["read"]),
+                "{available}"
+            );
+            let selected = rpc
+                .command(
+                    6,
+                    serde_json::json!({"type": "set_active_tools", "tools": ["remote_lookup"]}),
+                )
+                .await;
+            assert_eq!(selected["success"], true, "{selected}");
+            let available = rpc
+                .command(7, serde_json::json!({"type": "get_available_tools"}))
+                .await;
+            assert_eq!(
+                available["data"]["effectiveActiveTools"],
+                serde_json::json!(["remote_lookup"]),
+                "{available}"
+            );
+            rpc.finish().await;
+        }
     }
 
     #[test]
