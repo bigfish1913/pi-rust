@@ -466,6 +466,64 @@ async fn long_agent_directory_uses_a_short_host_socket() {
 }
 
 #[tokio::test]
+async fn exact_rpc_sessions_keep_private_plugin_images() {
+    let extension = resource_fixture::Fixture::build().await;
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    std::fs::create_dir(&agent).unwrap();
+    write_fixture(&agent, "127.0.0.1:1".parse().unwrap());
+    std::fs::write(
+        root.path().join("resources.json"),
+        json!({
+            "version": 1,
+            "extensions": [extension.library],
+            "tools": {"mode": "only", "names": ["echo"]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // spawn_daemon enables the stub's guard against registering the same image twice.
+    let mut host = spawn_daemon(root.path(), &agent, None, &root.path().join("sessions"));
+    let socket = agent.join("local-host-v1/rpc.sock");
+    let open = async || {
+        let mut client = Client::connect(&socket).await;
+        client
+            .send(json!({
+                "version": 1, "workspace": root.path(),
+                "rpc": {
+                    "resource_config": "resources.json", "trust_override": true,
+                    "no_session": true, "native_durable": false, "snapshots": true,
+                    "permission_gate": false, "bypass": false
+                }
+            }))
+            .await;
+        let opened = client.next().await;
+        assert_eq!(opened["type"], "opened", "{opened}");
+        client.until(|frame| frame["type"] == "ready").await;
+        client
+    };
+    timeout(Duration::from_secs(20), async {
+        let mut first = open().await;
+        let mut second = open().await;
+        for client in [&mut first, &mut second] {
+            client.send(json!({"type":"get_state", "id":"tools"})).await;
+            let state = client.until(|frame| frame["id"] == "tools").await;
+            assert_eq!(state["result"]["activeTools"], json!(["echo"]), "{state}");
+        }
+        assert_eq!(
+            extension
+                .assert_registrations(&root.path().join("registrations.log"))
+                .lines()
+                .count(),
+            2
+        );
+    })
+    .await
+    .expect("exact RPC sessions failed to open");
+    host.kill().await.unwrap();
+}
+
+#[tokio::test]
 async fn shared_plugin_releases_listeners_per_session_in_the_host() {
     let root = tempfile::Builder::new()
         .prefix("rh-shared-")
