@@ -1349,12 +1349,19 @@ fn mutate(root: &Path, o: &Options, release: Option<&str>) -> Result<Value> {
         let removing_snapshot = o.op == "remove" && previous.is_some();
         if let Some(package) = native.iter().find(|package| {
             (!removing_snapshot && same_install_extension_name(&package.name, name))
+                || legacy_extension_matches_path(package, &target)
                 || package.artifact_names().any(|artifact| {
                     target
                         .file_name()
                         .is_some_and(|file| file.to_string_lossy().eq_ignore_ascii_case(&artifact))
                 })
         }) {
+            if removing_snapshot {
+                return Err(format!(
+                    "extension file is shared with native installation {}; refusing to remove it",
+                    package.name,
+                ));
+            }
             return Err(format!(
                 "extension identity/artifact owned by legacy native registry (even if missing): {}; use rpi uninstall {} to remove the native installation",
                 package.name, package.name,
@@ -1726,11 +1733,10 @@ fn catalog(root: &Path, o: &Options) -> Result<Value> {
             let entry = entry.map_err(err)?;
             let file_name = entry.file_name();
             let target = Path::new(kind.dir()).join(&file_name);
-            if owned.contains(&target)
-                || (kind == Kind::Extension
-                    && registered.contains(&crate::install::native_artifact_identity(
-                        &file_name.to_string_lossy(),
-                    )))
+            if kind == Kind::Extension
+                && registered.contains(&crate::install::native_artifact_identity(
+                    &file_name.to_string_lossy(),
+                ))
             {
                 continue;
             }
@@ -1750,6 +1756,9 @@ fn catalog(root: &Path, o: &Options) -> Result<Value> {
                         &mut budget,
                     ));
                 }
+                continue;
+            }
+            if owned.contains(&target) {
                 continue;
             }
             let name = if kind == Kind::Extension {

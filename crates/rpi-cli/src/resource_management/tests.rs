@@ -813,6 +813,29 @@ fn extension_installers_reject_mixed_ownership_and_allow_removing_old_snapshots(
     assert!(!snapshot.exists());
     assert!(native_paths[0].is_file());
     assert!(registry.is_file());
+
+    // A pre-ledger record can load the snapshot itself via crate-name fallback.
+    fs::remove_file(&native_paths[0]).unwrap();
+    let legacy_registry = json_bytes(&[package]).unwrap();
+    put(&registry, &legacy_registry);
+    put(&snapshot, &snapshot_bytes);
+    put(root.join(RECEIPTS), &snapshot_receipts);
+    assert_eq!(
+        crate::install::active_global_native_package_artifacts_at(&root).unwrap(),
+        vec![snapshot.clone()]
+    );
+    let shared = catalog(&root, &inspect).unwrap();
+    let resources = shared["resources"].as_array().unwrap();
+    assert_eq!(resources.len(), 2);
+    assert!(resources
+        .iter()
+        .all(|item| item["path"] == json!(&snapshot)));
+    assert!(mutate(&root, &remove, None)
+        .unwrap_err()
+        .contains("shared with native installation"));
+    assert_eq!(fs::read(&snapshot).unwrap(), snapshot_bytes);
+    assert_eq!(fs::read(root.join(RECEIPTS)).unwrap(), snapshot_receipts);
+    assert_eq!(fs::read(&registry).unwrap(), legacy_registry);
 }
 
 #[test]
