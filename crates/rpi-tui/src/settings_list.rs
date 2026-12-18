@@ -456,12 +456,21 @@ impl SettingsList {
     ) -> String {
         let prefix = if is_selected { "→ " } else { "  " };
 
-        let value_width = Self::value_column_width(width, label_width, item.description.is_some());
+        // Values come from settings/model catalogs and may carry terminal
+        // control sequences; sanitize the display copy only.
+        let label = crate::ansi::sanitize_terminal_text(&item.label).replace(['\n', '\t'], " ");
+        let value = crate::ansi::sanitize_terminal_text(&item.value).replace(['\n', '\t'], " ");
+        let description = item
+            .description
+            .as_deref()
+            .map(|desc| crate::ansi::sanitize_terminal_text(desc).replace(['\n', '\t'], " "));
 
-        let label = truncate_to_width(&item.label, label_width, "…");
+        let value_width = Self::value_column_width(width, label_width, description.is_some());
+
+        let label = truncate_to_width(&label, label_width, "…");
         let label_pad = " ".repeat(label_width.saturating_sub(visible_width(&label)));
         let key_display = format!("{label}{label_pad}");
-        let value_display = truncate_to_width(&item.value, value_width, "…");
+        let value_display = truncate_to_width(&value, value_width, "…");
 
         let main_line = if is_selected {
             format!(
@@ -480,7 +489,7 @@ impl SettingsList {
         };
 
         // Add description if available
-        if let Some(ref desc) = item.description {
+        if let Some(ref desc) = description {
             let desc_width = width.saturating_sub(visible_width(&main_line) + 2);
             if desc_width > MIN_DESCRIPTION_WIDTH {
                 let desc_display = truncate_to_width(desc, desc_width, "…");
@@ -550,6 +559,24 @@ impl Component for SettingsList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_values_and_descriptions_cannot_drive_the_terminal() {
+        use crate::ansi::strip_ansi;
+        let list = SettingsList::new(vec![SettingItem::new(
+            "k",
+            "label\u{1b}[2J",
+            "value\u{1b}]0;x\u{7}",
+        )
+        .with_description("desc\u{1b}[2J")]);
+        let rendered = list.render(100).join("\n");
+        assert!(!rendered.contains("\u{1b}[2J"), "raw CSI: {rendered:?}");
+        assert!(!rendered.contains("\u{1b}]0;"), "raw OSC: {rendered:?}");
+        let plain = strip_ansi(&rendered);
+        assert!(plain.contains("label"), "{plain:?}");
+        assert!(plain.contains("value"), "{plain:?}");
+        assert!(plain.contains("desc"), "{plain:?}");
+    }
 
     #[test]
     fn test_settings_list_new() {

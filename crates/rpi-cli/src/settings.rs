@@ -871,7 +871,7 @@ fn read_fallback_settings_value(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::test_support::env_guard;
+    use crate::config::test_support::env_lock;
 
     /// Point `RPI_CODING_AGENT_DIR` at a fresh temp dir for this test.
     struct TempConfig {
@@ -881,7 +881,7 @@ mod tests {
     }
     impl TempConfig {
         fn new() -> Self {
-            let guard = env_guard();
+            let guard = env_lock().lock().unwrap();
             let prev = std::env::var_os(config::CONFIG_DIR_ENV);
             let tmp = tempfile::TempDir::new().unwrap();
             std::env::set_var(config::CONFIG_DIR_ENV, tmp.path());
@@ -1037,10 +1037,10 @@ mod tests {
 #[cfg(test)]
 mod scoped_tests {
     use super::*;
-    use crate::config::test_support::env_guard;
+    use crate::config::test_support::env_lock;
 
     fn with_temp_env() -> (tempfile::TempDir, std::sync::MutexGuard<'static, ()>) {
-        let guard = env_guard();
+        let guard = env_lock().lock().unwrap();
         let tmp = tempfile::TempDir::new().unwrap();
         std::env::set_var(config::CONFIG_DIR_ENV, tmp.path());
         (tmp, guard)

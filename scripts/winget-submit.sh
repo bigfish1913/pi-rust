@@ -66,18 +66,20 @@ for f in \
   [[ -f "$f" ]] || die "missing $f"
   grep -q "^PackageVersion: $VERSION$" "$f" || die "wrong manifest version: $f"
   content=$(base64 <"$f" | tr -d '\r\n')
-  current=$(gh api "repos/$me/winget-pkgs/contents/$dir/$name?ref=$branch" 2>/dev/null || true)
-  if [[ -n "$current" ]]; then
-    remote=$(jq -r '.content' <<<"$current" | tr -d '\r\n')
+  put_fields=(-f "branch=$branch")
+  if current=$(gh api "repos/$me/winget-pkgs/contents/$dir/$name?ref=$branch" 2>/dev/null); then
+    remote=$(jq -er '.content' <<<"$current" | tr -d '\r\n')
     [[ "$remote" != "$content" ]] || continue
-    sha_args=(-f "sha=$(jq -r .sha <<<"$current")")
+    sha=$(jq -er '.sha' <<<"$current")
+    put_fields+=(-f "sha=$sha")
   else
-    sha_args=()
+    # gh prints the error body to stdout even for a missing file.
+    [[ "$(jq -r '.status // empty' <<<"$current")" == 404 ]] || die "could not read $dir/$name on $branch"
   fi
   note "put $dir/$name"
   gh api --method PUT "repos/$me/winget-pkgs/contents/$dir/$name" \
     -f message="New version: bigfish1913.rpi version $VERSION" \
-    -f content="$content" -f branch="$branch" "${sha_args[@]}" >/dev/null
+    -f content="$content" "${put_fields[@]}" >/dev/null
 done
 
 if [[ -n "$existing" ]]; then

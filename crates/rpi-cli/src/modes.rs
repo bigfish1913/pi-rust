@@ -105,7 +105,10 @@ async fn print_to(
         let outcome = match spawn_batch_prompt(&lane, prompt, std::mem::take(&mut images)).await {
             Ok(outcome) => outcome,
             Err(error) => {
-                eprintln!("print run task failed: {error}");
+                eprintln!(
+                    "print run task failed: {}",
+                    rpi_tui::ansi::sanitize_terminal_text(&error.to_string())
+                );
                 return 1;
             }
         };
@@ -116,7 +119,8 @@ async fn print_to(
             persistence_failed = true;
             eprintln!(
                 "session not saved: could not persist {} ({})",
-                failure.what, failure.message
+                rpi_tui::ansi::sanitize_terminal_text(&failure.what),
+                rpi_tui::ansi::sanitize_terminal_text(&failure.message)
             );
         }
         match outcome {
@@ -133,14 +137,22 @@ async fn print_to(
                         if let Some(m) = final_message {
                             if m.stop_reason == StopReason::Error {
                                 if let Some(em) = &m.error_message {
-                                    eprintln!("{em}");
+                                    eprintln!("{}", rpi_tui::ansi::sanitize_terminal_text(em));
                                 }
                             }
                         }
                         if error.code == "SessionStorage" {
-                            eprintln!("{}", session_storage_notice(&error.message));
+                            eprintln!(
+                                "{}",
+                                rpi_tui::ansi::sanitize_terminal_text(&session_storage_notice(
+                                    &error.message
+                                ))
+                            );
                         } else {
-                            eprintln!("run failed: {error:?}");
+                            eprintln!(
+                                "run failed: {}",
+                                rpi_tui::ansi::sanitize_terminal_text(&format!("{error:?}"))
+                            );
                         }
                         None
                     }
@@ -152,7 +164,10 @@ async fn print_to(
                 };
             }
             Err(e) => {
-                eprintln!("prompt rejected: {e}");
+                eprintln!(
+                    "prompt rejected: {}",
+                    rpi_tui::ansi::sanitize_terminal_text(&e.to_string())
+                );
                 return 1;
             }
         }
@@ -163,7 +178,9 @@ async fn print_to(
         match m.stop_reason {
             StopReason::Error => {
                 if let Some(em) = &m.error_message {
-                    eprintln!("{em}");
+                    // Provider errors are untrusted text and land on a
+                    // terminal too, not only in the TUI transcript.
+                    eprintln!("{}", rpi_tui::ansi::sanitize_terminal_text(em));
                 }
                 last_exit = 1;
             }
@@ -172,7 +189,10 @@ async fn print_to(
                 last_exit = 1;
             }
             _ => {
-                let text = assistant_text(m);
+                // Print/console write model text straight to stdout, so the
+                // same terminal-control filtering the TUI applies is needed
+                // here before the bytes reach the user's terminal or pipe.
+                let text = rpi_tui::ansi::sanitize_terminal_text(&assistant_text(m));
                 let newline = if text.ends_with('\n') { "" } else { "\n" };
                 if let Err(error) = write!(out, "{text}{newline}").and_then(|_| out.flush()) {
                     eprintln!("error writing output: {error}");
@@ -1575,7 +1595,30 @@ where
                         continue;
                     }
                 };
+                #[cfg(test)]
+                steer_gap_test::pause(id.as_str().unwrap_or_default()).await;
                 let mut submitted = submitted_prompts.lock().await;
+                // `requireActive`: a steer meant for the running turn must
+                // not start a run of its own when the turn ended an instant ago, between
+                // the inactive mark and `agent_settled`. The run task clears `run_active`
+                // while holding `submitted`, so only a check made under that lock cannot
+                // be overtaken by the clear and then start a run with the swap below.
+                if kind == "prompt"
+                    && msg.get("requireActive").and_then(|v| v.as_bool()) == Some(true)
+                    && !run_active.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    drop(submitted);
+                    write_line(
+                        &stdout,
+                        &rpc_protocol::response(
+                            Some(id),
+                            &kind,
+                            Err("no active run to steer".into()),
+                        ),
+                    )
+                    .await;
+                    continue;
+                }
                 if run_active.swap(true, std::sync::atomic::Ordering::AcqRel) {
                     let result = if let ("prompt", Some(behavior), Some(entries)) =
                         (kind.as_str(), behavior, submitted.as_mut())
@@ -2180,6 +2223,7 @@ where
             "get_reclaimed_draft" => reclaimed.read(&msg),
             "release_reclaimed_drafts" => reclaimed.release(&msg),
             "list_package_commands" => Ok(package_commands.list()),
+            "get_available_skills" => rpc_get_available_skills(harness).await,
             "get_commands" => {
                 let current = extension_session.as_ref().and_then(|cell| cell.lock().ok()?.snapshot_arc());
                 let mut data = rpc_get_commands(current.as_deref().or(oauth_snapshot.as_deref()));
@@ -2460,6 +2504,30 @@ impl Drop for RpcOwner<'_> {
             self.harness.session().set_entry_commit_publisher(None);
         }
     }
+}
+
+pub(crate) async fn rpc_get_available_skills(
+    harness: &AgentHarness,
+) -> Result<serde_json::Value, String> {
+    let resources = harness
+        .get_resources()
+        .await
+        .map_err(|error| error.to_string())?;
+    let skills: Vec<_> = resources
+        .skills
+        .unwrap_or_default()
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect();
+    let data = serde_json::json!({"skills": skills});
+    if serde_json::to_vec(&data)
+        .map_err(|error| error.to_string())?
+        .len()
+        > 64 * 1024
+    {
+        return Err("session skill names exceed 64 KiB".into());
+    }
+    Ok(data)
 }
 
 pub(crate) fn rpc_get_commands(
@@ -3795,7 +3863,7 @@ pub(crate) fn rpc_get_available_models(catalog: &[rpi_ai::Model]) -> serde_json:
         .iter()
         .map(crate::rpc::protocol::model_descriptor)
         .collect::<Vec<_>>();
-    serde_json::json!({"models": models})
+    serde_json::json!({"models": models, "exactProviderMatch": true})
 }
 
 pub(crate) async fn rpc_get_available_thinking_levels(
@@ -3924,26 +3992,55 @@ async fn rpc_get_available_tools(
     }))
 }
 
+fn rpc_model_id(msg: &serde_json::Value) -> Option<&str> {
+    msg.get("modelId")
+        .or_else(|| msg.get("model"))
+        .and_then(serde_json::Value::as_str)
+}
+
+pub(crate) fn rpc_resolve_model<'a>(
+    catalog: &'a [rpi_ai::Model],
+    msg: &serde_json::Value,
+) -> Result<&'a rpi_ai::Model, String> {
+    let id = rpc_model_id(msg).ok_or("set_model requires `modelId`")?;
+    let provider = msg.get("provider").and_then(serde_json::Value::as_str);
+    let mut matches = catalog.iter().filter(|model| {
+        model.id.eq_ignore_ascii_case(id)
+            && provider.is_none_or(|name| model.provider.eq_ignore_ascii_case(name))
+    });
+    let first = matches
+        .next()
+        .ok_or_else(|| format!("unknown model: {id}"))?;
+    // Unqualified RPC requests historically select the first matching id.
+    let Some(provider) = provider else {
+        return Ok(first);
+    };
+    if matches.next().is_none() {
+        return Ok(first);
+    }
+    // Case variants can refer to distinct endpoints. Only an exact pair
+    // can disambiguate them, including when the model ids also differ in case.
+    let mut exact = catalog
+        .iter()
+        .filter(|model| model.provider == provider && model.id == id);
+    match (exact.next(), exact.next()) {
+        (Some(model), None) => Ok(model),
+        _ => Err(format!("ambiguous model: {provider}/{id}")),
+    }
+}
+
 async fn rpc_set_model(
     lane: &Arc<dyn AgentLane>,
     catalog: &[rpi_ai::Model],
     msg: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let id = msg
-        .get("modelId")
-        .or_else(|| msg.get("model"))
-        .and_then(|v| v.as_str())
-        .ok_or("set_model requires `modelId`")?;
-    let provider = msg.get("provider").and_then(|v| v.as_str());
-    let model = catalog
-        .iter()
-        .find(|m| {
-            m.id.eq_ignore_ascii_case(id)
-                && provider.is_none_or(|provider| m.provider.eq_ignore_ascii_case(provider))
-        })
-        .cloned()
-        .ok_or_else(|| format!("unknown model: {id}"))?;
-    lane.set_model(model).await.map_err(|e| e.to_string())?;
+    let model = rpc_resolve_model(catalog, msg)?;
+    lane.set_model(model.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    // Preserve the stdio response, including a null provider for bare ids.
+    let id = rpc_model_id(msg);
+    let provider = msg.get("provider").and_then(serde_json::Value::as_str);
     Ok(serde_json::json!({"modelId": id, "provider": provider}))
 }
 
@@ -4193,6 +4290,24 @@ mod native_dispatch_tests;
 #[path = "modes/transcript_page_tests.rs"]
 mod transcript_page_tests;
 
+/// Test gap between a prompt's arrival and the run-slot lock, to force the ordering of the `requireActive` check.
+#[cfg(test)]
+mod steer_gap_test {
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+    pub(super) static GAP: Mutex<Option<(Arc<Notify>, Arc<Notify>)>> = Mutex::new(None);
+    pub(super) async fn pause(id: &str) {
+        if id != "steer-gap" {
+            return;
+        }
+        let gap = GAP.lock().unwrap().take();
+        if let Some((entered, release)) = gap {
+            entered.notify_one();
+            release.notified().await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4335,6 +4450,61 @@ mod tests {
         request["modelId"] = json!("another-model");
         rpc_update_provider_config(&request, &home).unwrap();
         assert_eq!(saved_input(), None);
+    }
+
+    #[test]
+    fn rpc_model_selection_disambiguates_provider_and_id_by_exact_case() {
+        use rpi_ai::{Api, Model};
+        use serde_json::json;
+        let model = |provider: &str, id: &str, url: &str| {
+            Model::new(id, id, Api::AnthropicMessages, provider, url)
+        };
+        let catalog = [
+            model("MyProvider", "foomodel", "https://a.test"),
+            model("myprovider", "FooModel", "https://b.test"),
+            model("myprovider", "foomodel", "https://c.test"),
+        ];
+        let available = rpc_get_available_models(&catalog);
+        assert_eq!(available["exactProviderMatch"], true);
+        let descriptors = available["models"].as_array().unwrap();
+        assert_eq!(descriptors.len(), catalog.len());
+        for (model, descriptor) in catalog.iter().zip(descriptors) {
+            let request = json!({"provider":descriptor["provider"], "modelId":descriptor["id"]});
+            assert_eq!(rpc_resolve_model(&catalog, &request).unwrap(), model);
+        }
+        for request in [
+            json!({"provider":"MYPROVIDER", "modelId":"foomodel"}),
+            json!({"provider":"myprovider", "modelId":"FOOMODEL"}),
+        ] {
+            assert!(rpc_resolve_model(&catalog, &request)
+                .unwrap_err()
+                .contains("ambiguous"));
+        }
+        let duplicate = [catalog[0].clone(), catalog[0].clone()];
+        let request = json!({"provider":"MyProvider", "modelId":"foomodel"});
+        assert!(rpc_resolve_model(&duplicate, &request)
+            .unwrap_err()
+            .contains("ambiguous"));
+    }
+
+    #[test]
+    fn rpc_model_selection_keeps_unique_case_insensitive_and_legacy_bare_matches() {
+        use rpi_ai::{Api, Model};
+        use serde_json::json;
+        let catalog = [
+            Model::new("Foo", "A", Api::AnthropicMessages, "first", ""),
+            Model::new("foo", "B", Api::AnthropicMessages, "second", ""),
+        ];
+        let request = json!({"provider":"SECOND", "model":"FOO"});
+        assert_eq!(rpc_resolve_model(&catalog, &request).unwrap(), &catalog[1]);
+        let bare = json!({"modelId":"foo"});
+        assert_eq!(rpc_resolve_model(&catalog, &bare).unwrap(), &catalog[0]);
+        let unknown = json!({"provider":"other", "modelId":"foo"});
+        assert_eq!(
+            rpc_resolve_model(&catalog, &unknown).unwrap_err(),
+            "unknown model: foo"
+        );
+        assert!(rpc_resolve_model(&catalog, &json!({})).is_err());
     }
 
     #[test]
@@ -4916,6 +5086,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rpc_available_skills_returns_loaded_names_only() {
+        use rpi_harness::types::{AgentHarnessOptions, AgentHarnessResources, Skill};
+
+        let harness = AgentHarness::create(AgentHarnessOptions {
+            resources: AgentHarnessResources {
+                skills: Some(vec![Skill {
+                    name: "manual".into(),
+                    description: "Manual invocation only".into(),
+                    content: "Skill body".into(),
+                    file_path: "skills/manual/SKILL.md".into(),
+                    disable_model_invocation: Some(true),
+                }]),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let output = RpcOutput::default();
+        let request = b"{\"id\":1,\"type\":\"get_available_skills\"}\n";
+        assert_eq!(
+            rpc_with_io(
+                &harness,
+                None,
+                vec![],
+                rpi_extensions::UiDialogMailbox::new(),
+                None,
+                crate::args::RpcMessageUpdates::default(),
+                tokio::io::BufReader::new(request.as_slice()),
+                output.clone(),
+            )
+            .await,
+            0
+        );
+        let messages = output.messages();
+        let response = messages.iter().find(|message| message["id"] == 1).unwrap();
+        assert_eq!(response["success"], true);
+        assert_eq!(response["data"], serde_json::json!({"skills": ["manual"]}));
+    }
+
+    #[tokio::test]
     async fn rpc_commands_list_and_execute_registered_handler() {
         extern "C" fn echo(
             input: rpi_plugin_sdk::StbStringRef,
@@ -5006,7 +5217,7 @@ mod tests {
 
     #[test]
     fn rpc_auth_status_shares_header_readiness_and_expired_token_state() {
-        let _guard = crate::config::test_support::env_guard();
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
         struct RestoreConfig(Option<std::ffi::OsString>);
         impl Drop for RestoreConfig {
             fn drop(&mut self) {
@@ -5046,7 +5257,7 @@ mod tests {
 
     #[tokio::test]
     async fn rpc_auth_writes_and_status_read_the_explicit_agent_home() {
-        let _guard = crate::config::test_support::env_guard();
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
         struct RestoreConfig(Option<std::ffi::OsString>);
         impl Drop for RestoreConfig {
             fn drop(&mut self) {
@@ -5664,6 +5875,131 @@ mod tests {
             .await;
         client
             .write_all(b"{\"type\":\"stop\",\"id\":2}\n")
+            .await
+            .unwrap();
+        assert_eq!(task.await.unwrap(), 0);
+    }
+
+    /// The turn settles after the steer was received but before the run slot is locked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_require_active_steer_is_refused_when_the_run_ends_before_the_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncWriteExt;
+        #[derive(Default)]
+        struct EndBarrier {
+            seen: AtomicBool,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl rpi_agent::AgentEmitter for EndBarrier {
+            fn emit(
+                &self,
+                event: rpi_agent::AgentEvent,
+            ) -> futures::future::BoxFuture<'static, ()> {
+                if matches!(event, rpi_agent::AgentEvent::AgentEnd { .. })
+                    && !self.seen.swap(true, Ordering::SeqCst)
+                {
+                    self.entered.notify_one();
+                    let release = self.release.clone();
+                    return Box::pin(async move { release.notified().await });
+                }
+                Box::pin(async {})
+            }
+        }
+        let provider = rpi_ai::providers::faux::FauxProvider::new(
+            rpi_ai::providers::faux::FauxScript::new()
+                .with_text("first")
+                .with_text("extra"),
+        );
+        let harness = AgentHarness::create(rpi_harness::types::AgentHarnessOptions {
+            model: provider.default_model().clone(),
+            models: vec![provider.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let barrier = Arc::new(EndBarrier::default());
+        harness
+            .set_agent_emitter(Some(barrier.clone()))
+            .await
+            .unwrap();
+        let (entered, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        *steer_gap_test::GAP.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let (mut client, output, task) =
+            start_test_rpc(harness.clone(), rpi_extensions::UiDialogMailbox::new());
+        client
+            .write_all(b"{\"type\":\"prompt\",\"id\":\"first\",\"message\":\"first\",\"streamingBehavior\":\"followUp\"}\n")
+            .await
+            .unwrap();
+        output
+            .wait_for(|f| f["type"] == "response" && f["id"] == "first")
+            .await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            barrier.entered.notified(),
+        )
+        .await
+        .unwrap();
+        // The run is still active: the steer arrives, and waits in the gap before the lock.
+        client
+            .write_all(b"{\"type\":\"prompt\",\"id\":\"steer-gap\",\"message\":\"late\",\"streamingBehavior\":\"steer\",\"requireActive\":true}\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered.notified())
+            .await
+            .unwrap();
+        barrier.release.notify_one();
+        output.wait_for(|f| f["type"] == "agent_settled").await;
+        release.notify_one();
+        let reply = output
+            .wait_for(|f| f["type"] == "response" && f["id"] == "steer-gap")
+            .await;
+        assert_eq!(reply["status"], "error", "{reply}");
+        assert!(
+            reply["error"].as_str().unwrap().contains("no active run"),
+            "{reply}"
+        );
+        client
+            .write_all(b"{\"type\":\"stop\",\"id\":\"s\"}\n")
+            .await
+            .unwrap();
+        assert_eq!(task.await.unwrap(), 0);
+    }
+
+    /// A steer marked `requireActive` is refused, and starts no run, once the turn ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_require_active_steer_is_refused_when_idle() {
+        use tokio::io::AsyncWriteExt;
+        let provider = rpi_ai::providers::faux::FauxProvider::new(
+            rpi_ai::providers::faux::FauxScript::new().with_text("reply"),
+        );
+        let harness = AgentHarness::create(rpi_harness::types::AgentHarnessOptions {
+            model: provider.default_model().clone(),
+            models: vec![provider.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let (mut client, output, task) =
+            start_test_rpc(harness.clone(), rpi_extensions::UiDialogMailbox::new());
+        output.wait_for(|frame| frame["type"] == "ready").await;
+        client
+            .write_all(b"{\"type\":\"prompt\",\"id\":\"late\",\"message\":\"late\",\"streamingBehavior\":\"steer\",\"requireActive\":true}\n")
+            .await
+            .unwrap();
+        let reply = output
+            .wait_for(|frame| frame["type"] == "response" && frame["id"] == "late")
+            .await;
+        assert_eq!(reply["status"], "error", "{reply}");
+        assert!(
+            reply["error"].as_str().unwrap().contains("no active run"),
+            "{reply}"
+        );
+        client
+            .write_all(b"{\"type\":\"stop\",\"id\":\"s\"}\n")
             .await
             .unwrap();
         assert_eq!(task.await.unwrap(), 0);
@@ -6761,6 +7097,39 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn print_output_strips_terminal_control_sequences() {
+        use rpi_ai::providers::faux::{faux_assistant_message, FauxProvider, FauxScript, FauxStep};
+
+        let script = FauxScript::new();
+        script.append_responses(vec![FauxStep::message(faux_assistant_message(
+            "before \u{1b}[2J after \u{1b}]0;title\u{7}",
+            StopReason::Stop,
+        ))]);
+        let provider = FauxProvider::new(script);
+        let harness = AgentHarness::create(rpi_harness::types::AgentHarnessOptions {
+            model: provider.default_model().clone(),
+            models: vec![provider],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut output = Vec::new();
+        let status = print_to(
+            &harness,
+            Some("prompt".into()),
+            &[],
+            Vec::new(),
+            &mut output,
+        )
+        .await;
+        assert_eq!(status, 0);
+        assert_eq!(
+            output, b"before  after \n",
+            "raw terminal controls reached stdout: {output:?}"
+        );
+    }
+
     #[test]
     fn outcome_exit_code_maps_failed_aborted_to_1() {
         let failed = HarnessRunOutcome::Failed {
@@ -6903,5 +7272,64 @@ mod native_durable_admission_tests {
             capacity.available_permits(),
             crate::native_durable::MAX_IN_FLIGHT
         );
+    }
+}
+
+#[cfg(test)]
+mod model_round_trip_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn exact_rpc_selection_survives_catalog_binding_and_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let home =
+            crate::config::AgentHome::from_option(Some(directory.path().to_owned())).unwrap();
+        std::fs::write(
+            directory.path().join("models.json"),
+            r#"{
+            "providers": {"gateway": {"api":"anthropic-messages","apiKey":"fixture",
+                "models":[{"id":"foo","baseUrl":"https://lower.example.test"},
+                          {"id":"FoO","baseUrl":"https://upper.example.test"}]}}
+        }"#,
+        )
+        .unwrap();
+        let resolved =
+            crate::provider::resolve(&home, Some("gateway"), Some("foo"), None, None, None)
+                .unwrap();
+        let catalog = crate::provider::authenticated_catalog(&resolved);
+        let available = rpc_get_available_models(&catalog);
+        let models = available["models"].as_array().unwrap();
+        for id in ["foo", "FoO"] {
+            assert!(
+                models
+                    .iter()
+                    .any(|model| model["provider"] == "gateway" && model["id"] == id),
+                "{models:?}"
+            );
+        }
+        let harness = AgentHarness::create(rpi_harness::types::AgentHarnessOptions {
+            model: resolved.model,
+            models: resolved.providers,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let lane = harness.lane("main");
+        let request = serde_json::json!({"provider":"gateway","modelId":"FoO"});
+        let response = rpc_set_model_defaults(&lane, &catalog, &request, &home)
+            .await
+            .unwrap();
+        assert_eq!(response["saved"], true, "{response}");
+        let switched = lane.get_model().await.unwrap();
+        assert_eq!(switched.id, "FoO");
+        assert_eq!(switched.base_url, "https://upper.example.test");
+        let restarted = crate::provider::resolve(&home, None, None, None, None, None).unwrap();
+        assert_eq!(restarted.model.id, "FoO");
+        assert_eq!(restarted.model.base_url, "https://upper.example.test");
+        assert!(rpc_resolve_model(
+            &catalog,
+            &serde_json::json!({"provider":"gateway","modelId":"FOO"})
+        )
+        .is_err());
     }
 }

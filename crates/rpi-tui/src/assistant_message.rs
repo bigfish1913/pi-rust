@@ -382,6 +382,9 @@ impl AssistantMessageComponent {
 
     /// Update with error message.
     pub fn update_error(&self, error: &str, stop_reason: &str) {
+        // Error text is untrusted display text (provider/transport bodies):
+        // strip terminal controls before the renderer adds its styling.
+        let error = crate::ansi::sanitize_terminal_text(error);
         // Keep the previous complete message visible while building its error.
         let content = Container::new();
         *self.last_blocks.lock().unwrap() = Vec::new();
@@ -618,6 +621,18 @@ mod tests {
         let lines = msg.render(80);
         assert!(!lines.is_empty());
         assert!(strip_ansi(&lines.join("\n")).contains("Error:"));
+    }
+
+    #[test]
+    fn update_error_strips_terminal_controls() {
+        let msg = AssistantMessageComponent::default();
+        msg.update_error("boom \u{1b}[2J\u{1b}]0;title\u{7} done", "error");
+        let rendered = msg.render(80).join("\n");
+        assert!(!rendered.contains("\u{1b}[2J"), "raw CSI: {rendered:?}");
+        assert!(!rendered.contains("\u{1b}]0;"), "raw OSC: {rendered:?}");
+        let plain = strip_ansi(&rendered);
+        assert!(plain.contains("boom"), "{plain:?}");
+        assert!(plain.contains("done"), "{plain:?}");
     }
 
     #[test]

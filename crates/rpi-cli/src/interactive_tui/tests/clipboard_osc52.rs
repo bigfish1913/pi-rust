@@ -28,7 +28,7 @@ fn osc52_sequence_rejects_oversized_payload() {
 
 #[test]
 fn osc52_limit_is_configurable_via_env() {
-    let _guard = crate::config::test_support::env_guard();
+    let _guard = crate::config::test_support::env_lock().lock().unwrap();
     let prev = std::env::var_os("RPI_OSC52_MAX_ENCODED_LENGTH");
     let restore = || match &prev {
         Some(value) => std::env::set_var("RPI_OSC52_MAX_ENCODED_LENGTH", value),
@@ -58,7 +58,7 @@ fn osc52_limit_is_configurable_via_env() {
 
 #[test]
 fn remote_session_detected_from_ssh_markers() {
-    let _guard = crate::config::test_support::env_guard();
+    let _guard = crate::config::test_support::env_lock().lock().unwrap();
     let prev = [
         ("SSH_CONNECTION", std::env::var_os("SSH_CONNECTION")),
         ("SSH_CLIENT", std::env::var_os("SSH_CLIENT")),
@@ -99,7 +99,7 @@ fn remote_session_detected_from_ssh_markers() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_needs_osc52_without_x11_display() {
-    let _guard = crate::config::test_support::env_guard();
+    let _guard = crate::config::test_support::env_lock().lock().unwrap();
     let prev = [
         ("DISPLAY", std::env::var_os("DISPLAY")),
         ("WAYLAND_DISPLAY", std::env::var_os("WAYLAND_DISPLAY")),

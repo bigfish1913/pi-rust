@@ -86,6 +86,10 @@ async fn run_installed_area_terminal(
     }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let leases = crate::resource_management::host_leases(&cwd)?;
+    let publication = crate::resource_management::startup_publication_leases(
+        &crate::config::AgentHome::process(),
+        &cwd,
+    )?;
     let Some(library) = crate::install::installed_tui_library() else {
         return Ok(None);
     };
@@ -119,6 +123,7 @@ async fn run_installed_area_terminal(
             Some(bridge),
             Some(leases),
         );
+        drop(publication);
         if !session.owns_stdio() {
             return Ok(None);
         }

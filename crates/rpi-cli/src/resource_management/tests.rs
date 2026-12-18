@@ -13,7 +13,7 @@ fn options(op: &str, kind: Kind, name: &str, source: Option<PathBuf>) -> Options
         ..Default::default()
     }
 }
-fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+pub(super) fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let d = crate::config::test_support::tempdir();
     let root = d.path().join("native");
     let source = d.path().join("source");
@@ -111,6 +111,66 @@ fn published_package_update_requires_an_owned_release_and_a_newer_version() {
         fs::read(root.join("packages/demo/SKILL.md")).unwrap(),
         b"updated bundle"
     );
+}
+
+#[test]
+fn first_install_publishes_alongside_live_hosts_but_replacement_waits() {
+    let (_dir, root, source) = fixture();
+    let host = shared_lease(&root).unwrap();
+    for kind in [Kind::Package, Kind::Skill] {
+        let install = options("install", kind, "demo", Some(source.clone()));
+        assert_eq!(
+            mutate(&root, &install, None).unwrap()["outcome"],
+            "installed"
+        );
+        assert_eq!(
+            mutate(&root, &install, None).unwrap()["outcome"],
+            "unchanged"
+        );
+        let remove = options("remove", kind, "demo", None);
+        assert!(mutate(&root, &remove, None).unwrap_err().contains("in use"));
+    }
+    let reader = publication_read_lease(&root).unwrap();
+    let install = options("install", Kind::Skill, "another", Some(source));
+    assert!(mutate(&root, &install, None)
+        .unwrap_err()
+        .contains("in use"));
+    drop(reader);
+    let writer = publication_lease(&root, true, true).unwrap();
+    let inspect = options("inspect", Kind::Skill, "demo", None);
+    assert!(catalog(&root, &inspect).unwrap_err().contains("in use"));
+    assert!(publication_read_lease(&root)
+        .err()
+        .unwrap()
+        .contains("in use"));
+    assert!(mutate(&root, &install, None)
+        .unwrap_err()
+        .contains("in use"));
+    drop(writer);
+    drop(host);
+    let remove = options("remove", Kind::Skill, "demo", None);
+    assert_eq!(mutate(&root, &remove, None).unwrap()["outcome"], "removed");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn first_extension_install_with_a_live_host_is_visible_to_the_catalog() {
+    let (dir, root, _) = fixture();
+    let source = dir.path().join("fixture.dylib");
+    fs::copy("/bin/echo", &source).unwrap();
+    let _host = shared_lease(&root).unwrap();
+    let install = options("install", Kind::Extension, "fresh", Some(source.clone()));
+    assert_eq!(
+        mutate(&root, &install, None).unwrap()["outcome"],
+        "installed"
+    );
+    let inspect = options("inspect", Kind::Extension, "fresh", None);
+    assert_eq!(
+        catalog(&root, &inspect).unwrap()["resources"][0]["installed"],
+        true
+    );
+    let update = options("update", Kind::Extension, "fresh", Some(source));
+    assert!(mutate(&root, &update, None).unwrap_err().contains("in use"));
 }
 
 #[test]
@@ -626,35 +686,217 @@ fn package_artifact_selection_differs_from_skill() {
     assert!(!is_package_artifact(Path::new("assets/example.dylib")));
 }
 
-/// A fixture reached through a symlinked temp root (macOS `/var` ->
-/// `/private/var`) is resolved by the test helper, while the same location
-/// reached through the link is still refused as an owned path.
-#[test]
-fn test_temp_dirs_resolve_links_and_owned_paths_still_refuse_them() {
-    let (dir, root, source) = fixture();
-    assert!(checked_path(&root).is_ok());
-    mutate(
-        &root,
-        &options("install", Kind::Skill, "demo", Some(source.clone())),
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_retains_publication_guard_until_resource_discovery_finishes() {
+    let (dir, _, source) = fixture();
+    let cwd = dir.path().canonicalize().unwrap();
+    let root = cwd.join(".rpi");
+    let home = crate::config::AgentHome::from_option(Some(cwd.join("agent"))).unwrap();
+    let args = crate::args::Args {
+        no_session: true,
+        no_extensions: true,
+        project_only: true,
+        ..Default::default()
+    };
+    let resolved = crate::provider::resolve(
+        &home,
+        Some("anthropic"),
+        Some(crate::provider::DEFAULT_MODEL_ID),
+        None,
+        Some("fixture"),
         None,
     )
     .unwrap();
+    let prepared = crate::session::prepare_extensions(&home, &args, &cwd, true).unwrap();
+    let install = options("install", Kind::Skill, "demo", Some(source));
+    assert!(mutate(&root, &install, None)
+        .unwrap_err()
+        .contains("in use"));
 
-    let outside = crate::config::test_support::tempdir();
-    let alias = outside.path().join("alias");
-    #[cfg(unix)]
-    let linked = std::os::unix::fs::symlink(dir.path(), &alias);
-    #[cfg(windows)]
-    let linked = std::os::windows::fs::symlink_dir(dir.path(), &alias);
-    if linked.is_err() {
-        // Creating links needs a privilege some Windows hosts do not grant.
-        return;
-    }
-    let error = mutate(
-        &alias.join("native"),
-        &options("install", Kind::Skill, "other", Some(source)),
-        None,
-    )
-    .unwrap_err();
-    assert!(error.contains("links/reparse points"), "{error}");
+    let (running, _, _reload) =
+        crate::session::build_prepared(&home, &resolved, &args, &cwd, true, prepared)
+            .await
+            .unwrap();
+    assert!(running.get_resources().await.unwrap().skills.is_none());
+    assert_eq!(
+        mutate(&root, &install, None).unwrap()["outcome"],
+        "installed"
+    );
+    assert!(running.get_resources().await.unwrap().skills.is_none());
+    let (next, _, _reload) = crate::session::build(&home, &resolved, &args, &cwd, true)
+        .await
+        .unwrap();
+    let skills = next.get_resources().await.unwrap().skills.unwrap();
+    assert_eq!(
+        skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>(),
+        ["demo"]
+    );
+}
+
+#[test]
+fn extension_installers_reject_mixed_ownership_and_allow_removing_old_snapshots() {
+    let (_dir, root, _) = fixture();
+    let root = root.canonicalize().unwrap();
+    let library = root.parent().unwrap().join(format!(
+        "{}demo_extension{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
+    let bytes = if cfg!(target_os = "macos") {
+        fs::read("/bin/echo").unwrap()
+    } else {
+        b"native test artifact".to_vec()
+    };
+    put(&library, &bytes);
+    let registry = root.join("native-packages.json");
+    let package = crate::install::InstalledNativePackage {
+        name: "demo_extension".into(),
+        version: "1.2.3".into(),
+        source: None,
+        prebuilt: None,
+        artifacts: Vec::new(),
+        retired_stable_artifacts: None,
+    };
+    let install_native = || {
+        crate::install::install_native_package_with_assets_at(
+            &root.join("extensions"),
+            &registry,
+            package.clone(),
+            std::slice::from_ref(&library),
+            &[],
+            true,
+        )
+    };
+    let snapshot_name = "demo-extension";
+    let install = options(
+        "install",
+        Kind::Extension,
+        snapshot_name,
+        Some(library.clone()),
+    );
+    let remove = options("remove", Kind::Extension, snapshot_name, None);
+    let inspect = options("inspect", Kind::Extension, &package.name, None);
+    let snapshot = root.join(Kind::Extension.target(snapshot_name));
+    mutate(&root, &install, None).unwrap();
+    let snapshot_bytes = fs::read(&snapshot).unwrap();
+    let snapshot_receipts = fs::read(root.join(RECEIPTS)).unwrap();
+    assert!(install_native().unwrap_err().contains("managed snapshot"));
+    assert!(!registry.exists());
+
+    fs::remove_file(&snapshot).unwrap();
+    let missing = catalog(&root, &inspect).unwrap();
+    let item = &missing["resources"][0];
+    assert!(item["observed"].is_null());
+    assert_eq!(item["installed"], true);
+    assert_eq!(item["selectable"]["extensions"], json!([]));
+    put(&snapshot, &snapshot_bytes);
+    mutate(&root, &remove, None).unwrap();
+
+    let native_paths = install_native().unwrap();
+    let native = catalog(&root, &inspect).unwrap();
+    assert_eq!(native["resources"][0]["path"], json!(&native_paths[0]));
+    assert!(mutate(&root, &install, None)
+        .unwrap_err()
+        .contains("rpi uninstall demo_extension"));
+    assert!(!snapshot.exists());
+
+    // Recreate a mixed install written by older rpi versions.
+    put(&snapshot, &snapshot_bytes);
+    put(root.join(RECEIPTS), &snapshot_receipts);
+    let mixed = catalog(&root, &inspect).unwrap();
+    assert_eq!(mixed["resources"].as_array().unwrap().len(), 2);
+    assert!(mixed["diagnostics"][0].as_str().unwrap().contains("both"));
+    mutate(&root, &remove, None).unwrap();
+    assert!(!snapshot.exists());
+    assert!(native_paths[0].is_file());
+    assert!(registry.is_file());
+
+    // A pre-ledger record can load the snapshot itself via crate-name fallback.
+    fs::remove_file(&native_paths[0]).unwrap();
+    let legacy_registry = json_bytes(&[package]).unwrap();
+    put(&registry, &legacy_registry);
+    put(&snapshot, &snapshot_bytes);
+    put(root.join(RECEIPTS), &snapshot_receipts);
+    assert_eq!(
+        crate::install::active_global_native_package_artifacts_at(&root).unwrap(),
+        vec![snapshot.clone()]
+    );
+    let shared = catalog(&root, &inspect).unwrap();
+    let resources = shared["resources"].as_array().unwrap();
+    assert_eq!(resources.len(), 2);
+    assert!(resources
+        .iter()
+        .all(|item| item["path"] == json!(&snapshot)));
+    assert!(mutate(&root, &remove, None)
+        .unwrap_err()
+        .contains("shared with native installation"));
+    assert_eq!(fs::read(&snapshot).unwrap(), snapshot_bytes);
+    assert_eq!(fs::read(root.join(RECEIPTS)).unwrap(), snapshot_receipts);
+    assert_eq!(fs::read(&registry).unwrap(), legacy_registry);
+}
+
+#[test]
+fn extension_inspect_resolves_registered_names_and_reports_missing_artifacts() {
+    let (_dir, root, _) = fixture();
+    let root = root.canonicalize().unwrap();
+    let active = format!(
+        "demo_extension-v1.2.3-{}{}",
+        "a".repeat(32),
+        std::env::consts::DLL_SUFFIX
+    );
+    let legacy = format!(
+        "{}old_extension{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let registry = root.join("native-packages.json");
+    put(
+        &registry,
+        json_bytes(&json!([
+            {"name": "demo-extension", "version": "1.2.3", "artifacts": [&active]},
+            {"name": "old-extension", "version": "0.1.0"}
+        ]))
+        .unwrap(),
+    );
+    let path = root.join("extensions").join(&active);
+    put(&path, b"active");
+    put(root.join("extensions").join(&legacy), b"legacy");
+    let inspect =
+        |name: &str| catalog(&root, &options("inspect", Kind::Extension, name, None)).unwrap();
+    let current = inspect("demo-extension");
+    let item = &current["resources"][0];
+    assert_eq!(current["resources"].as_array().unwrap().len(), 1);
+    assert_eq!(item["name"], "demo-extension");
+    assert_eq!(item["ownership"], "legacy-native");
+    assert_eq!(item["selectable"]["extensions"], json!([&path]));
+    assert_eq!(
+        inspect(path.file_stem().unwrap().to_str().unwrap()),
+        current
+    );
+    assert_eq!(
+        inspect("old-extension")["resources"][0]["ownership"],
+        "legacy-native"
+    );
+
+    fs::remove_file(root.join("extensions").join(&legacy)).unwrap();
+    let missing_legacy = inspect("old-extension");
+    let item = &missing_legacy["resources"][0];
+    assert!(item["path"].is_null());
+    assert_eq!(item["installed"], true);
+    assert_eq!(item["selectable"]["extensions"], json!([]));
+
+    fs::remove_file(&path).unwrap();
+    let missing = inspect("demo-extension");
+    let item = &missing["resources"][0];
+    assert_eq!(item["path"], json!(&path));
+    assert_eq!(item["installed"], true);
+    assert!(item["observed"].is_null());
+    assert_eq!(item["selectable"]["extensions"], json!([]));
+    assert!(item["diagnostics"][0]
+        .as_str()
+        .unwrap()
+        .contains("could not be observed"));
 }

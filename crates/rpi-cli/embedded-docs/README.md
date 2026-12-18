@@ -169,6 +169,10 @@ instead places thinking in ordinary text content. Unknown compat fields and
 invalid values produce warnings naming the provider and model; invalid compat
 objects are ignored. Other pi thinking formats are not currently supported.
 
+For providers with `"api": "openai-responses"`, `"compat": { "requestReasoningSummary": true }`
+adds `"summary": "auto"` to the request's `reasoning` object so the endpoint streams reasoning
+summaries. It is off by default and has no effect when thinking is off.
+
 ### The SDK
 
 Build an agent against a deterministic in-process provider — no API key, no
@@ -420,7 +424,7 @@ machine. See [`docs/remote/user-guide.md`](docs/remote/user-guide.md).
 
 | | |
 | --- | --- |
-| Current release | **[1.2.1](https://github.com/bigfish1913/pi-rust/releases)** (nine crates, published together) |
+| Current release | **[1.3.0](https://github.com/bigfish1913/pi-rust/releases)** (nine crates, published together) |
 | Stability | `rpi-ai`, `rpi-agent`, `rpi-tools`, `rpi-harness`, `rpi-plugin-sdk` are the intended stable surface |
 | MSRV | 1.88 |
 | Platforms | Linux (GNU and musl), macOS, Windows (CI runs the suite on Linux) |

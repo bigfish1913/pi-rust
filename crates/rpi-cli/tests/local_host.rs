@@ -332,11 +332,12 @@ async fn local_host_reclaims_descriptors_leaked_by_an_extension() {
         .unwrap();
     let agent = root.path().join("agent");
     let extensions = agent.join("extensions");
-    let workspace = root.path().join("project");
-    let marker = root.path().join("listener");
+    let first_workspace = root.path().join("first project");
+    let second_workspace = root.path().join("second project");
     let stuck = root.path().join("stuck");
     std::fs::create_dir_all(&extensions).unwrap();
-    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&first_workspace).unwrap();
+    std::fs::create_dir(&second_workspace).unwrap();
     write_fixture(&agent, "127.0.0.1:1".parse().unwrap());
 
     let source = root.path().join("leak.c");
@@ -369,7 +370,7 @@ int rpi_plugin_register(const void *api) {
         close(fd);
         return 1;
     }
-    FILE *marker = fopen(getenv("RPI_TEST_LEAK_MARKER"), "w");
+    FILE *marker = fopen("native-extension-listener", "w");
     if (!marker) {
         close(fd);
         return 1;
@@ -407,7 +408,6 @@ int rpi_plugin_register(const void *api) {
         .env("HOME", root.path())
         .env("RPI_CODING_AGENT_DIR", &agent)
         .env("RPI_CODING_AGENT_SESSION_DIR", root.path().join("sessions"))
-        .env("RPI_TEST_LEAK_MARKER", &marker)
         .env("RPI_TEST_STUCK_MARKER", &stuck)
         .env("RPI_OFFLINE", "1")
         .env_remove("RPI_EXTENSIONS_DIR")
@@ -418,10 +418,17 @@ int rpi_plugin_register(const void *api) {
     let socket = agent.join("local-host-v1/rpc.sock");
 
     timeout(Duration::from_secs(20), async {
-        for stop_host in [false, false, true] {
-            let (mut client, opened) = Client::open(&socket, &workspace).await;
+        for (workspace, stop_host) in [
+            (&first_workspace, false),
+            (&second_workspace, false),
+            (&first_workspace, true),
+        ] {
+            let (mut client, opened) = Client::open(&socket, workspace).await;
             assert_eq!(opened["host_pid"].as_u64(), Some(host_pid));
-            let marker = std::fs::read_to_string(&marker).unwrap();
+            let marker_path = workspace.join("native-extension-listener");
+            let marker = std::fs::read_to_string(&marker_path)
+                .expect("native extension must resolve relative paths in the session workspace");
+            std::fs::remove_file(marker_path).unwrap();
             let fields: Vec<u64> = marker
                 .split_whitespace()
                 .map(|field| field.parse().unwrap())

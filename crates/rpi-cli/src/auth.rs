@@ -545,7 +545,7 @@ Notes:
 mod tests {
     use super::*;
     use crate::config::{
-        auth_path, test_support::env_guard, upsert_credential, Credential, DEFAULT_PROVIDER_ID,
+        auth_path, test_support::env_lock, upsert_credential, Credential, DEFAULT_PROVIDER_ID,
     };
 
     /// Scope `RPI_CODING_AGENT_DIR` + the `ANTHROPIC_*` env vars to a temp dir
@@ -561,7 +561,7 @@ mod tests {
     }
     impl TempConfig {
         fn new() -> Self {
-            let guard = env_guard();
+            let guard = env_lock().lock().unwrap();
             let prev_dir = std::env::var_os(crate::config::CONFIG_DIR_ENV);
             let prev_key = std::env::var_os(crate::provider::ANTHROPIC_API_KEY_ENV);
             let prev_tok = std::env::var_os(crate::provider::ANTHROPIC_AUTH_TOKEN_ENV);

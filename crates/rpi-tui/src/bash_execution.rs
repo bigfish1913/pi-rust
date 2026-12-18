@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use super::component::{Component, RenderedDocument};
 use crate::ansi::bold;
-use crate::ansi::strip_ansi;
 use crate::theme::{theme, theme_revision, Theme, ThemeColors};
 use crate::tool_panel::ToolPanel;
 use crate::utils::{truncate_to_width, wrap_text_with_ansi};
@@ -158,7 +157,10 @@ impl BashExecutionComponent {
     /// so far, not a delta. Appending each update duplicated all prior lines
     /// (`a`, then `a\nb` became `aa\nb`). Keep the latest snapshot instead.
     pub fn append_output(&self, chunk: &str) {
-        let clean = strip_ansi(chunk).replace("\r\n", "\n").replace('\r', "\n");
+        // Keep the historical CRLF/lone-CR-to-newline normalization; the
+        // sanitizer then drops any remaining control characters.
+        let normalized = chunk.replace("\r\n", "\n").replace('\r', "\n");
+        let clean = crate::ansi::sanitize_terminal_text(&normalized);
         if let Ok(mut out) = self.output_lines.lock() {
             *out = if clean.is_empty() {
                 Vec::new()
@@ -263,7 +265,9 @@ impl BashExecutionComponent {
             _ => {}
         }
         if truncation.truncated {
-            let path = truncation.full_output_path.as_deref().unwrap_or("");
+            let path = crate::ansi::sanitize_terminal_text(
+                truncation.full_output_path.as_deref().unwrap_or(""),
+            );
             parts.push(
                 colors
                     .warning
@@ -300,7 +304,7 @@ impl BashExecutionComponent {
         } else {
             colors.bash_mode
         };
-        let command = self.command.lock().unwrap().clone();
+        let command = crate::ansi::sanitize_terminal_text(&self.command.lock().unwrap());
         for part in wrap_text_with_ansi(&format!("$ {command}"), content_width) {
             lines.push(panel_line(&color_key.fg(&bold(&part))));
         }
@@ -437,6 +441,19 @@ impl Component for BashExecutionComponent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ansi::strip_ansi;
+
+    #[test]
+    fn command_and_output_cannot_drive_the_terminal() {
+        let panel = BashExecutionComponent::new("echo \u{1b}]0;PWNED\u{7} cmd");
+        panel.append_output("out \u{1b}[2J\u{8}done");
+        let rendered = panel.render(80).join("\n");
+        assert!(!rendered.contains("\u{1b}]0;"), "raw OSC: {rendered:?}");
+        assert!(!rendered.contains("\u{1b}[2J"), "raw CSI: {rendered:?}");
+        assert!(!rendered.contains("\u{8}"), "raw backspace: {rendered:?}");
+        assert!(strip_ansi(&rendered).contains("echo"), "{rendered:?}");
+        assert!(strip_ansi(&rendered).contains("out done"), "{rendered:?}");
+    }
 
     #[test]
     fn finalized_documents_share_rows_and_refresh_after_changes() {

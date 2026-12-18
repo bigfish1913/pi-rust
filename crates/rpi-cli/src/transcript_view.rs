@@ -198,6 +198,10 @@ impl TranscriptView {
 
     /// Append a dim one-line notice (retry / error / command feedback).
     pub fn add_notice(&self, text: &str) {
+        // Provider errors and driver notices reach this transcript too (the
+        // remote/shared-host shell and retries), so strip terminal controls
+        // before the renderer adds its own styling.
+        let text = rpi_tui::ansi::sanitize_terminal_text(text);
         self.chat
             .add_child(Arc::new(rpi_tui::Text::new(format!("· {text}"), 1, 0)));
         // One convention for every transcript entry: a trailing blank row,
@@ -1261,6 +1265,18 @@ mod tests {
                 "{top_name}→{bottom_name} seam must be exactly one blank row: {plain:?}"
             );
         }
+    }
+
+    #[test]
+    fn notice_cannot_drive_the_terminal() {
+        let view = view();
+        view.add_notice("retry failed \u{1b}[2J\u{1b}]0;title\u{7} now");
+        let rendered = view.chat.render(80).join("\n");
+        assert!(!rendered.contains("\u{1b}[2J"), "raw CSI: {rendered:?}");
+        assert!(!rendered.contains("\u{1b}]0;"), "raw OSC: {rendered:?}");
+        let plain = strip_ansi(&rendered);
+        assert!(plain.contains("retry failed"), "{plain:?}");
+        assert!(plain.contains("now"), "{plain:?}");
     }
 
     #[test]

@@ -74,7 +74,7 @@ fn native_durable_registration_is_default_and_never_replay_safe() {
 
 #[tokio::test]
 async fn native_durable_reload_reuses_session_binding_and_preserves_durable_state() {
-    let _guard = crate::config::test_support::env_guard();
+    let _guard = crate::config::test_support::env_lock().lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let agent = temp.path().join("agent");
     std::fs::create_dir_all(&agent).unwrap();

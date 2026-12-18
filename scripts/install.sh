@@ -25,6 +25,23 @@ SHOW_TUI_HINTS=1
 log() { printf '%s\n' "$*" >&2; }
 die() { log "error: $*"; exit 1; }
 
+usage() {
+  cat <<'EOF'
+Install the prebuilt `rpi` binary from GitHub Releases.
+
+  curl -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/bigfish1913/pi-rust/main/scripts/install.sh | sh
+
+Options (pass after `sh -s --`):
+  --version <v>     Install a specific version, e.g. --version 0.3.0 (default: latest)
+  --dir <path>      Install into <path> instead of ~/.local/bin or /usr/local/bin
+  --cdn <url>       Download from a trusted HTTPS release mirror (requires curl)
+  --without-tui     Skip terminal usage tips
+  --dry-run         Print what would be downloaded, then exit
+
+If you would rather build from source, use `cargo install rpi-cli`.
+EOF
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) VERSION="${2:-}"; shift 2 ;;
@@ -38,7 +55,7 @@ while [ $# -gt 0 ]; do
     --without-tui) SHOW_TUI_HINTS=0; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help)
-      sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+      usage
       exit 0
       ;;
     *) die "unknown argument: $1" ;;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::test_support::env_guard;
+use crate::config::test_support::env_lock;
 struct TestEnv {
     _guard: std::sync::MutexGuard<'static, ()>,
     prev_key: Option<std::ffi::OsString>,
@@ -11,7 +11,7 @@ struct TestEnv {
 }
 impl TestEnv {
     fn new() -> Self {
-        let guard = env_guard();
+        let guard = env_lock().lock().unwrap();
         let prev_key = std::env::var_os(ANTHROPIC_API_KEY_ENV);
         let prev_tok = std::env::var_os(ANTHROPIC_AUTH_TOKEN_ENV);
         let prev_base = std::env::var_os(ANTHROPIC_BASE_URL_ENV);

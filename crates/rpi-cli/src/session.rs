@@ -414,6 +414,7 @@ pub struct PreparedExtensions {
     plugin_cleanup: Arc<crate::host::cli_cleanup::PluginCleanupLedger>,
     host_plugin_images: Option<HostPluginImages>,
     resource_leases: Arc<Vec<crate::resource_management::Lease>>,
+    publication_leases: Vec<crate::resource_management::Lease>,
     resource_selection: Option<crate::resource_selection::ResolvedSelection>,
     session_selection: SessionSelection,
     transition_session: Option<Session>,
@@ -435,21 +436,17 @@ pub struct PreparedExtensions {
 /// Validate native durable resource ownership BEFORE loading any executable code.
 /// The synchronous public prepare_extensions API is retained: a scoped reader
 /// thread uses its own runtime so this also works inside current-thread Tokio.
-/// It does no registration, provider callbacks, session creation, or lock claiming.
+/// It reads under a publication guard without registering extensions or creating a session.
 pub(crate) fn preflight_extension_startup(
     args: &Args,
     cwd: &Path,
     trusted: bool,
     restored: Option<&RestoredSessionCwd>,
 ) -> Result<(), BuildError> {
-    preflight_extension_startup_with_restore(
-        &crate::config::AgentHome::process(),
-        args,
-        cwd,
-        trusted,
-        false,
-        restored,
-    )?;
+    let home = crate::config::AgentHome::process();
+    let _publication_leases = crate::resource_management::startup_publication_leases(&home, cwd)
+        .map_err(BuildError::HarnessCreate)?;
+    preflight_extension_startup_with_restore(&home, args, cwd, trusted, false, restored)?;
     Ok(())
 }
 
@@ -670,6 +667,8 @@ fn prepare_extensions_inner(
     crate::native_durable::experimental_epoch::policy(args).map_err(BuildError::HarnessCreate)?;
     let resource_leases = crate::resource_management::host_leases_for(home, cwd)
         .map_err(BuildError::HarnessCreate)?;
+    let publication_leases = crate::resource_management::startup_publication_leases(home, cwd)
+        .map_err(BuildError::HarnessCreate)?;
     let preflight_prepare = StartupSpan::start(Phase::PreflightPrepare);
     let (
         resource_selection,
@@ -828,6 +827,7 @@ fn prepare_extensions_inner(
         load_extensions_from_dirs(
             home,
             args,
+            cwd,
             &dirs,
             Some(Arc::clone(&action_bridge)),
             Some(resource_leases.clone()),
@@ -855,6 +855,7 @@ fn prepare_extensions_inner(
         plugin_cleanup,
         host_plugin_images,
         resource_leases,
+        publication_leases,
         resource_selection,
         session_selection,
         transition_session,
@@ -999,6 +1000,7 @@ pub async fn build_prepared(
         plugin_cleanup,
         host_plugin_images,
         resource_leases,
+        publication_leases,
         resource_selection,
         session_selection: selection,
         transition_session,
@@ -1209,6 +1211,8 @@ pub async fn build_prepared(
         prompt_diags = result.diagnostics;
         resource_diags.extend(result.resource_diagnostics);
     }
+
+    drop(publication_leases);
 
     let context_block = if args.no_context_files || !project_trusted || resource_selection.is_some()
     {
@@ -2312,6 +2316,21 @@ where
             };
         }
     }
+    let publication_leases =
+        match crate::resource_management::startup_publication_leases(&ctx.home, &ctx.cwd) {
+            Ok(leases) => leases,
+            Err(error) => {
+                return ReloadOutcome {
+                    summary: format!(
+                        "Resource reload failed: {error}. Keeping the currently loaded resources."
+                    ),
+                    had_warnings: true,
+                    details: Vec::new(),
+                    had_errors: true,
+                    project_trusted: None,
+                };
+            }
+        };
     let cwd_str = ctx.cwd.to_string_lossy().to_string();
     let project_trusted = resolve_project_trust_for(&ctx.home, &effective_args, &ctx.cwd);
     if !project_trusted {
@@ -2365,6 +2384,7 @@ where
             load_extensions_from_dirs(
                 &ctx.home,
                 &effective_args,
+                &ctx.cwd,
                 &extension_dirs,
                 Some(Arc::clone(&fresh_bridge)),
                 Some(reload_permit.host_guard()),
@@ -2577,6 +2597,8 @@ where
         prompt_diags = result.diagnostics;
         resource_diags.extend(result.resource_diagnostics);
     }
+
+    drop(publication_leases);
 
     let context_files = if effective_args.no_context_files || !project_trusted {
         Vec::new()
@@ -3087,7 +3109,6 @@ fn load_extensions_tracked(
     if args.no_extensions {
         return ExtensionSession::none();
     }
-    let dirs = startup_extension_dirs(home, args, cwd, project_trusted);
     let leases = match crate::resource_management::host_leases_for(home, cwd) {
         Ok(leases) => leases,
         Err(error) => {
@@ -3095,9 +3116,19 @@ fn load_extensions_tracked(
             return ExtensionSession::none();
         }
     };
+    let _publication_leases =
+        match crate::resource_management::startup_publication_leases(home, cwd) {
+            Ok(leases) => leases,
+            Err(error) => {
+                eprintln!("warning: refusing extension loading: {error}");
+                return ExtensionSession::none();
+            }
+        };
+    let dirs = startup_extension_dirs(home, args, cwd, project_trusted);
     load_extensions_from_dirs(
         home,
         args,
+        cwd,
         &dirs,
         action_bridge,
         Some(leases),
@@ -3169,15 +3200,43 @@ fn same_extension_dir(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Missing conventional extension directories are optional and skipped
+/// silently by the loader, but a path named explicitly in settings or
+/// `--extensions-dir` that does not exist is worth telling the user about.
+fn warn_missing_explicit_extension_dirs(
+    home: &crate::config::AgentHome,
+    args: &Args,
+    cwd: &Path,
+    dirs: &[PathBuf],
+    diagnostics: &dyn PluginDiagnostics,
+) {
+    let mut explicit = args.extensions_dir.clone();
+    explicit.extend(crate::resource_dirs::configured_extension_dirs(home, cwd));
+    let mut seen = std::collections::HashSet::new();
+    for dir in explicit {
+        if !seen.insert(dir.clone()) || !dirs.contains(&dir) {
+            continue;
+        }
+        if matches!(
+            std::fs::symlink_metadata(&dir),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        ) {
+            diagnostics.warn(&format!("extensions dir {} does not exist", dir.display()));
+        }
+    }
+}
+
 fn load_extensions_from_dirs(
     home: &crate::config::AgentHome,
     args: &Args,
+    cwd: &Path,
     dirs: &[PathBuf],
     action_bridge: Option<Arc<rpi_extensions::ActionBridge>>,
     host_guard: Option<Arc<dyn Send + Sync>>,
     diagnostics: Arc<dyn PluginDiagnostics>,
     _host_plugin_images: Option<&HostPluginImages>,
 ) -> ExtensionSession {
+    warn_missing_explicit_extension_dirs(home, args, cwd, dirs, diagnostics.as_ref());
     let agent_dir = home.root().ok();
     let (dirs, files) =
         registry_aware_extension_inputs(dirs, &args.extension, agent_dir.as_deref());
@@ -5442,7 +5501,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_guard();
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -5525,7 +5584,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_guard();
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -5635,7 +5694,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_guard();
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -5730,7 +5789,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_guard();
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let process_home = tempfile::tempdir().unwrap();
         let selected_home = tempfile::tempdir().unwrap();
@@ -5808,7 +5867,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_guard();
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -5829,6 +5888,46 @@ mod tests {
     }
 
     #[test]
+    fn missing_explicit_extension_dir_warns_while_conventional_dir_is_silent() {
+        struct RestoreConfigDir(Option<std::ffi::OsString>);
+
+        impl Drop for RestoreConfigDir {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var(crate::config::CONFIG_DIR_ENV, value),
+                    None => std::env::remove_var(crate::config::CONFIG_DIR_ENV),
+                }
+            }
+        }
+
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join("agent");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::env::set_var(crate::config::CONFIG_DIR_ENV, &agent);
+
+        let missing = tmp.path().join("missing-extensions");
+        let args = Args {
+            trust_override: Some(true),
+            extensions_dir: vec![missing.clone()],
+            ..Args::default()
+        };
+        let home = crate::config::AgentHome::process();
+        let dirs = startup_extension_dirs(&home, &args, &cwd, true);
+        let diagnostics = crate::host::cli_cleanup::PluginLoadDiagnostics::new(
+            crate::host::cli_cleanup::PluginCleanupLedger::new(),
+        );
+        warn_missing_explicit_extension_dirs(&home, &args, &cwd, &dirs, diagnostics.as_ref());
+        let warnings = diagnostics.take();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("missing-extensions"), "{warnings:?}");
+        assert!(!warnings[0].contains(".rpi/extensions"), "{warnings:?}");
+    }
+
+    #[test]
     fn startup_and_reload_use_registry_aware_global_extension_selection() {
         struct RestoreConfigDir(Option<std::ffi::OsString>);
 
@@ -5841,7 +5940,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_guard();
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -5910,7 +6009,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_guard();
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -5939,7 +6038,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_guard();
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -5988,7 +6087,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_guard();
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -6171,7 +6270,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_guard();
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -6228,7 +6327,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_guard();
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");
@@ -6913,7 +7012,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::config::test_support::env_guard();
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         let tmp = tempfile::tempdir().unwrap();
         let agent = tmp.path().join("agent");

@@ -82,7 +82,8 @@ pub fn format_cwd_for_footer(cwd: &str, home: Option<&str>) -> String {
 }
 
 fn sanitize(text: &str) -> String {
-    text.replace(['\r', '\n', '\t'], " ")
+    crate::ansi::sanitize_terminal_text(text)
+        .replace(['\n', '\t'], " ")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -380,7 +381,9 @@ impl FooterComponent {
         if let Some(name) = name.filter(|n| !n.is_empty()) {
             parts.push(name);
         }
-        parts.join(" • ")
+        // cwd/branch/session name are display-only and can carry user or file
+        // system text; keep them on one line and strip terminal controls.
+        crate::ansi::sanitize_terminal_text(&parts.join(" • ")).replace(['\n', '\t'], " ")
     }
 
     /// Build the line-2 stats-left string; returns `(plain, styled)`.
@@ -465,9 +468,14 @@ impl Component for FooterComponent {
         let colors = theme().colors;
         let status = self.status.lock().unwrap().clone();
         let extension_status = self.extension_status.lock().unwrap().clone();
-        let model = self.model.lock().unwrap().clone();
+        let model = crate::ansi::sanitize_terminal_text(&self.model.lock().unwrap());
         let hints = self.hints.lock().unwrap().clone();
-        let thinking_level = self.thinking_level.lock().unwrap().clone();
+        let thinking_level = self
+            .thinking_level
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|level| crate::ansi::sanitize_terminal_text(&level));
 
         let mut lines = self.render_context(width);
 
@@ -571,6 +579,25 @@ impl Component for FooterComponent {
 mod tests {
     use super::*;
     use crate::ansi::strip_ansi;
+
+    #[test]
+    fn untrusted_footer_text_cannot_drive_the_terminal() {
+        let footer = FooterComponent::new();
+        footer.set_cwd("C:\\work\u{1b}[2J-dir");
+        footer.set_git_branch(Some("main\u{1b}]0;title\u{7}"));
+        footer.set_session_name(Some("name\u{1b}[2J"));
+        footer.set_model("model\u{1b}]0;x\u{7}");
+        footer.set_thinking_level(Some("high\u{1b}[2J"));
+        footer.set_status("running\u{1b}[2J");
+        footer.set_extension_status("ext\u{1b}]0;y\u{7}");
+
+        let rendered = footer.render(160).join("\n");
+        assert!(!rendered.contains("\u{1b}[2J"), "raw CSI: {rendered:?}");
+        assert!(!rendered.contains("\u{1b}]0;"), "raw OSC: {rendered:?}");
+        let plain = strip_ansi(&rendered);
+        assert!(plain.contains("name"), "{plain:?}");
+        assert!(plain.contains("model"), "{plain:?}");
+    }
 
     /// The extension status (langfuse ✓ …) renders after the run status and is
     /// independent of it: clearing the run status must not clear it.

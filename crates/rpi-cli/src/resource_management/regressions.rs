@@ -259,6 +259,25 @@ mod linked_scope_roots {
     }
 
     #[test]
+    fn canonical_temp_fixture_accepts_install_but_owned_alias_is_rejected() {
+        let (dir, root, source) = crate::resource_management::tests::fixture();
+        checked_path(&root).unwrap();
+        mutate(&root, &install(Kind::Skill, "demo", source.clone()), None).unwrap();
+
+        let outside = crate::config::test_support::tempdir();
+        let alias = outside.path().join("alias");
+        let _link = OwnedLink::new(dir.path(), &alias);
+        let error = mutate(
+            &alias.join("native"),
+            &install(Kind::Skill, "other", source),
+            None,
+        )
+        .unwrap_err();
+        link_error(error);
+        assert!(!root.join("skills/other").exists());
+    }
+
+    #[test]
     fn linked_existing_and_missing_external_parents_resolve_without_creating_state() {
         for style in STYLES {
             for existing_parent in [false, true] {
