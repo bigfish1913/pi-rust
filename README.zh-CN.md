@@ -27,7 +27,7 @@ rpi 最初是 Mario Zechner 的 [Pi TypeScript SDK](https://github.com/earendil-
 
 ## Host 模式
 
-在 macOS 上，运行 [`rpi --native-host work`](#macos-持久化共享-host-区域) 可以启动或重新连接共享 Host。多个持久化智能体共用一个进程，各自拥有独立会话。Unix 上的 [`rpi --host work`](#unix-本地共享-host) 则为每个会话启动独立子进程。
+在 macOS 上，运行 [`rpi --native-host work`](#macos-持久化共享-host-区域) 可以启动或重新连接共享 Host。多个持久化智能体共用一个进程，各自拥有独立会话。Unix 上的 [`rpi --host work`](#unix-本地共享-host) 在区域的共享 Host 进程中为每个连接创建独立会话。
 
 **1000 个空闲智能体共占用 58.3–60.8 MiB 内存**。在 macOS arm64 上用 v1.2.1 的 `rpi host serve` 复测两轮，统计整个 Host 进程的物理内存占用（`phys_footprint`）。所有会话均为空，未加载扩展，也未调用模型或工具。[查看实测数据和方法](docs/performance/host-memory.md)
 
@@ -449,7 +449,11 @@ export_plugin!(|api| {
 
 ## Unix 本地共享 Host
 
-`rpi --host [area]` 为每个区域运行一个本地 Host 代理。每个智能体会话在独立的子进程中运行，进程退出后由操作系统回收原生扩展持有的进程资源。Host 代理支持普通交互式 TUI、stdio RPC，以及通过 `rpi --host [area] --mini "prompt"` 单次运行。`default` 区域使用普通会话存储。其他区域默认使用 agent 目录下的 `local-host-v1/area-<name>/sessions`，也可以显式指定会话目录。命名区域可设置 `maxAgents`（默认 32，范围 1–256）和 `idleTimeoutSeconds`（默认 0，关闭）。会话子进程的文件描述符上限为 1,024，继承的上限更小时按较小值执行。Host 代理会根据自己的描述符上限限制并发会话数。
+`rpi --host [area]` 在每个区域的同一个 Host 进程中运行多个独立的智能体会话。各会话共用运行时和允许共享的原生插件映像，各自拥有独立的工作区、对话和取消控制。支持交互式 TUI、stdio RPC 和 `rpi --host [area] --mini "prompt"` 单次运行。关闭客户端后，对应会话结束，Host 继续运行。
+
+`default` 区域使用普通会话存储。其他区域默认使用 agent 目录下的 `local-host-v1/area-<name>/sessions`，也可以显式指定会话目录。命名区域可设置 `maxAgents`（默认 32，范围 1–256）和 `idleTimeoutSeconds`（默认 0，关闭）。
+
+原生扩展在 Host 进程内运行，需要使用会话提供的工作目录，并在会话结束时释放资源。原生崩溃或资源泄漏可能影响同一区域的其他会话。需要进程隔离时可单独启动 `rpi`。升级后，等已有会话结束再重启对应区域的 Host，即可使用新实现。
 
 ## macOS 持久化共享 Host 区域
 

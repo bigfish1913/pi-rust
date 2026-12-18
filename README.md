@@ -31,7 +31,7 @@ for upstream attribution.
 
 ## Host mode
 
-On macOS, [`rpi --native-host work`](#persistent-shared-host-areas-on-macos) starts or reconnects to a shared Host. Multiple persistent agents can run in one process, each with its own session. On Unix, [`rpi --host work`](#shared-local-host-on-unix) runs each session in a separate child process.
+On macOS, [`rpi --native-host work`](#persistent-shared-host-areas-on-macos) starts or reconnects to a shared Host. Multiple persistent agents can run in one process, each with its own session. On Unix, [`rpi --host work`](#shared-local-host-on-unix) opens an independent session per connection in the area’s shared Host process.
 
 **1,000 idle agents used 58.3–60.8 MiB in total** in two runs of `rpi host serve` on macOS arm64 (v1.2.1). We measured the whole Host process (`phys_footprint`) with fresh sessions, no extensions and no model or tool calls. [Measurements and method](docs/performance/host-memory.md)
 
@@ -573,16 +573,21 @@ rules, which are load-bearing rather than stylistic.
 
 ## Shared local Host on Unix
 
-`rpi --host [area]` runs one local Host broker per area. Each Agent Session
-uses a separate process, so the OS reclaims native extension resources when
-that session ends. The broker keeps the area socket open across sessions. It
-supports the ordinary interactive TUI, stdio RPC, and one-shot Mini
-with `rpi --host [area] --mini "prompt"`. The `default` area uses ordinary Session
-storage. Other areas use `local-host-v1/area-<name>/sessions` under the agent home
-unless an explicit Session directory is supplied. A named area can set `maxAgents`
-(default 32, range 1–256) and `idleTimeoutSeconds` (default 0, disabled). Each
-session process inherits a lower file descriptor limit or is capped at 1,024.
-The broker also reduces capacity when its own descriptor limit requires it.
+`rpi --host [area]` runs independent Agent Sessions in one local Host process
+per area. Clients share the Host runtime and opted-in native plugin images.
+Each connection has its own workspace, conversation, and cancellation controls.
+Use the interactive TUI, stdio RPC, or `rpi --host [area] --mini "prompt"` for a
+one-shot request. Closing a client ends its session and leaves the Host running.
+
+The `default` area uses ordinary Session storage. Other areas use
+`local-host-v1/area-<name>/sessions` under the agent home unless an explicit
+Session directory is supplied. A named area can set `maxAgents` (default 32,
+range 1–256) and `idleTimeoutSeconds` (default 0, disabled).
+
+Native extensions run inside the Host. They must use the session workspace and
+release resources on shutdown. A native crash or a leaked resource can affect
+other sessions in the area. Run standalone `rpi` for process isolation. After
+upgrading, restart existing areas once their sessions finish to use the new Host.
 
 ## Persistent Shared Host areas on macOS
 
