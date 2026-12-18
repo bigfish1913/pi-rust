@@ -609,6 +609,20 @@ async fn serve_session(
         Some(request) => request.apply(&mut args, cwd).await,
         None => (cwd, None),
     };
+    // This worker serves one session. Native extensions and the processes they
+    // spawn must start in its effective workspace, even after a restore.
+    if let Err(error) = std::env::set_current_dir(&cwd) {
+        return write_json(
+            &mut output,
+            &OpenReply::Error {
+                message: format!(
+                    "could not enter local Host workspace {}: {error}",
+                    cwd.display()
+                ),
+            },
+        )
+        .await;
+    }
     for directory in &mut args.extensions_dir {
         *directory = cwd.join(&*directory);
     }
@@ -841,7 +855,7 @@ async fn run_mini_client(home: &AgentHome, area: &str, mut args: Args) -> Result
     match read_json::<OpenReply>(&mut input_stream).await? {
         Some(OpenReply::MiniFinished { exit_code, text, diagnostics }) => {
             for message in diagnostics {
-                eprintln!("{message}");
+                eprintln!("{}", rpi_tui::ansi::sanitize_terminal_text(&message));
             }
             if let Some(text) = text {
                 crate::mini::print_text(text);

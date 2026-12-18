@@ -199,6 +199,7 @@ fn export_html(
         .user { background-color: #f0f9ff; border-left: 4px solid #3b82f6; }
         .assistant { background-color: #f3f4f6; border-left: 4px solid #6b7280; }
         .role { font-weight: bold; margin-bottom: 0.5rem; color: #1f2937; }
+        .content { white-space: pre-wrap; overflow-wrap: anywhere; }
         pre { background-color: #1e293b; color: #f8fafc; padding: 1rem; border-radius: 6px; overflow-x: auto; }
         code { font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; }
     </style>
@@ -216,7 +217,7 @@ fn export_html(
                     html.push_str(&format!(
                         r#"<div class="message user">
     <div class="role">User</div>
-    <div>{}</div>
+    <div class="content">{}</div>
 </div>"#,
                         escape_html(&text)
                     ));
@@ -227,7 +228,7 @@ fn export_html(
                         html.push_str(&format!(
                             r#"<div class="message assistant">
     <div class="role">Assistant</div>
-    <div>{}</div>
+    <div class="content">{}</div>
 </div>"#,
                             escape_html(&text)
                         ));
@@ -250,7 +251,7 @@ fn export_html(
                     html.push_str(&format!(
                         r#"<div class="message user">
     <div class="role">User</div>
-    <div>{}</div>
+    <div class="content">{}</div>
 </div>"#,
                         escape_html(&user_message_text(u))
                     ));
@@ -261,7 +262,7 @@ fn export_html(
                         html.push_str(&format!(
                             r#"<div class="message assistant">
     <div class="role">Assistant</div>
-    <div>{}</div>
+    <div class="content">{}</div>
 </div>"#,
                             escape_html(&text)
                         ));
@@ -358,6 +359,48 @@ mod tests {
     use rpi_harness::session::jsonl::codec::{encode_header, encode_mutation};
     use rpi_harness::session::jsonl::{HeaderKind, JsonlV4Header};
     use rpi_harness::session::types::{Entry, EntryBase, MessageEntry, SessionMutation};
+
+    #[test]
+    fn html_export_preserves_multiline_message_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let message = rpi_agent::AgentMessage::Assistant(Box::new({
+            let mut a = rpi_ai::types::AssistantMessage::empty(
+                rpi_ai::Api::AnthropicMessages,
+                "anthropic",
+                "m",
+                0,
+            );
+            a.content = vec![rpi_ai::types::Content::Text(rpi_ai::types::TextContent {
+                kind: rpi_ai::types::TextContentType,
+                text: "first line\n\n- item\n- item two\n".to_string(),
+                text_signature: None,
+            })];
+            a
+        }));
+        let entry = Entry::Message(MessageEntry {
+            base: EntryBase {
+                entry_type: "message".to_string(),
+                id: "e1".to_string(),
+                seq: 1,
+                parent_id: None,
+                timestamp: 0,
+            },
+            message,
+            terminate: None,
+        });
+
+        let html_path = dir.path().join("out.html");
+        export_html(&[entry], &[], &html_path).unwrap();
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert!(
+            html.contains("white-space: pre-wrap"),
+            "the browser would collapse message newlines: {html}"
+        );
+        assert!(
+            html.contains("<div class=\"content\">first line\n\n- item\n- item two\n</div>"),
+            "multiline message body lost its content wrapper or newlines: {html}"
+        );
+    }
 
     #[test]
     fn test_escape_html() {

@@ -25,6 +25,12 @@ rpi 最初是 Mario Zechner 的 [Pi TypeScript SDK](https://github.com/earendil-
 
 [快速上手](#快速上手) · [官网](https://rpi.bigfisharc.cn/) · [文档](https://rpi.bigfisharc.cn/docs.html) · [扩展目录与收录](https://rpi.bigfisharc.cn/packages.html?lang=zh) · [rpi-extension](https://github.com/pi-rust/rpi-extension)
 
+## Host 模式
+
+在 macOS 上，运行 [`rpi --native-host work`](#macos-持久化共享-host-区域) 可以启动或重新连接共享 Host。多个持久化智能体共用一个进程，各自拥有独立会话。Unix 上的 [`rpi --host work`](#unix-本地共享-host) 则为每个会话启动独立子进程。
+
+**1000 个空闲智能体共占用 58.3–60.8 MiB 内存**。在 macOS arm64 上用 v1.2.1 的 `rpi host serve` 复测两轮，统计整个 Host 进程的物理内存占用（`phys_footprint`）。所有会话均为空，未加载扩展，也未调用模型或工具。[查看实测数据和方法](docs/performance/host-memory.md)
+
 ## 演示
 
 ![rpi 终端读取项目 README 并显示运行和测试命令](docs/images/rpi-interactive.png)
@@ -486,7 +492,7 @@ rpi --connect host:port --token T   # 通过终端界面连接远程服务
 
 | 项目 | 状态 |
 | --- | --- |
-| 当前版本 | **[1.2.1](https://github.com/bigfish1913/pi-rust/releases)**（11 个工作区 crate 共用版本号） |
+| 当前版本 | **[1.3.0](https://github.com/bigfish1913/pi-rust/releases)**（11 个工作区 crate 共用版本号） |
 | 稳定接口 | 计划保持 `rpi-ai`、`rpi-agent`、`rpi-tools`、`rpi-harness` 和 `rpi-plugin-sdk` 的接口稳定 |
 | 最低 Rust 版本（MSRV） | 1.88 |
 | 支持的平台 | Linux（GNU 和 musl）、macOS、Windows（CI 在 Linux 上运行测试套件） |
@@ -552,7 +558,7 @@ MIT，详见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。
 <table>
   <tr>
     <td align="center" width="50%">
-      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-14"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-14" width="230" alt="微信交流群二维码"></a><br>
+      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-18"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-18" width="230" alt="微信交流群二维码"></a><br>
       <sub><b>微信交流群</b> — 扫码加入</sub>
     </td>
     <td align="center" width="50%">

@@ -333,11 +333,20 @@ impl Lease {
         exclusive: bool,
         create: bool,
     ) -> std::result::Result<Option<Self>, LeaseError> {
+        Self::acquire_named(root, LEASE, exclusive, create)
+    }
+
+    fn acquire_named(
+        root: &Path,
+        name: &str,
+        exclusive: bool,
+        create: bool,
+    ) -> std::result::Result<Option<Self>, LeaseError> {
         checked_path(root)?;
         if create {
             fs::create_dir_all(root).map_err(err)?;
         }
-        let path = root.join(LEASE);
+        let path = root.join(name);
         checked_path(&path)?;
         let file = match OpenOptions::new()
             .read(true)
@@ -395,17 +404,49 @@ pub(crate) fn host_leases_for(
     home: &crate::config::AgentHome,
     cwd: &Path,
 ) -> Result<Arc<Vec<Lease>>> {
+    resource_roots(home, cwd)?
+        .iter()
+        .map(|root| shared_lease(root))
+        .collect::<Result<Vec<_>>>()
+        .map(Arc::new)
+}
+
+fn resource_roots(home: &crate::config::AgentHome, cwd: &Path) -> Result<Vec<PathBuf>> {
     let mut roots = vec![
         Scope::Project.root(home, cwd)?,
         Scope::Global.root(home, cwd)?,
     ];
     roots.sort();
     roots.dedup();
-    let mut leases = Vec::new();
-    for root in roots {
-        leases.push(shared_lease(&root)?);
-    }
-    Ok(Arc::new(leases))
+    Ok(roots)
+}
+
+fn publication_lease(root: &Path, exclusive: bool, create: bool) -> Result<Option<Lease>> {
+    Lease::acquire_named(
+        root,
+        crate::install::NATIVE_PACKAGES_LOCK_FILE,
+        exclusive,
+        create,
+    )
+    .map_err(Into::into)
+}
+
+pub(crate) fn publication_read_lease(root: &Path) -> Result<Lease> {
+    let lease = publication_lease(root, false, true)?.ok_or("missing resource publication lock")?;
+    ensure_complete(root)?;
+    Ok(lease)
+}
+
+// Startup takes a short read guard while resolving and loading resources. Active
+// sessions retain only the lifetime guards that protect existing resource bytes.
+pub(crate) fn startup_publication_leases(
+    home: &crate::config::AgentHome,
+    cwd: &Path,
+) -> Result<Vec<Lease>> {
+    resource_roots(home, cwd)?
+        .iter()
+        .map(|root| publication_read_lease(root))
+        .collect()
 }
 fn observation_lease(root: &Path) -> Result<(Option<Lease>, bool)> {
     // Retain the idle exclusive probe, or a shared lease alongside hosts.
@@ -610,13 +651,36 @@ fn packages(root: &Path) -> Result<Packages> {
     }
     Ok(p)
 }
+// Match Cargo's hyphen/underscore aliases when comparing installer ownership.
+fn same_install_extension_name(left: &str, right: &str) -> bool {
+    crate::install::normalize_name(left) == crate::install::normalize_name(right)
+}
+
+fn legacy_extension_matches_path(
+    package: &crate::install::InstalledNativePackage,
+    path: &Path,
+) -> bool {
+    package.artifacts.is_empty()
+        && crate::install::is_dynamic_library(path)
+        && crate::install::normalized_library_stem(path)
+            .is_some_and(|stem| stem == crate::install::normalize_name(&package.name))
+}
+
 pub(crate) fn legacy_unowned(root: &Path, kind: &str, name: &str) -> Result<()> {
     let kind = Kind::parse(kind)?;
-    if receipts(root)?
-        .resources
-        .iter()
-        .any(|r| r.kind == kind && r.name.eq_ignore_ascii_case(name))
-    {
+    if let Some(receipt) = receipts(root)?.resources.into_iter().find(|receipt| {
+        let matches = match kind {
+            Kind::Extension => same_install_extension_name(&receipt.name, name),
+            _ => receipt.name.eq_ignore_ascii_case(name),
+        };
+        receipt.kind == kind && matches
+    }) {
+        if kind == Kind::Extension {
+            return Err(format!(
+                "extension {} is a managed snapshot; use rpi extension remove {} --scope global before installing it as a native package",
+                receipt.name, receipt.name,
+            ));
+        }
         return Err(format!(
             "resource is a managed snapshot; use rpi {} update/remove with --scope",
             kind.command()
@@ -1218,8 +1282,10 @@ pub(crate) fn preflight_published_update(name: &str) -> Result<()> {
     let cwd = std::env::current_dir().map_err(err)?;
     let root = Scope::Global.root(&crate::config::AgentHome::process(), &cwd)?;
     let (_lease, _) = observation_lease(&root)?;
+    let publication = publication_lease(&root, false, false)?;
     ensure_complete(&root)?;
     let inventory = receipts(&root)?;
+    confirm_publication_observation(&root, &publication)?;
     let previous = inventory
         .resources
         .iter()
@@ -1240,7 +1306,23 @@ fn require_published_release<'a>(previous: Option<&'a Receipt>, name: &str) -> R
 }
 
 fn mutate(root: &Path, o: &Options, release: Option<&str>) -> Result<Value> {
-    let _lease = mutation_lease(root)?;
+    let installing = o.op == "install";
+    let _lease = if installing {
+        shared_lease(root)?
+    } else {
+        mutation_lease(root)?
+    };
+    let _publication = if installing {
+        publication_lease(root, true, true)?
+    } else {
+        None
+    };
+    ensure_complete(root)?;
+    let _package_registry = if installing && o.kind == Some(Kind::Package) {
+        Lease::acquire_named(root, "packages.lock", true, true)?
+    } else {
+        None
+    };
     let mut r = receipts(root)?;
     let mut p = packages(root)?;
     let native: Vec<crate::install::InstalledNativePackage> =
@@ -1263,19 +1345,28 @@ fn mutate(root: &Path, o: &Options, release: Option<&str>) -> Result<Value> {
             );
         }
     }
-    if kind == Kind::Extension
-        && native.iter().any(|p| {
-            p.name.eq_ignore_ascii_case(name)
-                || p.artifacts.iter().any(|a| {
+    if kind == Kind::Extension {
+        let removing_snapshot = o.op == "remove" && previous.is_some();
+        if let Some(package) = native.iter().find(|package| {
+            (!removing_snapshot && same_install_extension_name(&package.name, name))
+                || legacy_extension_matches_path(package, &target)
+                || package.artifact_names().any(|artifact| {
                     target
                         .file_name()
-                        .is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(a))
+                        .is_some_and(|file| file.to_string_lossy().eq_ignore_ascii_case(&artifact))
                 })
-        })
-    {
-        return Err(
-            "extension identity/artifact owned by legacy native registry (even if missing)".into(),
-        );
+        }) {
+            if removing_snapshot {
+                return Err(format!(
+                    "extension file is shared with native installation {}; refusing to remove it",
+                    package.name,
+                ));
+            }
+            return Err(format!(
+                "extension identity/artifact owned by legacy native registry (even if missing): {}; use rpi uninstall {} to remove the native installation",
+                package.name, package.name,
+            ));
+        }
     }
     if let Some(old) = &previous {
         if old.name != name {
@@ -1483,14 +1574,20 @@ fn observe_inventory(
 ) -> Result<Value> {
     let mut diagnostics =
         vec!["native ABI compatibility is unverified; inspection never loads code".to_string()];
-    if observed.as_ref().ok() != Some(&r.inventory) {
+    let matches_receipt = observed.as_ref().ok() == Some(&r.inventory);
+    if !matches_receipt {
         diagnostics.push("installed content is missing or differs from ownership receipt".into());
     }
     if let Err(e) = &observed {
         diagnostics.push(e.clone());
     }
+    let selectable = if r.kind == Kind::Extension && !matches_receipt {
+        json!({"extensions": []})
+    } else {
+        selectable(root, scope, r)
+    };
     Ok(
-        json!({"kind":r.kind,"scope":scope,"identity":format!("{}:{}:{}",if scope==Scope::Project{"project"}else{"global"},r.kind.dir(),r.name),"name":r.name,"source":receipt_source(r),"version":r.version,"ownership":"resource","installed":true,"inUse":busy,"loaded":null,"applied":null,"path":root.join(&r.target),"selectable":selectable(root,scope,r),"recordedDigest":r.inventory.sha256,"observed":observed.ok(),"diagnostics":diagnostics}),
+        json!({"kind":r.kind,"scope":scope,"identity":format!("{}:{}:{}",if scope==Scope::Project{"project"}else{"global"},r.kind.dir(),r.name),"name":r.name,"source":receipt_source(r),"version":r.version,"ownership":"resource","installed":true,"inUse":busy,"loaded":null,"applied":null,"path":root.join(&r.target),"selectable":selectable,"recordedDigest":r.inventory.sha256,"observed":observed.ok(),"diagnostics":diagnostics}),
     )
 }
 fn selectable(root: &Path, scope: Scope, r: &Receipt) -> Value {
@@ -1500,9 +1597,72 @@ fn selectable(root: &Path, scope: Scope, r: &Receipt) -> Value {
         Kind::Extension => json!({"extensions":[root.join(&r.target)]}),
     }
 }
+fn confirm_publication_observation(root: &Path, guard: &Option<Lease>) -> Result<()> {
+    // If the persistent lock was created during traversal, retry under it.
+    if guard.is_none()
+        && root
+            .join(crate::install::NATIVE_PACKAGES_LOCK_FILE)
+            .try_exists()
+            .map_err(err)?
+    {
+        return Err("resource publication initialized during observation; retry".into());
+    }
+    Ok(())
+}
+
+fn observe_native_extension(
+    scope: Scope,
+    package: &crate::install::InstalledNativePackage,
+    path: Option<&Path>,
+    busy: bool,
+    budget: &mut InventoryBudget,
+) -> Value {
+    let observed = path
+        .ok_or_else(|| {
+            "legacy native installation has no recorded or discoverable library".to_string()
+        })
+        .and_then(|path| inventory_bounded(path, budget));
+    let usable = observed.as_ref().is_ok_and(|inventory| {
+        inventory.files.len() == 1 && inventory.files[0].path == Path::new(".")
+    });
+    let diagnostics = match &observed {
+        Ok(_) if usable => {
+            vec!["native ABI compatibility is unverified; inspection never loads code".to_string()]
+        }
+        Ok(_) => vec!["registered native extension path is not a library file".to_string()],
+        Err(error) => vec![format!(
+            "registered native extension file could not be observed: {error}"
+        )],
+    };
+    let scope_name = if scope.is_project() {
+        "project"
+    } else {
+        "global"
+    };
+    let selectable: Vec<_> = path.filter(|_| usable).into_iter().collect();
+    json!({
+        "kind": Kind::Extension, "scope": scope,
+        "identity": format!("{scope_name}:extensions:{}", package.name),
+        "name": package.name, "source": package.source,
+        "version": (!package.version.trim().is_empty()).then_some(&package.version),
+        "ownership": "legacy-native", "installed": true, "inUse": busy,
+        "loaded": null, "applied": null, "path": path,
+        "selectable": {"extensions": selectable}, "observed": observed.ok(),
+        "diagnostics": diagnostics,
+    })
+}
+
+fn matches_extension_request(requested: Option<&str>, package_name: &str, path: &Path) -> bool {
+    requested.is_none_or(|name| {
+        same_install_extension_name(name, package_name)
+            || path.file_stem() == Some(std::ffi::OsStr::new(name))
+    })
+}
+
 fn catalog(root: &Path, o: &Options) -> Result<Value> {
     checked_path(root)?;
     let (_observation_lease, busy) = observation_lease(root)?;
+    let publication = publication_lease(root, false, false)?;
     let r = receipts(root)?;
     let p = if o.kind.is_none_or(|kind| kind == Kind::Package) {
         packages(root)?
@@ -1526,11 +1686,38 @@ fn catalog(root: &Path, o: &Options) -> Result<Value> {
         .filter(|r| o.kind.is_none_or(|kind| r.kind == kind))
     {
         owned.insert(receipt.target.clone());
-        if requested_name.is_some_and(|name| receipt.name != name) {
+        if requested_name.is_some_and(|name| {
+            if receipt.kind == Kind::Extension {
+                !same_install_extension_name(name, &receipt.name)
+            } else {
+                name != receipt.name
+            }
+        }) {
             continue;
         }
         items.push(observe_bounded(root, scope, receipt, busy, &mut budget)?);
     }
+    let extension_dir = root.join(Kind::Extension.dir());
+    let mut registered = BTreeSet::new();
+    for package in &native {
+        for artifact in &package.artifacts {
+            let path = crate::install::checked_registered_artifact_path(&extension_dir, artifact)?;
+            registered.insert(crate::install::native_artifact_identity(artifact));
+            if matches_extension_request(requested_name, &package.name, &path) {
+                if items.len() >= MAX_FILES {
+                    return Err("catalog exceeds entry limit".into());
+                }
+                items.push(observe_native_extension(
+                    scope,
+                    package,
+                    Some(&path),
+                    busy,
+                    &mut budget,
+                ));
+            }
+        }
+    }
+    let mut legacy_resolved = BTreeSet::new();
     for kind in [Kind::Package, Kind::Skill, Kind::Extension]
         .into_iter()
         .filter(|&kind| o.kind.is_none_or(|selected| kind == selected))
@@ -1546,6 +1733,31 @@ fn catalog(root: &Path, o: &Options) -> Result<Value> {
             let entry = entry.map_err(err)?;
             let file_name = entry.file_name();
             let target = Path::new(kind.dir()).join(&file_name);
+            if kind == Kind::Extension
+                && registered.contains(&crate::install::native_artifact_identity(
+                    &file_name.to_string_lossy(),
+                ))
+            {
+                continue;
+            }
+            if let Some(package) = native.iter().find(|package| {
+                kind == Kind::Extension && legacy_extension_matches_path(package, &target)
+            }) {
+                legacy_resolved.insert(package.name.as_str());
+                if matches_extension_request(requested_name, &package.name, &target) {
+                    if items.len() >= MAX_FILES {
+                        return Err("catalog exceeds entry limit".into());
+                    }
+                    items.push(observe_native_extension(
+                        scope,
+                        package,
+                        Some(&entry.path()),
+                        busy,
+                        &mut budget,
+                    ));
+                }
+                continue;
+            }
             if owned.contains(&target) {
                 continue;
             }
@@ -1569,20 +1781,31 @@ fn catalog(root: &Path, o: &Options) -> Result<Value> {
                 .packages
                 .iter()
                 .find(|p| kind == Kind::Package && p.name == name);
-            let ext = native.iter().find(|p| {
-                kind == Kind::Extension
-                    && p.artifacts
-                        .iter()
-                        .any(|a| file_name == std::ffi::OsStr::new(a))
-            });
             let inv = inventory_bounded(&entry.path(), &mut budget);
             let diagnostics = match &inv {
                 Ok(_) => vec!["unverified candidate; no code executed".to_string()],
                 Err(e) => vec![e.clone()],
             };
-            items.push(json!({"kind":kind,"scope":scope,"identity":format!("{}:{}:{}",if scope==Scope::Project{"project"}else{"global"},kind.dir(),name),"name":name,"source":pkg.map(|p|p.source.clone()).or_else(||ext.and_then(|p|p.source.clone())),"version":pkg.and_then(|p|if p.version.is_empty(){None}else{Some(&p.version)}).or_else(||ext.filter(|p|!p.version.trim().is_empty()).map(|p|&p.version)),"ownership":if pkg.is_some()||ext.is_some(){"legacy-native"}else{"unmanaged"},"installed":pkg.is_some()||ext.is_some(),"inUse":busy,"loaded":null,"applied":null,"path":entry.path(),"observed":inv.ok(),"diagnostics":diagnostics}));
+            items.push(json!({"kind":kind,"scope":scope,"identity":format!("{}:{}:{}",if scope==Scope::Project{"project"}else{"global"},kind.dir(),name),"name":name,"source":pkg.map(|p|p.source.clone()),"version":pkg.filter(|p|!p.version.is_empty()).map(|p|&p.version),"ownership":if pkg.is_some(){"legacy-native"}else{"unmanaged"},"installed":pkg.is_some(),"inUse":busy,"loaded":null,"applied":null,"path":entry.path(),"observed":inv.ok(),"diagnostics":diagnostics}));
         }
     }
+    for package in native.iter().filter(|package| {
+        package.artifacts.is_empty()
+            && !legacy_resolved.contains(package.name.as_str())
+            && requested_name.is_none_or(|name| same_install_extension_name(name, &package.name))
+    }) {
+        if items.len() >= MAX_FILES {
+            return Err("catalog exceeds entry limit".into());
+        }
+        items.push(observe_native_extension(
+            scope,
+            package,
+            None,
+            busy,
+            &mut budget,
+        ));
+    }
+    confirm_publication_observation(root, &publication)?;
     if o.op == "inspect" && items.is_empty() {
         return Err("resource not found".into());
     }
@@ -1593,9 +1816,28 @@ fn catalog(root: &Path, o: &Options) -> Result<Value> {
     if _observation_lease.is_none() && root.join(LEASE).try_exists().map_err(err)? {
         return Err("resource ownership initialized during observation; retry catalog".into());
     }
-    Ok(
-        json!({"outcome":"observed","resources":items,"diagnostics":if root.join(JOURNAL).try_exists().map_err(err)?{vec!["incomplete transaction; run rpi package recover with this scope"]}else{vec![]}}),
-    )
+    let mut diagnostics = Vec::new();
+    if root.join(JOURNAL).try_exists().map_err(err)? {
+        diagnostics.push("incomplete transaction; run rpi package recover with this scope".into());
+    }
+    for receipt in r
+        .resources
+        .iter()
+        .filter(|receipt| receipt.kind == Kind::Extension)
+    {
+        if o.kind.is_none_or(|kind| kind == Kind::Extension)
+            && requested_name.is_none_or(|name| same_install_extension_name(name, &receipt.name))
+            && native
+                .iter()
+                .any(|package| same_install_extension_name(&package.name, &receipt.name))
+        {
+            diagnostics.push(format!(
+                "extension {} has both a managed snapshot and a native installation; inspect both records before removing one",
+                receipt.name,
+            ));
+        }
+    }
+    Ok(json!({"outcome":"observed", "resources":items, "diagnostics":diagnostics}))
 }
 fn success(o: &Options, data: Value) -> Value {
     json!({"version":1,"success":true,"operation":o.op,"scope":o.scope,"kind":o.kind,"name":o.name,"data":data})

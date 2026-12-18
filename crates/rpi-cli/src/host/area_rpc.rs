@@ -54,6 +54,7 @@ const COMMANDS: &[&str] = &[
     "get_available_thinking_levels",
     "set_thinking_level",
     "get_commands",
+    "get_available_skills",
     "execute_command",
     "prompt",
     "abort",

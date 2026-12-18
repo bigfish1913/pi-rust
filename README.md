@@ -29,6 +29,12 @@ for upstream attribution.
 
 [Quick start](#quick-start) · [Website](https://rpi.bigfisharc.cn/) · [Docs](https://rpi.bigfisharc.cn/docs.html) · [Extension catalog and submissions](https://rpi.bigfisharc.cn/packages.html?lang=en) · [rpi-extension](https://github.com/pi-rust/rpi-extension)
 
+## Host mode
+
+On macOS, [`rpi --native-host work`](#persistent-shared-host-areas-on-macos) starts or reconnects to a shared Host. Multiple persistent agents can run in one process, each with its own session. On Unix, [`rpi --host work`](#shared-local-host-on-unix) runs each session in a separate child process.
+
+**1,000 idle agents used 58.3–60.8 MiB in total** in two runs of `rpi host serve` on macOS arm64 (v1.2.1). We measured the whole Host process (`phys_footprint`) with fresh sessions, no extensions and no model or tool calls. [Measurements and method](docs/performance/host-memory.md)
+
 ## See it in action
 
 ![rpi TUI reading a project README and displaying the run and test commands](docs/images/rpi-interactive.png)
@@ -294,6 +300,10 @@ for reasoning-capable models). `supportsReasoningEffort: false` suppresses
 instead places thinking in ordinary text content. Unknown compat fields and
 invalid values produce warnings naming the provider and model; invalid compat
 objects are ignored. Other pi thinking formats are not currently supported.
+
+For providers with `"api": "openai-responses"`, `"compat": { "requestReasoningSummary": true }`
+adds `"summary": "auto"` to the request's `reasoning` object so the endpoint streams reasoning
+summaries. It is off by default and has no effect when thinking is off.
 
 ### The SDK
 
@@ -617,7 +627,7 @@ machine. See [`docs/remote/user-guide.md`](docs/remote/user-guide.md).
 
 | | |
 | --- | --- |
-| Current release | **[1.2.1](https://github.com/bigfish1913/pi-rust/releases)** (eleven workspace crates, one shared version) |
+| Current release | **[1.3.0](https://github.com/bigfish1913/pi-rust/releases)** (eleven workspace crates, one shared version) |
 | Stability | `rpi-ai`, `rpi-agent`, `rpi-tools`, `rpi-harness`, `rpi-plugin-sdk` are the intended stable surface |
 | MSRV | 1.88 |
 | Platforms | Linux (GNU and musl), macOS, Windows (CI runs the suite on Linux) |
@@ -696,7 +706,7 @@ Join us to ask questions, share ideas and try early builds.
 <table>
   <tr>
     <td align="center" width="50%">
-      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-14"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-14" width="230" alt="WeChat group QR code"></a><br>
+      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-18"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-18" width="230" alt="WeChat group QR code"></a><br>
       <sub><b>WeChat</b> — Scan to join</sub>
     </td>
     <td align="center" width="50%">

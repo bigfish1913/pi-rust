@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+mod clixml;
 pub mod env;
 pub mod error;
 pub mod file_io;
