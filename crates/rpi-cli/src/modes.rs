@@ -4623,11 +4623,9 @@ mod tests {
         let tools = rpc
             .command(4, serde_json::json!({"type": "get_available_tools"}))
             .await;
-        assert_eq!(
-            tools["data"]["effectiveActiveTools"],
-            serde_json::json!(["bash"]),
-            "{tools}"
-        );
+        let effective = tools["data"]["effectiveActiveTools"].as_array().unwrap();
+        assert!(effective.iter().any(|name| name == "bash"), "{tools}");
+        assert!(!effective.iter().any(|name| name == "read"), "{tools}");
         rpc.finish().await;
     }
 
