@@ -417,6 +417,9 @@ impl JsonlSessionRepo {
             super::cold_frames::preview::STAMP_SUFFIX,
             ".progress.jsonl",
             ".progress.jsonl.tmp",
+            // Writer-lease fence sibling: created on first write, safe to delete
+            // once the journal itself is gone (session ids never reuse a name).
+            ".lock",
         ] {
             file_result(
                 self.fs
@@ -1191,6 +1194,51 @@ mod tests {
             .await
             .unwrap();
         assert!(after.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_removes_writer_lease_lock_sibling() {
+        // On-disk sessions carry a `<session>.jsonl.lock` fence sibling created
+        // by the storage writer lease. Deleting a session must remove it too,
+        // or every deleted session leaves an orphan lock file behind.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fs: Arc<dyn FileSystem> =
+            Arc::new(rpi_tools::OsExecutionEnv::with_cwd(dir.path().into()));
+        let r = JsonlSessionRepo::with_env_cwd(JsonlSessionRepoOptions {
+            fs: fs.clone(),
+            sessions_root: "sessions".into(),
+            clock: Arc::new(FakeClock::new()),
+            ids: Arc::new(CounterIdGenerator::new()),
+        });
+
+        let storage = r
+            .create_typed(&JsonlSessionCreateOptions {
+                id: Some("sess-lock".into()),
+                parent_session_id: None,
+                cwd: "/proj".into(),
+                metadata: None,
+            })
+            .await
+            .expect("create");
+        drop(storage);
+
+        let listed = r
+            .list_typed(&JsonlSessionListOptions {
+                cwd: Some("/proj".into()),
+            })
+            .await
+            .expect("list");
+        assert_eq!(listed.len(), 1);
+
+        r.delete_by_jsonl_metadata(&listed[0])
+            .await
+            .expect("delete");
+
+        let lock_path = format!("{}.lock", listed[0].path);
+        assert!(
+            !fs.exists(&lock_path, None).await.expect("exists check"),
+            "delete must remove the writer-lease fence file, not just the journal"
+        );
     }
 
     #[tokio::test]
