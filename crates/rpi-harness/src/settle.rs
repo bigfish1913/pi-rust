@@ -1185,14 +1185,10 @@ impl SettlingEmitter {
             // listeners. A retry reopens admission on its own AgentStart.
             match &event {
                 AgentEvent::AgentStart => {
-                    harness
-                        .set_active_prompt_admission(&state.run_id, true)
-                        .await;
+                    harness.open_active_prompt_attempt(&state.run_id).await;
                 }
                 AgentEvent::AgentEnd { .. } => {
-                    harness
-                        .set_active_prompt_admission(&state.run_id, false)
-                        .await;
+                    harness.close_active_prompt_attempt(&state.run_id).await;
                 }
                 _ => {}
             }

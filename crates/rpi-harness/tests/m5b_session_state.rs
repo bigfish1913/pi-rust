@@ -493,6 +493,7 @@ fn legacy_closed_queue_records(kind: QueueKind) -> Vec<LaneRecord> {
             base: rec_base("enqueue-1", 2, "main"),
             queue: kind,
             run_id: Some("run-1".into()),
+            active_prompt_attempt: None,
             target: provisioned_json(msg_provisioned("queue-1", user_message("queued"))),
         }),
         operation_finished(3, "finish-1", "run-1"),
@@ -570,6 +571,7 @@ fn reducer_finish_barrier_still_rejects_new_enqueues_and_usage() {
             base: rec_base("late-enqueue", 4, "main"),
             queue: QueueKind::FollowUp,
             run_id: Some("run-1".into()),
+            active_prompt_attempt: None,
             target: provisioned_json(msg_provisioned("queue-2", user_message("late"))),
         }),
         LaneRecord::Usage(UsageRecord {
@@ -663,6 +665,7 @@ fn reducer_queue_after_abort() {
         base: rec_base("q-3", 3, "main"),
         queue: QueueKind::Steer,
         run_id: Some("run-1".to_string()),
+        active_prompt_attempt: None,
         target,
     });
     let slice = recovery_slice(

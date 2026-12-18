@@ -3258,10 +3258,18 @@ async fn rpc_get_queue(
         let Some(entry_id) = record.target.get("id").and_then(|value| value.as_str()) else {
             continue;
         };
+        // Check attempt liveness before looking up the committed entry. Delivery
+        // releases the reservation only after its entry is visible in storage.
+        let expired = record
+            .active_prompt_attempt
+            .as_deref()
+            .is_some_and(|attempt| !harness.active_prompt_attempt(attempt, entry_id));
         let (status, completed_seq) = if let Some(seq) = cancelled.get(entry_id) {
             ("cancelled", Some(*seq))
         } else if let Some(entry) = harness.get_entry(entry_id).await.ok().flatten() {
             ("consumed", Some(entry.base().seq))
+        } else if expired {
+            ("cancelled", None)
         } else {
             ("queued", None)
         };
@@ -6050,6 +6058,120 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rpc_require_active_steer_queues_during_an_attempt() {
         rpc_streaming_prompt_at_attempt_boundary(false, false, "steer", true, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_active_only_steer_expires_when_the_attempt_stops() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        #[derive(Default)]
+        struct AttemptBarrier {
+            seen: AtomicBool,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl rpi_agent::AgentEmitter for AttemptBarrier {
+            fn emit(
+                &self,
+                event: rpi_agent::AgentEvent,
+            ) -> futures::future::BoxFuture<'static, ()> {
+                let at_boundary = matches!(event, rpi_agent::AgentEvent::TurnEnd { .. });
+                if at_boundary && !self.seen.swap(true, Ordering::SeqCst) {
+                    self.entered.notify_one();
+                    let release = self.release.clone();
+                    return Box::pin(async move { release.notified().await });
+                }
+                Box::pin(async {})
+            }
+        }
+
+        let provider = rpi_ai::providers::faux::FauxProvider::new(
+            rpi_ai::providers::faux::FauxScript::new()
+                .with_text("first reply")
+                .with_text("second reply"),
+        );
+        let harness = AgentHarness::create(rpi_harness::types::AgentHarnessOptions {
+            model: provider.default_model().clone(),
+            models: vec![provider.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let barrier = Arc::new(AttemptBarrier::default());
+        harness
+            .set_agent_emitter(Some(barrier.clone()))
+            .await
+            .unwrap();
+        let (mut client, output, task) =
+            start_test_rpc(harness.clone(), rpi_extensions::UiDialogMailbox::new());
+        client.write_all(b"{\"type\":\"prompt\",\"id\":\"first\",\"message\":\"first\",\"streamingBehavior\":\"followUp\"}\n").await.unwrap();
+        let first = output
+            .wait_for(|frame| frame["type"] == "response" && frame["id"] == "first")
+            .await;
+        assert_eq!(first["success"], true);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            barrier.entered.notified(),
+        )
+        .await
+        .unwrap();
+        harness.request_stop_round();
+        let late_prompt = serde_json::json!({
+            "type": "prompt",
+            "id": "late",
+            "message": "late",
+            "streamingBehavior": "steer",
+            "requireActive": true,
+        });
+        client
+            .write_all(format!("{late_prompt}\n").as_bytes())
+            .await
+            .unwrap();
+        let reply = output
+            .wait_for(|frame| frame["type"] == "response" && frame["id"] == "late")
+            .await;
+        assert_eq!(reply["success"], true, "{reply}");
+        assert_eq!(reply["data"]["disposition"], "queued");
+        let entry_id = reply["data"]["entryId"].as_str().unwrap();
+        barrier.release.notify_one();
+        output
+            .wait_for(|frame| frame["type"] == "agent_settled" && frame["requestId"] == "first")
+            .await;
+        assert_eq!(provider.state().call_count.load(Ordering::SeqCst), 1);
+        let lane = harness.lane("main");
+        assert!(lane.queued_messages().await.unwrap().steering.is_empty());
+        let queue = rpc_get_queue(
+            &lane,
+            &harness,
+            &serde_json::json!({"includeCompleted":true}),
+        )
+        .await
+        .unwrap();
+        let expired = queue["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["entryId"] == entry_id)
+            .unwrap();
+        assert_eq!(expired["status"], "cancelled", "{expired}");
+        assert!(expired["completedSeq"].is_number(), "{expired}");
+        client
+            .write_all(b"{\"type\":\"prompt\",\"id\":\"next\",\"message\":\"new explicit run\"}\n")
+            .await
+            .unwrap();
+        output
+            .wait_for(|frame| frame["type"] == "agent_settled" && frame["requestId"] == "next")
+            .await;
+        let entries = harness
+            .session()
+            .find_entries_on_branch(&Default::default(), &Default::default())
+            .await
+            .unwrap();
+        assert!(!entries.iter().any(|entry| entry.base().id == entry_id));
+        assert_eq!(provider.state().call_count.load(Ordering::SeqCst), 2);
+        client.write_all(b"{\"type\":\"stop\"}\n").await.unwrap();
+        assert_eq!(task.await.unwrap(), 0);
     }
 
     async fn rpc_streaming_prompt_at_attempt_boundary(
