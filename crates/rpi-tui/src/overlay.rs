@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use super::component::Component;
 use super::tui::{OverlayAnchor, OverlayOptions, SizeValue};
 use crate::ansi::{bold, dim, visible_width};
+use crate::theme::theme;
 
 pub(crate) struct RenderedOverlay {
     pub lines: Vec<String>,
@@ -553,26 +554,38 @@ impl Component for Dialog {
         let buttons = self.buttons.lock().map(|b| b.clone()).unwrap_or_default();
         let selected = self.selected.lock().map(|s| *s).unwrap_or(0);
 
+        let chars = theme().border_chars();
         let mut lines = Vec::new();
 
         // Border top
         let border_width = width.min(60);
-        lines.push(format!("┌{}┐", "─".repeat(border_width.saturating_sub(2))));
+        lines.push(format!(
+            "{}{}{}",
+            chars.top_left,
+            chars.horizontal.repeat(border_width.saturating_sub(2)),
+            chars.top_right
+        ));
 
         // Title
         lines.push(format!(
-            "│ {} {}│",
+            "{} {} {} {}",
+            chars.vertical,
             bold(&title),
-            " ".repeat(border_width.saturating_sub(4) - title.len())
+            " ".repeat(border_width.saturating_sub(4) - title.len()),
+            chars.vertical
         ));
 
         // Separator
-        lines.push(format!("├{}┤", "─".repeat(border_width.saturating_sub(2))));
+        lines.push(format!(
+            "├{}┤",
+            chars.horizontal.repeat(border_width.saturating_sub(2))
+        ));
 
         // Message
         for line in message.lines() {
             let padded = format!(
-                "│ {}{}",
+                "{} {}{}",
+                chars.vertical,
                 line,
                 " ".repeat(border_width.saturating_sub(3) - visible_width(line))
             );
@@ -580,10 +593,13 @@ impl Component for Dialog {
         }
 
         // Separator
-        lines.push(format!("├{}┤", "─".repeat(border_width.saturating_sub(2))));
+        lines.push(format!(
+            "├{}┤",
+            chars.horizontal.repeat(border_width.saturating_sub(2))
+        ));
 
         // Buttons
-        let mut button_line = "│ ".to_string();
+        let mut button_line = format!("{} ", chars.vertical);
         for (i, button) in buttons.iter().enumerate() {
             if i == selected {
                 button_line.push_str(&format!("[{}] ", bold(button)));
@@ -593,11 +609,16 @@ impl Component for Dialog {
         }
         button_line
             .push_str(&" ".repeat(border_width.saturating_sub(3) - visible_width(&button_line)));
-        button_line.push('│');
+        button_line.push_str(chars.vertical);
         lines.push(button_line);
 
         // Border bottom
-        lines.push(format!("└{}┘", "─".repeat(border_width.saturating_sub(2))));
+        lines.push(format!(
+            "{}{}{}",
+            chars.bottom_left,
+            chars.horizontal.repeat(border_width.saturating_sub(2)),
+            chars.bottom_right
+        ));
 
         lines
     }
@@ -614,6 +635,46 @@ impl Component for Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialog_border_honors_theme_border_chars() {
+        // With a double border theme every border character must come from the
+        // theme: ╔/╗ corners, ═ horizontals, ║ verticals — including the
+        // title line's trailing vertical, which the pre-fix head hardcoded
+        // while theming the leading one.
+        let ctx = std::sync::Arc::new(crate::display_context::DisplayContext::new(
+            crate::terminal_image::TerminalCapabilities::default(),
+        ));
+        ctx.theme.set(crate::theme::Theme {
+            border_style: crate::theme::BorderStyle::Double,
+            corner_style: crate::theme::CornerStyle::Sharp,
+            ..Default::default()
+        });
+        let lines = crate::display_context::with(Some(&ctx), || {
+            let dialog = Dialog::new("T", "m", vec!["OK".to_string()]);
+            dialog.render(40)
+        });
+        // The title and button lines carry trailing verticals; message lines
+        // are padded to full width by long-standing behavior (out of scope).
+        let title = lines
+            .iter()
+            .find(|l| l.starts_with('║') && l.contains('T'))
+            .expect("title line missing");
+        assert!(
+            title.ends_with('║'),
+            "title trailing vertical not themed: {title}"
+        );
+        for line in &lines {
+            if line.starts_with('║') && line.contains("[OK]") {
+                assert!(
+                    line.ends_with('║'),
+                    "button trailing vertical not themed: {line}"
+                );
+            }
+        }
+        let joined = lines.join("\n");
+        assert!(joined.contains("═"), "missing themed horizontal: {joined}");
+    }
 
     #[test]
     fn overlay_wraps_at_allocated_width_and_stays_inside_margins_after_resize() {

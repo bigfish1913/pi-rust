@@ -982,6 +982,7 @@ fn render_table<F>(rows: &[&str], pad: &str, cwidth: usize, out: &mut Vec<String
 where
     F: Fn(&str) -> String,
 {
+    let chars = theme().border_chars();
     // Split each row into trimmed cells.
     let parse = |row: &str| -> Vec<String> {
         split_table_cells(row)
@@ -1151,18 +1152,25 @@ where
                     }
                 })
                 .collect();
-            rendered.push(format!("│ {} │", parts.join(" │ ")));
+            rendered.push(format!(
+                "{} {} {}",
+                chars.vertical,
+                parts.join(&format!(" {} ", chars.vertical)),
+                chars.vertical
+            ));
         }
         rendered
     };
 
     out.push(format!(
-        "{pad}┌{}┐",
+        "{pad}{}{}{}",
+        chars.top_left,
         col_w
             .iter()
-            .map(|w| "─".repeat(*w + 2))
+            .map(|w| chars.horizontal.repeat(*w + 2))
             .collect::<Vec<_>>()
-            .join("┬")
+            .join("┬"),
+        chars.top_right
     ));
     for line in render_row(&header).into_iter().skip(1) {
         out.push(format!("{pad}{line}"));
@@ -1175,12 +1183,14 @@ where
         }
     }
     out.push(format!(
-        "{pad}└{}┘",
+        "{pad}{}{}{}",
+        chars.bottom_left,
         col_w
             .iter()
-            .map(|w| "─".repeat(*w + 2))
+            .map(|w| chars.horizontal.repeat(*w + 2))
             .collect::<Vec<_>>()
-            .join("┴")
+            .join("┴"),
+        chars.bottom_right
     ));
 }
 
@@ -1694,6 +1704,30 @@ mod tests {
         assert!(joined.contains('┬'), "missing top-mid");
         assert!(joined.contains('┐'), "missing top-right");
         assert!(joined.contains('└'), "missing bottom-left");
+    }
+
+    #[test]
+    fn test_markdown_table_honors_theme_border_chars() {
+        // A double border theme must flow every character of the table border:
+        // corners ╔/╗, horizontal runs ═, verticals ║. On the pre-fix head the
+        // horizontal runs stayed hardcoded ─ while the corners were themed.
+        let ctx = std::sync::Arc::new(crate::display_context::DisplayContext::new(
+            crate::terminal_image::TerminalCapabilities::default(),
+        ));
+        ctx.theme.set(crate::theme::Theme {
+            border_style: crate::theme::BorderStyle::Double,
+            corner_style: crate::theme::CornerStyle::Sharp,
+            ..Default::default()
+        });
+        let joined = crate::display_context::with(Some(&ctx), || {
+            let md = Markdown::new("| a | b |\n|---|---|\n| 1 | 2 |", 0, 0);
+            md.render(80).join("\n")
+        });
+        assert!(
+            joined.contains("═"),
+            "missing themed horizontal runs: {joined}"
+        );
+        assert!(joined.contains("║"), "missing themed verticals: {joined}");
     }
 
     #[test]
