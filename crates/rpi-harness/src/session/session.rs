@@ -2616,6 +2616,7 @@ mod tests {
                         base: base("enqueue-record"),
                         queue,
                         run_id: None,
+                        active_prompt_attempt: None,
                         target,
                     }))
                     .await

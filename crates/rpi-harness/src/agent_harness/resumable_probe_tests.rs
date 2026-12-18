@@ -83,6 +83,7 @@ impl Probe {
                 },
                 queue,
                 run_id: None,
+                active_prompt_attempt: None,
                 target,
             }))
             .await

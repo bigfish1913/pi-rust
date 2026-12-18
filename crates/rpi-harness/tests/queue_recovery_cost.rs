@@ -39,6 +39,7 @@ fn enqueue(id: &str, seq: u64, text: &str) -> LaneRecord {
         base: base(format!("enqueue-{id}"), seq),
         queue: QueueKind::Steer,
         run_id: None,
+        active_prompt_attempt: None,
         target,
     })
 }

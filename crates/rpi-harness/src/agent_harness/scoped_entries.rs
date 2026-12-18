@@ -238,6 +238,7 @@ impl AgentHarness {
                             base: self.record_base(),
                             queue: QueueKind::Context,
                             run_id: None,
+                            active_prompt_attempt: None,
                             target,
                         }),
                         revision,
