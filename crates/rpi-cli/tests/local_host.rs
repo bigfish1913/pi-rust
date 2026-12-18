@@ -291,7 +291,8 @@ async fn local_host_opens_sessions_after_the_installed_binary_is_replaced() {
     std::fs::write(&replacement, "#!/bin/sh\nexit 2\n").unwrap();
     std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    let mut daemon = Command::new(&executable)
+    let mut command = Command::new(&executable);
+    command
         .arg("__rpi_local_host")
         .current_dir(root.path())
         .env("HOME", root.path())
@@ -299,9 +300,19 @@ async fn local_host_opens_sessions_after_the_installed_binary_is_replaced() {
         .env("RPI_CODING_AGENT_SESSION_DIR", root.path().join("sessions"))
         .env("RPI_OFFLINE", "1")
         .env_remove("RPI_EXTENSIONS_DIR")
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+        .kill_on_drop(true);
+    let mut result = command.spawn();
+    // Parallel tests can briefly inherit the copy's writable descriptor
+    // across fork before exec closes it, even after std::fs::copy returns.
+    for _ in 0..5 {
+        if !matches!(&result, Err(error) if error.raw_os_error() == Some(nix::errno::Errno::ETXTBSY as i32))
+        {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+        result = command.spawn();
+    }
+    let mut daemon = result.unwrap();
     let pid = daemon.id().unwrap();
     let socket = agent.join("local-host-v1/rpc.sock");
     timeout(Duration::from_secs(20), async {
