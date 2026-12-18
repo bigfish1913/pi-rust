@@ -1595,7 +1595,30 @@ where
                         continue;
                     }
                 };
+                #[cfg(test)]
+                steer_gap_test::pause(id.as_str().unwrap_or_default()).await;
                 let mut submitted = submitted_prompts.lock().await;
+                // `requireActive`: a steer meant for the running turn must
+                // not start a run of its own when the turn ended an instant ago, between
+                // the inactive mark and `agent_settled`. The run task clears `run_active`
+                // while holding `submitted`, so only a check made under that lock cannot
+                // be overtaken by the clear and then start a run with the swap below.
+                if kind == "prompt"
+                    && msg.get("requireActive").and_then(|v| v.as_bool()) == Some(true)
+                    && !run_active.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    drop(submitted);
+                    write_line(
+                        &stdout,
+                        &rpc_protocol::response(
+                            Some(id),
+                            &kind,
+                            Err("no active run to steer".into()),
+                        ),
+                    )
+                    .await;
+                    continue;
+                }
                 if run_active.swap(true, std::sync::atomic::Ordering::AcqRel) {
                     let result = if let ("prompt", Some(behavior), Some(entries)) =
                         (kind.as_str(), behavior, submitted.as_mut())
@@ -4267,6 +4290,24 @@ mod native_dispatch_tests;
 #[path = "modes/transcript_page_tests.rs"]
 mod transcript_page_tests;
 
+/// Test gap between a prompt's arrival and the run-slot lock, to force the ordering of the `requireActive` check.
+#[cfg(test)]
+mod steer_gap_test {
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+    pub(super) static GAP: Mutex<Option<(Arc<Notify>, Arc<Notify>)>> = Mutex::new(None);
+    pub(super) async fn pause(id: &str) {
+        if id != "steer-gap" {
+            return;
+        }
+        let gap = GAP.lock().unwrap().take();
+        if let Some((entered, release)) = gap {
+            entered.notify_one();
+            release.notified().await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5834,6 +5875,131 @@ mod tests {
             .await;
         client
             .write_all(b"{\"type\":\"stop\",\"id\":2}\n")
+            .await
+            .unwrap();
+        assert_eq!(task.await.unwrap(), 0);
+    }
+
+    /// The turn settles after the steer was received but before the run slot is locked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_require_active_steer_is_refused_when_the_run_ends_before_the_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncWriteExt;
+        #[derive(Default)]
+        struct EndBarrier {
+            seen: AtomicBool,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl rpi_agent::AgentEmitter for EndBarrier {
+            fn emit(
+                &self,
+                event: rpi_agent::AgentEvent,
+            ) -> futures::future::BoxFuture<'static, ()> {
+                if matches!(event, rpi_agent::AgentEvent::AgentEnd { .. })
+                    && !self.seen.swap(true, Ordering::SeqCst)
+                {
+                    self.entered.notify_one();
+                    let release = self.release.clone();
+                    return Box::pin(async move { release.notified().await });
+                }
+                Box::pin(async {})
+            }
+        }
+        let provider = rpi_ai::providers::faux::FauxProvider::new(
+            rpi_ai::providers::faux::FauxScript::new()
+                .with_text("first")
+                .with_text("extra"),
+        );
+        let harness = AgentHarness::create(rpi_harness::types::AgentHarnessOptions {
+            model: provider.default_model().clone(),
+            models: vec![provider.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let barrier = Arc::new(EndBarrier::default());
+        harness
+            .set_agent_emitter(Some(barrier.clone()))
+            .await
+            .unwrap();
+        let (entered, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        *steer_gap_test::GAP.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let (mut client, output, task) =
+            start_test_rpc(harness.clone(), rpi_extensions::UiDialogMailbox::new());
+        client
+            .write_all(b"{\"type\":\"prompt\",\"id\":\"first\",\"message\":\"first\",\"streamingBehavior\":\"followUp\"}\n")
+            .await
+            .unwrap();
+        output
+            .wait_for(|f| f["type"] == "response" && f["id"] == "first")
+            .await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            barrier.entered.notified(),
+        )
+        .await
+        .unwrap();
+        // The run is still active: the steer arrives, and waits in the gap before the lock.
+        client
+            .write_all(b"{\"type\":\"prompt\",\"id\":\"steer-gap\",\"message\":\"late\",\"streamingBehavior\":\"steer\",\"requireActive\":true}\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered.notified())
+            .await
+            .unwrap();
+        barrier.release.notify_one();
+        output.wait_for(|f| f["type"] == "agent_settled").await;
+        release.notify_one();
+        let reply = output
+            .wait_for(|f| f["type"] == "response" && f["id"] == "steer-gap")
+            .await;
+        assert_eq!(reply["status"], "error", "{reply}");
+        assert!(
+            reply["error"].as_str().unwrap().contains("no active run"),
+            "{reply}"
+        );
+        client
+            .write_all(b"{\"type\":\"stop\",\"id\":\"s\"}\n")
+            .await
+            .unwrap();
+        assert_eq!(task.await.unwrap(), 0);
+    }
+
+    /// A steer marked `requireActive` is refused, and starts no run, once the turn ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_require_active_steer_is_refused_when_idle() {
+        use tokio::io::AsyncWriteExt;
+        let provider = rpi_ai::providers::faux::FauxProvider::new(
+            rpi_ai::providers::faux::FauxScript::new().with_text("reply"),
+        );
+        let harness = AgentHarness::create(rpi_harness::types::AgentHarnessOptions {
+            model: provider.default_model().clone(),
+            models: vec![provider.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let (mut client, output, task) =
+            start_test_rpc(harness.clone(), rpi_extensions::UiDialogMailbox::new());
+        output.wait_for(|frame| frame["type"] == "ready").await;
+        client
+            .write_all(b"{\"type\":\"prompt\",\"id\":\"late\",\"message\":\"late\",\"streamingBehavior\":\"steer\",\"requireActive\":true}\n")
+            .await
+            .unwrap();
+        let reply = output
+            .wait_for(|frame| frame["type"] == "response" && frame["id"] == "late")
+            .await;
+        assert_eq!(reply["status"], "error", "{reply}");
+        assert!(
+            reply["error"].as_str().unwrap().contains("no active run"),
+            "{reply}"
+        );
+        client
+            .write_all(b"{\"type\":\"stop\",\"id\":\"s\"}\n")
             .await
             .unwrap();
         assert_eq!(task.await.unwrap(), 0);
