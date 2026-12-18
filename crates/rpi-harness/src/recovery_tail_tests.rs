@@ -165,6 +165,7 @@ async fn user_tip_crosses_pages_but_does_not_skip_an_assistant_or_context_marker
             },
             queue: QueueKind::Context,
             run_id: None,
+            active_prompt_attempt: None,
             target: serde_json::json!({"id":"user"}),
         }))
         .await
