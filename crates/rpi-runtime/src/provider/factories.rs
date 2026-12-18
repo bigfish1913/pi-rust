@@ -5,12 +5,14 @@ use super::*;
 use crate::config::Credential;
 use crate::credentials::OAuthRefresher;
 use crate::ProviderDeclaration as ProviderManifest;
+use std::collections::HashSet;
 
 trait ProviderFactory: Send + Sync {
     fn create(
         &self,
         provider_id: &str,
         models: Vec<Model>,
+        summary_models: HashSet<String>,
         settings: &crate::RuntimeSettings,
         values: &dyn ValueSource,
     ) -> Result<Arc<dyn Provider>, ResolveError>;
@@ -22,6 +24,7 @@ impl ProviderFactory for ProtocolFactory {
         &self,
         provider_id: &str,
         models: Vec<Model>,
+        summary_models: HashSet<String>,
         settings: &crate::RuntimeSettings,
         values: &dyn ValueSource,
     ) -> Result<Arc<dyn Provider>, ResolveError> {
@@ -43,14 +46,15 @@ impl ProviderFactory for ProtocolFactory {
                     models,
                 ))
             }
-            rpi_ai::Api::OpenaiResponses => {
-                Arc::new(OpenAiResponsesProvider::with_models_without_env_api_key(
+            rpi_ai::Api::OpenaiResponses => Arc::new(
+                OpenAiResponsesProvider::with_models_without_env_api_key(
                     provider_id,
                     None,
                     http,
                     models,
-                ))
-            }
+                )
+                .with_reasoning_summary_models(summary_models),
+            ),
             _ => unreachable!("only supported wire protocols are registered"),
         };
         Ok(provider)
@@ -63,6 +67,7 @@ impl ProviderFactory for ExtensionFactory {
         &self,
         _: &str,
         _: Vec<Model>,
+        _: HashSet<String>,
         _: &crate::RuntimeSettings,
         _: &dyn ValueSource,
     ) -> Result<Arc<dyn Provider>, ResolveError> {
@@ -162,7 +167,16 @@ impl RuntimeFactories {
         settings: &crate::RuntimeSettings,
         values: &dyn ValueSource,
     ) -> Result<(Arc<dyn Provider>, Arc<ExecutionBinding>), ResolveError> {
-        self.configure_with_oauth(provider_id, api, models, auth, None, settings, values)
+        self.configure_with_oauth(
+            provider_id,
+            api,
+            models,
+            auth,
+            None,
+            HashSet::new(),
+            settings,
+            values,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -173,6 +187,7 @@ impl RuntimeFactories {
         models: Vec<Model>,
         auth: RequestAuth,
         oauth: Option<OAuthLease>,
+        summary_models: HashSet<String>,
         settings: &crate::RuntimeSettings,
         values: &dyn ValueSource,
     ) -> Result<(Arc<dyn Provider>, Arc<ExecutionBinding>), ResolveError> {
@@ -188,6 +203,7 @@ impl RuntimeFactories {
         let inner = factory.create(
             provider_id,
             binding.descriptors().to_vec(),
+            summary_models,
             settings,
             values,
         )?;
@@ -368,6 +384,7 @@ mod tests {
             &self,
             _: &str,
             models: Vec<Model>,
+            _: HashSet<String>,
             _: &crate::RuntimeSettings,
             _: &dyn ValueSource,
         ) -> Result<Arc<dyn Provider>, ResolveError> {
@@ -457,6 +474,7 @@ mod tests {
                 vec![model],
                 auth,
                 Some(OAuthLease::new(refresher, expires)),
+                HashSet::new(),
                 &crate::RuntimeSettings::default(),
                 &BTreeMap::<String, String>::new(),
             )

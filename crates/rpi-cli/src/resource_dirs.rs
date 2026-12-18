@@ -394,6 +394,27 @@ pub fn project_extension_dirs(cwd: &Path) -> Vec<PathBuf> {
     project_resource_dirs(cwd, "extensions", ResourceKind::Extensions)
 }
 
+/// Extension directories named explicitly in project or global settings.
+/// Conventional `.rpi/extensions` and the default global directory are not
+/// included: those are optional and their absence is silent.
+pub(crate) fn configured_extension_dirs(
+    home: &crate::config::AgentHome,
+    cwd: &Path,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for (_, settings) in crate::settings::load_project_settings_with_paths(cwd) {
+        dirs.extend(configured_paths(&settings, cwd, ResourceKind::Extensions));
+    }
+    if let Some(global) = home.global_dir("extensions") {
+        dirs.extend(configured_global_dirs(
+            global,
+            ResourceKind::Extensions,
+            home.explicit_path(),
+        ));
+    }
+    dirs
+}
+
 pub fn global_extension_dirs() -> Vec<PathBuf> {
     global_extension_dirs_at(None)
 }

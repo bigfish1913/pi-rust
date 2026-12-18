@@ -735,3 +735,168 @@ async fn startup_retains_publication_guard_until_resource_discovery_finishes() {
         ["demo"]
     );
 }
+
+#[test]
+fn extension_installers_reject_mixed_ownership_and_allow_removing_old_snapshots() {
+    let (_dir, root, _) = fixture();
+    let root = root.canonicalize().unwrap();
+    let library = root.parent().unwrap().join(format!(
+        "{}demo_extension{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
+    let bytes = if cfg!(target_os = "macos") {
+        fs::read("/bin/echo").unwrap()
+    } else {
+        b"native test artifact".to_vec()
+    };
+    put(&library, &bytes);
+    let registry = root.join("native-packages.json");
+    let package = crate::install::InstalledNativePackage {
+        name: "demo_extension".into(),
+        version: "1.2.3".into(),
+        source: None,
+        prebuilt: None,
+        artifacts: Vec::new(),
+        retired_stable_artifacts: None,
+    };
+    let install_native = || {
+        crate::install::install_native_package_with_assets_at(
+            &root.join("extensions"),
+            &registry,
+            package.clone(),
+            std::slice::from_ref(&library),
+            &[],
+            true,
+        )
+    };
+    let snapshot_name = "demo-extension";
+    let install = options(
+        "install",
+        Kind::Extension,
+        snapshot_name,
+        Some(library.clone()),
+    );
+    let remove = options("remove", Kind::Extension, snapshot_name, None);
+    let inspect = options("inspect", Kind::Extension, &package.name, None);
+    let snapshot = root.join(Kind::Extension.target(snapshot_name));
+    mutate(&root, &install, None).unwrap();
+    let snapshot_bytes = fs::read(&snapshot).unwrap();
+    let snapshot_receipts = fs::read(root.join(RECEIPTS)).unwrap();
+    assert!(install_native().unwrap_err().contains("managed snapshot"));
+    assert!(!registry.exists());
+
+    fs::remove_file(&snapshot).unwrap();
+    let missing = catalog(&root, &inspect).unwrap();
+    let item = &missing["resources"][0];
+    assert!(item["observed"].is_null());
+    assert_eq!(item["installed"], true);
+    assert_eq!(item["selectable"]["extensions"], json!([]));
+    put(&snapshot, &snapshot_bytes);
+    mutate(&root, &remove, None).unwrap();
+
+    let native_paths = install_native().unwrap();
+    let native = catalog(&root, &inspect).unwrap();
+    assert_eq!(native["resources"][0]["path"], json!(&native_paths[0]));
+    assert!(mutate(&root, &install, None)
+        .unwrap_err()
+        .contains("rpi uninstall demo_extension"));
+    assert!(!snapshot.exists());
+
+    // Recreate a mixed install written by older rpi versions.
+    put(&snapshot, &snapshot_bytes);
+    put(root.join(RECEIPTS), &snapshot_receipts);
+    let mixed = catalog(&root, &inspect).unwrap();
+    assert_eq!(mixed["resources"].as_array().unwrap().len(), 2);
+    assert!(mixed["diagnostics"][0].as_str().unwrap().contains("both"));
+    mutate(&root, &remove, None).unwrap();
+    assert!(!snapshot.exists());
+    assert!(native_paths[0].is_file());
+    assert!(registry.is_file());
+
+    // A pre-ledger record can load the snapshot itself via crate-name fallback.
+    fs::remove_file(&native_paths[0]).unwrap();
+    let legacy_registry = json_bytes(&[package]).unwrap();
+    put(&registry, &legacy_registry);
+    put(&snapshot, &snapshot_bytes);
+    put(root.join(RECEIPTS), &snapshot_receipts);
+    assert_eq!(
+        crate::install::active_global_native_package_artifacts_at(&root).unwrap(),
+        vec![snapshot.clone()]
+    );
+    let shared = catalog(&root, &inspect).unwrap();
+    let resources = shared["resources"].as_array().unwrap();
+    assert_eq!(resources.len(), 2);
+    assert!(resources
+        .iter()
+        .all(|item| item["path"] == json!(&snapshot)));
+    assert!(mutate(&root, &remove, None)
+        .unwrap_err()
+        .contains("shared with native installation"));
+    assert_eq!(fs::read(&snapshot).unwrap(), snapshot_bytes);
+    assert_eq!(fs::read(root.join(RECEIPTS)).unwrap(), snapshot_receipts);
+    assert_eq!(fs::read(&registry).unwrap(), legacy_registry);
+}
+
+#[test]
+fn extension_inspect_resolves_registered_names_and_reports_missing_artifacts() {
+    let (_dir, root, _) = fixture();
+    let root = root.canonicalize().unwrap();
+    let active = format!(
+        "demo_extension-v1.2.3-{}{}",
+        "a".repeat(32),
+        std::env::consts::DLL_SUFFIX
+    );
+    let legacy = format!(
+        "{}old_extension{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let registry = root.join("native-packages.json");
+    put(
+        &registry,
+        json_bytes(&json!([
+            {"name": "demo-extension", "version": "1.2.3", "artifacts": [&active]},
+            {"name": "old-extension", "version": "0.1.0"}
+        ]))
+        .unwrap(),
+    );
+    let path = root.join("extensions").join(&active);
+    put(&path, b"active");
+    put(root.join("extensions").join(&legacy), b"legacy");
+    let inspect =
+        |name: &str| catalog(&root, &options("inspect", Kind::Extension, name, None)).unwrap();
+    let current = inspect("demo-extension");
+    let item = &current["resources"][0];
+    assert_eq!(current["resources"].as_array().unwrap().len(), 1);
+    assert_eq!(item["name"], "demo-extension");
+    assert_eq!(item["ownership"], "legacy-native");
+    assert_eq!(item["selectable"]["extensions"], json!([&path]));
+    assert_eq!(
+        inspect(path.file_stem().unwrap().to_str().unwrap()),
+        current
+    );
+    assert_eq!(
+        inspect("old-extension")["resources"][0]["ownership"],
+        "legacy-native"
+    );
+
+    fs::remove_file(root.join("extensions").join(&legacy)).unwrap();
+    let missing_legacy = inspect("old-extension");
+    let item = &missing_legacy["resources"][0];
+    assert!(item["path"].is_null());
+    assert_eq!(item["installed"], true);
+    assert_eq!(item["selectable"]["extensions"], json!([]));
+
+    fs::remove_file(&path).unwrap();
+    let missing = inspect("demo-extension");
+    let item = &missing["resources"][0];
+    assert_eq!(item["path"], json!(&path));
+    assert_eq!(item["installed"], true);
+    assert!(item["observed"].is_null());
+    assert_eq!(item["selectable"]["extensions"], json!([]));
+    assert!(item["diagnostics"][0]
+        .as_str()
+        .unwrap()
+        .contains("could not be observed"));
+}

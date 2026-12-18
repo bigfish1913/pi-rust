@@ -308,8 +308,8 @@ struct CommandContext {
     /// reads, export, or usage stats go through this instead of reaching into
     /// the harness directly, so the product surface is one object.
     session: Arc<crate::agent_session::AgentSession>,
-    /// Whether the live AgentEvent drain is available for this TUI session.
-    streaming: bool,
+    /// Receipt for all live events published before a prompt or skill returns.
+    event_barrier: Option<EventBarrier>,
 }
 
 /// One slash command.
@@ -1766,7 +1766,7 @@ pub(crate) async fn interactive_tui_with_terminal(
         scoped_models,
         cwd.clone(),
     ));
-    let streaming = event_rx.is_some();
+    let (event_barrier, event_rx) = event_rx.map(EventDrain::new).unzip();
     let ctx = Arc::new(CommandContext {
         tui: tui.clone(),
         terminal: terminal.clone(),
@@ -1781,7 +1781,7 @@ pub(crate) async fn interactive_tui_with_terminal(
         startup_context,
         reload_context: Arc::new(reload_context.clone()),
         session: agent_session.clone(),
-        streaming,
+        event_barrier: event_barrier.clone(),
     });
 
     // The editor owns this callback, and the context owns the editor.
@@ -3477,7 +3477,7 @@ pub(crate) async fn interactive_tui_with_terminal(
             true,
             &tui,
             &state,
-            drain_handle.is_some(),
+            event_barrier.as_ref(),
             Vec::new(),
         )
         .await;
@@ -3500,7 +3500,7 @@ pub(crate) async fn interactive_tui_with_terminal(
             false,
             &tui,
             &state,
-            drain_handle.is_some(),
+            event_barrier.as_ref(),
             std::mem::take(&mut images),
         )
         .await;
@@ -3601,7 +3601,7 @@ pub(crate) async fn interactive_tui_with_terminal(
                     false,
                     &tui,
                     &state,
-                    drain_handle.is_some(),
+                    event_barrier.as_ref(),
                     prompt_images,
                 )
                 .await;
