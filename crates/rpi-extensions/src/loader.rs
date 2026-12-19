@@ -23,6 +23,7 @@ mod shared_images;
 pub use shared_images::SharedPluginImages;
 
 use crate::cleanup::PluginCleanupReporter;
+use crate::live_tools::LiveToolTable;
 use crate::registry::{ExtensionRegistry, RegistrationInventory, RegistrySnapshot};
 use crate::{
     enter_current_api, ActionBridge, HostApi, NullDiagnostics, PluginCleanupReceipt,
@@ -594,6 +595,9 @@ impl ExtensionSession {
         loaded_paths: Vec<PathBuf>,
         action_bridge: Option<Arc<ActionBridge>>,
     ) -> Self {
+        if let Some(bridge) = &action_bridge {
+            bridge.install_live_tools(&snapshot);
+        }
         Self {
             suggest_service: Arc::new(crate::suggest_service::SuggestService::new()),
             keepalive,
@@ -647,6 +651,22 @@ impl ExtensionSession {
         self.snapshot.as_deref()
     }
 
+    /// The session's runtime-mutable tool table, when a plugin bridge exists.
+    pub fn live_tools(&self) -> Option<Arc<LiveToolTable>> {
+        self.action_bridge
+            .as_ref()
+            .map(|bridge| Arc::clone(bridge.live_tools()))
+    }
+
+    /// Static snapshot tools plus tools registered at runtime, in order.
+    pub fn tools(&self) -> Vec<crate::registry::ExtensionTool> {
+        match (&self.snapshot, self.live_tools()) {
+            (Some(snapshot), Some(table)) => table.merged_tools(snapshot),
+            (Some(snapshot), None) => snapshot.tools().to_vec(),
+            (None, _) => Vec::new(),
+        }
+    }
+
     /// A shared (`Arc`) clone of the merged registry snapshot, for host code that
     /// must keep the snapshot alive beyond this session local — notably the
     /// [`ExtensionEmitter`](crate::ExtensionEmitter) installed into
@@ -684,7 +704,7 @@ impl ExtensionSession {
         if self.is_empty() {
             return None;
         }
-        let tools = self.snapshot.as_ref().map(|s| s.tools().len()).unwrap_or(0);
+        let tools = self.tools().len();
         Some(format!(
             "loaded {} plugin(s) ({} tool(s))",
             self.loaded_paths.len(),
@@ -880,6 +900,9 @@ fn load_session_mixed_impl(
     let mut keepalive = PluginKeepalive::new(Vec::new(), action_bridge.clone());
     keepalive.plugins = loaded;
     let snapshot = Arc::new(session_registry.snapshot());
+    if let Some(bridge) = &action_bridge {
+        bridge.install_live_tools(&snapshot);
+    }
     let keepalive = Arc::new(keepalive);
     ExtensionSession {
         suggest_service: Arc::new(crate::suggest_service::SuggestService::new()),
