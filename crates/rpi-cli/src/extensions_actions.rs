@@ -265,24 +265,22 @@ impl HarnessActionHost {
         self
     }
 
-    /// Publish the loaded extension registry so `ListCommands` can answer.
-    ///
-    /// `None` publishes "no extensions". A reload that ends with zero plugins
-    /// must publish that too: otherwise the previous snapshot stays cached and
-    /// removed extensions keep advertising their commands.
     /// Install the callback that refreshes the live harness after a plugin
     /// registers or removes a tool at runtime.
     pub(crate) fn set_tools_refresh(
         &self,
-        refresh: std::sync::Arc<
-            dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync,
-        >,
+        refresh: std::sync::Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>,
     ) {
         if let Ok(mut slot) = self.tools_refresh.write() {
             *slot = Some(refresh);
         }
     }
 
+    /// Publish the loaded extension registry so `ListCommands` can answer.
+    ///
+    /// `None` publishes "no extensions". A reload that ends with zero plugins
+    /// must publish that too: otherwise the previous snapshot stays cached and
+    /// removed extensions keep advertising their commands.
     pub(crate) fn publish_registry_impl(
         &self,
         snapshot: Option<std::sync::Arc<rpi_extensions::RegistrySnapshot>>,
