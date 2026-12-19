@@ -357,6 +357,8 @@ impl HostApi {
             register_autocomplete_provider: Some(trampoline_register_autocomplete_provider),
             register_command_completions: Some(trampoline_register_command_completions),
             register_argument_suggester: Some(trampoline_register_argument_suggester),
+            register_tool_live: None,
+            unregister_tool_live: None,
             runtime_action: runtime_action_fn,
             dispatch_event: Some(trampoline_dispatch_event),
             user_data: ud,
