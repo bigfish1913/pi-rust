@@ -198,6 +198,20 @@ pub extern "C" fn rpi_plugin_shared_sessions_v1() {}
   都应初始化自己的状态，避免把宿主上下文、取消标记或会话资源放进全局单例。替换插件
   文件后，新注册可使用新映像，仍在使用旧映像的注册继续保有各自的引用。
 
+### 工具注册时机与动态工具
+
+工具（以及命令、Provider、渲染器、事件处理器等）只能在 `rpi_plugin_register`
+调用期间通过 `PluginApi` 注册。宿主在注册返回后把注册表冻结为会话快照；
+注册之后再调用 `register_tool` 会返回 `-1`，目前也没有注销工具槽位。
+`SetActiveTools` runtime action 只能在已注册工具之间切换启用集合，不能新增或删除 schema。
+
+需要动态工具清单（例如 MCP 服务端随 `tools/list` 变化）的扩展，现在应注册一组稳定的
+通用分发工具，把动态清单放在参数或资源里，例如 `rpi-mcp-adapter` 的
+`mcp_list` / `mcp_call` / `mcp_resource`。不要在 `rpi_plugin_register` 里做网络或
+长时间子进程发现：注册是同步的，耗时会计入启动时间，并阻塞同批插件加载。
+运行时动态增删工具的 ABI 方案仍在讨论（见 [issue #703](https://github.com/bigfish1913/pi-rust/issues/703)）；
+扩展应保持能力检测，缺少新槽位时继续使用通用分发工具。
+
 ### 能力检测
 
 每个注册槽位都是 `Option`。注册前检查 vtable slot 是否为 `Some`，缺失时返回
