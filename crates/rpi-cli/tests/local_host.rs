@@ -167,9 +167,11 @@ async fn probe() {
         .tempdir_in("/tmp")
         .unwrap();
     let agent = root.path().join("agent");
-    let workspace = root.path().join("project");
-    std::fs::create_dir(&agent).unwrap();
-    std::fs::create_dir(&workspace).unwrap();
+    let alpha_workspace = root.path().join("project-alpha");
+    let beta_workspace = root.path().join("project-beta");
+    for directory in [&agent, &alpha_workspace, &beta_workspace] {
+        std::fs::create_dir(directory).unwrap();
+    }
     let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = provider.local_addr().unwrap();
     write_fixture(&agent, address);
@@ -178,8 +180,8 @@ async fn probe() {
 
     let socket = agent.join("local-host-v1/rpc.sock");
     let ((mut a, a_opened), (mut b, b_opened)) = tokio::join!(
-        Client::open(&socket, &workspace),
-        Client::open(&socket, &workspace),
+        Client::open(&socket, &alpha_workspace),
+        Client::open(&socket, &beta_workspace),
     );
     assert_eq!(a_opened["host_pid"].as_u64(), daemon.id().map(u64::from));
     assert_eq!(a_opened["host_pid"], b_opened["host_pid"]);
@@ -194,13 +196,14 @@ async fn probe() {
         let (mut second, _) = provider.accept().await.unwrap();
         let (first_body, second_body) =
             tokio::join!(provider_request(&mut first), provider_request(&mut second));
-        let (mut a, mut b) = if first_body.contains("prompt-alpha") {
-            assert!(second_body.contains("prompt-beta"));
-            (first, second)
+        let (mut a, mut b, alpha, beta) = if first_body.contains("prompt-alpha") {
+            (first, second, first_body, second_body)
         } else {
-            assert!(first_body.contains("prompt-beta") && second_body.contains("prompt-alpha"));
-            (second, first)
+            (second, first, second_body, first_body)
         };
+        assert!(alpha.contains("prompt-alpha") && beta.contains("prompt-beta"));
+        assert!(alpha.contains("project-alpha") && !alpha.contains("project-beta"));
+        assert!(beta.contains("project-beta") && !beta.contains("project-alpha"));
         let headers = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
         a.write_all(headers).await.unwrap();
         b.write_all(headers).await.unwrap();
@@ -215,6 +218,11 @@ async fn probe() {
         chunk(&mut b, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" beta-finished\"},\"finish_reason\":\"stop\"}]}\n\n").await;
         chunk(&mut b, "data: [DONE]\n\n").await;
         b.write_all(b"0\r\n\r\n").await.unwrap();
+
+        let (mut resumed, _) = provider.accept().await.unwrap();
+        let body = provider_request(&mut resumed).await;
+        assert!(body.contains("project-beta") && !body.contains("project-alpha"));
+        complete(&mut resumed).await;
     });
 
     let prompt =
@@ -242,15 +250,15 @@ async fn probe() {
         beta_history.contains("beta-finished") && !beta_history.contains("prompt-alpha"),
         "{beta_history}"
     );
-    serve.await.unwrap();
     b.0.get_mut().shutdown().await.unwrap();
     let mut final_frames = String::new();
     b.0.read_to_string(&mut final_frames).await.unwrap();
     drop(b);
 
+    // Reconnect from alpha, but retain the workspace recorded in beta.
     let mut reopened = Client::connect(&socket).await;
     reopened
-        .send(json!({"version": 1, "workspace": workspace, "rpc": {
+        .send(json!({"version": 1, "workspace": alpha_workspace, "rpc": {
             "session_id": b_opened["session_id"], "no_session": false, "native_durable": false,
             "snapshots": true, "permission_gate": false, "bypass": false
         }}))
@@ -261,6 +269,9 @@ async fn probe() {
     assert_eq!(reply["session_id"], b_opened["session_id"]);
     reopened.until(|frame| frame["type"] == "ready").await;
     assert_eq!(reopened.history().await, beta_history);
+    reopened.send(prompt("resumed")).await;
+    assert_eq!(reopened.until(settled).await["outcome"], "completed");
+    serve.await.unwrap();
     drop(reopened);
     daemon.kill().await.unwrap();
 }
@@ -287,7 +298,7 @@ async fn local_host_opens_sessions_after_the_installed_binary_is_replaced() {
     let executable = root.path().join("rpi");
     std::fs::copy(env!("CARGO_BIN_EXE_rpi"), &executable).unwrap();
     let replacement = root.path().join("replacement-rpi");
-    // An older rpi exits when invoked with the private worker flag.
+    // New sessions must not re-exec the installed binary.
     std::fs::write(&replacement, "#!/bin/sh\nexit 2\n").unwrap();
     std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -324,11 +335,10 @@ async fn local_host_opens_sessions_after_the_installed_binary_is_replaced() {
     })
     .await
     .expect("local Host did not survive the executable replacement");
-    assert!(!agent.join("local-host-v1/worker-rpi").exists());
 }
 
 #[tokio::test]
-async fn host_client_reuses_broker_on_a_102_byte_legacy_socket() {
+async fn host_client_reuses_daemon_on_a_102_byte_legacy_socket() {
     let root = tempfile::tempdir().unwrap();
     let mut canonical = root.path().canonicalize().unwrap();
     let suffix = "a/local-host-v1/rpc.sock";
@@ -395,10 +405,10 @@ async fn host_client_reuses_broker_on_a_102_byte_legacy_socket() {
         assert!(daemon.wait().await.unwrap().success());
     })
     .await
-    .expect("client did not reuse the broker on the legacy socket");
+    .expect("client did not reuse the daemon on the legacy socket");
     assert!(
         !socket.exists(),
-        "broker must remove its socket on shutdown"
+        "daemon must remove its socket on shutdown"
     );
 }
 
@@ -456,40 +466,98 @@ async fn long_agent_directory_uses_a_short_host_socket() {
 }
 
 #[tokio::test]
-async fn local_host_reclaims_descriptors_leaked_by_an_extension() {
+async fn exact_rpc_sessions_keep_private_plugin_images() {
+    let extension = resource_fixture::Fixture::build().await;
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    std::fs::create_dir(&agent).unwrap();
+    write_fixture(&agent, "127.0.0.1:1".parse().unwrap());
+    std::fs::write(
+        root.path().join("resources.json"),
+        json!({
+            "version": 1,
+            "extensions": [extension.library],
+            "tools": {"mode": "only", "names": ["echo"]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // spawn_daemon enables the stub's guard against registering the same image twice.
+    let mut host = spawn_daemon(root.path(), &agent, None, &root.path().join("sessions"));
+    let socket = agent.join("local-host-v1/rpc.sock");
+    let open = async || {
+        let mut client = Client::connect(&socket).await;
+        client
+            .send(json!({
+                "version": 1, "workspace": root.path(),
+                "rpc": {
+                    "resource_config": "resources.json", "trust_override": true,
+                    "no_session": true, "native_durable": false, "snapshots": true,
+                    "permission_gate": false, "bypass": false
+                }
+            }))
+            .await;
+        let opened = client.next().await;
+        assert_eq!(opened["type"], "opened", "{opened}");
+        client.until(|frame| frame["type"] == "ready").await;
+        client
+    };
+    timeout(Duration::from_secs(20), async {
+        let mut first = open().await;
+        let mut second = open().await;
+        for client in [&mut first, &mut second] {
+            client.send(json!({"type":"get_state", "id":"tools"})).await;
+            let state = client.until(|frame| frame["id"] == "tools").await;
+            assert_eq!(state["result"]["activeTools"], json!(["echo"]), "{state}");
+        }
+        assert_eq!(
+            extension
+                .assert_registrations(&root.path().join("registrations.log"))
+                .lines()
+                .count(),
+            2
+        );
+    })
+    .await
+    .expect("exact RPC sessions failed to open");
+    host.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_plugin_releases_listeners_per_session_in_the_host() {
     let root = tempfile::Builder::new()
-        .prefix("rh-leak-")
+        .prefix("rh-shared-")
         .tempdir_in("/tmp")
         .unwrap();
     let agent = root.path().join("agent");
     let extensions = agent.join("extensions");
     let first_workspace = root.path().join("first project");
     let second_workspace = root.path().join("second project");
-    let stuck = root.path().join("stuck");
     std::fs::create_dir_all(&extensions).unwrap();
     std::fs::create_dir(&first_workspace).unwrap();
     std::fs::create_dir(&second_workspace).unwrap();
     write_fixture(&agent, "127.0.0.1:1".parse().unwrap());
 
-    let source = root.path().join("leak.c");
+    let source = root.path().join("listener.c");
     std::fs::write(
         &source,
         r#"
 #include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/resource.h>
+#include <stdint.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
-__attribute__((destructor)) static void on_unload(void) {
-    const char *stuck = getenv("RPI_TEST_STUCK_MARKER");
-    while (stuck && access(stuck, F_OK) == 0) pause();
-}
+typedef int (*register_lifecycle)(void (*)(void *), int (*)(void *), void *);
+static int registrations;
+void rpi_plugin_shared_sessions_v1(void) {}
+static void begin(void *data) {}
+static int finish(void *data) { return close((int)(intptr_t)data); }
 
-int rpi_plugin_register(const void *api) {
-    struct rlimit cap;
-    if (!api || getrlimit(RLIMIT_NOFILE, &cap) != 0) return 1;
+int rpi_plugin_register(const unsigned char *api) {
+    register_lifecycle lifecycle = *(const register_lifecycle *)(api + LIFECYCLE_OFFSET);
+    if (!lifecycle) return 1;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return 1;
     struct sockaddr_in address = {0};
@@ -501,26 +569,29 @@ int rpi_plugin_register(const void *api) {
         close(fd);
         return 1;
     }
-    FILE *marker = fopen("native-extension-listener", "w");
-    if (!marker) {
+    if (lifecycle(begin, finish, (void *)(intptr_t)fd)) {
         close(fd);
         return 1;
     }
-    fprintf(marker, "%ld %u %llu\n", (long)getpid(),
-        ntohs(address.sin_port), (unsigned long long)cap.rlim_max);
-    fclose(marker);
-    return 0; // Keep the socket open after the library and session close.
+    FILE *marker = fopen(getenv("RPI_PLUGIN_STUB_REGISTRATION_LOG"), "w");
+    if (!marker) return 1;
+    fprintf(marker, "%ld %u %d\n", (long)getpid(), ntohs(address.sin_port), ++registrations);
+    return fclose(marker);
 }
 "#,
     )
     .unwrap();
     let (flag, library) = if cfg!(target_os = "macos") {
-        ("-dynamiclib", "libleak.dylib")
+        ("-dynamiclib", "liblistener.dylib")
     } else {
-        ("-shared", "libleak.so")
+        ("-shared", "liblistener.so")
     };
     let compiled = Command::new("cc")
         .args([flag, "-fPIC"])
+        .arg(format!(
+            "-DLIFECYCLE_OFFSET={}",
+            std::mem::offset_of!(rpi_plugin_sdk::PluginApi, register_plugin_lifecycle)
+        ))
         .arg(&source)
         .arg("-o")
         .arg(extensions.join(library))
@@ -533,74 +604,42 @@ int rpi_plugin_register(const void *api) {
         String::from_utf8_lossy(&compiled.stderr)
     );
 
-    let mut host = Command::new(env!("CARGO_BIN_EXE_rpi"))
-        .arg("__rpi_local_host")
-        .current_dir(root.path())
-        .env("HOME", root.path())
-        .env("RPI_CODING_AGENT_DIR", &agent)
-        .env("RPI_CODING_AGENT_SESSION_DIR", root.path().join("sessions"))
-        .env("RPI_TEST_STUCK_MARKER", &stuck)
-        .env("RPI_OFFLINE", "1")
-        .env_remove("RPI_EXTENSIONS_DIR")
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let host_pid = u64::from(host.id().unwrap());
+    let mut host = spawn_daemon(root.path(), &agent, None, &root.path().join("sessions"));
     let socket = agent.join("local-host-v1/rpc.sock");
-
+    let host_pid = host.id().unwrap();
+    let registration = |count: u32| {
+        let log = std::fs::read_to_string(root.path().join("registrations.log")).unwrap();
+        let fields: Vec<u32> = log.split_whitespace().map(|s| s.parse().unwrap()).collect();
+        assert_eq!(fields[0], host_pid, "plugin must run in the Host");
+        assert_eq!(fields[2], count, "shared image must stay loaded");
+        ("127.0.0.1", u16::try_from(fields[1]).unwrap())
+    };
     timeout(Duration::from_secs(20), async {
-        for (workspace, stop_host) in [
-            (&first_workspace, false),
-            (&second_workspace, false),
-            (&first_workspace, true),
-        ] {
-            let (mut client, opened) = Client::open(&socket, workspace).await;
-            assert_eq!(opened["host_pid"].as_u64(), Some(host_pid));
-            let marker_path = workspace.join("native-extension-listener");
-            let marker = std::fs::read_to_string(&marker_path)
-                .expect("native extension must resolve relative paths in the session workspace");
-            std::fs::remove_file(marker_path).unwrap();
-            let fields: Vec<u64> = marker
-                .split_whitespace()
-                .map(|field| field.parse().unwrap())
-                .collect();
-            let [worker_pid, port, descriptor_limit] = fields.as_slice() else {
-                panic!("invalid extension marker: {marker}");
-            };
-            assert_ne!(*worker_pid, host_pid, "extension ran in the broker");
-            assert!(*descriptor_limit <= 1024);
-            let address = ("127.0.0.1", u16::try_from(*port).unwrap());
-            assert_eq!(
-                std::net::TcpListener::bind(address).unwrap_err().kind(),
-                std::io::ErrorKind::AddrInUse,
-            );
-
-            if stop_host {
-                std::fs::write(&stuck, "").unwrap();
-                host.kill().await.unwrap();
-                // The extension cannot finish unloading. The orphan guard
-                // still releases its listener after a forced broker exit.
-                loop {
-                    match std::net::TcpListener::bind(address) {
-                        Ok(_) => break,
-                        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-                            sleep(Duration::from_millis(20)).await;
-                        }
-                        Err(error) => panic!("failed to check worker socket: {error}"),
-                    }
-                }
-            } else {
-                client.0.get_mut().shutdown().await.unwrap();
-                let mut tail = Vec::new();
-                client.0.read_to_end(&mut tail).await.unwrap();
-                std::net::TcpListener::bind(address)
-                    .expect("client EOF must follow descriptor reclamation");
-                assert!(host.try_wait().unwrap().is_none());
-            }
-        }
+        let (mut first, _) = Client::open(&socket, &first_workspace).await;
+        let a = registration(1);
+        let (mut second, _) = Client::open(&socket, &second_workspace).await;
+        let b = registration(2);
+        assert_ne!(a, b);
+        first.0.get_mut().shutdown().await.unwrap();
+        first.0.read_to_end(&mut Vec::new()).await.unwrap();
+        std::net::TcpListener::bind(a).expect("finish must release the listener before EOF");
+        assert_eq!(
+            std::net::TcpListener::bind(b).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        assert!(second.history().await.contains("\"success\":true"));
+        // A Host shutdown must also retire a session whose client is still connected.
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(host.id().unwrap() as i32),
+            nix::sys::signal::Signal::SIGTERM,
+        )
+        .unwrap();
+        second.0.read_to_end(&mut Vec::new()).await.unwrap();
+        assert!(host.wait().await.unwrap().success());
+        std::net::TcpListener::bind(b).expect("shutdown must release remaining listener");
     })
     .await
-    .expect("session worker did not release its descriptors");
+    .expect("Host did not retire shared plugin sessions");
 }
 
 fn journals(root: &Path) -> Vec<(std::path::PathBuf, String)> {

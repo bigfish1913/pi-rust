@@ -323,13 +323,13 @@ pub(super) async fn serve(
     harness: &AgentHarness,
     context: &crate::session::ReloadContext,
     request: TerminalRequest,
-    idle_timeout: Option<Duration>,
+    lifetime: super::SessionLifetime,
     (mut input, mut output): (BufReader<OwnedReadHalf>, OwnedWriteHalf),
     run: impl AsyncFnOnce(HostTerminal) -> i32,
 ) -> Result<(), String> {
     let (input_tx, input_rx) = blocking::sync_channel(QUEUE_CAPACITY);
     let (output_tx, mut output_rx) = mpsc::channel(QUEUE_CAPACITY);
-    let disconnected = CancellationToken::new();
+    let disconnected = lifetime.shutdown;
     let AttachmentGeometry {
         size,
         osc52_max_encoded_length,
@@ -347,7 +347,7 @@ pub(super) async fn serve(
             disconnected: disconnected.clone(),
             closing: CancellationToken::new(),
             forced: OnceLock::new(),
-            idle_timeout,
+            idle_timeout: lifetime.idle_timeout,
             images: request.images,
             osc52_max_encoded_length,
         }),
