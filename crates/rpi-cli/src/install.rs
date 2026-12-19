@@ -2548,7 +2548,7 @@ mod tests {
 
     #[test]
     fn native_install_same_version_is_unchanged_and_force_reinstalls_or_downgrades() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let destination = temp.path().join("extensions");
         let metadata = temp.path().join(NATIVE_PACKAGES_FILE);
         let build = temp.path().join("demo.dll");
@@ -2615,7 +2615,7 @@ mod tests {
 
     #[test]
     fn native_upgrade_does_not_overwrite_unowned_artifacts() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let destination = temp.path().join("extensions");
         let metadata = temp.path().join(NATIVE_PACKAGES_FILE);
         std::fs::create_dir_all(&destination).unwrap();
@@ -2655,7 +2655,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let previous = std::env::var_os(crate::config::CONFIG_DIR_ENV);
-            let temp = tempfile::tempdir().unwrap();
+            let temp = crate::config::test_support::tempdir();
             std::env::set_var(crate::config::CONFIG_DIR_ENV, temp.path());
             Self {
                 _guard: guard,
@@ -2925,7 +2925,7 @@ mod tests {
 
     #[test]
     fn registry_read_distinguishes_missing_and_valid_files() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let path = temp.path().join(NATIVE_PACKAGES_FILE);
 
         assert_eq!(
@@ -2953,7 +2953,7 @@ mod tests {
 
     #[test]
     fn global_artifact_discovery_excludes_retired_stable_and_versioned_files() {
-        let agent = tempfile::tempdir().unwrap();
+        let agent = crate::config::test_support::tempdir();
         let extensions = agent.path().join("extensions");
         std::fs::create_dir_all(&extensions).unwrap();
         let active = "libdemo_extension-v2.0.0-vrc.1_meta-0123456789abcdef0123456789abcdef.dll";
@@ -3072,7 +3072,7 @@ mod tests {
 
     #[test]
     fn registry_read_rejects_corrupt_json() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let path = temp.path().join(NATIVE_PACKAGES_FILE);
         std::fs::write(&path, b"[{").unwrap();
 
@@ -3082,7 +3082,7 @@ mod tests {
 
     #[test]
     fn registry_read_rejects_wrong_schema() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let path = temp.path().join(NATIVE_PACKAGES_FILE);
         std::fs::write(&path, br#"{"name":"demo","version":"1.2.3"}"#).unwrap();
 
@@ -3092,7 +3092,7 @@ mod tests {
 
     #[test]
     fn record_does_not_replace_a_corrupt_registry() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let path = temp.path().join(NATIVE_PACKAGES_FILE);
         let original = b"[{broken metadata";
         std::fs::write(&path, original).unwrap();
@@ -3103,7 +3103,7 @@ mod tests {
 
     #[test]
     fn native_install_transaction_preserves_loaded_artifacts_and_publishes_new_ones() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let destination = temp.path().join("extensions");
         let metadata_path = temp.path().join(NATIVE_PACKAGES_FILE);
         let build = temp.path().join("build");
@@ -3171,7 +3171,7 @@ mod tests {
 
     #[test]
     fn native_install_transaction_rolls_back_artifacts_and_registry() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let destination = temp.path().join("extensions");
         let metadata_path = temp.path().join(NATIVE_PACKAGES_FILE);
         let build = temp.path().join("build");
@@ -3442,7 +3442,7 @@ mod tests {
 
     #[test]
     fn native_asset_upgrade_replaces_sidecars_and_prunes_stale_ones() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let destination = temp.path().join("extensions");
         let metadata = temp.path().join(NATIVE_PACKAGES_FILE);
         let library = temp.path().join("libdemo.so");
@@ -3531,7 +3531,7 @@ mod tests {
 
     #[test]
     fn native_asset_failure_during_activation_restores_the_previous_install() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let destination = temp.path().join("extensions");
         let metadata = temp.path().join(NATIVE_PACKAGES_FILE);
         let library = temp.path().join("libdemo.so");
@@ -3611,7 +3611,7 @@ mod tests {
 
     #[test]
     fn native_asset_conflicts_and_overlaps_fail_before_any_write() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let destination = temp.path().join("extensions");
         let metadata = temp.path().join(NATIVE_PACKAGES_FILE);
         let library = temp.path().join("libdemo.so");
@@ -3668,7 +3668,7 @@ mod tests {
 
     #[test]
     fn native_asset_replacing_an_unowned_file_requires_force() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let destination = temp.path().join("extensions");
         let metadata = temp.path().join(NATIVE_PACKAGES_FILE);
         let library = temp.path().join("libdemo.so");
@@ -3743,7 +3743,7 @@ mod tests {
 
     #[test]
     fn native_asset_case_only_rename_prunes_the_old_sidecar() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let destination = temp.path().join("extensions");
         let metadata = temp.path().join(NATIVE_PACKAGES_FILE);
         let library = temp.path().join("libdemo.so");
@@ -3792,7 +3792,7 @@ mod tests {
 
     #[test]
     fn native_asset_case_variant_of_an_owned_sidecar_is_not_owned() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let destination = temp.path().join("extensions");
         let metadata = temp.path().join(NATIVE_PACKAGES_FILE);
         let library = temp.path().join("libdemo.so");
@@ -3851,7 +3851,7 @@ mod tests {
 
     #[test]
     fn native_asset_failed_first_install_removes_the_directories_it_created() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let destination = temp.path().join("extensions");
         let metadata = temp.path().join(NATIVE_PACKAGES_FILE);
         let library = temp.path().join("libdemo.so");
@@ -3889,7 +3889,7 @@ mod tests {
     #[test]
     fn native_asset_overlap_within_one_package_is_rejected_before_any_write() {
         // No other package is installed, so only the intra-package check can reject this.
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let destination = temp.path().join("extensions");
         let metadata = temp.path().join(NATIVE_PACKAGES_FILE);
         let library = temp.path().join("libdemo.so");
@@ -3913,7 +3913,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn native_asset_parent_links_are_refused_without_writing_through_them() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let destination = temp.path().join("extensions");
         let outside = temp.path().join("outside");
         let metadata = temp.path().join(NATIVE_PACKAGES_FILE);
@@ -3949,7 +3949,7 @@ mod tests {
     fn find_artifacts_locates_cargo_1_100_build_dir_layout() {
         // Cargo 1.100.0 moved intermediate artifacts to
         // `<profile>/build/<pkg>/<meta>/out` and stopped creating `deps`.
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let release_dir = temp.path().join("target").join("release");
         let out = release_dir
             .join("build")
@@ -3973,7 +3973,7 @@ mod tests {
     fn find_artifacts_skips_missing_build_directories() {
         // With no `deps/` and no `build/`, the scan must report the missing
         // artifact instead of failing on the absent directory itself.
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let release_dir = temp.path().join("target").join("release");
         let target = cdylib_target("rpi_web_extension");
 
@@ -3986,7 +3986,7 @@ mod tests {
     fn reported_artifacts_win_over_directory_scans() {
         // Paths from Cargo's JSON messages are authoritative even when the
         // legacy layout also contains a matching library.
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         let release_dir = temp.path().join("target").join("release");
         std::fs::create_dir_all(release_dir.join("deps")).unwrap();
         let stale = release_dir.join("deps").join(format!(

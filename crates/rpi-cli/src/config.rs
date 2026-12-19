@@ -1344,6 +1344,8 @@ fn set_owner_only(_path: &Path) {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use std::path::{Path, PathBuf};
+
     /// A shared workspace lock for tests that touch process-global env vars
     /// (`RPI_CODING_AGENT_DIR`, `ANTHROPIC_*`). All env-mutating tests across
     /// the crate (config / provider / auth) share this ONE mutex so they can't
@@ -1355,6 +1357,22 @@ pub(crate) mod test_support {
         LOCK.get_or_init(|| Mutex::new(()))
     }
 
+    /// Create fixtures beneath the resolved system temp directory so their
+    /// paths can pass owned resource validation, which rejects ancestor links.
+    pub(crate) fn tempdir() -> tempfile::TempDir {
+        static ROOT: OnceLock<PathBuf> = OnceLock::new();
+        let root = ROOT.get_or_init(|| {
+            let real = std::env::temp_dir().canonicalize().unwrap();
+            // Windows canonicalization returns verbatim drive paths. Use the
+            // ordinary drive form for tests that exercise DOS path handling.
+            match real.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+                Some(plain) if plain.as_bytes().get(1) == Some(&b':') => PathBuf::from(plain),
+                _ => real,
+            }
+        });
+        tempfile::tempdir_in(root).unwrap()
+    }
+
     /// Isolate session-directory overrides while holding the shared env lock.
     /// Restore the inherited value before releasing the lock, even on unwind.
     pub(crate) struct SessionDirEnv {
@@ -1363,7 +1381,7 @@ pub(crate) mod test_support {
     }
 
     impl SessionDirEnv {
-        pub(crate) fn new(directory: Option<&std::path::Path>) -> Self {
+        pub(crate) fn new(directory: Option<&Path>) -> Self {
             let guard = env_lock().lock().unwrap();
             let previous = std::env::var_os("RPI_CODING_AGENT_SESSION_DIR");
             match directory {
