@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -11,6 +12,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from urllib.parse import urlparse
 
 REQUIRED = (
@@ -88,19 +91,61 @@ def copy_command(aws, cfg, key, path):
             "--metadata", f"sha256={digest(path)}"]
 
 
-def head_error_code(result):
+# Limit the number of simultaneous requests across both archive workers. The
+# CRT throughput monitor has repeatedly closed slow connections to RustFS.
+AWS_CONFIG = """[default]
+s3 =
+    preferred_transfer_client = classic
+    max_concurrent_requests = 1
+    multipart_threshold = 5MB
+    multipart_chunksize = 5MB
+"""
+ATTEMPTS = 3
+
+
+class TransientError(RuntimeError):
+    pass
+
+
+def aws_request(command, env, timeout, operation):
+    try:
+        return subprocess.run(command, env=env, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # TimeoutExpired includes the command and possibly a private endpoint.
+        raise TransientError(f"{operation} timed out after {timeout}s") from None
+
+
+TRANSIENT_MESSAGES = (
+    "aws_error_http_channel_throughput_failure", "aws_error_s3_internal_error",
+    "timed out", "timeout", "connection reset", "connection was closed",
+    "could not connect to the endpoint", "connection aborted",
+)
+
+
+def aws_error_code(result):
     text = result.stderr or result.stdout or ""
     service_error = re.search(r"An error occurred \(([A-Za-z0-9_-]+)\)", text)
     if service_error:
         return service_error.group(1)
     if re.search(r"\bstatus code:\s*404\b", text, re.IGNORECASE):
         return "404"
+    for marker in TRANSIENT_MESSAGES:
+        if marker in text.lower():
+            return marker
     return "unknown"
 
 
+def request_failure(operation, code, status):
+    transient = code.lower() in {
+        "408", "429", "500", "502", "503", "504", "internalerror", "serviceunavailable",
+        "slowdown", "requesttimeout", "throttling", *TRANSIENT_MESSAGES,
+    }
+    error = TransientError if transient else RuntimeError
+    return error(f"{operation} {code} (AWS CLI exit {status})")
+
+
 def mirror_file(aws, cfg, env, key, path, *, allow_upload):
-    existing = subprocess.run(head_command(aws, cfg, key), env=env,
-                              capture_output=True, text=True)
+    existing = aws_request(head_command(aws, cfg, key), env, 30, "HeadObject")
     if existing.returncode == 0:
         try:
             metadata = json.loads(existing.stdout)
@@ -114,20 +159,43 @@ def mirror_file(aws, cfg, env, key, path, *, allow_upload):
         if metadata.get("ContentLength") != path.stat().st_size:
             raise RuntimeError("existing immutable object has a different size")
         remote = custom_metadata.get("sha256")
-        if remote and remote != digest(path):
+        if remote != digest(path):
             raise RuntimeError("existing immutable object has a different hash")
         print(f"Preserving existing immutable object: {key}")
         return
 
-    code = head_error_code(existing)
+    code = aws_error_code(existing)
     if code.lower() not in {"404", "nosuchkey", "notfound"}:
-        raise RuntimeError(f"HeadObject returned {code} (AWS CLI exit {existing.returncode})")
+        raise request_failure("HeadObject returned", code, existing.returncode)
     if not allow_upload:
         print(f"Leaving manifest unpublished until all release assets are mirrored: {key}")
         return
-    uploaded = subprocess.run(copy_command(aws, cfg, key, path), env=env)
+    started = time.monotonic()
+    size = path.stat().st_size
+    limit = 240 if size >= 1024 * 1024 else 45
+    uploaded = aws_request(copy_command(aws, cfg, key, path), env, limit, "upload")
     if uploaded.returncode:
-        raise RuntimeError(f"upload failed (AWS CLI exit {uploaded.returncode})")
+        raise request_failure("upload failed", aws_error_code(uploaded), uploaded.returncode)
+    elapsed = max(time.monotonic() - started, 0.001)
+    print(f"Uploaded {key}: {size} bytes in {elapsed:.1f}s ({size / elapsed / 1024:.1f} KiB/s)")
+
+
+def sync_object(aws, cfg, env, tag, path, *, allow_upload=True):
+    key = f"rpi/releases/{tag}/{path.name}"
+    for attempt in range(1, ATTEMPTS + 1):
+        started = time.monotonic()
+        try:
+            # A timed-out PUT may have succeeded. Recheck before every retry.
+            mirror_file(aws, cfg, env, key, path, allow_upload=allow_upload)
+            return True
+        except (OSError, RuntimeError) as error:
+            retry = isinstance(error, TransientError) and attempt < ATTEMPTS
+            level = "warning" if retry else "error"
+            print(f"{level}: {key}: {error} (attempt {attempt}/{ATTEMPTS}, "
+                  f"{time.monotonic() - started:.1f}s)", file=sys.stderr)
+            if not retry:
+                return False
+            time.sleep(2 ** attempt)
 
 
 def mirror(args):
@@ -150,14 +218,17 @@ def mirror(args):
         print(f"Mirroring {len(selected)} rpi release files below {base}/rpi/releases/{args.tag}/")
     else:
         print(f"Mirroring {len(selected)} rpi release files to configured RustFS")
-    failures = 0
-    for path in selected:
-        key = f"rpi/releases/{args.tag}/{path.name}"
-        try:
-            mirror_file(aws, cfg, env, key, path,
-                        allow_upload=path != manifest or failures == 0)
-        except (OSError, RuntimeError) as error:
-            print(f"error: {key}: {error}", file=sys.stderr)
+    with tempfile.TemporaryDirectory(prefix="rpi-mirror-") as temp:
+        config_path = Path(temp) / "config"
+        config_path.write_text(AWS_CONFIG, encoding="utf-8")
+        env.update(AWS_CONFIG_FILE=str(config_path), AWS_PROFILE="default",
+                   AWS_RETRY_MODE="standard", AWS_MAX_ATTEMPTS="3")
+        # Start small objects first. A slow archive must not starve every sidecar.
+        assets = sorted(selected[:-1], key=lambda path: path.stat().st_size)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = workers.map(lambda path: sync_object(aws, cfg, env, args.tag, path), assets)
+            failures = sum(not ok for ok in results)
+        if not sync_object(aws, cfg, env, args.tag, manifest, allow_upload=failures == 0):
             failures += 1
     if failures:
         raise RuntimeError(f"RustFS mirror failed for {failures} of {len(selected)} objects")
