@@ -802,12 +802,15 @@ fn prepare_extensions_inner(
     let diagnostics = crate::host::cli_cleanup::PluginLoadDiagnostics::new(plugin_cleanup.clone());
     let extension_register = StartupSpan::start(Phase::ExtensionRegister);
     let extension_session = if let Some(selected) = &resource_selection {
-        let session = rpi_extensions::load_session_mixed_guarded(
+        // Exact selection bypasses discovery, but must still isolate plugins
+        // that have not opted into sharing one image across Host sessions.
+        let session = load_extension_inputs(
             &[],
             &selected.extensions,
             diagnostics.clone(),
             Some(Arc::clone(&action_bridge)),
             Some(resource_leases.clone()),
+            host_plugin_images.as_ref(),
         );
         if session.loaded_paths() != selected.extensions.as_slice() {
             let mut details = vec!["selected native extension failed to load/register".to_owned()];
@@ -3325,23 +3328,35 @@ fn load_extensions_from_dirs(
     action_bridge: Option<Arc<rpi_extensions::ActionBridge>>,
     host_guard: Option<Arc<dyn Send + Sync>>,
     diagnostics: Arc<dyn PluginDiagnostics>,
-    _host_plugin_images: Option<&HostPluginImages>,
+    host_plugin_images: Option<&HostPluginImages>,
 ) -> ExtensionSession {
     warn_missing_explicit_extension_dirs(home, args, cwd, dirs, diagnostics.as_ref());
     let agent_dir = home.root().ok();
     let (dirs, files) =
         registry_aware_extension_inputs(dirs, &args.extension, agent_dir.as_deref());
-    #[cfg(unix)]
-    if let Some(images) = _host_plugin_images {
-        return images.load_session(&dirs, &files, diagnostics, action_bridge, host_guard);
-    }
-    rpi_extensions::load_session_mixed_guarded(
+    load_extension_inputs(
         &dirs,
         &files,
         diagnostics,
         action_bridge,
         host_guard,
+        host_plugin_images,
     )
+}
+
+fn load_extension_inputs(
+    dirs: &[PathBuf],
+    files: &[PathBuf],
+    diagnostics: Arc<dyn PluginDiagnostics>,
+    action_bridge: Option<Arc<rpi_extensions::ActionBridge>>,
+    host_guard: Option<Arc<dyn Send + Sync>>,
+    _host_plugin_images: Option<&HostPluginImages>,
+) -> ExtensionSession {
+    #[cfg(unix)]
+    if let Some(images) = _host_plugin_images {
+        return images.load_session(dirs, files, diagnostics, action_bridge, host_guard);
+    }
+    rpi_extensions::load_session_mixed_guarded(dirs, files, diagnostics, action_bridge, host_guard)
 }
 
 /// The host permanently owns both durable public names.

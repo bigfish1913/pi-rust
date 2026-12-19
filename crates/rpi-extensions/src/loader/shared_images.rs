@@ -58,7 +58,7 @@ impl FileVersion {
 }
 
 impl SharedPluginImages {
-    /// Reuse verified, opted-in image files across local Host workers.
+    /// Reuse verified, opted-in image files across local Host processes.
     /// Supply a dedicated directory under a trusted, private parent.
     /// Unavailable caches fall back to private copies.
     pub fn with_cache_directory(root: PathBuf) -> Self {

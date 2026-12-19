@@ -459,7 +459,7 @@ pub(crate) async fn rpc_host_session<R, W>(
     models: Vec<rpi_ai::Model>,
     context: &crate::session::ReloadContext,
     home: crate::config::AgentHome,
-    idle_timeout: Option<std::time::Duration>,
+    lifetime: crate::local_host::SessionLifetime,
     (input, output): (R, W),
 ) where
     R: tokio::io::AsyncBufRead + Unpin,
@@ -492,7 +492,8 @@ pub(crate) async fn rpc_host_session<R, W>(
             // The socket owns this session, not the daemon. Disconnecting
             // cancels the run without binding the daemon to its first client.
             cancel_on_eof: true,
-            idle_timeout,
+            idle_timeout: lifetime.idle_timeout,
+            controller_gone: lifetime.shutdown,
             ..RpcLifetime::default()
         },
         input,

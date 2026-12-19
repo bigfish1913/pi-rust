@@ -11,6 +11,29 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
+## [1.4.0](https://github.com/bigfish1913/pi-rust/compare/v1.3.0...v1.4.0)
+
+### Rust API migration
+
+**`rpi-harness` has a source-incompatible field addition.** When constructing a `QueueEnqueuedRecord` for a normal queued prompt, add `active_prompt_attempt: None`. When destructuring the record, include the field or use `..`. Existing session records without this field still deserialize ([#692](https://github.com/bigfish1913/pi-rust/pull/692)).
+
+### Added
+
+- Enable reasoning summaries for individual OpenAI Responses models with `compat.requestReasoningSummary` ([#672](https://github.com/bigfish1913/pi-rust/pull/672)).
+- RPC clients can set `requireActive` on a prompt to steer only the current agent attempt. The host rejects the request if the attempt has ended and prevents active-only prompts from replaying after a restart ([#676](https://github.com/bigfish1913/pi-rust/pull/676), [#692](https://github.com/bigfish1913/pi-rust/pull/692)).
+
+### Changed
+
+- Local Host sessions share a process within each area to reduce memory use while preserving workspace isolation ([e93acb27](https://github.com/bigfish1913/pi-rust/commit/e93acb27)).
+
+### Fixed
+
+- Trust system certificate authorities alongside bundled WebPKI roots ([#683](https://github.com/bigfish1913/pi-rust/pull/683)).
+- Retain controller tools when a plugin or an RPC request reloads resources ([#644](https://github.com/bigfish1913/pi-rust/pull/644)).
+- Shorten local Host socket paths when the workspace path exceeds the system limit. Remove the writer lock file when deleting a session ([#681](https://github.com/bigfish1913/pi-rust/pull/681), [#695](https://github.com/bigfish1913/pi-rust/pull/695)).
+- Drain published events before finishing a streamed turn in the TUI ([#664](https://github.com/bigfish1913/pi-rust/pull/664)).
+- Correct extension ownership checks and name lookup, suppress warnings about missing optional extension directories, and keep `install.sh --help` working in pipelines ([#686](https://github.com/bigfish1913/pi-rust/pull/686), [#682](https://github.com/bigfish1913/pi-rust/pull/682), [#678](https://github.com/bigfish1913/pi-rust/pull/678)).
+
 ## [1.3.0](https://github.com/bigfish1913/pi-rust/compare/v1.2.1...v1.3.0)
 
 ### Added
