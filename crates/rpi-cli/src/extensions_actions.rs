@@ -172,6 +172,12 @@ pub struct HarnessActionHost {
     /// action then answers with an empty list rather than failing, matching
     /// the "no commands registered" case.
     registry: std::sync::RwLock<Option<std::sync::Arc<rpi_extensions::RegistrySnapshot>>>,
+    /// Rebuild tools + system prompt after a plugin registers or removes a
+    /// tool at runtime. Installed by `build_prepared` once the reload context
+    /// exists; `None` before that or in tests without a harness session.
+    tools_refresh: std::sync::RwLock<
+        Option<std::sync::Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>>,
+    >,
 }
 
 impl HarnessActionHost {
@@ -204,6 +210,7 @@ impl HarnessActionHost {
                 side_questions: crate::side_questions::SideQuestions::default(),
                 runtime,
                 registry: std::sync::RwLock::new(None),
+                tools_refresh: std::sync::RwLock::new(None),
             },
             harness,
         )
@@ -263,6 +270,19 @@ impl HarnessActionHost {
     /// `None` publishes "no extensions". A reload that ends with zero plugins
     /// must publish that too: otherwise the previous snapshot stays cached and
     /// removed extensions keep advertising their commands.
+    /// Install the callback that refreshes the live harness after a plugin
+    /// registers or removes a tool at runtime.
+    pub(crate) fn set_tools_refresh(
+        &self,
+        refresh: std::sync::Arc<
+            dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync,
+        >,
+    ) {
+        if let Ok(mut slot) = self.tools_refresh.write() {
+            *slot = Some(refresh);
+        }
+    }
+
     pub(crate) fn publish_registry_impl(
         &self,
         snapshot: Option<std::sync::Arc<rpi_extensions::RegistrySnapshot>>,
@@ -561,6 +581,12 @@ pub(crate) fn assistant_text(msg: &rpi_ai::types::AssistantMessage) -> String {
 
 #[async_trait::async_trait]
 impl RuntimeActionHost for HarnessActionHost {
+    async fn extension_tools_changed(&self) {
+        let refresh = self.tools_refresh.read().ok().and_then(|slot| slot.clone());
+        if let Some(refresh) = refresh {
+            refresh().await;
+        }
+    }
     fn cancel_side_questions(&self, owner: u64) {
         self.side_questions.cancel_owner(owner);
     }
