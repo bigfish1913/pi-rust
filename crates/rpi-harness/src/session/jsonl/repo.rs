@@ -403,29 +403,55 @@ impl JsonlSessionRepo {
         &self,
         metadata: &JsonlSessionMetadata,
     ) -> SessionResult<()> {
-        // Remove the session first: a failed primary deletion must not erase
-        // recovery payloads from a session which still exists.
-        file_result(
-            self.fs.remove(&metadata.path, false, true, None).await,
-            &format!("Failed to delete session {}", metadata.path),
-        )?;
-        for suffix in [
-            super::storage::startup_checkpoint::SUFFIX,
-            super::storage::startup_checkpoint::TEMP_SUFFIX,
-            super::cold_frames::preview::SUFFIX,
-            super::cold_frames::preview::TEMP_SUFFIX,
-            super::cold_frames::preview::STAMP_SUFFIX,
-            ".progress.jsonl",
-            ".progress.jsonl.tmp",
-        ] {
-            file_result(
-                self.fs
-                    .remove(&format!("{}{suffix}", metadata.path), false, true, None)
-                    .await,
-                "delete session companion",
+        let fs = self.fs.clone();
+        let path = metadata.path.clone();
+        // The deletion owns its lease even if the caller drops the wait while
+        // a filesystem operation is in flight.
+        tokio::spawn(async move {
+            let lock_path = format!("{path}.lock");
+            if !file_result(
+                fs.exists(&path, None).await,
+                "check session before deletion",
+            )? && !file_result(
+                fs.exists(&lock_path, None).await,
+                "check session writer lease before deletion",
+            )? {
+                return Ok(());
+            }
+            let _lease = file_result(
+                fs.try_acquire_writer_lease(&path).await,
+                "acquire writer lease for session deletion",
             )?;
-        }
-        Ok(())
+            // Remove the session first: a failed primary deletion must not erase
+            // recovery payloads from a session which still exists.
+            file_result(
+                fs.remove(&path, false, true, None).await,
+                &format!("Failed to delete session {path}"),
+            )?;
+            for suffix in [
+                super::storage::startup_checkpoint::SUFFIX,
+                super::storage::startup_checkpoint::TEMP_SUFFIX,
+                super::cold_frames::preview::SUFFIX,
+                super::cold_frames::preview::TEMP_SUFFIX,
+                super::cold_frames::preview::STAMP_SUFFIX,
+                ".progress.jsonl",
+                ".progress.jsonl.tmp",
+            ] {
+                file_result(
+                    fs.remove(&format!("{path}{suffix}"), false, true, None)
+                        .await,
+                    "delete session companion",
+                )?;
+            }
+            // Retire the lock name last, while its lease still excludes writers.
+            file_result(
+                fs.remove(&lock_path, false, true, None).await,
+                "remove deleted session writer lease",
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| SessionError::storage("session deletion task stopped"))?
     }
 
     /// Fork a session. Mirrors TS
@@ -1191,6 +1217,80 @@ mod tests {
             .await
             .unwrap();
         assert!(after.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_removes_writer_lease_lock_sibling() {
+        // On-disk sessions carry a `<session>.jsonl.lock` fence sibling created
+        // by the storage writer lease. Deleting a session must remove it too,
+        // or every deleted session leaves an orphan lock file behind.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fs: Arc<dyn FileSystem> =
+            Arc::new(rpi_tools::OsExecutionEnv::with_cwd(dir.path().into()));
+        let r = JsonlSessionRepo::with_env_cwd(JsonlSessionRepoOptions {
+            fs: fs.clone(),
+            sessions_root: "sessions".into(),
+            clock: Arc::new(FakeClock::new()),
+            ids: Arc::new(CounterIdGenerator::new()),
+        });
+
+        let storage = r
+            .create_typed(&JsonlSessionCreateOptions {
+                id: Some("sess-lock".into()),
+                parent_session_id: None,
+                cwd: "/proj".into(),
+                metadata: None,
+            })
+            .await
+            .expect("create");
+        let listed = r
+            .list_typed(&JsonlSessionListOptions {
+                cwd: Some("/proj".into()),
+            })
+            .await
+            .expect("list");
+        assert_eq!(listed.len(), 1);
+
+        let metadata = &listed[0];
+        let lock_path = format!("{}.lock", metadata.path);
+        let progress_path = format!("{}.progress.jsonl", metadata.path);
+        assert!(fs.exists(&lock_path, None).await.unwrap());
+        assert!(fs.exists(&progress_path, None).await.unwrap());
+        let error = r.delete_by_jsonl_metadata(metadata).await.unwrap_err();
+        assert!(
+            error.to_string().contains("writer lease is already held"),
+            "{error}"
+        );
+        assert!(fs.exists(&metadata.path, None).await.unwrap());
+        assert!(fs.exists(&lock_path, None).await.unwrap());
+        assert!(fs.exists(&progress_path, None).await.unwrap());
+        drop(storage);
+
+        let stale = r.open_by_jsonl_metadata(metadata).await.unwrap();
+        r.delete_by_jsonl_metadata(metadata)
+            .await
+            .expect("delete idle session");
+        r.delete_by_jsonl_metadata(metadata)
+            .await
+            .expect("retry deletion");
+        assert!(stale.acquire_writer_lease().await.is_err());
+        assert!(!fs.exists(&metadata.path, None).await.unwrap());
+        assert!(!fs.exists(&progress_path, None).await.unwrap());
+        assert!(
+            !fs.exists(&lock_path, None).await.expect("exists check"),
+            "delete must remove the writer-lease fence file, not just the journal"
+        );
+
+        // A previous deletion can stop after removing the journal.
+        fs.write_file(
+            &lock_path,
+            rpi_tools::env::FileContent::Text("1".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        r.delete_by_jsonl_metadata(metadata).await.unwrap();
+        assert!(!fs.exists(&lock_path, None).await.unwrap());
     }
 
     #[tokio::test]

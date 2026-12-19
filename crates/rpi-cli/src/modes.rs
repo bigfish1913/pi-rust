@@ -459,7 +459,7 @@ pub(crate) async fn rpc_host_session<R, W>(
     models: Vec<rpi_ai::Model>,
     context: &crate::session::ReloadContext,
     home: crate::config::AgentHome,
-    idle_timeout: Option<std::time::Duration>,
+    lifetime: crate::local_host::SessionLifetime,
     (input, output): (R, W),
 ) where
     R: tokio::io::AsyncBufRead + Unpin,
@@ -492,7 +492,8 @@ pub(crate) async fn rpc_host_session<R, W>(
             // The socket owns this session, not the daemon. Disconnecting
             // cancels the run without binding the daemon to its first client.
             cancel_on_eof: true,
-            idle_timeout,
+            idle_timeout: lifetime.idle_timeout,
+            controller_gone: lifetime.shutdown,
             ..RpcLifetime::default()
         },
         input,
@@ -5110,7 +5111,11 @@ mod tests {
         let mut expected = Vec::new();
         for (index, name) in names.iter().enumerate() {
             let args = serde_json::json!({"customTypes": [name]});
-            let result = host.get_session_branch(args.clone()).await.unwrap();
+            let mut result = host.get_session_branch(args.clone()).await.unwrap();
+            assert_eq!(
+                result.as_object_mut().unwrap().remove("scopedSend"),
+                Some(serde_json::json!(true))
+            );
             assert_eq!(result["count"], 1);
             assert_eq!(result["entries"][0]["customType"], *name);
             assert_eq!(result["entries"][0]["data"]["n"], index);
@@ -5316,7 +5321,11 @@ mod tests {
         .unwrap();
         let valid =
             serde_json::json!({"customTypes":["alpha","beta"], "limit":1, "order":"newestFirst"});
-        let expected = host.get_session_branch(valid.clone()).await.unwrap();
+        let mut expected = host.get_session_branch(valid.clone()).await.unwrap();
+        assert_eq!(
+            expected.as_object_mut().unwrap().remove("scopedSend"),
+            Some(serde_json::json!(true))
+        );
         assert_eq!(expected["entries"][0]["customType"], "beta");
         let mut requests = vec![serde_json::json!({})];
         for key in [

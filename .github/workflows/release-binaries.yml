@@ -40,6 +40,9 @@ on:
         required: false
       RPI_CDN_BASE_URL:
         required: false
+  # A direct schedule has no tag input. Scheduled CI calls supply an explicit tag.
+  schedule:
+    - cron: '37 5 * * *'
   push:
     tags: ["v*"]
   workflow_dispatch:
@@ -75,10 +78,11 @@ jobs:
     if: >-
       !cancelled() && github.repository == 'bigfish1913/pi-rust' &&
       (needs.release.result == 'success' ||
-        (github.event_name == 'workflow_dispatch' && inputs.mirror_only == true))
+        (github.event_name == 'workflow_dispatch' && inputs.mirror_only == true) ||
+        (github.event_name == 'schedule' && !inputs.tag))
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    continue-on-error: ${{ inputs.mirror_only != true }}
+    timeout-minutes: 50
+    continue-on-error: ${{ inputs.mirror_only != true && !(github.event_name == 'schedule' && !inputs.tag) }}
     permissions:
       contents: read
     env:
@@ -87,6 +91,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Resolve latest stable release for daily mirror repair
+        if: github.event_name == 'schedule' && !inputs.tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')"
+          [[ "$tag" =~ ^v1\.[0-9]+\.[0-9]+$ ]] || exit 1
+          echo "TAG=$tag" >> "$GITHUB_ENV"
 
       - name: Download and verify published release assets
         env:
@@ -134,7 +148,8 @@ jobs:
           if [[ "$MIRROR_ONLY" == true ]]; then
             : "${RPI_RUSTFS_ENDPOINT:?RustFS credentials are required for mirror recovery}"
           fi
-          timeout --kill-after=10s 15m python3 -u scripts/mirror-release-to-rustfs.py \
+          aws --version
+          timeout --kill-after=10s 45m python3 -u scripts/mirror-release-to-rustfs.py \
             --directory "$RUNNER_TEMP/rpi-mirror" --tag "$TAG"
 
       - name: Report RustFS mirror failure
@@ -144,7 +159,9 @@ jobs:
           echo "- WARNING: RustFS/CDN mirror failed; GitHub Release remains canonical." >> "$GITHUB_STEP_SUMMARY"
 
   build:
-    if: github.repository == 'bigfish1913/pi-rust' && inputs.mirror_only != true
+    if: >-
+      github.repository == 'bigfish1913/pi-rust' && inputs.mirror_only != true &&
+      !(github.event_name == 'schedule' && !inputs.tag)
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -391,8 +408,16 @@ jobs:
           shopt -s nullglob
           assets=(dist/*.tar.gz dist/*.zip dist/*.sha256)
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            # Discovery must not advertise archives while they are being replaced.
-            if gh release view "${TAG}" --json assets --jq '.assets[].name' | grep -qx rpi-release.json; then
+            # Rebuilding the same tag can produce different archive hashes.
+            # Never replace a published stable manifest or its immutable archives.
+            names="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+            if grep -qx rpi-release.json <<<"$names"; then
+              if [[ "${{ inputs.preview }}" != "true" ]]; then
+                gh release download "$TAG" --pattern rpi-release.json --output "$RUNNER_TEMP/published.json"
+                python3 scripts/verify-channel-release.py "$TAG" "$RUNNER_TEMP/published.json"
+                echo "Preserving verified stable release $TAG"
+                exit 0
+              fi
               gh release delete-asset "${TAG}" rpi-release.json --yes
             fi
             gh release upload "${TAG}" "${assets[@]}" --clobber

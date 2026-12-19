@@ -70,7 +70,7 @@ pub(crate) async fn execute(
                 report(format!("error: {error}"));
                 EXIT_RUNTIME
             })?;
-    let (harness, events, _context) =
+    let (harness, events, context) =
         crate::session::build_prepared(home, &resolved, &args, cwd, trusted, prepared)
             .await
             .map_err(|error| {
@@ -85,6 +85,22 @@ pub(crate) async fn execute(
         }
     }
 
+    let result = run_prompts(&harness, input, signal, &mut report).await;
+    crate::local_host::retire_local_session(&harness, &context)
+        .await
+        .map_err(|error| {
+            report(format!("could not close Mini session: {error}"));
+            EXIT_RUNTIME
+        })?;
+    result
+}
+
+async fn run_prompts(
+    harness: &rpi_harness::agent_harness::AgentHarness,
+    input: Input,
+    signal: CancellationToken,
+    report: &mut impl FnMut(String),
+) -> Result<Option<String>, i32> {
     let lane = harness.lane("main");
     let mut images = input.images;
     let mut last_reply = None;

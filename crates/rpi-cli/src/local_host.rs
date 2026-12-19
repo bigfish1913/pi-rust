@@ -1,4 +1,4 @@
-//! One broker per area supervises isolated TUI, RPC, and Mini processes.
+//! Each area runs independent TUI, RPC, and Mini sessions in one local Host.
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
@@ -28,7 +28,6 @@ use crate::config::AgentHome;
 mod rpc;
 mod terminal;
 mod terminal_event;
-mod worker;
 pub(crate) use terminal::{HostTerminal, NativeInput};
 
 pub(crate) const DAEMON_COMMAND: &str = "__rpi_local_host";
@@ -48,7 +47,7 @@ struct HostConfig {
     areas: BTreeMap<String, AreaConfig>,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct AreaConfig {
     provider: Option<String>,
@@ -254,9 +253,6 @@ pub(crate) async fn run(mut args: Args) -> i32 {
 }
 
 pub(crate) async fn run_daemon_command(args: &[String]) -> i32 {
-    if args.len() == 1 && args[0] == worker::COMMAND {
-        return exit_code(worker::run().await.map(|()| 0));
-    }
     if args.len() > 1 {
         return EXIT_USAGE;
     }
@@ -473,20 +469,31 @@ async fn run_daemon(
     let max_agents = profile
         .and_then(|config| config.max_agents)
         .unwrap_or(DEFAULT_MAX_AGENTS);
-    let max_agents = worker::broker_capacity(max_agents)?;
-    let executable =
-        Arc::new(worker::pin_executable(&directory).map_err(|error| {
-            format!("could not snapshot local Host worker executable: {error}")
-        })?);
+    let args = Args {
+        mode: Mode::Rpc,
+        session_dir: (area != DEFAULT_AREA).then(|| directory.join("sessions")),
+        provider: profile.and_then(|config| config.provider.clone()),
+        model: profile.and_then(|config| config.model.clone()),
+        tools: profile.and_then(|config| config.tools.clone()),
+        ..crate::args::parse_args(&[])
+    };
+    let idle_timeout = profile
+        .filter(|config| config.idle_timeout_seconds != 0)
+        .map(|config| Duration::from_secs(u64::from(config.idle_timeout_seconds)));
+    // Share only opted-in images. Registrations and cleanup stay session-local.
+    let plugin_images = Arc::new(
+        host_directory(home, DEFAULT_AREA)
+            .map(|root| {
+                rpi_extensions::SharedPluginImages::with_cache_directory(
+                    root.join("plugin-images-v1"),
+                )
+            })
+            .unwrap_or_default(),
+    );
     let mut termination = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|error| error.to_string())?;
     let listener = UnixListener::bind(&socket)
         .map_err(|error| format!("could not bind local Host socket: {error}"))?;
-    let startup = Arc::new(worker::Startup {
-        host_pid: std::process::id(),
-        session_dir: (area != DEFAULT_AREA).then(|| directory.join("sessions")),
-        profile: profile.cloned().unwrap_or_default(),
-    });
     let capacity = Arc::new(Semaphore::new(max_agents));
     let rejections = Arc::new(Semaphore::new(MAX_CAPACITY_REJECTIONS));
     let shutdown = CancellationToken::new();
@@ -516,12 +523,16 @@ async fn run_daemon(
             continue;
         }
         if let Ok(permit) = Arc::clone(&capacity).try_acquire_owned() {
-            let startup = startup.clone();
-            let executable = Arc::clone(&executable);
-            let shutdown = shutdown.clone();
+            let home = home.clone();
+            let args = args.clone();
+            let images = Arc::clone(&plugin_images);
+            let lifetime = SessionLifetime {
+                idle_timeout,
+                shutdown: shutdown.child_token(),
+            };
             connections.spawn(async move {
                 let _permit = permit;
-                if let Err(error) = worker::serve(stream, &startup, &executable, shutdown).await {
+                if let Err(error) = serve_session(stream, home, args, images, lifetime).await {
                     tracing::debug!(%error, "local Host connection ended");
                 }
             });
@@ -547,33 +558,28 @@ async fn run_daemon(
     accept_result
 }
 
+pub(crate) struct SessionLifetime {
+    pub(crate) idle_timeout: Option<Duration>,
+    pub(crate) shutdown: CancellationToken,
+}
+
 async fn serve_session(
-    mut input: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut output: OwnedWriteHalf,
-    open: OpenSession,
+    stream: UnixStream,
     home: AgentHome,
-    startup: worker::Startup,
+    mut args: Args,
+    plugin_images: Arc<rpi_extensions::SharedPluginImages>,
+    lifetime: SessionLifetime,
 ) -> Result<(), String> {
-    let mut args = Args {
-        mode: Mode::Rpc,
-        session_dir: startup.session_dir,
-        provider: startup.profile.provider,
-        model: startup.profile.model,
-        tools: startup.profile.tools,
-        ..crate::args::parse_args(&[])
+    let (input, mut output) = stream.into_split();
+    let mut input = BufReader::new(input);
+    // A startup probe may disconnect without opening a session.
+    let open = tokio::select! {
+        _ = lifetime.shutdown.cancelled() => return Ok(()),
+        result = timeout(WRITE_TIMEOUT, read_json::<OpenSession>(&mut input)) => {
+            result.map_err(|_| "local Host opening request timed out")??
+        }
     };
-    let idle_timeout = (startup.profile.idle_timeout_seconds != 0)
-        .then(|| Duration::from_secs(u64::from(startup.profile.idle_timeout_seconds)));
-    // Workers have separate address spaces even when the Host area is reused.
-    let plugin_images = Arc::new(
-        host_directory(&home, DEFAULT_AREA)
-            .map(|root| {
-                rpi_extensions::SharedPluginImages::with_cache_directory(
-                    root.join("plugin-images-v1"),
-                )
-            })
-            .unwrap_or_default(),
-    );
+    let Some(open) = open else { return Ok(()) };
     if open.version != VERSION {
         return write_json(
             &mut output,
@@ -599,7 +605,7 @@ async fn serve_session(
     }
     if let Some(request) = open.mini {
         let (args, request) = request.into_run(args);
-        let signal = CancellationToken::new();
+        let signal = lifetime.shutdown;
         let mut diagnostics = Vec::new();
         let result = {
             let run = crate::mini::execute(
@@ -641,20 +647,8 @@ async fn serve_session(
         Some(request) => request.apply(&mut args, cwd).await,
         None => (cwd, None),
     };
-    // This worker serves one session. Native extensions and the processes they
-    // spawn must start in its effective workspace, even after a restore.
-    if let Err(error) = std::env::set_current_dir(&cwd) {
-        return write_json(
-            &mut output,
-            &OpenReply::Error {
-                message: format!(
-                    "could not enter local Host workspace {}: {error}",
-                    cwd.display()
-                ),
-            },
-        )
-        .await;
-    }
+    // The process cwd belongs to every session. Pass the effective workspace
+    // explicitly, including when RPC restored it from another project.
     for directory in &mut args.extensions_dir {
         *directory = cwd.join(&*directory);
     }
@@ -712,7 +706,7 @@ async fn serve_session(
             &harness,
             &context,
             terminal,
-            idle_timeout,
+            lifetime,
             (input, output),
             async |terminal| {
                 Box::pin(crate::modes::interactive_with_terminal(
@@ -749,7 +743,7 @@ async fn serve_session(
     let opened = write_json(
         &mut output,
         &OpenReply::Opened {
-            host_pid: startup.host_pid,
+            host_pid: std::process::id(),
             agent_id: uuid::Uuid::new_v4().to_string(),
             session_id: harness.session_id(),
         },
@@ -765,7 +759,7 @@ async fn serve_session(
             models,
             &context,
             home,
-            idle_timeout,
+            lifetime,
             (input, SocketWriter(output.clone())),
         )
         .await;
@@ -774,7 +768,7 @@ async fn serve_session(
     opened
 }
 
-async fn retire_local_session(
+pub(crate) async fn retire_local_session(
     harness: &rpi_harness::agent_harness::AgentHarness,
     context: &crate::session::ReloadContext,
 ) -> Result<(), String> {
