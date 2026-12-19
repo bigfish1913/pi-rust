@@ -294,6 +294,32 @@ impl HarnessActionHost {
             .ok_or_else(|| "runtime action invoked after harness was dropped".to_string())
     }
 
+    async fn deliver_message(
+        &self,
+        args: &serde_json::Value,
+        message: rpi_agent::AgentMessage,
+        options: SendMessageOptions,
+    ) -> Result<serde_json::Value, String> {
+        let expected_session_id = match args.get("expected") {
+            None => None,
+            Some(guard) => Some(
+                guard
+                    .as_object()
+                    .filter(|guard| guard.len() == 1)
+                    .and_then(|guard| guard.get("sessionId"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or("expected must be an object containing only a non-empty sessionId")?,
+            ),
+        };
+        let result = self
+            .harness()?
+            .send_message_with_session_guard(message, options, expected_session_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(send_message_result(result))
+    }
+
     /// Resolve `id` (case-insensitive exact, then substring) against the
     /// catalog. Mirrors the resolver's exact-id-first fallback.
     fn resolve_model(&self, id: &str) -> Option<rpi_ai::Model> {
@@ -769,12 +795,7 @@ impl RuntimeActionHost for HarnessActionHost {
     async fn send_message(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
         let options = send_message_options(&args)?;
         let message = send_message_input(&args)?;
-        let lane = self.harness()?.lane("main");
-        let result = lane
-            .send_message(message, options)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(send_message_result(result))
+        self.deliver_message(&args, message, options).await
     }
 
     async fn send_user_message(
@@ -782,7 +803,6 @@ impl RuntimeActionHost for HarnessActionHost {
         args: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let text = arg_str(&args, "text")?;
-        let lane = self.harness()?.lane("main");
         // Honor the same scheduling instructions `SendMessage` accepts.
         //
         // The action used to call `prompt_text` directly, which ignored
@@ -810,11 +830,7 @@ impl RuntimeActionHost for HarnessActionHost {
                 .as_millis()
                 .min(i64::MAX as u128) as i64,
         ));
-        let result = lane
-            .send_message(message, options)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(send_message_result(result))
+        self.deliver_message(&args, message, options).await
     }
 
     async fn append_entry(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
@@ -894,6 +910,7 @@ impl RuntimeActionHost for HarnessActionHost {
             "sessionId": session_id,
             "leafId": leaf_id,
             "scopedAppend": true,
+            "scopedSend": true,
         }))
     }
 
