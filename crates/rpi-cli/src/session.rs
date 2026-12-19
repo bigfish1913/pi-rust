@@ -266,15 +266,10 @@ fn extension_tool_prompt_metadata(
     session: &ExtensionSession,
 ) -> BTreeMap<String, ToolPromptMetadata> {
     session
-        .snapshot()
-        .map(|snapshot| {
-            snapshot
-                .tools()
-                .iter()
-                .map(|tool| (tool.tool.name.clone(), tool.prompt.clone()))
-                .collect()
-        })
-        .unwrap_or_default()
+        .tools()
+        .into_iter()
+        .map(|tool| (tool.tool.name.clone(), tool.prompt.clone()))
+        .collect()
 }
 
 /// One-line prompt descriptions of the tools rpi itself registers.
@@ -1751,7 +1746,137 @@ pub async fn build_prepared(
         startup_notices: Vec::new(),
     };
 
+    install_live_tool_refresh(&reload_context.action_host, &harness_cell, &reload_context);
+
     Ok((harness, event_rx, reload_context))
+}
+
+/// Wire the action host's live-tool refresh to the same session context used
+/// by `/reload`, without retaining the harness strongly.
+fn install_live_tool_refresh(
+    host: &Arc<crate::extensions_actions::HarnessActionHost>,
+    harness_cell: &Arc<std::sync::OnceLock<rpi_harness::agent_harness::WeakAgentHarness>>,
+    reload_context: &ReloadContext,
+) {
+    let cell = Arc::clone(harness_cell);
+    let ctx = reload_context.clone();
+    host.set_tools_refresh(Arc::new(move || {
+        let cell = Arc::clone(&cell);
+        let ctx = ctx.clone();
+        Box::pin(async move {
+            let Some(harness) = cell.get().and_then(|harness| harness.upgrade()) else {
+                return;
+            };
+            if let Err(error) = refresh_live_extension_tools(&harness, &ctx).await {
+                eprintln!("warning: could not refresh live extension tools: {error}");
+            }
+        })
+    }));
+}
+
+/// Rebuild the harness tool list and system prompt after a plugin registered or
+/// removed tools at runtime. Providers, plugins, skills and context stay as
+/// they are; the next run sees the updated tool schemas.
+async fn refresh_live_extension_tools(
+    harness: &AgentHarness,
+    ctx: &ReloadContext,
+) -> Result<(), String> {
+    if harness.has_exact_resources() {
+        return Err(
+            "exact resources are restart-required; tool registry mutation unsupported".into(),
+        );
+    }
+    let extension_session = ctx
+        .extension_session
+        .lock()
+        .map_err(|_| "extension session lock poisoned".to_string())?
+        .clone();
+    let effective_args = &ctx.args;
+    let env_os = ctx
+        .execution_env
+        .lock()
+        .map_err(|_| "execution env lock poisoned".to_string())?
+        .clone();
+    let env_dyn: Arc<dyn rpi_tools::ExecutionEnv> = env_os.clone();
+    let mut_env: Arc<dyn rpi_tools::MutatingEnv> = env_os;
+    let tool_ctx = ExecutionToolContext::new(env_dyn.clone(), Some(mut_env))
+        .with_file_io(ctx.file_io.clone());
+    let mut tools = build_tools_bound(
+        &ctx.home,
+        &tool_ctx,
+        effective_args,
+        ctx.durable_binding.clone(),
+    );
+    merge_extension_tools(&mut tools, &extension_session, effective_args, &ctx.tool_context);
+
+    let old_names: HashSet<String> = harness
+        .get_tools()
+        .await
+        .map_err(|error| error.to_string())?
+        .iter()
+        .map(|tool| tool.tool.schema().name.clone())
+        .collect();
+    let default_active = active_tool_names(&tools, effective_args);
+    let current_active = harness
+        .lane("main")
+        .get_active_tools()
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut active: Vec<String> = current_active
+        .into_iter()
+        .filter(|name| tools.iter().any(|tool| tool.tool.schema().name == *name))
+        .collect();
+    for name in default_active {
+        if !old_names.contains(&name) && !active.contains(&name) {
+            active.push(name);
+        }
+    }
+
+    let prompt_tools = if active.is_empty() {
+        tools
+            .iter()
+            .map(|tool| tool.tool.schema().name.clone())
+            .collect()
+    } else {
+        active.clone()
+    };
+    let prompt_metadata = extension_tool_prompt_metadata(&extension_session);
+    let prior_reasoning_replayed = rpi_ai::model::prior_reasoning_is_replayed(&ctx.resolved_model);
+    let cwd_str = ctx.cwd.to_string_lossy().to_string();
+    let mut prompt_sources = PromptSources::resolve(
+        &ctx.home,
+        effective_args,
+        &ctx.cwd,
+        ctx.project_trusted,
+        None,
+        || {
+            default_system_prompt_with_tool_prompts(
+                &cwd_str,
+                prior_reasoning_replayed,
+                &prompt_tools,
+                &prompt_metadata,
+            )
+        },
+    );
+    let context_files = if effective_args.no_context_files || !ctx.project_trusted {
+        Vec::new()
+    } else {
+        let agent_dir = ctx.home.root().ok();
+        let agent_dir_path = agent_dir.unwrap_or_else(|| ctx.cwd.clone());
+        load_project_context_files(&env_dyn, &ctx.cwd, &agent_dir_path).await
+    };
+    prompt_sources.record_context_files(&context_files);
+    let system_prompt = prompt_sources.compose(&format_project_context(&context_files));
+
+    harness
+        .set_system_prompt(Some(system_prompt))
+        .await
+        .map_err(|error| error.to_string())?;
+    harness
+        .set_tools(tools, Some(active))
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 /// Project authoritative harness termination, not per-attempt AgentEnd, to
@@ -3400,10 +3525,7 @@ fn merge_extension_tools(
     args: &Args,
     tool_context: &rpi_extensions::ToolCallContext,
 ) {
-    let Some(snapshot) = session.snapshot() else {
-        return;
-    };
-    for et in snapshot.tools() {
+    for et in &session.tools() {
         let name = &et.tool.name;
         if !tool_name_allowed(name, args) {
             continue;
