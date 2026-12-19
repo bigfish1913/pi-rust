@@ -181,6 +181,9 @@ READMEs use the same image cache date and that the PR changes only that date.
   failed apt install, for example), dispatch **Release binaries** on `main`
   with the already-published `tag` instead: the attach step updates an existing
   release in place, and the tag and crates.io versions are left untouched.
+- A stable release with a published `rpi-release.json` is verified and reused.
+  An inconsistent manifest fails closed. Investigate the tag and hashes before
+  attempting a repair. Never overwrite an immutable CDN object to force a match.
 - For a channel failure, run **Release install channels** from Actions on `main`
   with the published tag. It verifies all six archives before regenerating
   manifests. Existing winget PRs/files are reused; closed submissions require
@@ -448,6 +451,19 @@ canonical manifest and trust source; a mirror failure is reported in the
 workflow summary without invalidating the GitHub Release. Configure public
 read-only object access, disable listing/write/delete, and use short caching
 for the JSON manifest and immutable caching for archives/checksums.
+
+To repair a missing mirror, run **Release binaries** on `main` with the published
+stable `tag` and `mirror_only=true`. The direct daily schedule (05:37 UTC) also
+checks the latest stable release. Both paths skip builds, GitHub Release writes,
+npm and installer publication. Scheduled CI calls with a tag still build normally.
+
+The job verifies all 13 GitHub assets before contacting RustFS. It uses a temporary
+AWS CLI classic S3 configuration with two concurrent files and one request per
+file. Each upload has a timeout (240 seconds for archives, 45 seconds for small
+files). Transient failures get up to three attempts with backoff. Each attempt
+checks the object's size and SHA-256 metadata before writing. The manifest is
+uploaded last, only after every archive and checksum has succeeded. Logs include
+per-file timings and throughput. The transfer step has a 45-minute deadline.
 
 ## What no command can finish
 
