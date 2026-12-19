@@ -25,6 +25,36 @@ rustfs_mirror = importlib.util.module_from_spec(mirror_spec)
 mirror_spec.loader.exec_module(rustfs_mirror)
 
 
+class ShellInstallerOptionTests(unittest.TestCase):
+    def run_installer(self, *args):
+        return subprocess.run(
+            ["sh", str(Path(__file__).with_name("install.sh")), *args],
+            capture_output=True, text=True, timeout=10,
+        )
+
+    def test_missing_empty_and_option_shaped_values(self):
+        for option, message in [
+            ("--version", "requires a value"),
+            ("--dir", "requires a path"),
+            ("--cdn", "requires a URL"),
+        ]:
+            for args in [(option,), (option + "=",), (option, ""), (option, "--without-tui")]:
+                with self.subTest(args=args):
+                    result = self.run_installer("--version=1.3.0", "--dry-run", *args)
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"error: {option} {message}", result.stderr)
+
+    def test_version_must_be_a_single_release_tag(self):
+        for version in ["v1.3", "x\n1.3.0", "1.3.0\nx"]:
+            with self.subTest(version=version):
+                result = self.run_installer("--dry-run", f"--version={version}")
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertIn("requires a release version", result.stderr)
+        result = self.run_installer("--dry-run", "--version=v1.3.0-rc.1+build.5", "--dir=-test-dir")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/v1.3.0-rc.1+build.5/", result.stderr)
+
+
 class ReleaseManifestTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
