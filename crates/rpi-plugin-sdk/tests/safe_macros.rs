@@ -63,7 +63,7 @@ mod host {
         _user_data: *mut c_void,
     ) -> i32 {
         let echoed = sdk::stb_text!(args);
-        let body = format!(r#"{{"echo":{}}}"#, serde_json::json!(echoed));
+        let body = format!(r#"{{"echo":{echoed}}}"#);
         // SAFETY: the host gives every action trampoline an exclusive out slot.
         unsafe { *out = StbString::from_string(body) };
         0
@@ -92,7 +92,7 @@ fn outbound_macros_need_no_unsafe_in_plugin_code() {
     let host = host::fake_host();
     let (rc, body) = sdk::call_action!(host, 27u32, r#"{"reason":"stop"}"#);
     assert_eq!(rc, 0);
-    assert_eq!(body, r#"{"echo":"{\"reason\":\"stop\"}"}"#);
+    assert_eq!(body, r#"{"echo":{"reason":"stop"}}"#);
     // The response allocation went back to the host exactly once.
     assert_eq!(host::frees(), 1);
 
