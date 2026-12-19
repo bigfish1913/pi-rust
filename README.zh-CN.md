@@ -27,7 +27,7 @@ rpi 最初是 Mario Zechner 的 [Pi TypeScript SDK](https://github.com/earendil-
 
 ## Host 模式
 
-在 macOS 上，运行 [`rpi --native-host work`](#macos-持久化共享-host-区域) 可以启动或重新连接共享 Host。多个持久化智能体共用一个进程，各自拥有独立会话。Unix 上的 [`rpi --host work`](#unix-本地共享-host) 在区域的共享 Host 进程中为每个连接创建独立会话。
+在 Unix 上，[`rpi --host work`](#unix-本地共享-host) 在区域的同一个 local Host 进程中运行多个独立会话。在 macOS 上，[`rpi --native-host work`](#macos-持久化共享-host-区域) 加入或启动持久化 Host 区域，并管理持久化智能体及其会话。
 
 **1000 个空闲智能体共占用 58.3–60.8 MiB 内存**。在 macOS arm64 上用 v1.2.1 的 `rpi host serve` 复测两轮，统计整个 Host 进程的物理内存占用（`phys_footprint`）。所有会话均为空，未加载扩展，也未调用模型或工具。[查看实测数据和方法](docs/performance/host-memory.md)
 

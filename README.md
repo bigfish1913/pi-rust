@@ -31,7 +31,7 @@ for upstream attribution.
 
 ## Host mode
 
-On macOS, [`rpi --native-host work`](#persistent-shared-host-areas-on-macos) starts or reconnects to a shared Host. Multiple persistent agents can run in one process, each with its own session. On Unix, [`rpi --host work`](#shared-local-host-on-unix) opens an independent session per connection in the area’s shared Host process.
+On Unix, [`rpi --host work`](#shared-local-host-on-unix) opens independent sessions in one local Host process for the area. On macOS, [`rpi --native-host work`](#persistent-shared-host-areas-on-macos) joins or starts a persistent Host area with durable Agents and sessions.
 
 **1,000 idle agents used 58.3–60.8 MiB in total** in two runs of `rpi host serve` on macOS arm64 (v1.2.1). We measured the whole Host process (`phys_footprint`) with fresh sessions, no extensions and no model or tool calls. [Measurements and method](docs/performance/host-memory.md)
 
