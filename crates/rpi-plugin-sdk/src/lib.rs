@@ -2142,6 +2142,52 @@ pub struct PluginApi {
             user_data: *mut c_void,
         ) -> i32,
     >,
+    /// Register a tool after `rpi_plugin_register` has returned, appended
+    /// after `register_argument_suggester` so every earlier offset stays
+    /// valid; older hosts supply `None`.
+    ///
+    /// Same schema and `execute → poll → cancel → destroy` handle contract as
+    /// [`PluginApi::register_tool`], but callable from any plugin thread while
+    /// the registration is still active. `host_handle` must be the value the
+    /// plugin captured from [`PluginApi::user_data`] during registration; the
+    /// host uses it to recover the session bridge (the same pattern as
+    /// [`PluginApi::runtime_action`]). The schema strings are copied and freed
+    /// with `plugin_free_string` before this call returns.
+    ///
+    /// Returns a positive opaque token on success that identifies the tool for
+    /// [`PluginApi::unregister_tool_live`], or a negative error code:
+    /// [`REGISTER_TOOL_LIVE_UNSUPPORTED`], [`REGISTER_TOOL_LIVE_INVALID_SCHEMA`],
+    /// [`REGISTER_TOOL_LIVE_DUPLICATE_NAME`], [`REGISTER_TOOL_LIVE_CAPACITY`],
+    /// or [`REGISTER_TOOL_LIVE_UNAVAILABLE`] (sealed session, invalidated
+    /// registration, or a host that cannot refresh its live tool set).
+    ///
+    /// The host refreshes its tool list on change. New tools become visible to
+    /// the model on the next run, not the run already in flight. A host that
+    /// does not support live updates leaves this slot `None`.
+    pub register_tool_live: Option<
+        extern "C" fn(
+            schema: *const StableToolSchema,
+            execute_fn: ToolExecuteFn,
+            poll_fn: ToolPollFn,
+            cancel_fn: ToolCancelFn,
+            destroy_fn: ToolDestroyFn,
+            plugin_free_string: FreeStringFn,
+            host_handle: *mut c_void,
+        ) -> i32,
+    >,
+    /// Remove a tool registered through [`PluginApi::register_tool_live`],
+    /// appended after `register_tool_live`; older hosts supply `None`.
+    ///
+    /// `token` is the positive token returned by `register_tool_live`.
+    /// Returns `0` when the tool was removed (or already invalidated with its
+    /// registration), or a negative error code:
+    /// [`REGISTER_TOOL_LIVE_UNSUPPORTED`], [`REGISTER_TOOL_LIVE_UNKNOWN_TOKEN`],
+    /// or [`REGISTER_TOOL_LIVE_UNAVAILABLE`] while the registration is already
+    /// shutting down.
+    ///
+    /// Calls already in flight finish and destroy their own step handles; no
+    /// new call is admitted for a removed tool.
+    pub unregister_tool_live: Option<extern "C" fn(token: i32, host_handle: *mut c_void) -> i32>,
 }
 unsafe impl Send for PluginApi {}
 unsafe impl Sync for PluginApi {}
@@ -2242,6 +2288,71 @@ pub fn register_command_completions(
             user_data,
         ),
         None => -1,
+    }
+}
+
+/// Returned when the host has no live tool registration slot or its
+/// `struct_size` does not reach it.
+pub const REGISTER_TOOL_LIVE_UNSUPPORTED: i32 = -1;
+/// Returned when the live tool schema is null, not an object, or otherwise
+/// rejected.
+pub const REGISTER_TOOL_LIVE_INVALID_SCHEMA: i32 = -2;
+/// Returned when a tool with the same name is already registered.
+pub const REGISTER_TOOL_LIVE_DUPLICATE_NAME: i32 = -3;
+/// Returned when the session's dynamic tool table is full.
+pub const REGISTER_TOOL_LIVE_CAPACITY: i32 = -4;
+/// Returned when the registration is shutting down or the session cannot
+/// accept live tool changes.
+pub const REGISTER_TOOL_LIVE_UNAVAILABLE: i32 = -5;
+/// Returned by `unregister_tool_live` for a token that is unknown or already
+/// removed.
+pub const REGISTER_TOOL_LIVE_UNKNOWN_TOKEN: i32 = -6;
+
+/// Register a tool at runtime (see [`PluginApi::register_tool_live`]).
+///
+/// Returns a positive opaque token on success, or a negative
+/// `REGISTER_TOOL_LIVE_*` code. Older hosts without the slot return
+/// [`REGISTER_TOOL_LIVE_UNSUPPORTED`].
+pub fn register_tool_live(
+    api: &PluginApi,
+    schema: &StableToolSchema,
+    execute_fn: ToolExecuteFn,
+    poll_fn: ToolPollFn,
+    cancel_fn: ToolCancelFn,
+    destroy_fn: ToolDestroyFn,
+) -> i32 {
+    let end = core::mem::offset_of!(PluginApi, register_tool_live) + core::mem::size_of::<usize>();
+    if (api.struct_size as usize) < end {
+        return REGISTER_TOOL_LIVE_UNSUPPORTED;
+    }
+    match api.register_tool_live {
+        Some(register) => register(
+            schema as *const StableToolSchema,
+            execute_fn,
+            poll_fn,
+            cancel_fn,
+            destroy_fn,
+            callbacks::free_string,
+            api.user_data,
+        ),
+        None => REGISTER_TOOL_LIVE_UNSUPPORTED,
+    }
+}
+
+/// Remove a runtime-registered tool (see [`PluginApi::unregister_tool_live`]).
+///
+/// Returns `0` when the tool was removed, [`REGISTER_TOOL_LIVE_UNKNOWN_TOKEN`]
+/// for an unknown token, or [`REGISTER_TOOL_LIVE_UNSUPPORTED`] when the host
+/// predates the slot.
+pub fn unregister_tool_live(api: &PluginApi, token: i32) -> i32 {
+    let end =
+        core::mem::offset_of!(PluginApi, unregister_tool_live) + core::mem::size_of::<usize>();
+    if (api.struct_size as usize) < end {
+        return REGISTER_TOOL_LIVE_UNSUPPORTED;
+    }
+    match api.unregister_tool_live {
+        Some(unregister) => unregister(token, api.user_data),
+        None => REGISTER_TOOL_LIVE_UNSUPPORTED,
     }
 }
 
@@ -2660,6 +2771,8 @@ mod tests {
             register_autocomplete_provider: None,
             register_command_completions: None,
             register_argument_suggester: None,
+            register_tool_live: None,
+            unregister_tool_live: None,
         };
         // All optional slots are null → plugin must degrade.
         assert!(api.register_tool.is_none());
@@ -2791,9 +2904,21 @@ mod tests {
             command_completions + size_of::<usize>(),
             "register_argument_suggester must be appended after register_command_completions"
         );
+        let register_tool_live = core::mem::offset_of!(PluginApi, register_tool_live);
+        assert_eq!(
+            register_tool_live,
+            argument_suggester + size_of::<usize>(),
+            "register_tool_live must be appended after register_argument_suggester"
+        );
+        let unregister_tool_live = core::mem::offset_of!(PluginApi, unregister_tool_live);
+        assert_eq!(
+            unregister_tool_live,
+            register_tool_live + size_of::<usize>(),
+            "unregister_tool_live must be appended after register_tool_live"
+        );
         assert_eq!(
             size_of::<PluginApi>(),
-            argument_suggester + size_of::<usize>()
+            unregister_tool_live + size_of::<usize>()
         );
         assert_eq!(align_of::<PluginApi>(), align_of::<*const ()>());
     }
@@ -2907,6 +3032,8 @@ mod tests {
             register_autocomplete_provider: None,
             register_command_completions: None,
             register_argument_suggester: None,
+            register_tool_live: None,
+            unregister_tool_live: None,
         }
     }
 
