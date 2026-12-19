@@ -581,9 +581,9 @@ extern "C" fn trampoline_register_tool_live(
         let Some(bridge) = ActionBridge::resolve_handle(host_handle as usize) else {
             return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
         };
-        if !bridge.is_active() {
+        let Some(owner) = bridge.live_tool_owner() else {
             return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
-        }
+        };
         let handle = PluginToolHandle {
             execute_fn,
             set_waker_fn: None,
@@ -593,9 +593,7 @@ extern "C" fn trampoline_register_tool_live(
             plugin_free_string,
             runtime_handle: Some(host_handle as usize),
         };
-        bridge
-            .live_tools()
-            .register(bridge.owner_id(), tool, handle)
+        bridge.live_tools().register(owner, tool, handle)
     })
 }
 
@@ -607,10 +605,10 @@ extern "C" fn trampoline_unregister_tool_live(token: i32, host_handle: *mut c_vo
         let Some(bridge) = ActionBridge::resolve_handle(host_handle as usize) else {
             return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
         };
-        if !bridge.is_active() {
+        let Some(owner) = bridge.live_tool_owner() else {
             return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
-        }
-        bridge.live_tools().unregister(bridge.owner_id(), token)
+        };
+        bridge.live_tools().unregister(owner, token)
     })
 }
 

@@ -1331,12 +1331,24 @@ impl ActionBridge {
         &self.live_tools
     }
 
-    pub(crate) fn owner_id(&self) -> u64 {
-        self.plugin_identity.as_ref().map_or(0, |(id, _)| *id)
+    /// Disable live tools for this session, including plugins loaded later.
+    pub fn seal_live_tools(&self) {
+        self.live_tools.seal();
     }
 
-    pub(crate) fn install_live_tools(&self, snapshot: &crate::registry::RegistrySnapshot) {
-        self.live_tools.install(snapshot);
+    /// Only a persistent plugin registration can own live callbacks. Invocation
+    /// handles are temporary and would leave the tool without a runtime context.
+    pub(crate) fn live_tool_owner(&self) -> Option<u64> {
+        if self.invocation.is_some() || !self.is_active() {
+            return None;
+        }
+        self.plugin_identity.as_ref().map(|(id, _)| *id)
+    }
+
+    pub(crate) fn retire_live_tools(&self) {
+        if let Some((owner, _)) = &self.plugin_identity {
+            self.live_tools.retire_owner(*owner);
+        }
     }
 
     fn live_tools_for(
@@ -1344,14 +1356,25 @@ impl ActionBridge {
         host: &Arc<dyn RuntimeActionHost>,
     ) -> Arc<crate::live_tools::LiveToolTable> {
         let table = Arc::new(crate::live_tools::LiveToolTable::new());
-        let host = Arc::clone(host);
-        let runtime = runtime.clone();
+        // One refresh in flight and at most one pending. Each refresh reads
+        // the latest table, including any changes coalesced while it waited.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         table.set_on_change(Arc::new(move || {
-            let host = Arc::clone(&host);
-            runtime.spawn(async move {
-                host.extension_tools_changed().await;
-            });
+            let _ = tx.try_send(());
         }));
+        let host = Arc::downgrade(host);
+        let tools = Arc::downgrade(&table);
+        runtime.spawn(async move {
+            while rx.recv().await.is_some() {
+                let (Some(host), Some(table)) = (host.upgrade(), tools.upgrade()) else {
+                    break;
+                };
+                if !table.is_active() {
+                    break;
+                }
+                host.extension_tools_changed().await;
+            }
+        });
         table
     }
 
@@ -1360,6 +1383,7 @@ impl ActionBridge {
     /// the old `user_data` pointer fail fast with a staleness error instead of
     /// driving the swapped-out session. Idempotent.
     pub fn invalidate(&self) {
+        self.seal_live_tools();
         let owners = {
             let owners = self
                 .component_owners
@@ -3272,7 +3296,7 @@ impl Drop for ActionBridge {
 }
 
 #[cfg(test)]
-mod runtime_tests;
+pub(crate) mod runtime_tests;
 
 #[cfg(test)]
 mod relay_tests {
