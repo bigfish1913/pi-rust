@@ -43,6 +43,7 @@ struct Fault {
     fail_header: AtomicBool,
     block_companion: AtomicBool,
     block_lease: AtomicBool,
+    block_before_lease: AtomicBool,
     entered: Semaphore,
     release: Semaphore,
     creates: AtomicUsize,
@@ -58,6 +59,7 @@ impl Fault {
             fail_header: AtomicBool::new(false),
             block_companion: AtomicBool::new(false),
             block_lease: AtomicBool::new(false),
+            block_before_lease: AtomicBool::new(false),
             entered: Semaphore::new(0),
             release: Semaphore::new(0),
             creates: AtomicUsize::new(0),
@@ -106,6 +108,10 @@ macro_rules! delegate {
             }
             async fn try_acquire_writer_lease(&self, path: &str) -> Result<Option<Box<dyn WriterLease>>, FileError> {
                 self.fault.lease_attempts.fetch_add(1, Ordering::SeqCst);
+                if path == PATH && self.fault.block_before_lease.swap(false, Ordering::SeqCst) {
+                    self.fault.entered.add_permits(1);
+                    self.fault.release.acquire().await.unwrap().forget();
+                }
                 let lease = self.inner.try_acquire_writer_lease(path).await?;
                 if path == PATH && self.fault.block_lease.swap(false, Ordering::SeqCst) {
                     self.fault.entered.add_permits(1);
@@ -172,6 +178,47 @@ async fn retiring_a_binding_during_acquisition_does_not_strand_the_writer() {
         result.is_err() && reopened_result.is_ok(),
         "retired acquisition returned {result:?}, reopen returned {reopened_result:?}"
     );
+}
+
+#[tokio::test]
+async fn deletion_between_probe_and_acquisition_cannot_restore_the_lock() {
+    use crate::session::jsonl::{JsonlSessionRepo, JsonlSessionRepoOptions};
+
+    let root = tempfile::tempdir().unwrap();
+    let inner = os(root.path());
+    let original = create(inner.clone(), "deleted").await.unwrap();
+    let metadata = original.jsonl_metadata();
+    drop(original);
+    let fault = Fault::new();
+    let stale = load(Arc::new(FaultFs {
+        inner: inner.clone(),
+        fault: fault.clone(),
+    }))
+    .await
+    .unwrap();
+    fault.block_before_lease.store(true, Ordering::SeqCst);
+    let task = tokio::spawn(async move { stale.acquire_writer_lease().await });
+    tokio::time::timeout(DEADLINE, fault.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let repo = JsonlSessionRepo::with_env_cwd(JsonlSessionRepoOptions {
+        fs: inner.clone(),
+        sessions_root: ".".into(),
+        clock: Arc::new(FakeClock::new()),
+        ids: Arc::new(CounterIdGenerator::new()),
+    });
+    repo.delete_by_jsonl_metadata(&metadata).await.unwrap();
+    fault.release.add_permits(1);
+    let error = tokio::time::timeout(DEADLINE, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, crate::error::SessionErrorCode::NotFound);
+    assert!(!inner.exists(PATH, None).await.unwrap());
+    assert!(!inner.exists(&format!("{PATH}.lock"), None).await.unwrap());
 }
 
 #[tokio::test]
