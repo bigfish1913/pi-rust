@@ -125,6 +125,56 @@ async fn assert_no_effects(harness: &AgentHarness, provider: &FauxProvider) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guarded_send_rejects_session_switch_during_message_preparation() {
+    let (harness, provider) = fixture().await;
+    let target = Session::new(
+        Arc::new(crate::session::memory::InMemorySessionStorage::new(
+            crate::session::types::SessionMetadata {
+                id: "switched-session".into(),
+                created_at: 0,
+                parent_session_id: None,
+            },
+            Arc::new(crate::session::memory::SystemClock),
+            Arc::clone(harness.session().id_generator()),
+        )),
+        None,
+    );
+    let original_id = harness.session_id();
+
+    let gate = Gate::register("guarded-send-preparation", false);
+    let _release = ReleaseOnDrop(gate.clone());
+    let sender = harness.clone();
+    let send = tokio::spawn(async move {
+        sender
+            .send_message_with_session_guard(
+                image_prompt("guarded-send-preparation"),
+                SendMessageOptions {
+                    trigger_turn: Some(true),
+                    ..Default::default()
+                },
+                Some(&original_id),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), gate.entered.cancelled())
+        .await
+        .unwrap();
+    harness.set_session(target).await.unwrap();
+    assert_eq!(harness.session_id(), "switched-session");
+    gate.release();
+
+    let result = tokio::time::timeout(Duration::from_secs(3), send)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("message delivery conflict: session changed"));
+    assert_no_effects(&harness, &provider).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn abort_during_image_preparation_retains_admission_until_worker_finishes() {
     let (harness, provider) = fixture().await;
     let first = Gate::register("abort-preparation-first", false);

@@ -753,8 +753,10 @@ pub trait RuntimeActionHost: Send + Sync {
     /// Defaults append while idle and steer while running; explicit `true`
     /// starts an idle run, `false` only updates context, and `nextTurn` waits
     /// for a new explicit prompt. Results distinguish appended/queued/run.
+    /// On hosts advertising `scopedSend: true`, a top-level `expected: {sessionId}`
+    /// requires the session to match when the message is admitted.
     async fn send_message(&self, args: serde_json::Value) -> Result<serde_json::Value, String>;
-    /// `SendUserMessage` — drive a run from a user-text message.
+    /// `SendUserMessage` — send user text with the same optional session guard.
     async fn send_user_message(&self, args: serde_json::Value)
         -> Result<serde_json::Value, String>;
     /// `AppendEntry` — append without starting a run. `customType`/`data`
@@ -945,8 +947,8 @@ pub trait RuntimeActionHost: Send + Sync {
     /// Sorting/limit apply globally across the requested types; identifiers
     /// match exactly. Consumers must require `filtered == true` in the reply
     /// rather than accepting an older host's unfiltered successful response.
-    /// This host also returns pinned `sessionId`, `leafId`, and `scopedAppend:
-    /// true` for callers performing conditional state writes or outbox delivery.
+    /// The native host returns pinned `sessionId`, `leafId`, and `scopedAppend: true`
+    /// for conditional state writes, plus `scopedSend: true` for guarded sends.
     async fn get_session_branch(
         &self,
         _args: serde_json::Value,

@@ -1871,9 +1871,27 @@ impl AgentHarness {
         message: AgentMessage,
         options: SendMessageOptions,
     ) -> HarnessResult<SendMessageResult> {
+        self.send_message_with_session_guard(message, options, None)
+            .await
+    }
+
+    /// Deliver only if the expected session still owns the lane at admission.
+    pub async fn send_message_with_session_guard(
+        &self,
+        message: AgentMessage,
+        options: SendMessageOptions,
+        expected_session_id: Option<&str>,
+    ) -> HarnessResult<SendMessageResult> {
         let message = self.expand_resource_input(message, None).await;
         let message = normalize_user_images(message).await?;
         let gate = self.message_writes.clone().lock_owned().await;
+        // set_session takes the same gate. Validate before writing or reserving
+        // a run, so the check and admission target the same session.
+        if expected_session_id.is_some_and(|expected| expected != self.session_id()) {
+            return Err(HarnessError::io(
+                "message delivery conflict: session changed",
+            ));
+        }
         let active = {
             let inner = self.inner.lock().unwrap();
             if inner.closed {
