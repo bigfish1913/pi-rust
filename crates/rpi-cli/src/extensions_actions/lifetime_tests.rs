@@ -80,6 +80,70 @@ async fn expired_reverse_bindings_fail_closed_but_still_reclaim_their_children()
         .is_err());
 }
 
+#[tokio::test]
+async fn send_actions_parse_and_enforce_expected_session() {
+    let (host, cell) = HarnessActionHost::new_empty(
+        vec![],
+        std::env::temp_dir(),
+        Handle::current(),
+        BTreeMap::new(),
+        rpi_extensions::ToolCallContext::default(),
+    );
+    let provider = FauxProvider::new(FauxScript::new().with_text("ok"));
+    let harness = AgentHarness::create(AgentHarnessOptions {
+        model: provider.default_model().clone(),
+        models: vec![provider],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    HarnessActionHost::set_harness(&cell, Arc::new(harness.clone()));
+
+    let branch = host
+        .get_session_branch(json!({"customTypes":["background-tasks"]}))
+        .await
+        .unwrap();
+    assert_eq!(branch["scopedSend"], true);
+    assert_eq!(branch["sessionId"], harness.session_id());
+
+    for (expected, error) in [
+        (json!(null), "expected must be an object"),
+        (json!({"sessionId": " "}), "non-empty sessionId"),
+        (json!({"sessionId": "previous"}), "session changed"),
+    ] {
+        let args = json!({"text": "stale wake", "expected": expected});
+        assert!(host
+            .send_message(args.clone())
+            .await
+            .unwrap_err()
+            .contains(error));
+        assert!(host
+            .send_user_message(args)
+            .await
+            .unwrap_err()
+            .contains(error));
+    }
+    assert!(harness
+        .session()
+        .storage()
+        .find_entries(&Default::default())
+        .await
+        .unwrap()
+        .is_empty());
+
+    let expected = json!({"sessionId": branch["sessionId"]});
+    let appended = host
+        .send_message(json!({"text":"context", "expected": expected}))
+        .await
+        .unwrap();
+    assert_eq!(appended["status"], "appended");
+    let run = host
+        .send_user_message(json!({"text":"wake", "expected": expected}))
+        .await
+        .unwrap();
+    assert_eq!(run["status"], "completed");
+}
+
 /// `sendUserMessage` 必须认 `deliverAs`。
 ///
 /// 以前它一律 `prompt_text(..)`：跑着时 lane 忙 → 报错 → 而这个动作是阻塞到
@@ -129,8 +193,17 @@ async fn send_user_message_queues_while_the_lane_is_busy() {
     .await
     .expect("the provider must begin streaming");
 
+    let rejected = host
+        .send_user_message(json!({"text": "stale wake", "expected": {"sessionId":"previous"}}))
+        .await
+        .unwrap_err();
+    assert!(rejected.contains("session changed"));
     let value = host
-        .send_user_message(json!({"text": "插队的消息", "deliverAs": "steer"}))
+        .send_user_message(json!({
+            "text": "插队的消息",
+            "deliverAs": "steer",
+            "expected": {"sessionId": harness.session_id()},
+        }))
         .await
         .expect("发消息不能因为 lane 忙就失败");
     assert_eq!(
