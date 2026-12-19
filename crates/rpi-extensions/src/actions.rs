@@ -1324,10 +1324,7 @@ impl ActionBridge {
         self.editor_text.clone()
     }
 
-    /// Mark this bridge stale (B5d). A `/reload` that swaps in a fresh bridge
-    /// calls this on the old one so in-flight `runtime_action` calls parked on
-    /// the old `user_data` pointer fail fast with a staleness error instead of
-    /// driving the swapped-out session. Idempotent.
+    /// Shared runtime-mutable tool table for this bridge's session.
     pub(crate) fn live_tools(&self) -> &Arc<crate::live_tools::LiveToolTable> {
         &self.live_tools
     }
@@ -1356,6 +1353,10 @@ impl ActionBridge {
         table
     }
 
+    /// Mark this bridge stale (B5d). A `/reload` that swaps in a fresh bridge
+    /// calls this on the old one so in-flight `runtime_action` calls parked on
+    /// the old `user_data` pointer fail fast with a staleness error instead of
+    /// driving the swapped-out session. Idempotent.
     pub fn invalidate(&self) {
         let owners = {
             let owners = self

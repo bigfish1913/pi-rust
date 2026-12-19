@@ -80,9 +80,9 @@ pub use actions::{
 pub use cleanup::{PluginCleanupReceipt, PluginCleanupStatus};
 pub use editor_text::{EditorDraft, EditorTextEdit, EditorTextMailbox, EditorTextMode};
 pub use event_log::{event_log_path, log_handler_invocation, EventLogger};
+pub use live_tools::LiveToolTable;
 #[cfg(unix)]
 pub use loader::SharedPluginImages;
-pub use live_tools::LiveToolTable;
 pub use loader::{
     load_dir, load_explicit_session_owned, load_explicit_session_owned_checked, load_one,
     load_session, load_session_mixed, load_session_mixed_guarded, load_session_mixed_staged,
@@ -568,52 +568,50 @@ extern "C" fn trampoline_register_tool_live(
     plugin_free_string: FreeStringFn,
     host_handle: *mut c_void,
 ) -> i32 {
-    rpi_plugin_sdk::guard_or(
-        rpi_plugin_sdk::REGISTER_TOOL_LIVE_INVALID_SCHEMA,
-        || {
-            if host_handle.is_null() {
-                return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNSUPPORTED;
-            }
-            let Some(bridge) = ActionBridge::resolve_handle(host_handle as usize) else {
-                return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
-            };
-            if !bridge.is_active() {
-                return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
-            }
-            let tool = match crate::live_tools::validate_live_tool(schema, plugin_free_string) {
-                Ok(tool) => tool,
-                Err(code) => return code,
-            };
-            let handle = PluginToolHandle {
-                execute_fn,
-                set_waker_fn: None,
-                poll_fn,
-                cancel_fn,
-                destroy_fn,
-                plugin_free_string,
-                runtime_handle: Some(host_handle as usize),
-            };
-            bridge.live_tools().register(bridge.owner_id(), tool, handle)
-        },
-    )
+    rpi_plugin_sdk::guard_or(rpi_plugin_sdk::REGISTER_TOOL_LIVE_INVALID_SCHEMA, || {
+        // Validate (and free) the plugin-owned schema strings first: every
+        // later early return must not leak them.
+        let tool = match crate::live_tools::validate_live_tool(schema, plugin_free_string) {
+            Ok(tool) => tool,
+            Err(code) => return code,
+        };
+        if host_handle.is_null() {
+            return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNSUPPORTED;
+        }
+        let Some(bridge) = ActionBridge::resolve_handle(host_handle as usize) else {
+            return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
+        };
+        if !bridge.is_active() {
+            return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
+        }
+        let handle = PluginToolHandle {
+            execute_fn,
+            set_waker_fn: None,
+            poll_fn,
+            cancel_fn,
+            destroy_fn,
+            plugin_free_string,
+            runtime_handle: Some(host_handle as usize),
+        };
+        bridge
+            .live_tools()
+            .register(bridge.owner_id(), tool, handle)
+    })
 }
 
 extern "C" fn trampoline_unregister_tool_live(token: i32, host_handle: *mut c_void) -> i32 {
-    rpi_plugin_sdk::guard_or(
-        rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNSUPPORTED,
-        || {
-            if host_handle.is_null() {
-                return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNSUPPORTED;
-            }
-            let Some(bridge) = ActionBridge::resolve_handle(host_handle as usize) else {
-                return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
-            };
-            if !bridge.is_active() {
-                return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
-            }
-            bridge.live_tools().unregister(bridge.owner_id(), token)
-        },
-    )
+    rpi_plugin_sdk::guard_or(rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNSUPPORTED, || {
+        if host_handle.is_null() {
+            return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNSUPPORTED;
+        }
+        let Some(bridge) = ActionBridge::resolve_handle(host_handle as usize) else {
+            return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
+        };
+        if !bridge.is_active() {
+            return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
+        }
+        bridge.live_tools().unregister(bridge.owner_id(), token)
+    })
 }
 
 extern "C" fn trampoline_register_tool_prompt(

@@ -77,7 +77,10 @@ impl LiveToolTable {
             .map(|entry| entry.tool.name.clone())
             .collect();
         {
-            let mut active = self.active.lock().unwrap_or_else(|error| error.into_inner());
+            let mut active = self
+                .active
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             *active = Some(Arc::clone(snapshot.active_flag()));
         }
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
@@ -99,11 +102,19 @@ impl LiveToolTable {
     }
 
     fn is_active(&self) -> bool {
-        self.active
+        // Before `install` binds the session snapshot there is no active flag
+        // yet; accept registrations from plugins that finish discovery during
+        // startup instead of dropping them as UNAVAILABLE. Once installed, the
+        // snapshot flag governs.
+        match self
+            .active
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
-            .is_some_and(|active| active.load(Ordering::SeqCst))
+        {
+            Some(active) => active.load(Ordering::SeqCst),
+            None => true,
+        }
     }
 
     fn notify(&self) {
@@ -203,7 +214,10 @@ impl LiveToolTable {
         let entries = self.entries();
         let mut tools: Vec<ExtensionTool> = snapshot.tools().to_vec();
         for entry in entries {
-            if tools.iter().any(|tool| tool.tool.name == entry.tool.tool.name) {
+            if tools
+                .iter()
+                .any(|tool| tool.tool.name == entry.tool.tool.name)
+            {
                 continue;
             }
             tools.push(entry.tool);
@@ -214,10 +228,11 @@ impl LiveToolTable {
 
 impl LiveToolState {
     fn tool_names(&self) -> impl Iterator<Item = &str> {
-        self.statics
-            .iter()
-            .map(String::as_str)
-            .chain(self.entries.iter().map(|entry| entry.tool.tool.name.as_str()))
+        self.statics.iter().map(String::as_str).chain(
+            self.entries
+                .iter()
+                .map(|entry| entry.tool.tool.name.as_str()),
+        )
     }
 }
 
@@ -264,7 +279,7 @@ mod tests {
     use super::*;
     use rpi_plugin_sdk::callbacks;
     use rpi_plugin_sdk::{
-        FreeStringFn, StepHandle, StepResult, StbString, StbStringRef, ToolPartialCb,
+        FreeStringFn, StbString, StbStringRef, StepHandle, StepResult, ToolPartialCb,
     };
 
     extern "C" fn execute(
@@ -340,10 +355,7 @@ mod tests {
         assert_eq!(table.revision(), 2);
         assert_eq!(changes.load(Ordering::SeqCst), 2);
         assert!(table.entries().is_empty());
-        assert_eq!(
-            table.unregister(7, token),
-            REGISTER_TOOL_LIVE_UNKNOWN_TOKEN
-        );
+        assert_eq!(table.unregister(7, token), REGISTER_TOOL_LIVE_UNKNOWN_TOKEN);
     }
 
     #[test]
@@ -352,10 +364,7 @@ mod tests {
         let table = LiveToolTable::new();
         table.install(&snapshot);
         let token = table.register(7, tool("dynamic_tool"), handle());
-        assert_eq!(
-            table.unregister(8, token),
-            REGISTER_TOOL_LIVE_UNKNOWN_TOKEN
-        );
+        assert_eq!(table.unregister(8, token), REGISTER_TOOL_LIVE_UNKNOWN_TOKEN);
         assert_eq!(table.unregister(7, token), 0);
     }
 
@@ -381,7 +390,10 @@ mod tests {
         table.install(&snapshot);
         table.register(7, tool("dynamic_tool"), handle());
         let merged = table.merged_tools(&snapshot);
-        let names: Vec<_> = merged.iter().map(|entry| entry.tool.name.as_str()).collect();
+        let names: Vec<_> = merged
+            .iter()
+            .map(|entry| entry.tool.name.as_str())
+            .collect();
         assert_eq!(names, ["static_tool", "dynamic_tool"]);
     }
 

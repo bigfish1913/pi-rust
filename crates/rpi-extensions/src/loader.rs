@@ -23,6 +23,7 @@ mod shared_images;
 pub use shared_images::SharedPluginImages;
 
 use crate::cleanup::PluginCleanupReporter;
+use crate::live_tools::LiveToolTable;
 use crate::registry::{ExtensionRegistry, RegistrationInventory, RegistrySnapshot};
 use crate::{
     enter_current_api, ActionBridge, HostApi, NullDiagnostics, PluginCleanupReceipt,
