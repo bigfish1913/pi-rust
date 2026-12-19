@@ -1764,6 +1764,17 @@ pub async fn build_prepared(
         live_refresher: Arc::clone(&live_refresher),
     };
 
+    // Sealed exact-resource sessions reject tool registry mutation up front so
+    // plugins (e.g. the MCP adapter) get UNAVAILABLE and can fall back to
+    // generic wrapper tools instead of registering into a session that can
+    // never apply the change.
+    if harness.has_exact_resources() {
+        if let Ok(session) = reload_context.extension_session.lock() {
+            if let Some(table) = session.live_tools() {
+                table.seal();
+            }
+        }
+    }
     install_live_tool_refresh(&reload_context.action_host, &reload_context.live_refresher);
 
     Ok((harness, event_rx, reload_context))
@@ -1950,12 +1961,10 @@ impl LiveToolRefresher {
         prompt_sources.record_context_files(&context_files);
         let system_prompt = prompt_sources.compose(&format_project_context(&context_files));
 
+        // One harness critical section: a run admitted between the prompt and
+        // tool updates must never see a half-applied tool list.
         harness
-            .set_system_prompt(Some(system_prompt))
-            .await
-            .map_err(|error| error.to_string())?;
-        harness
-            .set_tools(tools, Some(active))
+            .set_tools_and_system_prompt(tools, Some(active), Some(system_prompt))
             .await
             .map_err(|error| error.to_string())?;
         Ok(())

@@ -2766,6 +2766,33 @@ impl AgentHarness {
         self.replace_tools(tools, active_names, None)
     }
 
+    /// Replace the tool registry, active selection and system prompt under one
+    /// `inner` lock, so an update cannot be observed half-applied (e.g. a run
+    /// admitted between [`Self::set_tools`] and [`Self::set_system_prompt`]).
+    /// Rejects closed harnesses and sealed exact resources like both setters.
+    pub async fn set_tools_and_system_prompt(
+        &self,
+        tools: Vec<HarnessTool>,
+        active_names: Option<Vec<String>>,
+        system_prompt: Option<String>,
+    ) -> HarnessResult<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        if inner.exact_resources {
+            return Err(HarnessError::io(
+                "exact resources are restart-required; tool registry mutation unsupported",
+            ));
+        }
+        let active = active_names
+            .unwrap_or_else(|| tools.iter().map(|t| t.tool.schema().name.clone()).collect());
+        inner.tools = tools;
+        inner.active_tool_names = active;
+        inner.system_prompt = system_prompt;
+        Ok(())
+    }
+
     /// Replace the connection's tools and prompt contribution atomically. The
     /// contribution remains separate from the composed host prompt and history.
     pub fn set_client_tools(
@@ -7102,6 +7129,10 @@ mod binding_retirement_tests;
 #[cfg(test)]
 #[path = "agent_harness/image_normalization_tests.rs"]
 mod image_normalization_tests;
+#[cfg(test)]
+#[path = "agent_harness/tool_prompt_apply_tests.rs"]
+mod tool_prompt_apply_tests;
+
 #[cfg(test)]
 mod admission_window_tests {
     use super::*;
