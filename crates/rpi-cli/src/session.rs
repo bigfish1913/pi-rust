@@ -266,10 +266,15 @@ fn extension_tool_prompt_metadata(
     session: &ExtensionSession,
 ) -> BTreeMap<String, ToolPromptMetadata> {
     session
-        .tools()
-        .into_iter()
-        .map(|tool| (tool.tool.name.clone(), tool.prompt.clone()))
-        .collect()
+        .snapshot()
+        .map(|snapshot| {
+            snapshot
+                .tools()
+                .iter()
+                .map(|tool| (tool.tool.name.clone(), tool.prompt.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// One-line prompt descriptions of the tools rpi itself registers.
@@ -797,6 +802,7 @@ fn prepare_extensions_inner(
     let diagnostics = crate::host::cli_cleanup::PluginLoadDiagnostics::new(plugin_cleanup.clone());
     let extension_register = StartupSpan::start(Phase::ExtensionRegister);
     let extension_session = if let Some(selected) = &resource_selection {
+        action_bridge.seal_live_tools();
         // Exact selection bypasses discovery, but must still isolate plugins
         // that have not opted into sharing one image across Host sessions.
         let session = load_extension_inputs(
@@ -1043,7 +1049,13 @@ pub async fn build_prepared(
     // apply to the merged set), and keep the loaded `Library` handles alive for
     // the harness lifetime via the returned session guard. `--no-extensions`
     // skips discovery entirely (no dirs scanned, no plugins loaded).
-    merge_extension_tools(&mut tools, &extension_session, args, &tool_context);
+    let applied = merge_extension_tools(
+        &mut tools,
+        &extension_session,
+        args,
+        &tool_context,
+        resource_selection.is_none(),
+    );
     let active = if let Some(selected) = &resource_selection {
         selected
             .active_tools(
@@ -1719,19 +1731,10 @@ pub async fn build_prepared(
     reload_args.session_dir = Some(session_dir);
     let execution_env_cell = Arc::new(std::sync::Mutex::new(env));
     let live_refresher = Arc::new(LiveToolRefresher {
-        home: home.clone(),
-        args: reload_args.clone(),
-        cwd: cwd.to_path_buf(),
-        project_trusted,
-        execution_env: Arc::clone(&execution_env_cell),
-        file_io: Arc::clone(&file_io),
-        durable_binding: Arc::clone(&durable_binding),
         extension_session: Arc::clone(&extension_session_cell),
         tool_context: tool_context.clone(),
-        resolved_model: resolved.model.clone(),
         harness_cell: Arc::clone(&harness_cell),
-        gate: tokio::sync::Mutex::new(()),
-        applied: std::sync::Mutex::new(None),
+        applied: Mutex::new(applied),
     });
 
     let reload_context = ReloadContext {
@@ -1764,18 +1767,11 @@ pub async fn build_prepared(
         live_refresher: Arc::clone(&live_refresher),
     };
 
-    // Sealed exact-resource sessions reject tool registry mutation up front so
-    // plugins (e.g. the MCP adapter) get UNAVAILABLE and can fall back to
-    // generic wrapper tools instead of registering into a session that can
-    // never apply the change.
-    if harness.has_exact_resources() {
-        if let Ok(session) = reload_context.extension_session.lock() {
-            if let Some(table) = session.live_tools() {
-                table.seal();
-            }
-        }
+    if !harness.has_exact_resources() {
+        install_live_tool_refresh(&reload_context.action_host, &reload_context.live_refresher);
+        // Catch registrations made between initial assembly and callback installation.
+        live_refresher.run().map_err(BuildError::HarnessCreate)?;
     }
-    install_live_tool_refresh(&reload_context.action_host, &reload_context.live_refresher);
 
     Ok((harness, event_rx, reload_context))
 }
@@ -1794,179 +1790,69 @@ fn install_live_tool_refresh(
             let Some(refresher) = weak.upgrade() else {
                 return;
             };
-            if let Err(error) = refresher.run().await {
+            if let Err(error) = refresher.run() {
                 eprintln!("warning: could not refresh live extension tools: {error}");
             }
         })
     }));
 }
 
-/// Everything needed to rebuild the harness tool list and system prompt after
-/// a plugin registers or removes a tool at runtime. Owned by
-/// [`ReloadContext`]; the action host holds only a `Weak` to it so the session
-/// context can drop when the session ends.
+/// Weak identities do not extend the lifetime of unloaded plugin libraries.
+struct AppliedLiveTools {
+    // Reload can change the policy independently of the initial CLI arguments.
+    args: Arc<Args>,
+    revision: u64,
+    bindings: Vec<std::sync::Weak<dyn rpi_agent::AgentTool>>,
+}
+
+impl AppliedLiveTools {
+    fn new(args: Arc<Args>, revision: u64, tools: &[HarnessTool]) -> Self {
+        Self {
+            args,
+            revision,
+            bindings: tools.iter().map(|t| Arc::downgrade(&t.tool)).collect(),
+        }
+    }
+}
+
 struct LiveToolRefresher {
-    home: crate::config::AgentHome,
-    args: Args,
-    cwd: PathBuf,
-    project_trusted: bool,
-    execution_env: Arc<std::sync::Mutex<Arc<OsExecutionEnv>>>,
-    file_io: Arc<rpi_tools::file_io::FileIORouter>,
-    durable_binding: Arc<std::sync::OnceLock<rpi_harness::agent_harness::WeakAgentHarness>>,
     extension_session: ExtensionSessionCell,
     tool_context: rpi_extensions::ToolCallContext,
-    resolved_model: rpi_ai::Model,
     harness_cell: Arc<std::sync::OnceLock<rpi_harness::agent_harness::WeakAgentHarness>>,
-    /// Serializes refreshes so out-of-order completions cannot restore a stale
-    /// tool list.
-    gate: tokio::sync::Mutex<()>,
-    /// Live table + revision last applied to the harness. Keyed by the table
-    /// identity so a `/reload` swap (fresh table, revision back to 0) still
-    /// refreshes.
-    applied: std::sync::Mutex<Option<(std::sync::Weak<rpi_extensions::LiveToolTable>, u64)>>,
+    // Serializes revision reads through commit. None during the reload swap,
+    // until the matching registry has been installed and can be reconciled.
+    applied: Mutex<Option<AppliedLiveTools>>,
 }
 
 impl LiveToolRefresher {
-    /// Rebuild once per live-table revision; repeated notifications from a
-    /// batch registration collapse into the latest revision.
-    async fn run(&self) -> Result<(), String> {
-        let _gate = self.gate.lock().await;
+    fn run(&self) -> Result<(), String> {
+        let mut applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(previous) = applied.as_ref() else {
+            return Ok(());
+        };
         let Some(harness) = self.harness_cell.get().and_then(|cell| cell.upgrade()) else {
             return Ok(());
         };
-        let table = {
-            let session = self
-                .extension_session
-                .lock()
-                .map_err(|_| "extension session lock poisoned".to_string())?;
-            session.live_tools()
-        };
-        let Some(table) = table else {
-            return Ok(());
-        };
-        let revision = table.revision();
-        {
-            let applied = self
-                .applied
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if let Some((applied_table, applied_revision)) = applied.as_ref() {
-                if *applied_revision == revision && applied_table.ptr_eq(&Arc::downgrade(&table)) {
-                    return Ok(());
-                }
-            }
-        }
-        self.refresh(&harness).await?;
-        *self
-            .applied
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some((Arc::downgrade(&table), revision));
-        Ok(())
-    }
-
-    /// Rebuild the harness tool list and system prompt. Providers, plugins,
-    /// skills and context stay as they are; the next run sees the updated tool
-    /// schemas.
-    async fn refresh(&self, harness: &AgentHarness) -> Result<(), String> {
-        if harness.has_exact_resources() {
-            return Err(
-                "exact resources are restart-required; tool registry mutation unsupported".into(),
-            );
-        }
-        let extension_session = self
+        let session = self
             .extension_session
             .lock()
             .map_err(|_| "extension session lock poisoned".to_string())?
             .clone();
-        let effective_args = &self.args;
-        let env_os = self
-            .execution_env
-            .lock()
-            .map_err(|_| "execution env lock poisoned".to_string())?
-            .clone();
-        let env_dyn: Arc<dyn rpi_tools::ExecutionEnv> = env_os.clone();
-        let mut_env: Arc<dyn rpi_tools::MutatingEnv> = env_os;
-        let tool_ctx = ExecutionToolContext::new(env_dyn.clone(), Some(mut_env))
-            .with_file_io(self.file_io.clone());
-        let mut tools = build_tools_bound(
-            &self.home,
-            &tool_ctx,
-            effective_args,
-            self.durable_binding.clone(),
-        );
-        merge_extension_tools(
-            &mut tools,
-            &extension_session,
-            effective_args,
-            &self.tool_context,
-        );
-
-        let old_names: HashSet<String> = harness
-            .get_tools()
-            .await
-            .map_err(|error| error.to_string())?
-            .iter()
-            .map(|tool| tool.tool.schema().name.clone())
-            .collect();
-        let default_active = active_tool_names(&tools, effective_args);
-        let current_active = harness
-            .lane("main")
-            .get_active_tools()
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut active: Vec<String> = current_active
-            .into_iter()
-            .filter(|name| tools.iter().any(|tool| tool.tool.schema().name == *name))
-            .collect();
-        for name in default_active {
-            if !old_names.contains(&name) && !active.contains(&name) {
-                active.push(name);
-            }
+        let Some(table) = session.live_tools() else {
+            return Ok(());
+        };
+        let revision = table.revision();
+        if previous.revision == revision {
+            return Ok(());
         }
-
-        let prompt_tools = if active.is_empty() {
-            tools
-                .iter()
-                .map(|tool| tool.tool.schema().name.clone())
-                .collect()
-        } else {
-            active.clone()
-        };
-        let prompt_metadata = extension_tool_prompt_metadata(&extension_session);
-        let prior_reasoning_replayed =
-            rpi_ai::model::prior_reasoning_is_replayed(&self.resolved_model);
-        let cwd_str = self.cwd.to_string_lossy().to_string();
-        let mut prompt_sources = PromptSources::resolve(
-            &self.home,
-            effective_args,
-            &self.cwd,
-            self.project_trusted,
-            None,
-            || {
-                default_system_prompt_with_tool_prompts(
-                    &cwd_str,
-                    prior_reasoning_replayed,
-                    &prompt_tools,
-                    &prompt_metadata,
-                )
-            },
-        );
-        let context_files = if effective_args.no_context_files || !self.project_trusted {
-            Vec::new()
-        } else {
-            let agent_dir = self.home.root().ok();
-            let agent_dir_path = agent_dir.unwrap_or_else(|| self.cwd.clone());
-            load_project_context_files(&env_dyn, &self.cwd, &agent_dir_path).await
-        };
-        prompt_sources.record_context_files(&context_files);
-        let system_prompt = prompt_sources.compose(&format_project_context(&context_files));
-
-        // One harness critical section: a run admitted between the prompt and
-        // tool updates must never see a half-applied tool list.
+        let tools = live_extension_tools(&session, &previous.args, &self.tool_context);
+        let next = AppliedLiveTools::new(previous.args.clone(), revision, &tools);
+        // Live schemas have no prompt snippets or guidelines and cannot
+        // shadow static tools. The composed prompt is therefore unchanged.
         harness
-            .set_tools_and_system_prompt(tools, Some(active), Some(system_prompt))
-            .await
-            .map_err(|error| error.to_string())?;
+            .replace_live_tools(&previous.bindings, tools)
+            .map_err(|e| e.to_string())?;
+        *applied = Some(next);
         Ok(())
     }
 }
@@ -2737,11 +2623,12 @@ where
         &effective_args,
         ctx.durable_binding.clone(),
     );
-    merge_extension_tools(
+    let applied = merge_extension_tools(
         &mut tools,
         &extension_session,
         &effective_args,
         &ctx.tool_context,
+        true,
     );
     let active = if let Some(controller_tools) = controller_tools {
         match prepare_rpc_reload_tools(harness, &extension_session, &mut tools, controller_tools)
@@ -2798,6 +2685,10 @@ where
     // use. A temporary empty session would let a concurrent call bypass its gate.
     // In-flight approvals retain their old session until their callback exits;
     // its staleness flag prevents them from authorizing after this swap.
+    // Drain any old refresh and suspend publication while the session and
+    // harness point at different generations. Never wait on plugin callbacks
+    // with the refresher lock held.
+    *ctx.live_refresher.applied.lock().unwrap() = None;
     let old_session = {
         let mut session_guard = ctx.extension_session.lock().unwrap();
         let old_session = std::mem::replace(&mut *session_guard, extension_session.clone());
@@ -2984,7 +2875,6 @@ where
             Some(prompt_templates.clone())
         },
     };
-    let _ = harness.set_system_prompt(Some(system_prompt)).await;
     let _ = harness.set_resources(resources).await;
     let _ = harness.set_agent_emitter(Some(emitter)).await;
     let _ = harness
@@ -3023,10 +2913,24 @@ where
         let _ = harness.lane("main").set_model(resolved.model.clone()).await;
     }
 
-    if harness.set_tools(tools, Some(active)).await.is_ok() {
-        harness.set_skill_execution_env(env.clone());
-        *ctx.execution_env.lock().unwrap() = env;
+    if let Err(error) = harness
+        .set_tools_and_system_prompt(tools, controller_tools.map(|_| active), Some(system_prompt))
+        .await
+    {
+        return ReloadOutcome {
+            summary: format!("Could not install reloaded tools: {error}"),
+            had_warnings: warnings,
+            details,
+            had_errors: true,
+            project_trusted: Some(project_trusted),
+        };
     }
+    *ctx.live_refresher.applied.lock().unwrap() = applied;
+    if let Err(error) = ctx.live_refresher.run() {
+        eprintln!("warning: could not refresh live extension tools: {error}");
+    }
+    harness.set_skill_execution_env(env.clone());
+    *ctx.execution_env.lock().unwrap() = env;
 
     let summary = format!(
         "Reloaded {} plugin(s), {} skill(s), {} prompt(s).",
@@ -3610,18 +3514,19 @@ fn reserved_durable_name<'a>(
 #[path = "native_durable/session_tests.rs"]
 mod native_durable_session_tests;
 
-/// Merge extension tools into the built-ins. Ordinarily extensions override
-/// same-named built-ins (first extension wins); host-reserved durable names
-/// were already checked above. Both tool filters still apply to the merged set.
+/// Only static plugin definitions have the legacy built-in override privilege.
 fn merge_extension_tools(
     tools: &mut Vec<HarnessTool>,
     session: &ExtensionSession,
     args: &Args,
     tool_context: &rpi_extensions::ToolCallContext,
-) {
-    for et in &session.tools() {
+    allow_live: bool,
+) -> Option<AppliedLiveTools> {
+    let snapshot = session.snapshot()?;
+    let mut seen = HashSet::new();
+    for et in snapshot.tools() {
         let name = &et.tool.name;
-        if !tool_name_allowed(name, args) {
+        if !seen.insert(name) || !tool_name_allowed(name, args) {
             continue;
         }
         let adapter = PluginToolAdapter::new(et.tool.clone(), et.handle(), session.keepalive())
@@ -3632,6 +3537,53 @@ fn merge_extension_tools(
             None => tools.push(harness_tool),
         }
     }
+    if !allow_live {
+        return None;
+    }
+    let revision = session.live_tools()?.revision();
+    let live = live_extension_tools(session, args, tool_context);
+    let applied = AppliedLiveTools::new(Arc::new(args.clone()), revision, &live);
+    tools.extend(live);
+    Some(applied)
+}
+
+fn live_tool_allowed(name: &str, args: &Args) -> bool {
+    tool_name_allowed(name, args)
+        && builtin_tools::get(name).is_none()
+        && !matches!(
+            name,
+            "durable" | "powershell" | crate::message_agent::MESSAGE_AGENT_TOOL_NAME
+        )
+}
+
+fn live_extension_tools(
+    session: &ExtensionSession,
+    args: &Args,
+    tool_context: &rpi_extensions::ToolCallContext,
+) -> Vec<HarnessTool> {
+    let mut seen: HashSet<String> = session
+        .snapshot()
+        .into_iter()
+        .flat_map(|s| s.tools().iter().map(|t| t.tool.name.clone()))
+        .collect();
+    let Some(table) = session.live_tools() else {
+        return Vec::new();
+    };
+    table
+        .entries()
+        .into_iter()
+        .filter(|entry| {
+            live_tool_allowed(&entry.tool.tool.name, args)
+                && seen.insert(entry.tool.tool.name.clone())
+        })
+        .map(|entry| {
+            let et = entry.tool;
+            let adapter = PluginToolAdapter::new(et.tool.clone(), et.handle(), session.keepalive())
+                .with_live_registration(table.clone(), entry.token)
+                .with_context(tool_context.clone());
+            HarnessTool::new(Arc::new(adapter))
+        })
+        .collect()
 }
 
 /// Build the tool list per `--tools`/`--exclude-tools`/`--no-tools`/
@@ -6513,6 +6465,60 @@ mod tests {
             prompts.diagnostics
         );
         assert_eq!(prompts.prompt_templates[0].name, "explicit-prompt");
+    }
+
+    #[tokio::test]
+    async fn live_tools_exact_guard_seals_bridge_before_registration() {
+        let (host, _) = crate::extensions_actions::HarnessActionHost::new_empty(
+            vec![],
+            std::env::temp_dir(),
+            tokio::runtime::Handle::current(),
+            Default::default(),
+            Default::default(),
+        );
+        let bridge =
+            rpi_extensions::ActionBridge::new(tokio::runtime::Handle::current(), Arc::new(host));
+        bridge.seal_live_tools();
+        assert!(bridge.is_active());
+        let session = ExtensionSession::from_parts(
+            Arc::new(rpi_extensions::ExtensionRegistry::new().snapshot()),
+            rpi_extensions::PluginKeepalive::empty(),
+            Vec::new(),
+            Some(bridge),
+        );
+        assert!(session.live_tools().unwrap().is_sealed());
+    }
+
+    #[test]
+    fn live_tools_cannot_claim_disabled_host_names_or_bypass_filters() {
+        let args = Args {
+            no_builtin_tools: true,
+            exclude_tools: Some(vec!["excluded".into()]),
+            ..Default::default()
+        };
+        for name in builtin_tools::DEFAULT_TOOLS.iter().map(|t| t.name).chain([
+            "durable",
+            "powershell",
+            crate::message_agent::MESSAGE_AGENT_TOOL_NAME,
+            "excluded",
+        ]) {
+            assert!(!live_tool_allowed(name, &args), "{name}");
+        }
+        assert!(live_tool_allowed("live_probe", &args));
+        assert!(!live_tool_allowed(
+            "live_probe",
+            &Args {
+                tools: Some(vec!["read".into()]),
+                ..Default::default()
+            }
+        ));
+        assert!(!live_tool_allowed(
+            "live_probe",
+            &Args {
+                no_tools: true,
+                ..Default::default()
+            }
+        ));
     }
 
     #[test]

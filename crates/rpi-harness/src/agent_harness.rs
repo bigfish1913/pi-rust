@@ -784,6 +784,9 @@ struct HarnessInner {
     model: Model,
     thinking_level: ThinkingLevel,
     active_tool_names: Vec<String>,
+    // The CLI materializes its initial all-tools default. An explicit lane
+    // selection, even one naming every current tool, freezes that list.
+    follow_tool_registry: bool,
     exact_resources: bool,
     require_native_durable: bool,
     experimental_durable: Option<crate::durable::ExperimentalDurablePolicy>,
@@ -1246,6 +1249,10 @@ impl AgentHarness {
             skill_execution_env: None,
             model: options.model,
             thinking_level: options.thinking_level,
+            follow_tool_registry: options
+                .tools
+                .iter()
+                .all(|t| options.active_tool_names.contains(&t.tool.schema().name)),
             active_tool_names: options.active_tool_names,
             exact_resources: false,
             require_native_durable: options.require_native_durable,
@@ -2784,6 +2791,50 @@ impl AgentHarness {
         self.replace_tools(tools, active_names, None)
     }
 
+    /// Replace only adapters previously installed by the live registry. A host
+    /// or controller may have taken over a name since the last notification.
+    /// Match by identity, and resolve collisions against the *current* registry
+    /// under the same lock used by lane selection and run admission.
+    pub fn replace_live_tools(
+        &self,
+        previous: &[std::sync::Weak<dyn AgentTool>],
+        live: Vec<HarnessTool>,
+    ) -> HarnessResult<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        if inner.exact_resources {
+            return Err(HarnessError::io(
+                "exact resources are restart-required; tool registry mutation unsupported",
+            ));
+        }
+        let mut tools = inner.tools.clone();
+        tools.retain(|t| {
+            !previous
+                .iter()
+                .any(|old| old.ptr_eq(&Arc::downgrade(&t.tool)))
+        });
+        for candidate in live {
+            if !tools
+                .iter()
+                .any(|t| t.tool.schema().name == candidate.tool.schema().name)
+            {
+                tools.push(candidate);
+            }
+        }
+        // Leave explicit lists intact, including temporarily absent names.
+        // snapshot_config intersects them with the registry. Pruning the last
+        // selected name here would turn a denial into legacy empty-means-all.
+        if inner.follow_tool_registry && !inner.active_tool_names.is_empty() {
+            inner.active_tool_names = tools.iter().map(|t| t.tool.schema().name.clone()).collect();
+        }
+        let retired = std::mem::replace(&mut inner.tools, tools);
+        drop(inner);
+        drop(retired);
+        Ok(())
+    }
+
     /// Replace the tool registry, active selection and system prompt under one
     /// `inner` lock, so an update cannot be observed half-applied (e.g. a run
     /// admitted between [`Self::set_tools`] and [`Self::set_system_prompt`]).
@@ -2803,11 +2854,14 @@ impl AgentHarness {
                 "exact resources are restart-required; tool registry mutation unsupported",
             ));
         }
+        inner.follow_tool_registry = active_names.is_none();
         let active = active_names
             .unwrap_or_else(|| tools.iter().map(|t| t.tool.schema().name.clone()).collect());
-        inner.tools = tools;
+        let retired = std::mem::replace(&mut inner.tools, tools);
         inner.active_tool_names = active;
         inner.system_prompt = system_prompt;
+        drop(inner);
+        drop(retired);
         Ok(())
     }
 
@@ -2837,6 +2891,7 @@ impl AgentHarness {
                 "exact resources are restart-required; tool registry mutation unsupported",
             ));
         }
+        inner.follow_tool_registry = active_names.is_none();
         let active = active_names
             .unwrap_or_else(|| tools.iter().map(|t| t.tool.schema().name.clone()).collect());
         inner.tools = tools;
@@ -6659,6 +6714,7 @@ impl AgentLane for AgentHarness {
                 "set_active_tools unsupported with exact resources; changes require a new session and restart",
             ));
         }
+        inner.follow_tool_registry = false;
         inner.active_tool_names = names;
         Ok(())
     }
@@ -7023,6 +7079,7 @@ impl AgentLane for LaneHandle {
                 "set_active_tools unsupported with exact resources; changes require a new session and restart",
             ));
         }
+        inner.follow_tool_registry = false;
         inner.active_tool_names = names;
         Ok(())
     }

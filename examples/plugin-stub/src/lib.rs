@@ -68,6 +68,10 @@ struct EchoDrive {
 
 static ECHO_DRIVES: ToolHandles<EchoDrive> = ToolHandles::new();
 
+// Only the isolated live-tool test opts into this single-registration fixture.
+static LIVE_FIXTURE: std::sync::Mutex<Option<(rpi_plugin_sdk::PluginApi, i32)>> =
+    std::sync::Mutex::new(None);
+
 // ---------------------------------------------------------------------------
 // The echo tool's 4 lifecycle fns (extern "C", no captured state)
 // ---------------------------------------------------------------------------
@@ -86,6 +90,23 @@ rpi_plugin_sdk::execute_handler! {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        if let Some(op) = parsed.get("liveFixture").and_then(|v| v.as_str()) {
+            if let Some((api, token)) = LIVE_FIXTURE.lock().unwrap().as_mut() {
+                match op {
+                    "register" => {
+                        *token = rpi_plugin_sdk::register_tool_live(api,
+                            rpi_plugin_sdk::LiveToolSchema {
+                                name: "live_echo", description: "Dynamic echo",
+                                parameters: r#"{"type":"object"}"#,
+                            }, echo_execute, echo_poll, echo_cancel, echo_destroy);
+                    }
+                    "unregister" => {
+                        rpi_plugin_sdk::unregister_tool_live(api, *token);
+                    }
+                    _ => {}
+                }
+            }
+        }
         ECHO_DRIVES.insert(EchoDrive {
             text: value,
             context: (parsed.get("probeContext").and_then(|v| v.as_bool()) == Some(true))
@@ -612,6 +633,9 @@ rpi_plugin_sdk::string_handler! {
 // the version/null checks before running our registration body. Return 0 on
 // success; nonzero means the host logs and skips this plugin.
 rpi_plugin_sdk::export_plugin!(|api| {
+    if std::env::var_os("RPI_PLUGIN_STUB_LIVE_FIXTURE").is_some() {
+        *LIVE_FIXTURE.lock().unwrap() = Some((*api, 0));
+    }
     // Exercise plugins that keep their registration state in library globals.
     static REGISTERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     if std::env::var_os("RPI_PLUGIN_STUB_REQUIRE_FRESH_IMAGE").is_some()

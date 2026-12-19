@@ -91,3 +91,109 @@ async fn set_tools_and_system_prompt_rejects_sealed_exact_resources() {
     assert!(harness.get_tools().await.unwrap().is_empty());
     assert_eq!(harness.get_system_prompt().await.unwrap(), None);
 }
+
+fn effective(harness: &AgentHarness) -> serde_json::Value {
+    harness.execution_context().unwrap()["tools"].clone()
+}
+
+#[tokio::test]
+async fn live_tools_preserve_controller_identity_permissions_and_prompt() {
+    let harness = harness().await;
+    let stale = probe_tool("remote_lookup");
+    let previous = [Arc::downgrade(&stale.tool)];
+    harness.set_tools(vec![stale], None).await.unwrap();
+    let controller = probe_tool("remote_lookup");
+    harness
+        .set_client_tools(
+            vec![probe_tool("read"), probe_tool("bash"), controller.clone()],
+            vec!["read".into(), "remote_lookup".into()],
+            Some("client contribution".into()),
+        )
+        .unwrap();
+    harness
+        .set_system_prompt(Some("reloaded prompt".into()))
+        .await
+        .unwrap();
+    let live = probe_tool("live_probe");
+    let bindings = [Arc::downgrade(&live.tool)];
+    harness
+        .replace_live_tools(&previous, vec![probe_tool("remote_lookup"), live])
+        .unwrap();
+    assert_eq!(
+        effective(&harness),
+        serde_json::json!(["read", "remote_lookup"])
+    );
+    let tools = harness.get_tools().await.unwrap();
+    assert_eq!(tools.len(), 4);
+    assert!(Arc::ptr_eq(&controller.tool, &tools[2].tool));
+    let snap = harness.snapshot_config().unwrap();
+    assert_eq!(snap.system_prompt.as_deref(), Some("reloaded prompt"));
+    assert_eq!(
+        snap.client_prompt_append.as_deref(),
+        Some("client contribution")
+    );
+    harness.replace_live_tools(&bindings, vec![]).unwrap();
+    assert_eq!(
+        effective(&harness),
+        serde_json::json!(["read", "remote_lookup"])
+    );
+    assert_eq!(harness.get_tools().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn live_tools_removing_last_selected_tool_never_enables_disabled_tools() {
+    let harness = harness().await;
+    harness
+        .set_tools(vec![probe_tool("bash")], None)
+        .await
+        .unwrap();
+    let live = probe_tool("live_probe");
+    let previous = [Arc::downgrade(&live.tool)];
+    harness.replace_live_tools(&[], vec![live]).unwrap();
+    assert_eq!(
+        effective(&harness),
+        serde_json::json!(["bash", "live_probe"])
+    );
+    let lane = harness.lane("main");
+    lane.set_active_tools(vec!["live_probe".into()])
+        .await
+        .unwrap();
+    harness
+        .replace_live_tools(&previous, vec![probe_tool("other")])
+        .unwrap();
+    assert_eq!(effective(&harness), serde_json::json!([]));
+    assert_eq!(harness.get_tools().await.unwrap().len(), 2);
+    lane.set_active_tools(vec![]).await.unwrap();
+    harness
+        .replace_live_tools(&[], vec![probe_tool("new")])
+        .unwrap();
+    assert!(lane.get_active_tools().await.unwrap().is_empty());
+    assert_eq!(
+        effective(&harness),
+        serde_json::json!(["bash", "other", "new"])
+    );
+}
+
+#[tokio::test]
+async fn live_tools_do_not_expand_an_explicit_full_list_or_mutate_exact_resources() {
+    let harness = harness().await;
+    harness
+        .set_tools(vec![probe_tool("read")], None)
+        .await
+        .unwrap();
+    harness
+        .lane("main")
+        .set_active_tools(vec!["read".into()])
+        .await
+        .unwrap();
+    harness
+        .replace_live_tools(&[], vec![probe_tool("live")])
+        .unwrap();
+    assert_eq!(effective(&harness), serde_json::json!(["read"]));
+    harness.seal_resources(vec![]).unwrap();
+    assert!(harness
+        .replace_live_tools(&[], vec![probe_tool("denied")])
+        .is_err());
+    assert_eq!(harness.get_tools().await.unwrap().len(), 2);
+    assert_eq!(effective(&harness), serde_json::json!([]));
+}

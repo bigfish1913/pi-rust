@@ -172,7 +172,7 @@ pub struct HarnessActionHost {
     /// action then answers with an empty list rather than failing, matching
     /// the "no commands registered" case.
     registry: std::sync::RwLock<Option<std::sync::Arc<rpi_extensions::RegistrySnapshot>>>,
-    /// Rebuild tools + system prompt after a plugin registers or removes a
+    /// Refresh live tool bindings after a plugin registers or removes a
     /// tool at runtime. Installed by `build_prepared` once the reload context
     /// exists; `None` before that or in tests without a harness session.
     tools_refresh: std::sync::RwLock<
@@ -605,6 +605,10 @@ pub(crate) fn assistant_text(msg: &rpi_ai::types::AssistantMessage) -> String {
 
 #[async_trait::async_trait]
 impl RuntimeActionHost for HarnessActionHost {
+    fn supports_live_tools(&self) -> bool {
+        true
+    }
+
     async fn extension_tools_changed(&self) {
         let refresh = self.tools_refresh.read().ok().and_then(|slot| slot.clone());
         if let Some(refresh) = refresh {

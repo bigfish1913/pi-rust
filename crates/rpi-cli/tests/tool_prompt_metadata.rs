@@ -27,6 +27,7 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 "--nocapture",
             ])
             .env(CHILD, &library)
+            .env("RPI_PLUGIN_STUB_LIVE_FIXTURE", "1")
             .env("RPI_CODING_AGENT_DIR", temp.path())
             .env_remove("RPI_EXTENSIONS_DIR")
             .output()
@@ -60,7 +61,7 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 no_skills: true,
                 no_prompt_templates: true,
                 dev_local_only: true,
-                tools: Some(vec!["echo".into()]),
+                tools: Some(vec!["echo".into(), "live_echo".into()]),
                 extension: vec![std::env::var_os(CHILD).unwrap().into()],
                 ..Default::default()
             };
@@ -84,11 +85,48 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 .find(|tool| tool.tool.schema().name == "echo")
                 .unwrap();
             assert!(echo.tool.schema().description.contains("Echoes back"));
+            let echo = echo.tool.clone();
             drop(tools);
+
+            // Exercise the SDK through the real library after registration.
+            invoke(&echo, "register").await.unwrap();
+            let live = wait_for_live(&harness, true).await.unwrap();
+            assert!(harness
+                .lane("main")
+                .get_active_tools()
+                .await
+                .unwrap()
+                .contains(&"live_echo".to_string()));
+            invoke(&live, "echo").await.unwrap();
+            assert_eq!(harness.get_system_prompt().await.unwrap().unwrap(), prompt);
+            invoke(&echo, "unregister").await.unwrap();
+            wait_for_live(&harness, false).await;
+            invoke(&echo, "register").await.unwrap();
+            let next = wait_for_live(&harness, true).await.unwrap();
+            assert!(invoke(&live, "echo")
+                .await
+                .unwrap_err()
+                .contains("no longer registered"));
+            invoke(&next, "echo").await.unwrap();
 
             // Rebuild from the current extension snapshot, not cached prompt metadata.
             let outcome = reload_extension_resources(&harness, &context).await;
             assert!(!outcome.had_errors, "{}", outcome.summary);
+            wait_for_live(&harness, false).await;
+            assert!(invoke(&next, "echo")
+                .await
+                .unwrap_err()
+                .contains("no longer registered"));
+            let fresh = harness
+                .get_tools()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|tool| tool.tool.schema().name == "echo")
+                .unwrap();
+            invoke(&fresh.tool, "register").await.unwrap();
+            let fresh_live = wait_for_live(&harness, true).await.unwrap();
+            invoke(&fresh_live, "echo").await.unwrap();
             let prompt = harness.get_system_prompt().await.unwrap().unwrap();
             assert!(prompt.contains(snippet));
             assert_eq!(prompt.matches(rule).count(), 1);
@@ -139,4 +177,38 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
             assert!(!prompt.contains(snippet));
             assert!(!prompt.contains(rule));
         });
+}
+
+async fn invoke(tool: &std::sync::Arc<dyn rpi_agent::AgentTool>, op: &str) -> Result<(), String> {
+    tool.execute(
+        op,
+        serde_json::json!({"text":"hi", "liveFixture":op}),
+        Default::default(),
+        std::sync::Arc::new(|_| {}),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+async fn wait_for_live(
+    harness: &rpi_harness::agent_harness::AgentHarness,
+    present: bool,
+) -> Option<std::sync::Arc<dyn rpi_agent::AgentTool>> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let live = harness
+                .get_tools()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|tool| tool.tool.schema().name == "live_echo");
+            if live.is_some() == present {
+                return live.map(|tool| tool.tool);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("live registry did not converge")
 }
