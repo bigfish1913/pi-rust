@@ -871,6 +871,11 @@ pub trait RuntimeActionHost: Send + Sync {
         }
     }
 
+    /// Opt in only when this host can publish changes to the running harness.
+    fn supports_live_tools(&self) -> bool {
+        false
+    }
+
     /// Called after a plugin registers or removes a tool at runtime. The
     /// default keeps older hosts source-compatible; hosts that own a live
     /// harness refresh their tool list and system prompt here.
@@ -1356,6 +1361,10 @@ impl ActionBridge {
         host: &Arc<dyn RuntimeActionHost>,
     ) -> Arc<crate::live_tools::LiveToolTable> {
         let table = Arc::new(crate::live_tools::LiveToolTable::new());
+        if !host.supports_live_tools() {
+            table.seal();
+            return table;
+        }
         // One refresh in flight and at most one pending. Each refresh reads
         // the latest table, including any changes coalesced while it waited.
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);

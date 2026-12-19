@@ -15,6 +15,10 @@ pub(crate) struct Host {
 }
 #[async_trait::async_trait]
 impl RuntimeActionHost for Host {
+    fn supports_live_tools(&self) -> bool {
+        true
+    }
+
     async fn extension_tools_changed(&self) {
         self.tool_changes.fetch_add(1, Ordering::SeqCst);
     }

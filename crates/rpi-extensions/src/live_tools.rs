@@ -174,6 +174,12 @@ impl LiveToolTable {
         }
     }
 
+    /// Check admission against the original token, even if the name has been reused.
+    pub(crate) fn admits(&self, token: i32) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        inner.is_active() && inner.entries.iter().any(|entry| entry.token == token)
+    }
+
     /// Live entries in registration order.
     pub fn entries(&self) -> Vec<LiveToolEntry> {
         let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
@@ -530,7 +536,9 @@ pub(crate) mod tests {
             table.register(7, tool("dynamic_tool"), handle()),
             REGISTER_TOOL_LIVE_DUPLICATE_NAME
         );
+        assert!(table.admits(token));
         assert_eq!(table.unregister(7, token), 0);
+        assert!(!table.admits(token));
         assert_eq!(table.revision(), 2);
         assert_eq!(changes.load(Ordering::SeqCst), 2);
         assert!(table.entries().is_empty());
