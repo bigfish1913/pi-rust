@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from unittest import mock
 import zipfile
@@ -138,7 +139,8 @@ class RustfsMirrorTests(unittest.TestCase):
         }
         self.enterContext(mock.patch.object(rustfs_mirror, "config", return_value=settings))
         self.enterContext(mock.patch.object(rustfs_mirror.shutil, "which", return_value="aws"))
-        self.enterContext(mock.patch.object(rustfs_mirror.subprocess, "run", side_effect=self.aws))
+        self.aws_run = self.enterContext(mock.patch.object(rustfs_mirror.subprocess, "run", side_effect=self.aws))
+        self.sleep = self.enterContext(mock.patch.object(rustfs_mirror.time, "sleep"))
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
 
     def aws(self, command, **kwargs):
@@ -184,6 +186,83 @@ class RustfsMirrorTests(unittest.TestCase):
         self.assertEqual(self.mirror(), 0)
         self.assertCountEqual(self.heads, expected)
         self.assertEqual(self.uploads, [missing_archive])
+
+    def test_client_is_isolated_and_uploads_overlap_before_manifest(self):
+        workers = threading.Barrier(2, timeout=5)
+        pair = set(sorted(self.assets, key=lambda name: (len(name), name))[:2])
+        config_files = set()
+
+        def check(command, **kwargs):
+            config_path = Path(kwargs["env"]["AWS_CONFIG_FILE"])
+            config_files.add(config_path)
+            self.assertIn("preferred_transfer_client = classic", config_path.read_text())
+            if command[1] == "s3":
+                name = Path(command[3]).name
+                if name in pair:
+                    workers.wait()
+                if name == self.manifest:
+                    self.assertEqual(set(self.objects), self.assets)
+            return self.aws(command, **kwargs)
+
+        self.aws_run.side_effect = check
+        self.assertEqual(self.mirror(), 0)
+        self.assertEqual(len(config_files), 1)
+        self.assertFalse(config_files.pop().exists())
+
+    def test_timeout_after_success_checks_remote_instead_of_replacing(self):
+        archive = next(name for name in self.assets if name.endswith(".zip"))
+        (self.root / archive).write_bytes(bytes(1024 * 1024))
+
+        def timeout(command, **kwargs):
+            result = self.aws(command, **kwargs)
+            if command[1] == "s3" and Path(command[3]).name == archive:
+                self.assertEqual(kwargs["timeout"], 240)
+                raise subprocess.TimeoutExpired(command, 240)
+            return result
+
+        self.aws_run.side_effect = timeout
+        with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
+            self.assertEqual(self.mirror(), 0)
+        self.assertNotIn("storage.example", diagnostics.getvalue())
+        self.assertEqual(self.uploads.count(archive), 1)
+        self.assertEqual(self.heads.count(archive), 2)
+        self.sleep.assert_called_once_with(2)
+
+    def test_transient_upload_errors_are_bounded_and_do_not_leak_endpoints(self):
+        archive = next(name for name in self.assets if name.endswith(".zip"))
+        def fail(command, **kwargs):
+            if command[1] == "s3" and Path(command[3]).name == archive:
+                return subprocess.CompletedProcess(command, 1, "", "AWS_ERROR_HTTP_CHANNEL_THROUGHPUT_FAILURE private-host")
+            return self.aws(command, **kwargs)
+
+        self.aws_run.side_effect = fail
+        with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
+            with self.assertRaisesRegex(RuntimeError, "failed for 1 of 13"):
+                self.mirror()
+        self.assertNotIn("private-host", diagnostics.getvalue())
+        self.assertEqual(self.heads.count(archive), 3)
+        self.assertEqual(self.sleep.call_args_list, [mock.call(2), mock.call(4)])
+        self.assertEqual(set(self.uploads), self.assets - {archive})
+
+    def test_temporary_head_error_recovers_and_missing_digest_fails_closed(self):
+        archive = next(name for name in self.assets if name.endswith(".zip"))
+        self.head_errors[archive] = "503"
+        def once(command, **kwargs):
+            result = self.aws(command, **kwargs)
+            if command[1] == "s3api" and Path(command[command.index("--key") + 1]).name == archive:
+                self.head_errors.clear()
+            return result
+
+        self.aws_run.side_effect = once
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.mirror(), 0)
+            self.sleep.assert_called_once_with(2)
+            self.objects[archive]["Metadata"] = {}
+            del self.objects[self.manifest]
+            self.uploads.clear()
+            with self.assertRaisesRegex(RuntimeError, "failed for 1 of 13"):
+                self.mirror()
+            self.assertEqual(self.uploads, [])
 
     def test_checks_other_objects_after_failures_and_keeps_manifest_unpublished(self):
         failed_head, failed_upload, wrong_hash, *others = sorted(self.assets)
