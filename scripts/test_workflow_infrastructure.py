@@ -136,7 +136,50 @@ class ChannelWorkflowTests(unittest.TestCase):
         for name in ("mirror", "npm", "channels"):
             self.assertRegex(job(text, name), r"(?m)^    needs: release$")
         self.assertNotIn("RustFS", job(text, "release"))
-        self.assertIn("continue-on-error: ${{ inputs.mirror_only != true }}", job(text, "mirror"))
+        self.assertIn("continue-on-error: ${{ inputs.mirror_only != true && "
+                      "!(github.event_name == 'schedule' && !inputs.tag) }}", job(text, "mirror"))
+
+    def test_daily_repair_can_only_mirror_an_existing_stable_release(self):
+        text = RELEASE.read_text(encoding="utf-8")
+        daily = "(github.event_name == 'schedule' && !inputs.tag)"
+        self.assertIn("!" + daily, job(text, "build"))
+        self.assertIn("||\n        " + daily, job(text, "mirror"))
+        resolve = script(text, "Resolve latest stable release for daily mirror repair")
+        with tempfile.TemporaryDirectory() as directory:
+            for tag, valid in [("v1.4.0", True), ("v1.4.0-preview.1", False), ("v1.4.0\nX=2", False)]:
+                output = Path(directory) / "env"
+                output.write_text("")
+                result = subprocess.run(["bash", "-c", 'gh() { echo "$TEST_TAG"; }\n' + resolve],
+                                        env=os.environ | {"TEST_TAG": tag, "GITHUB_REPOSITORY": "test/rpi",
+                                                          "GITHUB_ENV": str(output)})
+                self.assertEqual(result.returncode == 0, valid)
+                self.assertEqual(output.read_text(), f"TAG={tag}\n" if valid else "")
+
+    def test_published_stable_assets_are_never_replaced_on_rerun(self):
+        publish = script(RELEASE.read_text(encoding="utf-8"), "Publish to GitHub Release")
+        publish = publish.replace("${{ inputs.preview }}", "false")
+        mocks = r'''
+gh() {
+  echo "$*" >> "$LOG"
+  case "$1 $2" in
+    "release view") echo rpi-release.json ;;
+    "release download") return 0 ;;
+    *) return 91 ;;
+  esac
+}
+python3() { echo "$*" >> "$LOG"; return "$VERIFY"; }
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "commands"
+            for verify in (0, 1):
+                log.write_text("")
+                result = subprocess.run(["bash", "-c", mocks + publish], cwd=directory,
+                                        env=os.environ | {"TAG": "v1.4.0", "RUNNER_TEMP": directory,
+                                                          "LOG": str(log), "VERIFY": str(verify)})
+                self.assertEqual(result.returncode, verify)
+                self.assertIn("verify-channel-release.py", log.read_text())
+                self.assertNotIn("release upload", log.read_text())
+                self.assertNotIn("release delete-asset", log.read_text())
 
     def drift_workflow(self):
         return (ROOT / ".github/workflows/release-drift.yml").read_text(encoding="utf-8")
