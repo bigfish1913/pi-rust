@@ -25,17 +25,37 @@ use crate::tool::PluginToolHandle;
 /// Maximum number of live-registered tools shared by one session.
 pub const MAX_LIVE_TOOLS: usize = 128;
 
+/// Maximum UTF-8 bytes of one live tool schema (name + description +
+/// parameters JSON). Keeps a plugin from making provider requests unboundedly
+/// large.
+pub const MAX_LIVE_TOOL_SCHEMA_BYTES: usize = 64 * 1024;
+
+/// Maximum combined schema bytes of all live tools in one session.
+pub const MAX_LIVE_TOOLS_TOTAL_BYTES: usize = 512 * 1024;
+
+/// Byte size of a live tool's schema fields.
+fn schema_bytes(tool: &Tool) -> usize {
+    let parameters =
+        serde_json::to_string(tool.parameters.as_value()).map_or(usize::MAX, |json| json.len());
+    tool.name
+        .len()
+        .saturating_add(tool.description.len())
+        .saturating_add(parameters)
+}
+
 /// One live-registered tool and its owner registration.
 #[derive(Clone)]
 pub struct LiveToolEntry {
     pub token: i32,
     pub owner: u64,
     pub tool: ExtensionTool,
+    bytes: usize,
 }
 
 struct LiveToolState {
     statics: HashSet<String>,
     entries: Vec<LiveToolEntry>,
+    bytes: usize,
     next_token: i32,
 }
 
@@ -43,6 +63,9 @@ struct LiveToolState {
 pub struct LiveToolTable {
     inner: Mutex<LiveToolState>,
     active: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    /// Set when the host session cannot accept live tool changes (sealed
+    /// exact resources / restart-required).
+    sealed: std::sync::atomic::AtomicBool,
     revision: AtomicU64,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -59,9 +82,11 @@ impl LiveToolTable {
             inner: Mutex::new(LiveToolState {
                 statics: HashSet::new(),
                 entries: Vec::new(),
+                bytes: 0,
                 next_token: 1,
             }),
             active: Mutex::new(None),
+            sealed: std::sync::atomic::AtomicBool::new(false),
             revision: AtomicU64::new(0),
             on_change: Mutex::new(None),
         }
@@ -101,7 +126,21 @@ impl LiveToolTable {
         self.revision.load(Ordering::Acquire)
     }
 
+    /// Refuse every later registration and removal: the host session cannot
+    /// apply tool registry changes (sealed exact resources). Idempotent.
+    pub fn seal(&self) {
+        self.sealed.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether [`Self::seal`] was called.
+    pub fn is_sealed(&self) -> bool {
+        self.sealed.load(Ordering::SeqCst)
+    }
+
     fn is_active(&self) -> bool {
+        if self.sealed.load(Ordering::SeqCst) {
+            return false;
+        }
         // Before `install` binds the session snapshot there is no active flag
         // yet; accept registrations from plugins that finish discovery during
         // startup instead of dropping them as UNAVAILABLE. Once installed, the
@@ -151,6 +190,10 @@ impl LiveToolTable {
         {
             return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
         }
+        let bytes = schema_bytes(&tool);
+        if bytes > MAX_LIVE_TOOL_SCHEMA_BYTES {
+            return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+        }
         if !self.is_active() {
             return REGISTER_TOOL_LIVE_UNAVAILABLE;
         }
@@ -159,15 +202,19 @@ impl LiveToolTable {
             if inner.tool_names().any(|name| name == tool.name.as_str()) {
                 return REGISTER_TOOL_LIVE_DUPLICATE_NAME;
             }
-            if inner.entries.len() >= MAX_LIVE_TOOLS {
+            if inner.entries.len() >= MAX_LIVE_TOOLS
+                || inner.bytes.saturating_add(bytes) > MAX_LIVE_TOOLS_TOTAL_BYTES
+            {
                 return REGISTER_TOOL_LIVE_CAPACITY;
             }
             let token = inner.next_token;
             inner.next_token = inner.next_token.saturating_add(1);
+            inner.bytes = inner.bytes.saturating_add(bytes);
             inner.entries.push(LiveToolEntry {
                 token,
                 owner,
                 tool: ExtensionTool::new(tool, handle),
+                bytes,
             });
             token
         };
@@ -193,7 +240,8 @@ impl LiveToolTable {
                 .position(|entry| entry.token == token && entry.owner == owner)
             {
                 Some(index) => {
-                    inner.entries.remove(index);
+                    let entry = inner.entries.remove(index);
+                    inner.bytes = inner.bytes.saturating_sub(entry.bytes);
                     true
                 }
                 None => false,
@@ -409,5 +457,48 @@ mod tests {
             table.register(7, tool("overflow"), handle()),
             REGISTER_TOOL_LIVE_CAPACITY
         );
+    }
+
+    #[test]
+    fn sealed_table_rejects_register_and_unregister() {
+        let snapshot = snapshot_with(tool("static_tool"));
+        let table = LiveToolTable::new();
+        table.install(&snapshot);
+        let token = table.register(7, tool("dynamic_tool"), handle());
+        assert!(token > 0);
+        table.seal();
+        assert!(table.is_sealed());
+        assert_eq!(
+            table.register(7, tool("another"), handle()),
+            REGISTER_TOOL_LIVE_UNAVAILABLE
+        );
+        assert_eq!(table.unregister(7, token), REGISTER_TOOL_LIVE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn oversized_schema_and_total_bytes_are_rejected() {
+        let snapshot = snapshot_with(tool("static_tool"));
+        let table = LiveToolTable::new();
+        table.install(&snapshot);
+        let mut big = tool("big_tool");
+        big.description = "x".repeat(MAX_LIVE_TOOL_SCHEMA_BYTES);
+        assert_eq!(
+            table.register(7, big, handle()),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        let mut accepted = 0;
+        loop {
+            let mut padded = tool(&format!("padded_{accepted}"));
+            padded.description = "x".repeat(MAX_LIVE_TOOL_SCHEMA_BYTES / 2);
+            let code = table.register(7, padded, handle());
+            if code > 0 {
+                accepted += 1;
+                assert!(accepted < 64, "total byte cap did not stop registration");
+                continue;
+            }
+            assert!(accepted > 0);
+            assert_eq!(code, REGISTER_TOOL_LIVE_CAPACITY);
+            break;
+        }
     }
 }
