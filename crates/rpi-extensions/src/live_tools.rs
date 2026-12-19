@@ -9,7 +9,7 @@
 //! the snapshot's `active` flag.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rpi_ai::types::Tool;
@@ -53,19 +53,18 @@ pub struct LiveToolEntry {
 }
 
 struct LiveToolState {
+    active: Option<Arc<AtomicBool>>,
+    sealed: bool,
+    owners: HashSet<u64>,
     statics: HashSet<String>,
     entries: Vec<LiveToolEntry>,
     bytes: usize,
-    next_token: i32,
+    next_token: Option<i32>,
 }
 
 /// Shared table for tools registered after `rpi_plugin_register`.
 pub struct LiveToolTable {
     inner: Mutex<LiveToolState>,
-    active: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
-    /// Set when the host session cannot accept live tool changes (sealed
-    /// exact resources / restart-required).
-    sealed: std::sync::atomic::AtomicBool,
     revision: AtomicU64,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -80,36 +79,51 @@ impl LiveToolTable {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(LiveToolState {
+                active: None,
+                sealed: false,
+                owners: HashSet::new(),
                 statics: HashSet::new(),
                 entries: Vec::new(),
                 bytes: 0,
-                next_token: 1,
+                next_token: Some(1),
             }),
-            active: Mutex::new(None),
-            sealed: std::sync::atomic::AtomicBool::new(false),
             revision: AtomicU64::new(0),
             on_change: Mutex::new(None),
         }
     }
 
-    /// Bind the table to the session snapshot's static tool names and
-    /// lifetime flag. Called once when an [`ExtensionSession`](crate::ExtensionSession)
-    /// is assembled.
-    pub(crate) fn install(&self, snapshot: &RegistrySnapshot) {
-        let names = snapshot
+    /// Publish names, lifetime and the owners retained by this session together.
+    /// A bridge cannot carry callback pointers into a second session.
+    pub(crate) fn install(
+        &self,
+        snapshot: &RegistrySnapshot,
+        owners: impl IntoIterator<Item = u64>,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        if inner.active.is_some() || inner.sealed {
+            inner.sealed = true;
+            return;
+        }
+        inner.statics = snapshot
             .tools()
             .iter()
             .map(|entry| entry.tool.name.clone())
             .collect();
-        {
-            let mut active = self
-                .active
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            *active = Some(Arc::clone(snapshot.active_flag()));
-        }
+        inner.owners = owners.into_iter().collect();
+        inner.active = Some(Arc::clone(snapshot.active_flag()));
+    }
+
+    /// Retire callbacks synchronously before the loader starts plugin shutdown.
+    pub(crate) fn retire_owner(&self, owner: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        inner.statics = names;
+        if inner.owners.remove(&owner) {
+            let previous = inner.entries.len();
+            inner.entries.retain(|entry| entry.owner != owner);
+            if inner.entries.len() != previous {
+                inner.bytes = inner.entries.iter().map(|entry| entry.bytes).sum();
+                self.revision.fetch_add(1, Ordering::AcqRel);
+            }
+        }
     }
 
     /// Register a callback fired after a successful add or remove. The
@@ -121,39 +135,32 @@ impl LiveToolTable {
             .unwrap_or_else(|error| error.into_inner()) = Some(callback);
     }
 
-    /// Monotonic table revision, bumped on every successful change.
+    /// Monotonic table revision, bumped on each registration and removal.
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
     }
 
-    /// Refuse every later registration and removal: the host session cannot
-    /// apply tool registry changes (sealed exact resources). Idempotent.
+    /// Hide live entries and reject further changes for exact-resource sessions.
     pub fn seal(&self) {
-        self.sealed.store(true, Ordering::SeqCst);
-    }
-
-    /// Whether [`Self::seal`] was called.
-    pub fn is_sealed(&self) -> bool {
-        self.sealed.load(Ordering::SeqCst)
-    }
-
-    fn is_active(&self) -> bool {
-        if self.sealed.load(Ordering::SeqCst) {
-            return false;
-        }
-        // Before `install` binds the session snapshot there is no active flag
-        // yet; accept registrations from plugins that finish discovery during
-        // startup instead of dropping them as UNAVAILABLE. Once installed, the
-        // snapshot flag governs.
-        match self
-            .active
+        self.inner
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-        {
-            Some(active) => active.load(Ordering::SeqCst),
-            None => true,
-        }
+            .sealed = true;
+    }
+
+    /// Whether this table has been sealed.
+    pub fn is_sealed(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .sealed
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_active()
     }
 
     fn notify(&self) {
@@ -169,11 +176,11 @@ impl LiveToolTable {
 
     /// Live entries in registration order.
     pub fn entries(&self) -> Vec<LiveToolEntry> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .entries
-            .clone()
+        let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        if !inner.is_active() {
+            return Vec::new();
+        }
+        inner.entries.clone()
     }
 
     /// Live tools in registration order.
@@ -183,7 +190,7 @@ impl LiveToolTable {
 
     /// Register `tool` for `owner`. Returns the positive token on success or a
     /// negative `REGISTER_TOOL_LIVE_*` code.
-    pub fn register(&self, owner: u64, tool: Tool, handle: PluginToolHandle) -> i32 {
+    pub(crate) fn register(&self, owner: u64, tool: Tool, handle: PluginToolHandle) -> i32 {
         if tool.name.trim().is_empty()
             || !tool.parameters.as_value().is_object()
             || tool.name.len() > 128
@@ -194,11 +201,11 @@ impl LiveToolTable {
         if bytes > MAX_LIVE_TOOL_SCHEMA_BYTES {
             return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
         }
-        if !self.is_active() {
-            return REGISTER_TOOL_LIVE_UNAVAILABLE;
-        }
         let token = {
             let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if !inner.is_active() || !inner.owners.contains(&owner) {
+                return REGISTER_TOOL_LIVE_UNAVAILABLE;
+            }
             if inner.tool_names().any(|name| name == tool.name.as_str()) {
                 return REGISTER_TOOL_LIVE_DUPLICATE_NAME;
             }
@@ -207,8 +214,10 @@ impl LiveToolTable {
             {
                 return REGISTER_TOOL_LIVE_CAPACITY;
             }
-            let token = inner.next_token;
-            inner.next_token = inner.next_token.saturating_add(1);
+            let Some(token) = inner.next_token else {
+                return REGISTER_TOOL_LIVE_CAPACITY;
+            };
+            inner.next_token = token.checked_add(1);
             inner.bytes = inner.bytes.saturating_add(bytes);
             inner.entries.push(LiveToolEntry {
                 token,
@@ -216,41 +225,35 @@ impl LiveToolTable {
                 tool: ExtensionTool::new(tool, handle),
                 bytes,
             });
+            self.revision.fetch_add(1, Ordering::AcqRel);
             token
         };
-        self.revision.fetch_add(1, Ordering::AcqRel);
         self.notify();
         token
     }
 
     /// Remove the tool registered under `token` by `owner`. Returns `0` on
     /// success or a negative `REGISTER_TOOL_LIVE_*` code.
-    pub fn unregister(&self, owner: u64, token: i32) -> i32 {
+    pub(crate) fn unregister(&self, owner: u64, token: i32) -> i32 {
         if token <= 0 {
             return REGISTER_TOOL_LIVE_UNKNOWN_TOKEN;
         }
-        if !self.is_active() {
-            return REGISTER_TOOL_LIVE_UNAVAILABLE;
-        }
-        let removed = {
+        {
             let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            match inner
+            if !inner.is_active() || !inner.owners.contains(&owner) {
+                return REGISTER_TOOL_LIVE_UNAVAILABLE;
+            }
+            let Some(index) = inner
                 .entries
                 .iter()
                 .position(|entry| entry.token == token && entry.owner == owner)
-            {
-                Some(index) => {
-                    let entry = inner.entries.remove(index);
-                    inner.bytes = inner.bytes.saturating_sub(entry.bytes);
-                    true
-                }
-                None => false,
-            }
-        };
-        if !removed {
-            return REGISTER_TOOL_LIVE_UNKNOWN_TOKEN;
+            else {
+                return REGISTER_TOOL_LIVE_UNKNOWN_TOKEN;
+            };
+            let entry = inner.entries.remove(index);
+            inner.bytes -= entry.bytes;
+            self.revision.fetch_add(1, Ordering::AcqRel);
         }
-        self.revision.fetch_add(1, Ordering::AcqRel);
         self.notify();
         0
     }
@@ -275,6 +278,14 @@ impl LiveToolTable {
 }
 
 impl LiveToolState {
+    fn is_active(&self) -> bool {
+        !self.sealed
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.load(Ordering::SeqCst))
+    }
+
     fn tool_names(&self) -> impl Iterator<Item = &str> {
         self.statics.iter().map(String::as_str).chain(
             self.entries
@@ -297,11 +308,22 @@ pub(crate) fn validate_live_tool(
     // are copied out immediately and freed through the plugin's free fn.
     let (name, description, parameters) = unsafe {
         let schema = &*schema;
+        let bytes = schema
+            .name
+            .len
+            .saturating_add(schema.description.len)
+            .saturating_add(schema.parameters.len);
+        let name_len = schema.name.len;
         let name = rpi_plugin_sdk::callbacks::OwnedString::from_raw(schema.name, Some(free));
         let description =
             rpi_plugin_sdk::callbacks::OwnedString::from_raw(schema.description, Some(free));
         let parameters =
             rpi_plugin_sdk::callbacks::OwnedString::from_raw(schema.parameters, Some(free));
+        // Adopt all three buffers before rejecting, but never copy or parse
+        // oversized input (including whitespace that JSON would discard).
+        if name_len > 128 || bytes > MAX_LIVE_TOOL_SCHEMA_BYTES {
+            return Err(REGISTER_TOOL_LIVE_INVALID_SCHEMA);
+        }
         (
             name.to_string_lossy(),
             description.to_string_lossy(),
@@ -323,7 +345,7 @@ pub(crate) fn validate_live_tool(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rpi_plugin_sdk::callbacks;
     use rpi_plugin_sdk::{
@@ -374,11 +396,120 @@ mod tests {
         registry.snapshot()
     }
 
+    pub(crate) fn register_via_ffi(bridge: &Arc<crate::ActionBridge>) -> i32 {
+        let schema = rpi_plugin_sdk::StableToolSchema {
+            name: StbString::from_string("dynamic".into()),
+            description: StbString::from_string("description".into()),
+            parameters: StbString::from_string("{}".into()),
+        };
+        crate::trampoline_register_tool_live(
+            &schema,
+            execute,
+            poll,
+            cleanup,
+            cleanup,
+            crate::host_free_string,
+            bridge.user_data(),
+        )
+    }
+
+    #[test]
+    fn raw_schema_is_bounded_before_json_normalization_and_freed_once() {
+        use std::sync::atomic::AtomicUsize;
+        static FREES: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn count_free(value: StbString) {
+            FREES.fetch_add(1, Ordering::SeqCst);
+            // SAFETY: the strings below are owned SDK allocations.
+            unsafe { crate::host_free_string(value) };
+        }
+        for (params, expected) in [
+            (
+                format!("{}{{}}", " ".repeat(MAX_LIVE_TOOL_SCHEMA_BYTES)),
+                REGISTER_TOOL_LIVE_INVALID_SCHEMA,
+            ),
+            ("{".into(), REGISTER_TOOL_LIVE_INVALID_SCHEMA),
+            ("{}".into(), rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNSUPPORTED),
+        ] {
+            let schema = rpi_plugin_sdk::StableToolSchema {
+                name: StbString::from_string("dynamic".into()),
+                description: StbString::from_string("description".into()),
+                parameters: StbString::from_string(params),
+            };
+            let result = crate::trampoline_register_tool_live(
+                &schema,
+                execute,
+                poll,
+                cleanup,
+                cleanup,
+                count_free,
+                std::ptr::null_mut(),
+            );
+            assert_eq!(result, expected);
+            assert_eq!(FREES.swap(0, Ordering::SeqCst), 3);
+        }
+    }
+
+    #[test]
+    fn rebinding_cannot_publish_callbacks_under_another_snapshot() {
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("first")), [7]);
+        assert!(table.register(7, tool("dynamic"), handle()) > 0);
+        let replacement = snapshot_with(tool("second"));
+        table.install(&replacement, [8]);
+        assert!(table.is_sealed());
+        assert_eq!(table.merged_tools(&replacement).len(), 1);
+        assert_eq!(
+            table.register(8, tool("new"), handle()),
+            REGISTER_TOOL_LIVE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn token_exhaustion_never_reuses_a_removed_token() {
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("static")), [7]);
+        table.inner.lock().unwrap().next_token = Some(i32::MAX);
+        assert_eq!(table.register(7, tool("last"), handle()), i32::MAX);
+        assert_eq!(table.unregister(7, i32::MAX), 0);
+        assert_eq!(
+            table.register(7, tool("next"), handle()),
+            REGISTER_TOOL_LIVE_CAPACITY
+        );
+        assert_eq!(table.revision(), 2);
+    }
+
+    #[tokio::test]
+    async fn early_seal_and_invalidation_block_live_callbacks() {
+        let snapshot = snapshot_with(tool("static"));
+        for early_seal in [true, false] {
+            let host = Arc::new(crate::actions::runtime_tests::Host::default());
+            let root = crate::ActionBridge::new(tokio::runtime::Handle::current(), host);
+            let plugin = root.for_plugin("plugin");
+            let owner = plugin.live_tool_owner().unwrap();
+            let table = root.live_tools();
+            assert_eq!(register_via_ffi(&plugin), REGISTER_TOOL_LIVE_UNAVAILABLE);
+            if early_seal {
+                root.seal_live_tools();
+            }
+            table.install(&snapshot, [owner]);
+            if !early_seal {
+                assert!(register_via_ffi(&plugin) > 0);
+                root.invalidate();
+            }
+            assert_eq!(register_via_ffi(&plugin), REGISTER_TOOL_LIVE_UNAVAILABLE);
+            assert_eq!(
+                table.register(owner, tool("another"), handle()),
+                REGISTER_TOOL_LIVE_UNAVAILABLE
+            );
+            assert!(table.entries().is_empty());
+        }
+    }
+
     #[test]
     fn live_tools_add_remove_and_reject_duplicates() {
         let snapshot = snapshot_with(tool("static_tool"));
         let table = LiveToolTable::new();
-        table.install(&snapshot);
+        table.install(&snapshot, [7]);
         let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let changes_for_cb = Arc::clone(&changes);
         table.set_on_change(Arc::new(move || {
@@ -410,7 +541,7 @@ mod tests {
     fn unregister_requires_the_owning_registration() {
         let snapshot = snapshot_with(tool("static_tool"));
         let table = LiveToolTable::new();
-        table.install(&snapshot);
+        table.install(&snapshot, [7, 8]);
         let token = table.register(7, tool("dynamic_tool"), handle());
         assert_eq!(table.unregister(8, token), REGISTER_TOOL_LIVE_UNKNOWN_TOKEN);
         assert_eq!(table.unregister(7, token), 0);
@@ -420,7 +551,7 @@ mod tests {
     fn live_tools_are_invalidated_with_the_snapshot() {
         let snapshot = snapshot_with(tool("static_tool"));
         let table = LiveToolTable::new();
-        table.install(&snapshot);
+        table.install(&snapshot, [7]);
         let token = table.register(7, tool("dynamic_tool"), handle());
         assert!(token > 0);
         snapshot.active_flag().store(false, Ordering::SeqCst);
@@ -435,7 +566,7 @@ mod tests {
     fn merged_tools_append_live_entries_after_static_tools() {
         let snapshot = snapshot_with(tool("static_tool"));
         let table = LiveToolTable::new();
-        table.install(&snapshot);
+        table.install(&snapshot, [7]);
         table.register(7, tool("dynamic_tool"), handle());
         let merged = table.merged_tools(&snapshot);
         let names: Vec<_> = merged
@@ -449,7 +580,7 @@ mod tests {
     fn live_tools_enforce_capacity() {
         let snapshot = snapshot_with(tool("static_tool"));
         let table = LiveToolTable::new();
-        table.install(&snapshot);
+        table.install(&snapshot, [7]);
         for index in 0..MAX_LIVE_TOOLS {
             assert!(table.register(7, tool(&format!("tool_{index}")), handle()) > 0);
         }
@@ -463,7 +594,7 @@ mod tests {
     fn sealed_table_rejects_register_and_unregister() {
         let snapshot = snapshot_with(tool("static_tool"));
         let table = LiveToolTable::new();
-        table.install(&snapshot);
+        table.install(&snapshot, [7]);
         let token = table.register(7, tool("dynamic_tool"), handle());
         assert!(token > 0);
         table.seal();
@@ -479,7 +610,7 @@ mod tests {
     fn oversized_schema_and_total_bytes_are_rejected() {
         let snapshot = snapshot_with(tool("static_tool"));
         let table = LiveToolTable::new();
-        table.install(&snapshot);
+        table.install(&snapshot, [7]);
         let mut big = tool("big_tool");
         big.description = "x".repeat(MAX_LIVE_TOOL_SCHEMA_BYTES);
         assert_eq!(

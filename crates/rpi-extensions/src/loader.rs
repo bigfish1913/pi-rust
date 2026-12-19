@@ -106,6 +106,9 @@ impl LoadedPlugin {
 
     /// Reject new background work and cancel existing work without waiting.
     pub fn begin_shutdown(&self) {
+        if let Some(bridge) = &self.action_bridge {
+            bridge.retire_live_tools();
+        }
         if let Some(api) = &self.host_api {
             api.begin_shutdown();
         }
@@ -114,6 +117,9 @@ impl LoadedPlugin {
 
 impl Drop for LoadedPlugin {
     fn drop(&mut self) {
+        if let Some(bridge) = &self.action_bridge {
+            bridge.retire_live_tools();
+        }
         // The last keepalive has gone: all FFI calls and plugin-owned string
         // frees have returned. Joining runtime workers must not block Tokio.
         let library = unsafe { std::mem::ManuallyDrop::take(&mut self.library) };
@@ -596,7 +602,14 @@ impl ExtensionSession {
         action_bridge: Option<Arc<ActionBridge>>,
     ) -> Self {
         if let Some(bridge) = &action_bridge {
-            bridge.install_live_tools(&snapshot);
+            // Failed registrations may still have workers running during async
+            // cleanup. Only admit owners whose libraries this session retains.
+            let owners = keepalive
+                .plugins
+                .iter()
+                .filter_map(|plugin| plugin.action_bridge.as_ref())
+                .filter_map(|plugin| plugin.live_tool_owner());
+            bridge.live_tools().install(&snapshot, owners);
         }
         Self {
             suggest_service: Arc::new(crate::suggest_service::SuggestService::new()),
@@ -900,17 +913,7 @@ fn load_session_mixed_impl(
     let mut keepalive = PluginKeepalive::new(Vec::new(), action_bridge.clone());
     keepalive.plugins = loaded;
     let snapshot = Arc::new(session_registry.snapshot());
-    if let Some(bridge) = &action_bridge {
-        bridge.install_live_tools(&snapshot);
-    }
-    let keepalive = Arc::new(keepalive);
-    ExtensionSession {
-        suggest_service: Arc::new(crate::suggest_service::SuggestService::new()),
-        keepalive,
-        snapshot: Some(snapshot),
-        loaded_paths,
-        action_bridge,
-    }
+    ExtensionSession::from_parts(snapshot, Arc::new(keepalive), loaded_paths, action_bridge)
 }
 
 // ---------------------------------------------------------------------------
@@ -1454,6 +1457,84 @@ pub extern "C" fn rpi_plugin_register(api: *const u8) -> i32 {{
         assert_eq!(still_mapped(), 42);
         assert!(diagnostics.warns.lock().unwrap()[0].contains("retaining"));
         let _ = fs::remove_file(marker);
+    }
+
+    #[tokio::test]
+    async fn live_tools_only_admit_retained_registrations_and_coalesce_refreshes() {
+        use crate::live_tools::tests::register_via_ffi;
+        use rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
+        let host = Arc::new(crate::actions::runtime_tests::Host::default());
+        let root = ActionBridge::new(tokio::runtime::Handle::current(), host.clone());
+        // Keep a rejected registration alive across session installation, as
+        // happens when its cleanup thread is waiting for a plugin worker.
+        let rejected = build_cdylib_fixture(
+            "live_tools_failed",
+            r#"
+            #[no_mangle]
+            pub extern "C" fn rpi_plugin_register(_: *const std::ffi::c_void) -> i32 { 73 }
+        "#,
+        );
+        let failure = load_one_owned(
+            &rejected.path,
+            &rejected.path,
+            Arc::new(CapturingDiag::default()),
+            Some(root.clone()),
+            None,
+        )
+        .err()
+        .expect("registration must fail");
+        let failed = failure
+            .plugin
+            .as_ref()
+            .unwrap()
+            .action_bridge
+            .as_ref()
+            .unwrap();
+        let fixture = build_cdylib_fixture(
+            "live_tools",
+            r#"
+            #[no_mangle]
+            pub extern "C" fn rpi_plugin_register(_: *const std::ffi::c_void) -> i32 { 0 }
+        "#,
+        );
+        let session = load_session_mixed(
+            &[],
+            std::slice::from_ref(&fixture.path),
+            Arc::new(CapturingDiag::default()),
+            Some(root.clone()),
+        );
+        let plugin = session.keepalive.plugins[0].action_bridge.as_ref().unwrap();
+        let invocation = plugin.for_invocation(false, tokio_util::sync::CancellationToken::new());
+        for denied in [&root, failed, &invocation] {
+            assert_eq!(register_via_ffi(denied), REGISTER_TOOL_LIVE_UNAVAILABLE);
+        }
+        // The current-thread runtime cannot drain notifications until we yield.
+        for _ in 0..32 {
+            let token = register_via_ffi(plugin);
+            assert!(token > 0);
+            assert_eq!(
+                crate::trampoline_unregister_tool_live(token, plugin.user_data()),
+                0
+            );
+        }
+        let token = register_via_ffi(plugin);
+        assert!(token > 0);
+        assert_eq!(session.live_tools().unwrap().entries().len(), 1);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while host.tool_changes.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("expected a refresh");
+        assert_eq!(host.tool_changes.load(Ordering::SeqCst), 1);
+        session.begin_shutdown();
+        assert!(session.live_tools().unwrap().entries().is_empty());
+        assert_eq!(register_via_ffi(plugin), REGISTER_TOOL_LIVE_UNAVAILABLE);
+        assert_eq!(
+            crate::trampoline_unregister_tool_live(token, plugin.user_data()),
+            REGISTER_TOOL_LIVE_UNAVAILABLE
+        );
     }
 
     #[test]
