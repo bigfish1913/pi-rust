@@ -1063,6 +1063,12 @@ where
                     && command != "get_http_idle_timeout"
             });
     }
+    let mut session_tools = crate::rpc::session_tools::Calls::default();
+    ready["sessionToolsVersion"] = serde_json::json!(1);
+    ready["supportedCommands"]
+        .as_array_mut()
+        .expect("ready lists commands")
+        .extend(crate::rpc::session_tools::COMMANDS.map(serde_json::Value::from));
     if child_observation_host(extension_session.as_ref()).is_some() {
         use crate::extensions_actions::{
             child_observation_capabilities, CHILD_OBSERVATION_COMMANDS,
@@ -1277,6 +1283,31 @@ where
             .unwrap_or("")
             .to_string();
 
+        if crate::rpc::session_tools::COMMANDS.contains(&kind.as_str()) {
+            use crate::rpc::session_tools::Job;
+            let busy = run_active.load(std::sync::atomic::Ordering::Acquire);
+            match session_tools.dispatch(harness, msg, &stdout, busy) {
+                Ok(Job::Pending(task, signal)) => {
+                    command_tasks.retain(|task| !task.is_finished());
+                    command_tasks.push(RetainedRpcTask::new(task, signal));
+                }
+                Ok(Job::Immediate(value)) => {
+                    write_line(
+                        &stdout,
+                        &rpc_protocol::response(Some(id), &kind, Ok(Some(value))),
+                    )
+                    .await
+                }
+                Err(error) => {
+                    write_line(
+                        &stdout,
+                        &rpc_protocol::response(Some(id), &kind, Err(error)),
+                    )
+                    .await
+                }
+            }
+            continue;
+        }
         if crate::extensions_actions::CHILD_OBSERVATION_COMMANDS.contains(&kind.as_str()) {
             let result = crate::native_durable::parse_json(raw_line)
                 .map_err(|error| error.to_string())
@@ -2342,6 +2373,7 @@ where
     // Plain stdio drains an accepted prompt after EOF. Controller-owned
     // stdio and a disconnected Host session instead cancel that run.
     // Release approvals and await settlement before tearing down the session.
+    drop(session_tools);
     ui_dialog.detach();
     drop(reload_mailbox);
     if let Some(shell) = user_shell.take() {
@@ -4942,6 +4974,7 @@ mod tests {
     }
 
     include!("rpc/external_tools_configuration_tests.rs");
+    include!("rpc/session_tools_tests.rs");
     include!("rpc/external_tools_lifecycle_tests.rs");
     include!("rpc/external_tools_abort_outcome_tests.rs");
 

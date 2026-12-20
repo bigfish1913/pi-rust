@@ -3180,6 +3180,15 @@ impl AgentHarness {
         &self,
         kind: OperationKind,
     ) -> HarnessResult<(String, CancellationToken, Arc<tokio::sync::Notify>)> {
+        self.acquire_slot_locked(kind, true)
+    }
+
+    // Tool RPCs reserve the same lane but have no model turn to settle.
+    fn acquire_slot_locked(
+        &self,
+        kind: OperationKind,
+        observe_execution: bool,
+    ) -> HarnessResult<(String, CancellationToken, Arc<tokio::sync::Notify>)> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err(HarnessError::closed());
@@ -3218,7 +3227,7 @@ impl AgentHarness {
         let execution = inner
             .execution_observer
             .clone()
-            .filter(|_| self.lane == "main")
+            .filter(|_| observe_execution && self.lane == "main")
             .map(|observer| crate::execution::ExecutionLease::new(observer, &self.lane));
         inner.active_run = Some(ActiveRun {
             preserve_injected_queues: false,
@@ -9034,3 +9043,5 @@ mod compaction_tests {
         assert_eq!(harness.compaction_settings(), base);
     }
 }
+
+mod direct_tool;
