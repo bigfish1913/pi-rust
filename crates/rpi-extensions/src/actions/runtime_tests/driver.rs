@@ -51,7 +51,7 @@ async fn child_alias_plugin_cannot_use_its_registration_to_delegate() {
         REGISTRATION.store(plugin.user_data() as usize, Ordering::SeqCst);
         let adapter = PluginToolAdapter::new(
             schema(),
-            PluginToolHandle {
+            PluginToolHandle::native(crate::tool::ToolFunctions {
                 execute_fn: consume_execute,
                 set_waker_fn: if wake { Some(noop_set_waker) } else { None },
                 poll_fn: delegate_poll,
@@ -59,7 +59,7 @@ async fn child_alias_plugin_cannot_use_its_registration_to_delegate() {
                 destroy_fn: noop,
                 plugin_free_string: crate::host_free_string,
                 runtime_handle: Some(plugin.user_data() as usize),
-            },
+            }),
             PluginKeepalive::empty(),
         );
         // Synchronous callbacks inherit a host invocation, so parent calls work
@@ -142,7 +142,7 @@ async fn dropped_future_retains_owned_id_library_and_cleanup_until_every_foreign
         let weak = Arc::downgrade(&keepalive);
         let adapter = PluginToolAdapter::new(
             schema(),
-            PluginToolHandle {
+            PluginToolHandle::native(crate::tool::ToolFunctions {
                 execute_fn: slow_execute,
                 set_waker_fn: if wake { Some(slow_set_waker) } else { None },
                 poll_fn: slow_poll,
@@ -150,7 +150,7 @@ async fn dropped_future_retains_owned_id_library_and_cleanup_until_every_foreign
                 destroy_fn: slow_destroy,
                 plugin_free_string: crate::host_free_string,
                 runtime_handle: None,
-            },
+            }),
             keepalive,
         );
         let scope = Arc::new(ToolExecutionScope::default());

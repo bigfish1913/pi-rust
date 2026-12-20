@@ -248,7 +248,7 @@ impl AgentTool for ReceiptParent {
         }
         let adapter = PluginToolAdapter::new(
             self.schema.clone(),
-            PluginToolHandle {
+            PluginToolHandle::native(crate::tool::ToolFunctions {
                 execute_fn: receipt_execute,
                 set_waker_fn: self.wake.then_some(receipt_waker),
                 poll_fn: receipt_poll,
@@ -256,7 +256,7 @@ impl AgentTool for ReceiptParent {
                 destroy_fn: receipt_destroy,
                 plugin_free_string: crate::host_free_string,
                 runtime_handle: Some(self.bridge.user_data() as usize),
-            },
+            }),
             crate::loader::PluginKeepalive::empty(),
         );
         let result = adapter
@@ -551,7 +551,7 @@ impl AgentTool for ContentParent {
         }
         let adapter = PluginToolAdapter::new(
             self.schema.clone(),
-            PluginToolHandle {
+            PluginToolHandle::native(crate::tool::ToolFunctions {
                 execute_fn: receipt_execute,
                 set_waker_fn: self.wake.then_some(receipt_waker),
                 poll_fn: receipt_poll,
@@ -559,7 +559,7 @@ impl AgentTool for ContentParent {
                 destroy_fn: receipt_destroy,
                 plugin_free_string: crate::host_free_string,
                 runtime_handle: Some(self.bridge.user_data() as usize),
-            },
+            }),
             crate::loader::PluginKeepalive::empty(),
         );
         let cleanup_ids: Vec<_> = ids

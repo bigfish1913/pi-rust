@@ -376,7 +376,7 @@ pub(crate) mod tests {
     extern "C" fn cleanup(_: StepHandle) {}
 
     fn handle() -> PluginToolHandle {
-        PluginToolHandle {
+        PluginToolHandle::native(crate::tool::ToolFunctions {
             execute_fn: execute,
             poll_fn: poll,
             cancel_fn: cleanup,
@@ -384,7 +384,7 @@ pub(crate) mod tests {
             plugin_free_string: crate::host_free_string,
             set_waker_fn: None,
             runtime_handle: None,
-        }
+        })
     }
 
     fn tool(name: &str) -> Tool {

@@ -119,7 +119,7 @@ async fn one_registry_concurrent_ffi_drivers_do_not_mix_agents_or_invent_a_sessi
                 parameters: rpi_ai::types::Schema::new(json!({"type":"object"})),
                 constrained_sampling: None
             },
-            PluginToolHandle {
+            PluginToolHandle::native(crate::tool::ToolFunctions {
                 execute_fn: execute,
                 poll_fn: poll,
                 cancel_fn: cancel,
@@ -127,7 +127,7 @@ async fn one_registry_concurrent_ffi_drivers_do_not_mix_agents_or_invent_a_sessi
                 plugin_free_string: free,
                 runtime_handle: None,
                 set_waker_fn: wake.then_some(set_waker)
-            },
+            }),
         ));
         let snapshot = Arc::new(registry.snapshot());
         let keepalive = PluginKeepalive::empty();

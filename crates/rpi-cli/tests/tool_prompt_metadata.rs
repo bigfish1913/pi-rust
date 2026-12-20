@@ -8,35 +8,56 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
     if std::env::var_os(CHILD).is_none() {
         let executable = std::env::current_exe().unwrap();
         let profile = executable.parent().unwrap().parent().unwrap();
-        let library = profile.join(if cfg!(windows) {
-            "plugin_stub.dll"
-        } else if cfg!(target_os = "macos") {
-            "libplugin_stub.dylib"
-        } else {
-            "libplugin_stub.so"
-        });
+        let library = std::env::var_os("RPI_PLUGIN_STUB_PATH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                profile.join(if cfg!(windows) {
+                    "plugin_stub.dll"
+                } else if cfg!(target_os = "macos") {
+                    "libplugin_stub.dylib"
+                } else {
+                    "libplugin_stub.so"
+                })
+            });
         if !library.is_file() {
             eprintln!("SKIP: build plugin-stub before running tool_prompt_metadata");
             return;
         }
-        let temp = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(executable)
-            .args([
-                "--exact",
-                "explicit_tool_prompts_follow_startup_reload_and_tool_filtering",
-                "--nocapture",
-            ])
-            .env(CHILD, &library)
-            .env("RPI_CODING_AGENT_DIR", temp.path())
-            .env_remove("RPI_EXTENSIONS_DIR")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        for lazy in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut command = std::process::Command::new(&executable);
+            command.env_remove("RPI_PLUGIN_STUB_LAZY_TOOLS");
+            let log = temp.path().join("registrations");
+            if lazy {
+                command
+                    .env("RPI_PLUGIN_STUB_LAZY_TOOLS", "1")
+                    .env("RPI_PLUGIN_STUB_REGISTRATION_LOG", &log);
+            }
+            let output = command
+                .args([
+                    "--exact",
+                    "explicit_tool_prompts_follow_startup_reload_and_tool_filtering",
+                    "--nocapture",
+                ])
+                .env(CHILD, &library)
+                .env("RPI_CODING_AGENT_DIR", temp.path())
+                .env_remove("RPI_EXTENSIONS_DIR")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if lazy {
+                assert_eq!(
+                    std::fs::read_to_string(log).unwrap().lines().count(),
+                    1,
+                    "reload and filtering use the cached tool metadata"
+                );
+            }
+        }
         return;
     }
     tokio::runtime::Builder::new_current_thread()

@@ -85,9 +85,9 @@ pub use live_tools::LiveToolTable;
 pub use loader::SharedPluginImages;
 pub use loader::{
     load_dir, load_explicit_session_owned, load_explicit_session_owned_checked, load_one,
-    load_session, load_session_mixed, load_session_mixed_guarded, load_session_mixed_staged,
-    merge_registries, ExplicitPluginLoadFailure, ExtensionSession, LoadedPlugin, PluginKeepalive,
-    PluginLoadCustody, PluginLoadError,
+    load_session, load_session_cached, load_session_mixed, load_session_mixed_guarded,
+    load_session_mixed_staged, merge_registries, ExplicitPluginLoadFailure, ExtensionSession,
+    LoadedPlugin, PluginKeepalive, PluginLoadCustody, PluginLoadError,
 };
 pub use oauth::{
     list as list_oauth_providers, request as request_oauth,
@@ -154,6 +154,16 @@ pub trait PluginDiagnostics: Send + Sync {
     /// A plugin that registered something but a registration slot is not yet
     /// wired on the host (e.g. an event tag the host does not emit yet).
     fn unsupported(&self, message: &str);
+    /// Startup timing for a successful discovery entry, in first-wins order.
+    /// A metadata hit has no library open or registration time.
+    fn plugin_timing(
+        &self,
+        _index: usize,
+        _open: std::time::Duration,
+        _register: std::time::Duration,
+        _deferred: bool,
+    ) {
+    }
     /// Observe final cleanup for every opened library, before symbol lookup or
     /// registration can fail. The receipt owns no code/context. Hosts must keep
     /// observations across reload and failed candidates; this is not a load or
@@ -530,7 +540,7 @@ fn register_tool(
         parameters: rpi_ai::types::Schema::new(parameters_value),
         constrained_sampling: None,
     };
-    let handle = PluginToolHandle {
+    let functions = crate::tool::ToolFunctions {
         execute_fn,
         poll_fn,
         cancel_fn,
@@ -544,12 +554,12 @@ fn register_tool(
     // return 0 (success) when the registry accepted it; -1 only if the registry
     // was already detached.
     let ok = with_current_api(|api| {
-        let mut handle = handle;
-        handle.runtime_handle = api
+        let mut functions = functions;
+        functions.runtime_handle = api
             .action_bridge
             .as_ref()
             .map(|bridge| bridge.user_data() as usize);
-        api.with_registry(|reg| reg.register_tool(tool, handle))
+        api.with_registry(|reg| reg.register_tool(tool, PluginToolHandle::native(functions)))
             .is_some()
     });
     if ok == Some(true) {
@@ -584,7 +594,7 @@ extern "C" fn trampoline_register_tool_live(
         let Some(owner) = bridge.live_tool_owner() else {
             return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
         };
-        let handle = PluginToolHandle {
+        let handle = PluginToolHandle::native(crate::tool::ToolFunctions {
             execute_fn,
             set_waker_fn: None,
             poll_fn,
@@ -592,7 +602,7 @@ extern "C" fn trampoline_register_tool_live(
             destroy_fn,
             plugin_free_string,
             runtime_handle: Some(host_handle as usize),
-        };
+        });
         bridge.live_tools().register(owner, tool, handle)
     })
 }

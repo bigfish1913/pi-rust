@@ -49,7 +49,7 @@ fn requires_auth_default() -> bool {
 
 /// Explicit system-prompt contributions, separate from the provider-facing
 /// schema. No snippet means the tool remains callable but is not listed.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ToolPromptMetadata {
     pub prompt_snippet: Option<String>,
@@ -101,10 +101,8 @@ impl ExtensionTool {
         }
     }
 
-    /// The plugin-side function handles backing this tool. `Copy` (fn pointers
-    /// + a `FreeStringFn`), so handing it out is free. Public so the host
-    /// (e.g. rpi-cli's session builder) can wrap a registered tool in a
-    /// [`PluginToolAdapter`](crate::PluginToolAdapter) outside this crate.
+    /// Pass this opaque binding and the session keepalive to the adapter.
+    /// Reading the binding does not load a deferred plugin.
     pub fn handle(&self) -> PluginToolHandle {
         self.handle
     }
@@ -442,6 +440,7 @@ pub fn platform_allows(platforms: &[String]) -> bool {
 /// collision (a later registration for an existing name is dropped, not an
 /// overwrite). Event handlers accumulate (multiple per tag — fan-out).
 pub struct ExtensionRegistry {
+    pub(crate) lazy_tools: bool,
     tools: Vec<ExtensionTool>,
     commands: Vec<RegisteredCommand>,
     flags: Vec<RegisteredFlag>,
@@ -513,6 +512,7 @@ impl ExtensionRegistry {
         let handlers: [Vec<RegisteredHandler>; EVENT_TAG_COUNT] =
             std::array::from_fn(|_| Vec::new());
         Self {
+            lazy_tools: false,
             tools: Vec::new(),
             commands: Vec::new(),
             flags: Vec::new(),
@@ -533,6 +533,10 @@ impl ExtensionRegistry {
             ephemeral_stdio_session: false,
             active: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    pub(crate) fn registered_tools(&self) -> &[ExtensionTool] {
+        &self.tools
     }
 
     /// Register a tool. Returns `true` if a **prior** tool of the same name was
@@ -762,6 +766,9 @@ impl ExtensionRegistry {
                     handler.ephemeral_stdio_owner = true;
                 }
             }
+        }
+        if let Some(lazy) = value.get("lazyTools").and_then(|v| v.as_bool()) {
+            self.lazy_tools = lazy;
         }
         self.apply_declaration(priority, platforms);
         true

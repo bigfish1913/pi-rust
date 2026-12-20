@@ -17,6 +17,7 @@ use thiserror::Error;
 
 use rpi_plugin_sdk::{RpiPluginRegisterUnified, RPI_PLUGIN_ABI_VERSION_UNIFIED};
 
+mod lazy;
 #[cfg(unix)]
 mod shared_images;
 #[cfg(unix)]
@@ -518,6 +519,7 @@ pub struct PluginKeepalive {
     #[allow(dead_code)]
     action_bridge: Option<Arc<ActionBridge>>,
     plugins: Vec<LoadedPlugin>,
+    deferred: Vec<lazy::DeferredPlugin>,
 }
 
 impl PluginKeepalive {
@@ -528,6 +530,7 @@ impl PluginKeepalive {
         Self {
             plugins: Vec::new(),
             libraries,
+            deferred: Vec::new(),
             action_bridge,
         }
     }
@@ -538,11 +541,19 @@ impl PluginKeepalive {
         self.plugins
             .iter()
             .map(LoadedPlugin::cleanup_receipt)
+            .chain(
+                self.deferred
+                    .iter()
+                    .filter_map(lazy::DeferredPlugin::receipt),
+            )
             .collect()
     }
 
     /// Begin shutdown while outstanding adapters still retain the libraries.
     pub fn begin_shutdown(&self) {
+        for plugin in &self.deferred {
+            plugin.shutdown();
+        }
         for plugin in &self.plugins {
             plugin.begin_shutdown();
         }
@@ -688,7 +699,7 @@ impl ExtensionSession {
         self.snapshot.clone()
     }
 
-    /// Paths of the cdylibs that loaded + registered successfully (diagnostics).
+    /// Accepted paths in discovery order, including deferred tool declarations.
     pub fn loaded_paths(&self) -> &[PathBuf] {
         &self.loaded_paths
     }
@@ -835,7 +846,29 @@ impl SharedPluginImages {
     }
 }
 
+/// Load ordinary CLI discovery inputs, reusing metadata only for plugins
+/// that explicitly promise deterministic, side-effect-free tool registration.
+/// The cache directory must live under the user's private agent home.
+pub fn load_session_cached(
+    dirs: &[PathBuf],
+    files: &[PathBuf],
+    diagnostics: Arc<dyn PluginDiagnostics>,
+    action_bridge: Option<Arc<ActionBridge>>,
+    host_guard: Option<Arc<dyn Send + Sync>>,
+    cache: &Path,
+) -> ExtensionSession {
+    load_session_mixed_impl(
+        dirs,
+        files,
+        diagnostics,
+        action_bridge,
+        host_guard,
+        SessionImages::Cached(cache),
+    )
+}
+
 enum SessionImages<'a> {
+    Cached(&'a Path),
     Original,
     Staged(&'a Path),
     #[cfg(unix)]
@@ -851,6 +884,9 @@ fn load_session_mixed_impl(
     images: SessionImages<'_>,
 ) -> ExtensionSession {
     let mut loaded: Vec<LoadedPlugin> = Vec::new();
+    let mut loaded_paths = Vec::new();
+    let mut deferred = Vec::new();
+    let mut session_registry = ExtensionRegistry::new();
     let mut seen = std::collections::HashSet::new();
     let paths = dirs
         .iter()
@@ -862,8 +898,36 @@ fn load_session_mixed_impl(
         if !seen.insert(identity.clone()) {
             continue;
         }
+        let cache = match images {
+            SessionImages::Cached(root) => lazy::CacheEntry::new(root, &identity),
+            _ => None,
+        };
+        if let Some(plugin) = cache
+            .as_ref()
+            .and_then(|entry| entry.read(&identity, diagnostics.clone(), host_guard.clone()))
+        {
+            diagnostics.plugin_timing(
+                seen.len(),
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+                true,
+            );
+            plugin.publish_tools(&mut session_registry, deferred.len());
+            deferred.push(plugin);
+            loaded_paths.push(path);
+            continue;
+        }
+        let started = std::time::Instant::now();
         let result = match images {
-            SessionImages::Original => {
+            SessionImages::Cached(_)
+                if cache.as_ref().is_some_and(lazy::CacheEntry::refresh_image) =>
+            {
+                lazy::stage(&identity).and_then(|(dir, module)| {
+                    open_library(&path, &module)
+                        .map(|library| (library, Some(Arc::new(dir) as Arc<dyn Send + Sync>)))
+                })
+            }
+            SessionImages::Cached(_) | SessionImages::Original => {
                 open_library(&path, &path).map(|library| (library, None::<Arc<dyn Send + Sync>>))
             }
             SessionImages::Staged(stage) => {
@@ -886,6 +950,7 @@ fn load_session_mixed_impl(
                 .open(&path, &identity)
                 .map(|(library, image)| (library, Some(image))),
         };
+        let opened = started.elapsed();
         let registered = result.and_then(|(library, image)| {
             let guard = match image {
                 Some(image) => Some(Arc::new((host_guard.clone(), image)) as Arc<dyn Send + Sync>),
@@ -901,17 +966,24 @@ fn load_session_mixed_impl(
             .map_err(|failure| failure.error)
         });
         match registered {
-            Ok(plugin) => loaded.push(plugin),
+            Ok(mut plugin) => {
+                diagnostics.plugin_timing(seen.len(), opened, started.elapsed() - opened, false);
+                if let Some(entry) = cache {
+                    entry.publish(&identity, &plugin);
+                }
+                session_registry.absorb(std::mem::take(&mut plugin.registry));
+                loaded_paths.push(path);
+                loaded.push(plugin);
+            }
             Err(error) => diagnostics.warn(&format!("skipped plugin {}: {error}", path.display())),
         }
     }
-    if loaded.is_empty() {
+    if loaded_paths.is_empty() {
         return ExtensionSession::none();
     }
-    let loaded_paths: Vec<PathBuf> = loaded.iter().map(|p| p.path.clone()).collect();
-    let session_registry = merge_registries(&mut loaded);
     let mut keepalive = PluginKeepalive::new(Vec::new(), action_bridge.clone());
     keepalive.plugins = loaded;
+    keepalive.deferred = deferred;
     let snapshot = Arc::new(session_registry.snapshot());
     ExtensionSession::from_parts(snapshot, Arc::new(keepalive), loaded_paths, action_bridge)
 }
