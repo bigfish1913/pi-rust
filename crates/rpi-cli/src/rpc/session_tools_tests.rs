@@ -27,8 +27,11 @@ async fn session_tool_call_validates_arguments_and_cancels_only_the_matching_id(
     let tool = output.wait_for(|v| v["id"] == 2).await["data"]["tools"][0].clone();
     assert_eq!(tool["name"], "lookup");
     let call_id = uuid::Uuid::new_v4().to_string();
+    let invalid_id = uuid::Uuid::new_v4().to_string();
     let call = |id: u32, arguments: Value| json!({"id":id,"type":"call_session_tool","name":"lookup","schemaId":tool["schemaId"],"callId":call_id,"arguments":arguments});
-    send(&mut client, call(3, json!({}))).await;
+    let mut invalid = call(3, json!({}));
+    invalid["callId"] = json!(invalid_id);
+    send(&mut client, invalid).await;
     assert_eq!(
         output.wait_for(|v| v["id"] == 3).await["data"]["isError"],
         true
@@ -49,6 +52,15 @@ async fn session_tool_call_validates_arguments_and_cancels_only_the_matching_id(
     assert_eq!(
         output.wait_for(|v| v["id"] == 5).await["data"]["requested"],
         false
+    );
+    send(
+        &mut client,
+        json!({"type":"get_session_tool_call","id":8,"callId":call_id}),
+    )
+    .await;
+    assert_eq!(
+        output.wait_for(|v| v["id"] == 8).await["data"]["state"],
+        "pending"
     );
     let tool_run = harness.active_operation_snapshot().unwrap().run_id;
     send(
@@ -73,6 +85,25 @@ async fn session_tool_call_validates_arguments_and_cancels_only_the_matching_id(
     assert_eq!(
         output.wait_for(|v| v["id"] == 4).await["data"]["cancelled"],
         true
+    );
+    send(
+        &mut client,
+        json!({"type":"get_session_tool_call","id":9,"callId":call_id}),
+    )
+    .await;
+    assert_eq!(
+        output.wait_for(|v| v["id"] == 9).await["data"],
+        json!({"state":"settled","result":{"callId":call_id,"cancelled":true}})
+    );
+    send(&mut client, call(10, json!({"query":"duplicate"}))).await;
+    assert_eq!(output.wait_for(|v| v["id"] == 10).await["success"], false);
+    assert_eq!(
+        output
+            .messages()
+            .iter()
+            .filter(|m| m["type"] == "external_tool_request")
+            .count(),
+        1
     );
     assert!(harness.active_operation_snapshot().is_none());
     assert!(!output

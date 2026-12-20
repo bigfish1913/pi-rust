@@ -9,12 +9,17 @@ use rpi_harness::agent_harness::AgentHarness;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::{Arc, OnceLock},
+};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const COMMANDS: [&str; 3] = [
+pub(crate) const COMMANDS: [&str; 4] = [
     "list_session_tools",
     "call_session_tool",
     "cancel_session_tool",
+    "get_session_tool_call",
 ];
 
 #[derive(Deserialize)]
@@ -36,6 +41,8 @@ enum Request {
     },
     #[serde(rename = "cancel_session_tool")]
     Cancel { call_id: String },
+    #[serde(rename = "get_session_tool_call")]
+    Status { call_id: String },
 }
 
 fn valid_name(name: &str) -> bool {
@@ -51,12 +58,20 @@ fn schema_id(tool: &Tool) -> Result<String, String> {
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
+// The connection owns this ledger. Keep short-lived output separate from
+// consumed IDs so dropping an old result cannot re-enable a write.
+const MAX_IDS: usize = 4096;
+const MAX_RESULTS: usize = 32;
 #[derive(Default)]
-pub(crate) struct Calls(Option<(String, CancellationToken)>);
+pub(crate) struct Calls {
+    active: Option<(String, CancellationToken)>,
+    used: HashSet<uuid::Uuid>,
+    results: VecDeque<(String, Arc<OnceLock<Value>>)>,
+}
 
 impl Drop for Calls {
     fn drop(&mut self) {
-        if let Some((_, cancel)) = &self.0 {
+        if let Some((_, cancel)) = &self.active {
             cancel.cancel();
         }
     }
@@ -99,9 +114,20 @@ impl Calls {
                 }
                 Ok(Job::Immediate(json!({"tools":list,"truncated":truncated})))
             }
+            Request::Status { call_id } => {
+                let Some((_, result)) = self.results.iter().find(|(key, _)| key == &call_id) else {
+                    return Ok(Job::Immediate(json!({"state":"notFound"})));
+                };
+                let value = match result.get() {
+                    Some(result) => json!({"state":"settled","result":result}),
+                    None if Arc::strong_count(result) > 1 => json!({"state":"pending"}),
+                    None => json!({"state":"unknown"}),
+                };
+                Ok(Job::Immediate(value))
+            }
             Request::Cancel { call_id } => {
                 let mut requested = false;
-                if let Some((current, cancel)) = &self.0 {
+                if let Some((current, cancel)) = &self.active {
                     if *current == call_id && !cancel.is_cancelled() {
                         cancel.cancel();
                         requested = true;
@@ -117,14 +143,20 @@ impl Calls {
             } => {
                 if busy
                     || self
-                        .0
+                        .active
                         .as_ref()
                         .is_some_and(|(_, signal)| !signal.is_cancelled())
                 {
                     return Err("session busy".into());
                 }
+                let uuid = uuid::Uuid::parse_str(&call_id).map_err(|_| "invalid callId")?;
+                if self.used.contains(&uuid) {
+                    return Err("callId already used, query get_session_tool_call".into());
+                }
+                if self.used.len() >= MAX_IDS {
+                    return Err("tool call ID limit reached".into());
+                }
                 if !valid_name(&name)
-                    || uuid::Uuid::parse_str(&call_id).is_err()
                     || !arguments.is_object()
                     || arguments.to_string().len() > 16 * 1024
                 {
@@ -141,7 +173,13 @@ impl Calls {
                     unreachable!()
                 };
                 let cancel = CancellationToken::new();
-                self.0 = Some((call_id.clone(), cancel.clone()));
+                let receipt = Arc::new(OnceLock::new());
+                self.used.insert(uuid);
+                if self.results.len() == MAX_RESULTS {
+                    self.results.pop_front();
+                }
+                self.results.push_back((call_id.clone(), receipt.clone()));
+                self.active = Some((call_id.clone(), cancel.clone()));
                 let signal = cancel.clone();
                 let done = signal.clone().drop_guard();
                 let owner = harness.clone();
@@ -155,6 +193,10 @@ impl Calls {
                             .map_err(|e| e.to_string())
                             .map(|(result, is_error)| render(&call_id, result, is_error))
                     };
+                    if let Ok(value) = &data {
+                        let _ = receipt.set(value.clone());
+                    }
+                    drop(receipt);
                     drop(done);
                     write_line(
                         &output,
