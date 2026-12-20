@@ -787,6 +787,11 @@ struct HarnessInner {
     // The CLI materializes its initial all-tools default. An explicit lane
     // selection, even one naming every current tool, freezes that list.
     follow_tool_registry: bool,
+    /// Registration owner of each installed live tool, by schema name.
+    live_tool_owners: BTreeMap<String, u64>,
+    /// Live owner in place when an explicit selection chose a name. A different
+    /// owner reusing that name does not inherit the selection.
+    selected_live_owners: BTreeMap<String, u64>,
     exact_resources: bool,
     require_native_durable: bool,
     experimental_durable: Option<crate::durable::ExperimentalDurablePolicy>,
@@ -836,6 +841,49 @@ struct HarnessInner {
 }
 
 impl HarnessInner {
+    /// Record which live owner each explicitly selected name refers to. Names
+    /// without a live owner fall back to plain name matching.
+    fn refresh_selected_live_owners(&mut self) {
+        self.selected_live_owners.clear();
+        if self.follow_tool_registry {
+            return;
+        }
+        for name in &self.active_tool_names {
+            if let Some(owner) = self.live_tool_owners.get(name) {
+                self.selected_live_owners.insert(name.clone(), *owner);
+            }
+        }
+    }
+
+    /// Active selection as the provider sees it: empty means all tools, absent
+    /// names drop out, and a selected name whose live owner changed stays off
+    /// until the caller selects it again.
+    fn effective_active_tool_names(&self) -> Vec<String> {
+        if !self.exact_resources && self.active_tool_names.is_empty() {
+            return self
+                .tools
+                .iter()
+                .map(|t| t.tool.schema().name.clone())
+                .collect();
+        }
+        self.active_tool_names
+            .iter()
+            .filter(|name| {
+                if !self.tools.iter().any(|t| t.tool.schema().name == **name) {
+                    return false;
+                }
+                match (
+                    self.selected_live_owners.get(*name),
+                    self.live_tool_owners.get(*name),
+                ) {
+                    (Some(selected), Some(current)) => selected == current,
+                    _ => true,
+                }
+            })
+            .cloned()
+            .collect()
+    }
+
     fn set_thinking_level(&mut self, level: ThinkingLevel) -> HarnessResult<()> {
         if !self.model.supported_thinking_levels().contains(&level) {
             return Err(HarnessError::agent(format!(
@@ -869,6 +917,12 @@ impl HarnessInner {
 /// The harness created by [`AgentHarness::create`] is bound to `"main"`.
 /// [`AgentHarness::lane`] creates another lane-bound runner. Cheap to clone;
 /// clones share the same session, event bus, and inner state.
+/// One live-installed tool and the plugin registration owner that produced it.
+pub struct LiveTool {
+    pub tool: HarnessTool,
+    pub owner: u64,
+}
+
 #[derive(Clone)]
 pub struct AgentHarness {
     session: Session,
@@ -1254,6 +1308,8 @@ impl AgentHarness {
                 .iter()
                 .all(|t| options.active_tool_names.contains(&t.tool.schema().name)),
             active_tool_names: options.active_tool_names,
+            live_tool_owners: BTreeMap::new(),
+            selected_live_owners: BTreeMap::new(),
             exact_resources: false,
             require_native_durable: options.require_native_durable,
             experimental_durable,
@@ -2795,10 +2851,15 @@ impl AgentHarness {
     /// or controller may have taken over a name since the last notification.
     /// Match by identity, and resolve collisions against the *current* registry
     /// under the same lock used by lane selection and run admission.
+    ///
+    /// Each binding's owner is remembered per name. Explicit selections keep
+    /// their name so temporarily missing tools can return (and an empty list
+    /// never flips to all-tools), but a name reselected for a different owner
+    /// stays inactive until the caller selects it again.
     pub fn replace_live_tools(
         &self,
         previous: &[std::sync::Weak<dyn AgentTool>],
-        live: Vec<HarnessTool>,
+        live: Vec<LiveTool>,
     ) -> HarnessResult<()> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
@@ -2809,30 +2870,114 @@ impl AgentHarness {
                 "exact resources are restart-required; tool registry mutation unsupported",
             ));
         }
-        let mut tools = inner.tools.clone();
-        tools.retain(|t| {
-            !previous
+        let mut tools = Vec::with_capacity(inner.tools.len() + live.len());
+        for tool in inner.tools.iter() {
+            if previous
                 .iter()
-                .any(|old| old.ptr_eq(&Arc::downgrade(&t.tool)))
-        });
-        for candidate in live {
-            if !tools
-                .iter()
-                .any(|t| t.tool.schema().name == candidate.tool.schema().name)
+                .any(|old| old.ptr_eq(&Arc::downgrade(&tool.tool)))
             {
-                tools.push(candidate);
+                continue;
             }
+            tools.push(tool.clone());
+        }
+        let retired_names: Vec<String> = inner
+            .tools
+            .iter()
+            .filter(|tool| {
+                previous
+                    .iter()
+                    .any(|old| old.ptr_eq(&Arc::downgrade(&tool.tool)))
+            })
+            .map(|tool| tool.tool.schema().name.clone())
+            .collect();
+        for name in retired_names {
+            inner.live_tool_owners.remove(&name);
+        }
+        for candidate in live {
+            let LiveTool { tool, owner } = candidate;
+            if tools
+                .iter()
+                .any(|t| t.tool.schema().name == tool.tool.schema().name)
+            {
+                continue;
+            }
+            inner
+                .live_tool_owners
+                .insert(tool.tool.schema().name.clone(), owner);
+            tools.push(tool);
         }
         // Leave explicit lists intact, including temporarily absent names.
         // snapshot_config intersects them with the registry. Pruning the last
         // selected name here would turn a denial into legacy empty-means-all.
         if inner.follow_tool_registry && !inner.active_tool_names.is_empty() {
             inner.active_tool_names = tools.iter().map(|t| t.tool.schema().name.clone()).collect();
+            inner.selected_live_owners.clear();
+        } else {
+            let active: Vec<String> = inner.active_tool_names.clone();
+            inner
+                .selected_live_owners
+                .retain(|name, _| active.contains(name));
         }
         let retired = std::mem::replace(&mut inner.tools, tools);
         drop(inner);
         drop(retired);
         Ok(())
+    }
+
+    /// Record the owners of live tools already installed by startup or reload so
+    /// later live replacements can distinguish a same-owner schema refresh from
+    /// another plugin reusing a selected name.
+    pub fn register_live_tool_owners(&self, owners: Vec<(String, u64)>) -> HarnessResult<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        let mut installed = BTreeMap::new();
+        for (name, owner) in owners {
+            if inner.tools.iter().any(|t| t.tool.schema().name == name) {
+                installed.insert(name, owner);
+            }
+        }
+        inner.live_tool_owners = installed;
+        inner.refresh_selected_live_owners();
+        Ok(())
+    }
+
+    /// Build and install a controller/client tool replacement under the harness
+    /// lock. `update` receives the current registry and selection, validates the
+    /// definitions against them, and returns the replacement registry, the new
+    /// explicit selection, an optional prompt-contribution update and a caller
+    /// payload. A concurrent live tool refresh cannot be lost between the read
+    /// and the commit because both take the same lock.
+    pub fn update_client_tools<T, F>(&self, update: F) -> HarnessResult<T>
+    where
+        F: FnOnce(
+            &[HarnessTool],
+            &[String],
+        )
+            -> Result<(Vec<HarnessTool>, Vec<String>, Option<Option<String>>, T), String>,
+    {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        if inner.exact_resources {
+            return Err(HarnessError::io(
+                "exact resources are restart-required; tool registry mutation unsupported",
+            ));
+        }
+        let (tools, active, prompt_append, payload) =
+            update(&inner.tools, &inner.active_tool_names).map_err(HarnessError::io)?;
+        inner.follow_tool_registry = false;
+        let retired = std::mem::replace(&mut inner.tools, tools);
+        inner.active_tool_names = active;
+        if let Some(append) = prompt_append {
+            inner.client_prompt_append = append;
+        }
+        inner.refresh_selected_live_owners();
+        drop(inner);
+        drop(retired);
+        Ok(payload)
     }
 
     /// Replace the tool registry, active selection and system prompt under one
@@ -2860,6 +3005,7 @@ impl AgentHarness {
         let retired = std::mem::replace(&mut inner.tools, tools);
         inner.active_tool_names = active;
         inner.system_prompt = system_prompt;
+        inner.refresh_selected_live_owners();
         drop(inner);
         drop(retired);
         Ok(())
@@ -2899,6 +3045,7 @@ impl AgentHarness {
         if let Some(append) = client_prompt {
             inner.client_prompt_append = append;
         }
+        inner.refresh_selected_live_owners();
         Ok(())
     }
 
@@ -4312,20 +4459,7 @@ impl AgentHarness {
             parent_signal: inner.active_run.as_ref().map(|run| run.signal.clone()),
             model: inner.model.clone(),
             thinking_level: inner.model.clamp_thinking_level(inner.thinking_level),
-            active_tool_names: if !inner.exact_resources && inner.active_tool_names.is_empty() {
-                inner
-                    .tools
-                    .iter()
-                    .map(|t| t.tool.schema().name.clone())
-                    .collect()
-            } else {
-                inner
-                    .active_tool_names
-                    .iter()
-                    .filter(|name| inner.tools.iter().any(|t| t.tool.schema().name == **name))
-                    .cloned()
-                    .collect()
-            },
+            active_tool_names: inner.effective_active_tool_names(),
             tools: inner.tools.clone(),
             system_prompt: inner.system_prompt.clone(),
             client_prompt_append: inner.client_prompt_append.clone(),
@@ -6716,6 +6850,7 @@ impl AgentLane for AgentHarness {
         }
         inner.follow_tool_registry = false;
         inner.active_tool_names = names;
+        inner.refresh_selected_live_owners();
         Ok(())
     }
 
@@ -7081,6 +7216,7 @@ impl AgentLane for LaneHandle {
         }
         inner.follow_tool_registry = false;
         inner.active_tool_names = names;
+        inner.refresh_selected_live_owners();
         Ok(())
     }
 

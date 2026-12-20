@@ -3951,45 +3951,57 @@ async fn rpc_configure_external_tools(
         .transpose()?;
     let definitions: Vec<ExternalToolDefinition> =
         serde_json::from_value(msg["tools"].clone()).map_err(|e| e.to_string())?;
-    let mut registry = harness.get_tools().await.map_err(|e| e.to_string())?;
-    registry.retain(|tool| !old_names.contains(&tool.tool.schema().name));
-    // Reserve security/native names even when unavailable or disabled at launch.
-    let mut reserved = [
-        "read",
-        "write",
-        "edit",
-        "bash",
-        "powershell",
-        "docs",
-        "grep",
-        "find",
-        "ls",
-        "image",
-        "permissions",
-        "permission",
-        "ask_user",
-        "plan_mode_start",
-        "plan_mode_complete",
-    ]
-    .iter()
-    .map(|name| name.to_string())
-    .collect::<Vec<_>>();
-    reserved.extend(registry.iter().map(|tool| tool.tool.schema().name.clone()));
-    validate_external_tool_definitions(&definitions, &reserved).map_err(|e| e.to_string())?;
-    let names = definitions
-        .iter()
-        .map(|def| def.name.clone())
-        .collect::<Vec<_>>();
-    let mut active = lane.get_active_tools().await.map_err(|e| e.to_string())?;
-    active.retain(|name| !old_names.contains(name));
-    active.extend(names.clone());
-    registry.extend(
-        definitions
-            .into_iter()
-            .map(|def| HarnessTool::new(create_external_tool(def, backend.clone()))),
-    );
-    harness
-        .set_client_tools(registry, active.clone(), prompt_append)
+    let previous_names = old_names.clone();
+    let backend = backend.clone();
+    // Build and validate the replacement under the harness lock so a live tool
+    // refresh cannot be lost between reading the registry and committing it.
+    let (names, active) = harness
+        .update_client_tools(move |current_tools, current_active| {
+            let mut registry = current_tools.to_vec();
+            registry.retain(|tool| !previous_names.contains(&tool.tool.schema().name));
+            // Reserve security/native names even when unavailable or disabled at launch.
+            let mut reserved = [
+                "read",
+                "write",
+                "edit",
+                "bash",
+                "powershell",
+                "docs",
+                "grep",
+                "find",
+                "ls",
+                "image",
+                "permissions",
+                "permission",
+                "ask_user",
+                "plan_mode_start",
+                "plan_mode_complete",
+            ]
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>();
+            reserved.extend(registry.iter().map(|tool| tool.tool.schema().name.clone()));
+            validate_external_tool_definitions(&definitions, &reserved)
+                .map_err(|e| e.to_string())?;
+            let names = definitions
+                .iter()
+                .map(|def| def.name.clone())
+                .collect::<Vec<_>>();
+            let mut active = current_active.to_vec();
+            active.retain(|name| !previous_names.contains(name));
+            active.extend(names.clone());
+            registry.extend(
+                definitions
+                    .into_iter()
+                    .map(|def| HarnessTool::new(create_external_tool(def, backend.clone()))),
+            );
+            Ok((
+                registry,
+                active.clone(),
+                Some(prompt_append),
+                (names, active),
+            ))
+        })
         .map_err(|e| e.to_string())?;
     *old_names = names.clone();
     Ok(serde_json::json!({"tools": names, "activeTools": active}))

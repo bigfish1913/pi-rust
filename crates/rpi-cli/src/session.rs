@@ -32,7 +32,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use rpi_ai::Provider;
-use rpi_harness::agent_harness::AgentHarness;
+use rpi_harness::agent_harness::{AgentHarness, LiveTool};
 use rpi_harness::context_files::{format_project_context, load_project_context_files};
 use rpi_harness::session::jsonl::{JsonlSessionMetadata, PreparedJsonlRestore};
 use rpi_harness::session::memory::{InMemorySessionStorage, SystemClock};
@@ -1558,6 +1558,14 @@ pub async fn build_prepared(
         None => AgentHarness::create(options).await,
     }
     .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
+    harness
+        .register_live_tool_owners(
+            applied
+                .as_ref()
+                .map(|applied| applied.live_owners.clone())
+                .unwrap_or_default(),
+        )
+        .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
     harness.set_skill_execution_env(env_dyn);
     harness.set_compaction_model_overrides(saved_settings.compaction_model_overrides());
     harness_create.finish();
@@ -1803,14 +1811,20 @@ struct AppliedLiveTools {
     args: Arc<Args>,
     revision: u64,
     bindings: Vec<std::sync::Weak<dyn rpi_agent::AgentTool>>,
+    /// Installed live tool names and the registration owner that produced them.
+    live_owners: Vec<(String, u64)>,
 }
 
 impl AppliedLiveTools {
-    fn new(args: Arc<Args>, revision: u64, tools: &[HarnessTool]) -> Self {
+    fn new(args: Arc<Args>, revision: u64, tools: &[LiveTool]) -> Self {
         Self {
             args,
             revision,
-            bindings: tools.iter().map(|t| Arc::downgrade(&t.tool)).collect(),
+            bindings: tools.iter().map(|t| Arc::downgrade(&t.tool.tool)).collect(),
+            live_owners: tools
+                .iter()
+                .map(|t| (t.tool.tool.schema().name.clone(), t.owner))
+                .collect(),
         }
     }
 }
@@ -2925,6 +2939,19 @@ where
             project_trusted: Some(project_trusted),
         };
     }
+    let live_owners = applied
+        .as_ref()
+        .map(|applied| applied.live_owners.clone())
+        .unwrap_or_default();
+    if let Err(error) = harness.register_live_tool_owners(live_owners) {
+        return ReloadOutcome {
+            summary: format!("Could not install reloaded live tool owners: {error}"),
+            had_warnings: warnings,
+            details,
+            had_errors: true,
+            project_trusted: Some(project_trusted),
+        };
+    }
     *ctx.live_refresher.applied.lock().unwrap() = applied;
     if let Err(error) = ctx.live_refresher.run() {
         eprintln!("warning: could not refresh live extension tools: {error}");
@@ -3543,7 +3570,7 @@ fn merge_extension_tools(
     let revision = session.live_tools()?.revision();
     let live = live_extension_tools(session, args, tool_context);
     let applied = AppliedLiveTools::new(Arc::new(args.clone()), revision, &live);
-    tools.extend(live);
+    tools.extend(live.into_iter().map(|live| live.tool));
     Some(applied)
 }
 
@@ -3560,7 +3587,7 @@ fn live_extension_tools(
     session: &ExtensionSession,
     args: &Args,
     tool_context: &rpi_extensions::ToolCallContext,
-) -> Vec<HarnessTool> {
+) -> Vec<LiveTool> {
     let mut seen: HashSet<String> = session
         .snapshot()
         .into_iter()
@@ -3581,7 +3608,10 @@ fn live_extension_tools(
             let adapter = PluginToolAdapter::new(et.tool.clone(), et.handle(), session.keepalive())
                 .with_live_registration(table.clone(), entry.token)
                 .with_context(tool_context.clone());
-            HarnessTool::new(Arc::new(adapter))
+            LiveTool {
+                tool: HarnessTool::new(Arc::new(adapter)),
+                owner: entry.owner,
+            }
         })
         .collect()
 }

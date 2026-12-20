@@ -29,6 +29,10 @@ impl AgentTool for ProbeTool {
     }
 }
 
+fn live_tool(tool: HarnessTool, owner: u64) -> LiveTool {
+    LiveTool { tool, owner }
+}
+
 fn probe_tool(name: &str) -> HarnessTool {
     HarnessTool::new(Arc::new(ProbeTool {
         schema: Tool {
@@ -117,7 +121,13 @@ async fn live_tools_preserve_controller_identity_permissions_and_prompt() {
     let live = probe_tool("live_probe");
     let bindings = [Arc::downgrade(&live.tool)];
     harness
-        .replace_live_tools(&previous, vec![probe_tool("remote_lookup"), live])
+        .replace_live_tools(
+            &previous,
+            vec![
+                live_tool(probe_tool("remote_lookup"), 1),
+                live_tool(live, 1),
+            ],
+        )
         .unwrap();
     assert_eq!(
         effective(&harness),
@@ -149,7 +159,9 @@ async fn live_tools_removing_last_selected_tool_never_enables_disabled_tools() {
         .unwrap();
     let live = probe_tool("live_probe");
     let previous = [Arc::downgrade(&live.tool)];
-    harness.replace_live_tools(&[], vec![live]).unwrap();
+    harness
+        .replace_live_tools(&[], vec![live_tool(live, 1)])
+        .unwrap();
     assert_eq!(
         effective(&harness),
         serde_json::json!(["bash", "live_probe"])
@@ -159,13 +171,13 @@ async fn live_tools_removing_last_selected_tool_never_enables_disabled_tools() {
         .await
         .unwrap();
     harness
-        .replace_live_tools(&previous, vec![probe_tool("other")])
+        .replace_live_tools(&previous, vec![live_tool(probe_tool("other"), 1)])
         .unwrap();
     assert_eq!(effective(&harness), serde_json::json!([]));
     assert_eq!(harness.get_tools().await.unwrap().len(), 2);
     lane.set_active_tools(vec![]).await.unwrap();
     harness
-        .replace_live_tools(&[], vec![probe_tool("new")])
+        .replace_live_tools(&[], vec![live_tool(probe_tool("new"), 1)])
         .unwrap();
     assert!(lane.get_active_tools().await.unwrap().is_empty());
     assert_eq!(
@@ -187,13 +199,154 @@ async fn live_tools_do_not_expand_an_explicit_full_list_or_mutate_exact_resource
         .await
         .unwrap();
     harness
-        .replace_live_tools(&[], vec![probe_tool("live")])
+        .replace_live_tools(&[], vec![live_tool(probe_tool("live"), 1)])
         .unwrap();
     assert_eq!(effective(&harness), serde_json::json!(["read"]));
     harness.seal_resources(vec![]).unwrap();
     assert!(harness
-        .replace_live_tools(&[], vec![probe_tool("denied")])
+        .replace_live_tools(&[], vec![live_tool(probe_tool("denied"), 1)])
         .is_err());
     assert_eq!(harness.get_tools().await.unwrap().len(), 2);
     assert_eq!(effective(&harness), serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn live_tools_explicit_selection_follows_owner_not_name() {
+    let harness = harness().await;
+    harness
+        .set_tools(vec![probe_tool("bash")], None)
+        .await
+        .unwrap();
+    harness
+        .replace_live_tools(&[], vec![live_tool(probe_tool("query"), 7)])
+        .unwrap();
+    let lane = harness.lane("main");
+    lane.set_active_tools(vec!["query".into()]).await.unwrap();
+    assert_eq!(effective(&harness), serde_json::json!(["query"]));
+
+    // Same owner refreshing the schema keeps the selection.
+    let current = harness
+        .get_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|tool| tool.tool.schema().name == "query")
+        .unwrap();
+    let refreshed = probe_tool("query");
+    let refreshed_binding = Arc::downgrade(&refreshed.tool);
+    harness
+        .replace_live_tools(
+            &[Arc::downgrade(&current.tool)],
+            vec![live_tool(refreshed, 7)],
+        )
+        .unwrap();
+    assert_eq!(effective(&harness), serde_json::json!(["query"]));
+
+    // A different owner reusing the name must not inherit the selection.
+    let current = harness
+        .get_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|tool| tool.tool.schema().name == "query")
+        .unwrap();
+    let replacement = probe_tool("query");
+    let replacement_binding = Arc::downgrade(&replacement.tool);
+    harness
+        .replace_live_tools(
+            &[Arc::downgrade(&current.tool)],
+            vec![live_tool(replacement, 9)],
+        )
+        .unwrap();
+    assert_eq!(effective(&harness), serde_json::json!([]));
+
+    // Selecting the new owner's tool explicitly activates it again.
+    lane.set_active_tools(vec!["query".into()]).await.unwrap();
+    assert_eq!(effective(&harness), serde_json::json!(["query"]));
+    let _ = (refreshed_binding, replacement_binding);
+}
+
+#[tokio::test]
+async fn client_tool_update_sees_live_registry_and_keeps_removals() {
+    let harness = harness().await;
+    harness
+        .set_tools(vec![probe_tool("read")], None)
+        .await
+        .unwrap();
+    let live_probe = probe_tool("live_probe");
+    let live_binding = Arc::downgrade(&live_probe.tool);
+    harness
+        .replace_live_tools(&[], vec![live_tool(live_probe, 3)])
+        .unwrap();
+
+    let apply = |harness: &AgentHarness, previous: Vec<&'static str>, add: Vec<HarnessTool>| {
+        harness.update_client_tools(move |current, active| {
+            let mut registry: Vec<HarnessTool> = current
+                .iter()
+                .filter(|tool| !previous.contains(&tool.tool.schema().name.as_str()))
+                .cloned()
+                .collect();
+            for candidate in &add {
+                let name = candidate.tool.schema().name.clone();
+                if registry.iter().any(|tool| tool.tool.schema().name == name) {
+                    return Err(format!("tool name already in use: {name}"));
+                }
+                registry.push(candidate.clone());
+            }
+            let mut next_active: Vec<String> = active
+                .iter()
+                .filter(|name| !previous.contains(&name.as_str()))
+                .cloned()
+                .collect();
+            next_active.extend(add.iter().map(|tool| tool.tool.schema().name.clone()));
+            Ok((registry, next_active.clone(), None, next_active))
+        })
+    };
+
+    // Controller update sees the live tool installed before it and keeps it.
+    let active = apply(&harness, vec![], vec![probe_tool("remote_lookup")]).unwrap();
+    assert_eq!(
+        active,
+        vec![
+            "read".to_string(),
+            "live_probe".to_string(),
+            "remote_lookup".to_string()
+        ]
+    );
+    let names: Vec<String> = harness
+        .get_tools()
+        .await
+        .unwrap()
+        .iter()
+        .map(|tool| tool.tool.schema().name.clone())
+        .collect();
+    assert_eq!(names, vec!["read", "live_probe", "remote_lookup"]);
+
+    // Collisions are rechecked against the live registry at commit.
+    let error = apply(&harness, vec![], vec![probe_tool("live_probe")]).unwrap_err();
+    assert!(error.to_string().contains("live_probe"), "{error}");
+    assert_eq!(harness.get_tools().await.unwrap().len(), 3);
+
+    // Removing a controller tool stays removed across a later live refresh.
+    apply(&harness, vec!["remote_lookup"], vec![]).unwrap();
+    assert_eq!(
+        harness.lane("main").get_active_tools().await.unwrap(),
+        vec!["read".to_string(), "live_probe".to_string()]
+    );
+    let replacement = probe_tool("live_probe");
+    harness
+        .replace_live_tools(&[live_binding], vec![live_tool(replacement, 3)])
+        .unwrap();
+    let names: Vec<String> = harness
+        .get_tools()
+        .await
+        .unwrap()
+        .iter()
+        .map(|tool| tool.tool.schema().name.clone())
+        .collect();
+    assert_eq!(names, vec!["read", "live_probe"]);
+    assert_eq!(
+        effective(&harness),
+        serde_json::json!(["read", "live_probe"])
+    );
 }
