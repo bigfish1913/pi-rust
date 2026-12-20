@@ -33,7 +33,7 @@ impl PromptStreamingBehavior {
 }
 
 /// Payload schema for `Request`. The dispatcher uses the decoded payload for
-/// `get_messages`; legacy handlers still receive the original JSON.
+/// `get_messages` and `stop_run_if_current`. Legacy handlers receive the original JSON.
 #[allow(dead_code)]
 #[derive(Debug, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -46,6 +46,10 @@ pub enum Command {
     },
     Abort,
     StopRun,
+    StopRunIfCurrent {
+        #[serde(rename = "runId")]
+        run_id: String,
+    },
     GetState,
     GetSessionDisplay,
     SetSessionDisplay {
@@ -450,6 +454,7 @@ pub const SUPPORTED_COMMANDS: &[&str] = &[
     "compact",
     "abort",
     "stop_run",
+    "stop_run_if_current",
     "get_available_models",
     "get_auth_status",
     "logout_provider",
@@ -506,6 +511,7 @@ pub fn ready(mode: crate::args::RpcMessageUpdates) -> Value {
         "piCompatibilityTarget": PI_BASELINE,
         "supportedCommands": SUPPORTED_COMMANDS,
         "supportedEvents": SUPPORTED_EVENTS,
+        "promptRunIdVersion": 1,
         "promptContent": super::prompt_content::prompt_capabilities(),
         "fileIO": super::file_io::capabilities(),
         "externalTools": {"maxAppendSystemPromptBytes": MAX_CLIENT_PROMPT_BYTES},

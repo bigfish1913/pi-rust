@@ -1382,6 +1382,21 @@ where
                     command: rpc_protocol::Command::GetMessages(request),
                     ..
                 }) => Some(crate::rpc::message_queries::messages(&lane, harness, request).await),
+                Ok(rpc_protocol::Request {
+                    command: rpc_protocol::Command::StopRunIfCurrent { run_id },
+                    ..
+                }) => {
+                    // Reader-wide cancellation could affect a successor that is
+                    // still waiting for admission. Only signal the matching lease.
+                    Some(if run_id.is_empty() {
+                        Err("runId is required".into())
+                    } else {
+                        harness
+                            .stop_run_if_current(&run_id)
+                            .map(|stopped| serde_json::json!({"runId":run_id,"stopped":stopped}))
+                            .map_err(|error| error.to_string())
+                    })
+                }
                 // The remaining handlers below still consume the original frame.
                 Ok(_) => None,
                 Err(_) => Some(Err("invalid command payload".to_string())),
@@ -1629,6 +1644,19 @@ where
                         continue;
                     }
                 };
+                let return_run_id = kind == "prompt" && msg["returnRunId"] == true;
+                if return_run_id && (behavior.is_some() || msg["requireActive"] == true) {
+                    write_line(
+                        &stdout,
+                        &rpc_protocol::response(
+                            Some(id),
+                            &kind,
+                            Err("returnRunId requires an idle prompt".into()),
+                        ),
+                    )
+                    .await;
+                    continue;
+                }
                 let require_active = kind == "prompt"
                     && msg.get("requireActive").and_then(|v| v.as_bool()) == Some(true);
                 #[cfg(test)]
@@ -1744,9 +1772,19 @@ where
                         let mut execution_request =
                             rpi_harness::execution::ExecutionRequest::new(id.clone())
                                 .with_admission_cancellation(stop_task.clone());
+                        let mut receipt = serde_json::json!({"accepted": true});
                         let prepared = async {
                             let content = content?;
-                            let admission = if let Some(behavior) = behavior {
+                            let admission = if return_run_id {
+                                let (run_id, run) = execution_request
+                                    .scope(
+                                        harness_task.admit_idle_prompt(rpc_prompt_message(content)),
+                                    )
+                                    .await
+                                    .map_err(|error| error.to_string())?;
+                                receipt["runId"] = run_id.into();
+                                Some(StreamingPromptAdmission::Started(run))
+                            } else if let Some(behavior) = behavior {
                                 Some(
                                     execution_request
                                         .scope(harness_task.admit_streaming_prompt(
@@ -1780,7 +1818,6 @@ where
                             }
                         };
                         let mut submitted = submitted_task.lock().await;
-                        let mut receipt = serde_json::json!({"accepted": true});
                         let (native_run, streaming_run) = match admission {
                             Some(StreamingPromptAdmission::Queued { entry_id, run_id }) => {
                                 let queue =

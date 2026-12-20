@@ -27,7 +27,7 @@ impl AgentHarness {
         if self.pending_resume().is_some() || cancel.is_cancelled() || call.recorded.is_some() {
             return Err(HarnessError::agent("tool call is not admissible"));
         }
-        let (run_id, signal, _) = self.acquire_slot_locked(OperationKind::Run, false)?;
+        let (run_id, signal, _) = self.acquire_slot_locked(OperationKind::Run, true)?;
         let _lease = ActiveRunLease {
             harness: self,
             run_id,

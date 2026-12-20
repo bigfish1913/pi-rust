@@ -50,6 +50,16 @@ async fn session_tool_call_validates_arguments_and_cancels_only_the_matching_id(
         output.wait_for(|v| v["id"] == 5).await["data"]["requested"],
         false
     );
+    let tool_run = harness.active_operation_snapshot().unwrap().run_id;
+    send(
+        &mut client,
+        json!({"type":"stop_run_if_current","id":7,"runId":tool_run}),
+    )
+    .await;
+    assert_eq!(
+        output.wait_for(|v| v["id"] == 7).await["data"]["stopped"],
+        false
+    );
     assert!(harness.active_operation_snapshot().is_some());
     send(
         &mut client,
