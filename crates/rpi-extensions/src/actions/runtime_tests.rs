@@ -4,7 +4,8 @@ use std::sync::atomic::AtomicUsize;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
-struct Host {
+pub(crate) struct Host {
+    pub(crate) tool_changes: AtomicUsize,
     calls: AtomicUsize,
     revoked: AtomicUsize,
     aborts: AtomicUsize,
@@ -14,6 +15,14 @@ struct Host {
 }
 #[async_trait::async_trait]
 impl RuntimeActionHost for Host {
+    fn supports_live_tools(&self) -> bool {
+        true
+    }
+
+    async fn extension_tools_changed(&self) {
+        self.tool_changes.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn stop_round(&self, args: Value) -> Result<Value, String> {
         assert!(args.get("__rpiRuntimeKey").is_none());
         self.stop_rounds.fetch_add(1, Ordering::SeqCst);
