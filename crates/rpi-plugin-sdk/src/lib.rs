@@ -2187,11 +2187,11 @@ pub struct PluginApi {
     /// appended after `register_tool_live`; older hosts supply `None`.
     ///
     /// `token` is the positive token returned by `register_tool_live`.
-    /// Returns `0` when the tool was removed (or already invalidated with its
-    /// registration), or a negative error code:
+    /// Returns `0` when the tool was removed, or a negative error code:
     /// [`REGISTER_TOOL_LIVE_UNSUPPORTED`], [`REGISTER_TOOL_LIVE_UNKNOWN_TOKEN`],
-    /// or [`REGISTER_TOOL_LIVE_UNAVAILABLE`] while the registration is already
-    /// shutting down.
+    /// or [`REGISTER_TOOL_LIVE_UNAVAILABLE`] when the registration was already
+    /// invalidated or is shutting down (an invalidated or sealed table refuses
+    /// removal too).
     ///
     /// Calls already in flight finish and destroy their own step handles; no
     /// new call is admitted for a removed tool.

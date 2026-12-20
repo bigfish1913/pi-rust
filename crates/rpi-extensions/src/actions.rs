@@ -871,6 +871,16 @@ pub trait RuntimeActionHost: Send + Sync {
         }
     }
 
+    /// Opt in only when this host can publish changes to the running harness.
+    fn supports_live_tools(&self) -> bool {
+        false
+    }
+
+    /// Called after a plugin registers or removes a tool at runtime. The
+    /// default keeps older hosts source-compatible; hosts that own a live
+    /// harness refresh their tool list and system prompt here.
+    async fn extension_tools_changed(&self) {}
+
     /// Abort the current run on the main lane.
     ///
     /// Args: `{}`. Result: `{"aborted": bool, "runId": "…"?, "steer": [...],
@@ -1012,6 +1022,8 @@ pub struct ActionBridge {
     /// B5d staleness flag. Shared so [`invalidate`] flips it for every clone.
     /// `true` while this bridge is the live session's bridge.
     active: Arc<AtomicBool>,
+    /// Runtime-added tools shared by every scoped bridge of one session.
+    live_tools: Arc<crate::live_tools::LiveToolTable>,
 }
 
 struct ToolInvocation {
@@ -1107,6 +1119,7 @@ impl ActionBridge {
             ext_status: self.ext_status.clone(),
             editor_text: self.editor_text.clone(),
             active: self.active.clone(),
+            live_tools: self.live_tools.clone(),
         })
     }
     /// Native receipt selection uses the driver-captured invocation, never a
@@ -1165,6 +1178,7 @@ impl ActionBridge {
     /// Build a bridge. The `Handle` MUST be captured from a thread running the
     /// target runtime (pi-cli builds the bridge on the async main thread).
     pub fn new(runtime: Handle, host: Arc<dyn RuntimeActionHost>) -> Arc<Self> {
+        let live_tools = Self::live_tools_for(&runtime, &host);
         Arc::new(Self {
             invocation: None,
             tool_program: None,
@@ -1179,6 +1193,7 @@ impl ActionBridge {
             ext_status: crate::status::ExtensionStatusMailbox::new(),
             editor_text: crate::editor_text::EditorTextMailbox::new(),
             active: Arc::new(AtomicBool::new(true)),
+            live_tools,
         })
     }
 
@@ -1205,6 +1220,7 @@ impl ActionBridge {
         host: Arc<dyn RuntimeActionHost>,
         ui_dialog: UiDialogMailbox,
     ) -> Arc<Self> {
+        let live_tools = Self::live_tools_for(&runtime, &host);
         Arc::new(Self {
             invocation: None,
             tool_program: None,
@@ -1219,6 +1235,7 @@ impl ActionBridge {
             ext_status: crate::status::ExtensionStatusMailbox::new(),
             editor_text: crate::editor_text::EditorTextMailbox::new(),
             active: Arc::new(AtomicBool::new(true)),
+            live_tools,
         })
     }
 
@@ -1231,6 +1248,7 @@ impl ActionBridge {
         ext_status: crate::status::ExtensionStatusMailbox,
         editor_text: crate::editor_text::EditorTextMailbox,
     ) -> Arc<Self> {
+        let live_tools = Self::live_tools_for(&runtime, &host);
         Arc::new(Self {
             invocation: None,
             tool_program: None,
@@ -1245,6 +1263,7 @@ impl ActionBridge {
             ext_status,
             editor_text,
             active: Arc::new(AtomicBool::new(true)),
+            live_tools,
         })
     }
 
@@ -1269,6 +1288,7 @@ impl ActionBridge {
             ext_status: self.ext_status.clone(),
             editor_text: self.editor_text.clone(),
             active: self.active.clone(),
+            live_tools: self.live_tools.clone(),
         })
     }
 
@@ -1311,11 +1331,68 @@ impl ActionBridge {
         self.editor_text.clone()
     }
 
+    /// Shared runtime-mutable tool table for this bridge's session.
+    pub(crate) fn live_tools(&self) -> &Arc<crate::live_tools::LiveToolTable> {
+        &self.live_tools
+    }
+
+    /// Disable live tools for this session, including plugins loaded later.
+    pub fn seal_live_tools(&self) {
+        self.live_tools.seal();
+    }
+
+    /// Only a persistent plugin registration can own live callbacks. Invocation
+    /// handles are temporary and would leave the tool without a runtime context.
+    pub(crate) fn live_tool_owner(&self) -> Option<u64> {
+        if self.invocation.is_some() || !self.is_active() {
+            return None;
+        }
+        self.plugin_identity.as_ref().map(|(id, _)| *id)
+    }
+
+    pub(crate) fn retire_live_tools(&self) {
+        if let Some((owner, _)) = &self.plugin_identity {
+            self.live_tools.retire_owner(*owner);
+        }
+    }
+
+    fn live_tools_for(
+        runtime: &Handle,
+        host: &Arc<dyn RuntimeActionHost>,
+    ) -> Arc<crate::live_tools::LiveToolTable> {
+        let table = Arc::new(crate::live_tools::LiveToolTable::new());
+        if !host.supports_live_tools() {
+            table.seal();
+            return table;
+        }
+        // One refresh in flight and at most one pending. Each refresh reads
+        // the latest table, including any changes coalesced while it waited.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        table.set_on_change(Arc::new(move || {
+            let _ = tx.try_send(());
+        }));
+        let host = Arc::downgrade(host);
+        let tools = Arc::downgrade(&table);
+        runtime.spawn(async move {
+            while rx.recv().await.is_some() {
+                let (Some(host), Some(table)) = (host.upgrade(), tools.upgrade()) else {
+                    break;
+                };
+                if !table.is_active() {
+                    break;
+                }
+                host.extension_tools_changed().await;
+            }
+        });
+        table
+    }
+
     /// Mark this bridge stale (B5d). A `/reload` that swaps in a fresh bridge
     /// calls this on the old one so in-flight `runtime_action` calls parked on
     /// the old `user_data` pointer fail fast with a staleness error instead of
     /// driving the swapped-out session. Idempotent.
     pub fn invalidate(&self) {
+        self.seal_live_tools();
         let owners = {
             let owners = self
                 .component_owners
@@ -3228,7 +3305,7 @@ impl Drop for ActionBridge {
 }
 
 #[cfg(test)]
-mod runtime_tests;
+pub(crate) mod runtime_tests;
 
 #[cfg(test)]
 mod relay_tests {
