@@ -631,6 +631,7 @@ fn inject_tool_context(params: Value, context: &ToolCallContext) -> Value {
 /// last drop — which can only happen once the harness's tool vec drops — unloads.
 pub struct PluginToolAdapter {
     schema: Tool,
+    live_registration: Option<(Arc<crate::LiveToolTable>, i32)>,
     label: String,
     handle: PluginToolHandle,
     /// Injected into every call's arguments under
@@ -657,9 +658,16 @@ impl PluginToolAdapter {
             schema,
             label,
             handle,
+            live_registration: None,
             context: ToolCallContext::default(),
             keepalive,
         }
+    }
+
+    /// Bind a live adapter to its registration for admission of future calls.
+    pub fn with_live_registration(mut self, table: Arc<crate::LiveToolTable>, token: i32) -> Self {
+        self.live_registration = Some((table, token));
+        self
     }
 
     /// Attach the session's context, so each call carries `cwd` + `sessionId`.
@@ -739,6 +747,18 @@ impl AgentTool for PluginToolAdapter {
         signal: CancellationToken,
         on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
     ) -> Result<AgentToolResult, AgentError> {
+        // In-flight calls keep their adapter and library until cleanup. A run
+        // snapshot taken before unregister must not start another invocation.
+        if self
+            .live_registration
+            .as_ref()
+            .is_some_and(|(table, token)| !table.admits(*token))
+        {
+            return Err(AgentError::State(format!(
+                "plugin tool '{}' is no longer registered",
+                self.schema.name
+            )));
+        }
         // 1. Acquire the ambient runtime (the adapter only runs inside the agent
         //    loop's runtime). Do NOT own a runtime.
         let runtime = tokio::runtime::Handle::try_current().map_err(|e| {
