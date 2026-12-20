@@ -4931,6 +4931,26 @@ impl AgentHarness {
         message: AgentMessage,
         queue: QueueKind,
     ) -> HarnessResult<QueueResult> {
+        self.queue_for_attempt(message, queue, None).await
+    }
+
+    /// Match the caller's run under the same write gate as the attempt ID.
+    /// The queued entry expires with that attempt and cannot wake a successor.
+    pub async fn queue_prompt_if_current(
+        &self,
+        message: AgentMessage,
+        queue: QueueKind,
+        run_id: &str,
+    ) -> HarnessResult<QueueResult> {
+        self.queue_for_attempt(message, queue, Some(run_id)).await
+    }
+
+    async fn queue_for_attempt(
+        &self,
+        message: AgentMessage,
+        queue: QueueKind,
+        expected: Option<&str>,
+    ) -> HarnessResult<QueueResult> {
         if !matches!(queue, QueueKind::Steer | QueueKind::FollowUp) {
             return Err(HarnessError::agent(
                 "Expected a steering or follow-up queue",
@@ -4948,6 +4968,9 @@ impl AgentHarness {
             .filter(|active| {
                 active.lane == self.lane
                     && active.kind == OperationKind::Run
+                    && expected.is_none_or(|id| {
+                        id == active.run_id && !active.direct_tool && !active.finishing
+                    })
                     && !active.preserve_injected_queues
                     && !active.signal.is_cancelled()
             })

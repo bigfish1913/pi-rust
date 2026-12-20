@@ -211,6 +211,13 @@ pub enum Command {
     GetStats,
     GetBranchOverview,
     GetQueue,
+    QueuePromptIfCurrent {
+        message: String,
+        #[serde(rename = "runId")]
+        run_id: String,
+        #[serde(rename = "deliverAs")]
+        deliver_as: PromptStreamingBehavior,
+    },
     QueueMessage {
         message: String,
         #[serde(rename = "deliverAs")]
@@ -444,6 +451,7 @@ pub const SUPPORTED_COMMANDS: &[&str] = &[
     "get_branch_overview",
     "get_queue",
     "queue_message",
+    "queue_prompt_if_current",
     "cancel_queued",
     "clear_queue",
     "get_reclaimed_draft",

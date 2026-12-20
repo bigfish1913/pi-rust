@@ -1221,6 +1221,18 @@ async fn prompt_receipt_identifies_its_run_and_stale_stop_cannot_cancel_successo
             .wait_for(|m| m["type"] == "file_io_request" && m["requestId"] != previous_read)
             .await;
         previous_read = read["requestId"].clone();
+        for (target, valid) in [(&previous, false), (run, true)] {
+            let id = format!("queue-{key}-{valid}");
+            let mode = if key == "first" { "steer" } else { "followUp" };
+            send(&mut client,json!({"id":id,"type":"queue_prompt_if_current","message":"only this attempt","deliverAs":mode,"runId":target})).await;
+            let reply = output.wait_for(|m| m["id"] == id).await;
+            assert_eq!(reply["success"], valid, "{reply}");
+            if valid {
+                assert_eq!(reply["data"]["runId"], *run);
+                assert_eq!(reply["data"]["disposition"], "queued");
+                assert!(reply["data"]["entryId"].is_string());
+            }
+        }
         if key == "second" {
             send(
                 &mut client,
@@ -1260,6 +1272,9 @@ async fn prompt_receipt_identifies_its_run_and_stale_stop_cannot_cancel_successo
         output
             .wait_for(|m| m["type"] == "file_io_request_closed" && m["requestId"] == previous_read)
             .await;
+        let pending = harness.queued_messages().await.unwrap();
+        assert!(pending.steering.is_empty());
+        assert_eq!(pending.follow_up.len(), usize::from(key == "second"));
         previous = run.clone();
     }
     send(

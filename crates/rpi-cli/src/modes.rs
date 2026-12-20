@@ -1397,6 +1397,31 @@ where
                             .map_err(|error| error.to_string())
                     })
                 }
+                Ok(rpc_protocol::Request {
+                    command:
+                        rpc_protocol::Command::QueuePromptIfCurrent {
+                            message,
+                            run_id,
+                            deliver_as,
+                        },
+                    ..
+                }) => Some(
+                    if message.trim().is_empty() || message.len() > 32768 || run_id.is_empty() {
+                        Err("expected a non-empty runId and message up to 32 KiB".into())
+                    } else {
+                        let user = UserMessage::new(message, rpc_now_ms()).into();
+                        let queue = deliver_as.queue();
+                        harness
+                            .queue_prompt_if_current(user, queue, &run_id)
+                            .await
+                            .map(|queued| {
+                                let mut data = queued_prompt_receipt(&queued.entry_id, queue);
+                                data["runId"] = run_id.into();
+                                data
+                            })
+                            .map_err(|error| error.to_string())
+                    },
+                ),
                 // The remaining handlers below still consume the original frame.
                 Ok(_) => None,
                 Err(_) => Some(Err("invalid command payload".to_string())),

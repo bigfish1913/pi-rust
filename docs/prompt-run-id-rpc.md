@@ -12,3 +12,13 @@ A controller can request an ID for the exact run admitted by a prompt. Check `re
 `returnRunId` requires an idle lane and cannot be combined with `streamingBehavior`. Validation and lane reservation precede the success response. The ID identifies that admission even when processing finishes before the response reaches the caller. If a legacy runtime omits the ID, a subsequent state query may already describe a different run.
 
 `stop_run_if_current` compares the supplied ID and signals the current run under one lock. It preserves pending steer and follow-up messages. A missing or empty ID fails validation. A stale ID, idle lane, finishing or cancelled run, compaction, or direct session tool returns `stopped:false`. Direct tools use `cancel_session_tool` with their own `callId`. `stopped:true` acknowledges the signal. Wait for settlement before assuming the lane is idle. Never retry a targeted stop as an unconditional `stop_run`.
+
+## Targeted steering and follow-up
+
+When `ready.supportedCommands` includes `queue_prompt_if_current`, send a nonblank `message` of at most 32 KiB, the exact `runId`, and `deliverAs` set to `steer` or `followUp`.
+
+```jsonl
+{"type":"queue_prompt_if_current","id":3,"runId":"example-id","deliverAs":"steer","message":"Focus on the tests"}
+```
+
+Admission checks the lane, run, current attempt and cancellation under the queue write gate. Success returns `accepted:true`, `disposition:"queued"`, `runId`, `queue` and `entryId`. Undelivered entries expire with that attempt. The command cannot start a new run. Treat a lost acknowledgement as uncertain and avoid resubmission. A legacy host lacks this operation, and unconditional enqueue has different delivery semantics.
