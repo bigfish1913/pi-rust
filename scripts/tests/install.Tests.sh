@@ -255,6 +255,12 @@ for bad_version in '1.2' 'not-a-version' '1.2.3.4' '1.2.3-'; do
   assert_contains "--version requires a release version"
 done
 
+begin_case "prerelease-build-version"
+run_installer --version v1.3.0-rc.1+build.5 --dir=-test-dir --dry-run
+assert_status 0
+assert_contains "version:  1.3.0-rc.1+build.5"
+assert_contains "releases/download/v1.3.0-rc.1+build.5/"
+
 begin_case "multiline-version"
 MULTILINE_VERSION="0.3.19
 1.0.0"
