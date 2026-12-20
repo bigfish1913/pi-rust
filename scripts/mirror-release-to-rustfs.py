@@ -158,8 +158,13 @@ def mirror_file(aws, cfg, env, key, path, *, allow_upload):
             raise RuntimeError("HeadObject returned invalid custom metadata")
         if metadata.get("ContentLength") != path.stat().st_size:
             raise RuntimeError("existing immutable object has a different size")
-        remote = custom_metadata.get("sha256")
-        if remote != digest(path):
+        # Botocore strips X-Amz-Meta- but preserves the suffix case. RustFS
+        # can return X-Amz-Meta-Sha256 even when the upload used sha256.
+        hashes = [value for name, value in custom_metadata.items() if name.lower() == "sha256"]
+        if not hashes:
+            raise RuntimeError("existing immutable object has no SHA-256 metadata")
+        expected = digest(path)
+        if any(value != expected for value in hashes):
             raise RuntimeError("existing immutable object has a different hash")
         print(f"Preserving existing immutable object: {key}")
         return

@@ -174,6 +174,8 @@ fn api() -> sdk::PluginApi {
         register_autocomplete_provider: None,
         register_command_completions: None,
         register_argument_suggester: None,
+        register_tool_live: None,
+        unregister_tool_live: None,
     }
 }
 
