@@ -396,6 +396,16 @@ sed -n '2p' "$RPI_TEST_LOG" | grep -q '\.tar\.gz\.sha256$' \
   || fail "wrong checksum URL: $(sed -n '2p' "$RPI_TEST_LOG")"
 assert_tmp_clean
 
+begin_case "leading-dash-install-dir"
+(
+  cd "$CASE_DIR"
+  run_installer --version=0.3.19 --dir=-test-dir
+  assert_status 0
+  [ -x ./-test-dir/rpi ] || fail "missing installed executable"
+  cmp -s "$FIXTURE_DIR/rpi" ./-test-dir/rpi || fail "installed binary differs from the archive"
+  assert_tmp_clean
+)
+
 begin_case "latest-install-custom-dir"
 run_installer --dir="$INSTALL_DIR"
 assert_status 0
