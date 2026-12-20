@@ -391,7 +391,7 @@ async fn connect(area: &str, directory: &Path) -> Result<UnixStream, String> {
                     // The daemon outlives the TUI. Reap a losing contender even
                     // when it exits after this client has connected.
                     tokio::spawn(async move {
-                        let _ = daemon.wait().await;
+                        let _ = rpi_tools::os_env::wait_for_child(&mut daemon).await;
                     });
                 }
                 return Ok(stream);
