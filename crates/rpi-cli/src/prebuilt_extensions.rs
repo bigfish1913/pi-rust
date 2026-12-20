@@ -1603,7 +1603,7 @@ mod tests {
         };
         cache
             .get_or_init(|| {
-                let root = tempfile::tempdir().unwrap();
+                let root = crate::config::test_support::tempdir();
                 let path = root.path().join("libcustom_runtime.dylib");
                 let mut child = std::process::Command::new("/usr/bin/clang")
                     .args([
@@ -1651,7 +1651,7 @@ mod tests {
         for target in &TARGETS[4..] {
             let bytes = object(target);
             assert!(bytes.len() > 128);
-            let root = tempfile::tempdir().unwrap();
+            let root = crate::config::test_support::tempdir();
             let path = root.path().join("different-staging-name.dylib");
             std::fs::write(&path, &bytes).unwrap();
             crate::install::resign_staged_native(&path).unwrap();
@@ -1752,7 +1752,7 @@ mod tests {
             ],
         );
         let manifest: Manifest = serde_json::from_value(value.clone()).unwrap();
-        let agent = tempfile::tempdir().unwrap();
+        let agent = crate::config::test_support::tempdir();
         let paths = install_archive_at(
             &package,
             &manifest,
@@ -2304,7 +2304,7 @@ mod tests {
             ],
         );
         let manifest: Manifest = serde_json::from_value(value.clone()).unwrap();
-        let agent = tempfile::tempdir().unwrap();
+        let agent = crate::config::test_support::tempdir();
         install_archive_at(
             &package,
             &manifest,
@@ -2390,7 +2390,7 @@ mod tests {
             let (package, value, archive) =
                 fixture_with_entries(target, &[("README.md", b"not a sidecar")]);
             let manifest: Manifest = serde_json::from_value(value.clone()).unwrap();
-            let agent = tempfile::tempdir().unwrap();
+            let agent = crate::config::test_support::tempdir();
             let paths = install_archive_at(
                 &package,
                 &manifest,
@@ -2417,7 +2417,7 @@ mod tests {
             let (package, value, archive) = fixture(target);
             let manifest: Manifest = serde_json::from_value(value.clone()).unwrap();
             let raw = serde_json::to_vec(&value).unwrap();
-            let agent = tempfile::tempdir().unwrap();
+            let agent = crate::config::test_support::tempdir();
             let paths = install_archive_at(
                 &package,
                 &manifest,
@@ -2454,7 +2454,7 @@ mod tests {
         for target in TARGETS {
             let (mut package, mut value, archive) = fixture(target);
             let manifest: Manifest = serde_json::from_value(value.clone()).unwrap();
-            let agent = tempfile::tempdir().unwrap();
+            let agent = crate::config::test_support::tempdir();
             install_archive_at(
                 &package,
                 &manifest,
@@ -2523,7 +2523,7 @@ mod tests {
         let target = TARGETS[0];
         let (package, good, archive) = fixture(target);
         let manifest: Manifest = serde_json::from_value(good.clone()).unwrap();
-        let agent = tempfile::tempdir().unwrap();
+        let agent = crate::config::test_support::tempdir();
         let path = install_archive_at(
             &package,
             &manifest,
@@ -2594,7 +2594,7 @@ mod tests {
         distribution["sha256"] = serde_json::json!(hash(&archive));
         distribution["library"]["sha256"] = serde_json::json!(hash(&wrong));
         let manifest = serde_json::from_value(value).unwrap();
-        let agent = tempfile::tempdir().unwrap();
+        let agent = crate::config::test_support::tempdir();
         assert!(install_archive_at(
             &package,
             &manifest,
@@ -2830,7 +2830,7 @@ mod tests {
         let response = client.get(url).send().await.unwrap();
         let downloaded = body_limited(response, distribution.size).await.unwrap();
         server.join().unwrap();
-        let profile = tempfile::tempdir().unwrap();
+        let profile = crate::config::test_support::tempdir();
         let paths = install_archive_at(
             &package,
             &manifest,
