@@ -47,6 +47,31 @@ The macro emits the `rpi_plugin_register` symbol. The version lives *inside* the
 `PluginApi` struct (`abi_version`, `struct_size`) rather than in the symbol name,
 so the entrypoint signature does not change when the struct grows.
 
+## Live tool registration
+
+While the plugin registration is active, call `register_tool_live` with the
+session's `PluginApi` and borrowed Rust strings. Pass the same four callbacks
+used for a regular tool.
+
+```rust,ignore
+let schema = rpi_plugin_sdk::LiveToolSchema {
+    name: "echo",
+    description: "Echo a message",
+    parameters: r#"{"type":"object"}"#,
+};
+let token = rpi_plugin_sdk::register_tool_live(api, schema, execute, poll, cancel, destroy);
+```
+
+Keep a positive token for `unregister_tool_live(api, token)`. A negative value
+reports an error. A missing slot or short vtable returns
+`REGISTER_TOOL_LIVE_UNSUPPORTED` before any schema allocation. The helper makes
+fresh copies for each host call, so the same borrowed schema is safe to reuse.
+
+When calling the raw `PluginApi::register_tool_live` slot directly, transfer
+three independently owned `StableToolSchema` strings. The host frees all three
+through `plugin_free_string` before returning, even on failure. Copies of the
+raw struct share those pointers and must never be reused or freed afterward.
+
 ## Tool prompt metadata
 
 Like pi, a tool's provider-facing schema and its system-prompt contributions
