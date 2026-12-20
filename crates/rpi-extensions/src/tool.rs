@@ -632,6 +632,7 @@ fn inject_tool_context(params: Value, context: &ToolCallContext) -> Value {
 pub struct PluginToolAdapter {
     schema: Tool,
     live_registration: Option<(Arc<crate::LiveToolTable>, i32)>,
+    live_owner: Option<u64>,
     label: String,
     handle: PluginToolHandle,
     /// Injected into every call's arguments under
@@ -659,6 +660,7 @@ impl PluginToolAdapter {
             label,
             handle,
             live_registration: None,
+            live_owner: None,
             context: ToolCallContext::default(),
             keepalive,
         }
@@ -666,6 +668,9 @@ impl PluginToolAdapter {
 
     /// Bind a live adapter to its registration for admission of future calls.
     pub fn with_live_registration(mut self, table: Arc<crate::LiveToolTable>, token: i32) -> Self {
+        // Keep the identity available after unregister, without taking the
+        // registration lock when the harness snapshots its tool selection.
+        self.live_owner = table.registration_owner(token);
         self.live_registration = Some((table, token));
         self
     }
@@ -729,6 +734,10 @@ impl AgentTool for PluginToolAdapter {
 
     fn label(&self) -> &str {
         &self.label
+    }
+
+    fn live_registration_owner(&self) -> Option<u64> {
+        self.live_owner
     }
 
     fn execution_mode(&self) -> ToolExecutionMode {
