@@ -49,7 +49,7 @@ impl NativeHookResources {
         }
         let mut expected = Vec::with_capacity(config.registrations.len());
         for registration in config.registrations {
-            if registration.tool_result > 16 {
+            if registration.tool_result > 16 || registration.before_provider_headers > 16 {
                 return Err(BackendError::Binding("hook registration budget exceeded"));
             }
             let mut event_handlers = Vec::new();
@@ -68,11 +68,10 @@ impl NativeHookResources {
             }
             // SDK inventories enumerate tags numerically, not in profile order.
             event_handlers.sort_unstable_by_key(|event| event.tag);
-            // Only exact tool-result and the three implemented Provider observer
-            // events are supported. All other registrations/metadata still fail
-            // equality before any registry merge can publish them.
+            // Header writes require their own count, independent of observers.
             expected.push(RegistrationInventory {
                 tool_result: registration.tool_result,
+                before_provider_headers: registration.before_provider_headers,
                 event_handlers,
                 ..Default::default()
             });
@@ -208,11 +207,9 @@ impl NativeHookResources {
         {
             callbacks.after_tool_call = Some(after_tool_call(&owner, spec));
         }
-        if self
-            .expected
-            .iter()
-            .any(|inventory| !inventory.event_handlers.is_empty())
-        {
+        if self.expected.iter().any(|inventory| {
+            !inventory.event_handlers.is_empty() || inventory.before_provider_headers != 0
+        }) {
             callbacks.provider_hooks = Some(Arc::new(provider_hooks::NativeProviderHooks::new(
                 &owner, spec,
             )));

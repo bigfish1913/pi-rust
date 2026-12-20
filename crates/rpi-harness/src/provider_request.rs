@@ -22,6 +22,7 @@ pub async fn open_provider_stream(
     hooks: Option<&dyn ProviderHooks>,
 ) -> AssistantMessageEventStream {
     let mut context = Cow::Borrowed(context);
+    let mut request_model = Cow::Borrowed(model);
     let mut options = pinned.merge_into(options.clone());
     if let Some(hooks) = hooks {
         if let Some(patch) = hooks.transform_context(model, &context) {
@@ -30,8 +31,20 @@ pub async fn open_provider_stream(
             }
         }
         if let Some(patch) = hooks.before_request_async(model, &context, &options).await {
+            // Providers layer options on top of model defaults. Mask touched
+            // defaults for this call so deleting a header cannot resurrect it.
+            if let (Some(changes), Some(defaults)) = (&patch.headers, &model.headers) {
+                let touched = |key: &String| changes.keys().any(|k| k.eq_ignore_ascii_case(key));
+                if defaults.keys().any(touched) {
+                    let mut remaining = defaults.clone();
+                    remaining.retain(|key, _| !touched(key));
+                    request_model.to_mut().headers = Some(remaining);
+                }
+            }
             patch.apply(&mut options);
         }
     }
-    provider.stream_simple(model, &context, &options).await
+    provider
+        .stream_simple(&request_model, &context, &options)
+        .await
 }

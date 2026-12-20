@@ -540,3 +540,30 @@ client construction/cache lookup, without network requests. It reports runtime
 and client builds plus request p50/p95 for scoped/shared resources, sequential
 calls and four concurrent accounts; every response checks account isolation.
 Timing includes request driving and is diagnostic, without pass/fail thresholds.
+
+### Request headers
+
+Use the optional `register_before_provider_headers` slot inside `export_plugin!`
+to change headers for one provider call. `BeforeProviderHeaders` observers still
+see the original options. Each writer sees the model and request headers merged
+with earlier changes, plus `provider`, `model`, `agentId` and `sessionId`.
+Identities can be null. Providers still apply their own authentication and
+transport defaults afterwards. Treat the incoming headers as sensitive.
+
+```rust
+use rpi_plugin_sdk::{callbacks::free_string, string_handler};
+string_handler! { fn tag_session(input, output, _data) {
+    let Ok(event) = serde_json::from_str::<serde_json::Value>(input) else { return 1 };
+    let Some(id) = event["sessionId"].as_str() else { return 0 };
+    let patch = serde_json::json!({"headers": {"x-session-id": id, "x-old": null}});
+    i32::from(!output.write(patch.to_string()))
+} }
+// In the registration body, if the slot is Some(register), call
+// register(tag_session, free_string, std::ptr::null_mut()).
+```
+
+A string replaces a header case-insensitively. `null` removes it. Empty output,
+a nonzero return, invalid header syntax or a patch over 64 KiB leaves the previous
+headers intact. The Shared Host profile requires an exact writer count per DLL
+in `nativeHooks.registrations[].beforeProviderHeaders` (default 0, maximum 16).
+The `beforeHeaders` observer count grants no write access.
