@@ -60,6 +60,8 @@ fn hook_dll_impl(
         }
     ));
     let lifecycle = std::mem::offset_of!(rpi_plugin_sdk::PluginApi, register_plugin_lifecycle);
+    let patch_slot =
+        std::mem::offset_of!(rpi_plugin_sdk::PluginApi, register_before_provider_headers);
     let result = std::mem::offset_of!(rpi_plugin_sdk::PluginApi, register_tool_result);
     let declaration = std::mem::offset_of!(rpi_plugin_sdk::PluginApi, declare);
     let register_event = std::mem::offset_of!(rpi_plugin_sdk::PluginApi, register_event_handler);
@@ -113,6 +115,12 @@ static int transform(Bytes event, Bytes *out, void *unused) {{
     unsigned char *copy = malloc(strlen(patch)); memcpy(copy,patch,strlen(patch));
     out->ptr = copy; out->len = strlen(patch); mark('D',NULL,0); return 0;
 }}
+static int patch_headers(Bytes event, Bytes *out, void *unused) {{
+    (void)unused; (void)event;
+    const char *patch = "{{\"headers\":{{\"X-Plugin-Trace\":\"approved\"}}}}";
+    out->ptr = (const unsigned char *)strdup(patch); out->len = strlen(patch); return 0;
+}}
+static void free_headers(Bytes value) {{ free((void *)value.ptr); }}
 static void reclaim(Bytes value) {{ free((void *)value.ptr); mark('S',NULL,0); }}
 static int observe(Event event, void *unused) {{
     (void)unused;
@@ -135,7 +143,10 @@ int32_t rpi_plugin_register(const unsigned char *api) {{
     memcpy(&declare,api+{declaration},sizeof declare);
     memcpy(&on,api+{register_event},sizeof on);
     if(lifecycle(begin,finish,NULL) || result(transform,reclaim,NULL)) abort();
-    if({provider_events}) {{ if(on({before_tag},observe,NULL) || on({headers_tag},observe,NULL) || on({after_tag},observe,NULL)) abort(); }}
+    if({provider_events}) {{
+        Result headers; memcpy(&headers, api+{patch_slot}, sizeof headers);
+        if(headers(patch_headers,free_headers,NULL)) abort();
+        if(on({before_tag},observe,NULL) || on({headers_tag},observe,NULL) || on({after_tag},observe,NULL)) abort(); }}
     if({extra}) {{ const char *text="{{\"priority\":7}}"; Bytes data={{(const unsigned char*)text,strlen(text)}}; if(declare(data)) abort(); }}
     if(pthread_create(&worker,NULL,work,NULL)) abort(); mark('R',NULL,0); return {status};
 }}
@@ -186,7 +197,7 @@ fn hook_profile(profile: &mut Value, dlls: &[&HookDll], url: &str) {
     profile["resources"] = json!({"version":1,"tools":{"mode":"only","names":["read"]},
         "extensions":dlls.iter().map(|dll| &dll.library).collect::<Vec<_>>()});
     profile["nativeHooks"] = json!({"stagingRoot":dlls[0].staging,
-        "registrations":dlls.iter().map(|dll| if dll.provider_events { json!({"toolResult":1,"providerEvents":[
+        "registrations":dlls.iter().map(|dll| if dll.provider_events { json!({"toolResult":1,"beforeProviderHeaders":1,"providerEvents":[
             {"event":"afterResponse","count":1},{"event":"beforeRequest","count":1},{"event":"beforeHeaders","count":1}
         ]}) } else { json!({"toolResult":1}) }).collect::<Vec<_>>()});
 }
@@ -399,6 +410,12 @@ async fn actual_binary_native_hooks_transform_http_and_isolate_two_agents_then_r
                 .unwrap();
             workers.push(tokio::spawn(async move {
                 let request = execution_http_request(&mut stream).await;
+                assert!(request
+                    .split_once("\r\n\r\n")
+                    .unwrap()
+                    .0
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case("x-plugin-trace: approved")));
                 let body: Value =
                     serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
                 let transformed = body["messages"]
@@ -566,6 +583,7 @@ async fn actual_binary_native_hook_batch_rejection_settles_all_registered_worker
         "wrong-count",
         "unapproved-provider-event",
         "wrong-provider-count",
+        "unapproved-header-write",
     ] {
         let mut fixture = Fixture::new();
         let good = hook_dll(fixture.root.path(), "good", 0, 0, false);
@@ -575,7 +593,10 @@ async fn actual_binary_native_hook_batch_rejection_settles_all_registered_worker
             if case == "registration-error" { 71 } else { 0 },
             0,
             case == "unsupported-metadata",
-            case == "unapproved-provider-event" || case == "wrong-provider-count",
+            matches!(
+                case,
+                "unapproved-provider-event" | "wrong-provider-count" | "unapproved-header-write"
+            ),
         );
         for dll in [&good, &bad] {
             std::fs::write(&dll.finish_gate, b"release").unwrap();
@@ -590,6 +611,12 @@ async fn actual_binary_native_hook_batch_rejection_settles_all_registered_worker
                 .as_object_mut()
                 .unwrap()
                 .remove("providerEvents");
+        }
+        if case == "unapproved-header-write" {
+            profile["nativeHooks"]["registrations"][1]
+                .as_object_mut()
+                .unwrap()
+                .remove("beforeProviderHeaders");
         }
         if case == "wrong-provider-count" {
             profile["nativeHooks"]["registrations"][1]["providerEvents"][0]["count"] = json!(2);

@@ -45,6 +45,8 @@ struct HookRegistration {
     tool_result: usize,
     #[serde(default)]
     provider_events: Vec<ProviderEventApproval>,
+    #[serde(default)]
+    before_provider_headers: usize,
 }
 
 #[cfg(unix)]

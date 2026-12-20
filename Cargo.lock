@@ -2248,6 +2248,7 @@ dependencies = [
  "async-trait",
  "dirs",
  "futures",
+ "http",
  "libc",
  "libloading",
  "rpi-agent",
