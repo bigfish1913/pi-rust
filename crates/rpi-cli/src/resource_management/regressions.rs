@@ -15,7 +15,7 @@ fn install(kind: Kind, name: &str, source: PathBuf) -> Options {
 }
 #[test]
 fn safe_legacy_registry_names_do_not_relax_managed_or_metadata_validation() {
-    let d = tempfile::tempdir().unwrap();
+    let d = crate::config::test_support::tempdir();
     let root = d.path();
     let record = |name: &str, artifacts: Value| {
         json!({
@@ -68,7 +68,7 @@ fn safe_legacy_registry_names_do_not_relax_managed_or_metadata_validation() {
 
 #[test]
 fn unknown_package_metadata_is_never_discarded() {
-    let d = tempfile::tempdir().unwrap();
+    let d = crate::config::test_support::tempdir();
     let root = d.path().join("native");
     let source = d.path().join("source");
     put(&source.join("skills/demo/SKILL.md"), b"body");
@@ -89,7 +89,7 @@ fn unknown_package_metadata_is_never_discarded() {
 }
 #[test]
 fn explicit_parent_source_is_normalized_but_owned_traversal_stays_forbidden() {
-    let d = tempfile::tempdir().unwrap();
+    let d = crate::config::test_support::tempdir();
     let root = d.path().join("native");
     let source = d.path().join("source");
     fs::create_dir(d.path().join("nested")).unwrap();
@@ -107,7 +107,7 @@ fn explicit_parent_source_is_normalized_but_owned_traversal_stays_forbidden() {
 #[cfg(windows)]
 #[test]
 fn windows_extended_case_and_ancestor_source_overlap_rejected_before_staging() {
-    let d = tempfile::tempdir().unwrap();
+    let d = crate::config::test_support::tempdir();
     let root = d.path().join("native");
     let source = d.path().join("source");
     put(&source.join("SKILL.md"), b"body");
@@ -146,7 +146,7 @@ fn windows_extended_case_and_ancestor_source_overlap_rejected_before_staging() {
 }
 #[test]
 fn oversized_success_is_rejected_before_commit_with_previous_state_intact() {
-    let d = tempfile::tempdir().unwrap();
+    let d = crate::config::test_support::tempdir();
     let root = d.path().join("native");
     let source = d.path().join("source");
     put(&source.join("SKILL.md"), b"body");
@@ -259,10 +259,29 @@ mod linked_scope_roots {
     }
 
     #[test]
+    fn canonical_temp_fixture_accepts_install_but_owned_alias_is_rejected() {
+        let (dir, root, source) = crate::resource_management::tests::fixture();
+        checked_path(&root).unwrap();
+        mutate(&root, &install(Kind::Skill, "demo", source.clone()), None).unwrap();
+
+        let outside = crate::config::test_support::tempdir();
+        let alias = outside.path().join("alias");
+        let _link = OwnedLink::new(dir.path(), &alias);
+        let error = mutate(
+            &alias.join("native"),
+            &install(Kind::Skill, "other", source),
+            None,
+        )
+        .unwrap_err();
+        link_error(error);
+        assert!(!root.join("skills/other").exists());
+    }
+
+    #[test]
     fn linked_existing_and_missing_external_parents_resolve_without_creating_state() {
         for style in STYLES {
             for existing_parent in [false, true] {
-                let d = tempfile::tempdir().unwrap();
+                let d = crate::config::test_support::tempdir();
                 let base = fs::canonicalize(d.path()).unwrap();
                 let physical = base.join("physical");
                 fs::create_dir(&physical).unwrap();
@@ -295,7 +314,7 @@ mod linked_scope_roots {
     #[test]
     fn logical_alias_and_physical_scope_share_host_and_mutation_locks() {
         for style in STYLES {
-            let d = tempfile::tempdir().unwrap();
+            let d = crate::config::test_support::tempdir();
             let base = fs::canonicalize(d.path()).unwrap();
             let physical = base.join("physical");
             fs::create_dir(&physical).unwrap();
@@ -326,7 +345,7 @@ mod linked_scope_roots {
     #[test]
     fn owned_root_metadata_and_descendant_links_are_not_resolved_away() {
         for style in STYLES {
-            let d = tempfile::tempdir().unwrap();
+            let d = crate::config::test_support::tempdir();
             let base = fs::canonicalize(d.path()).unwrap();
             let physical = base.join("physical");
             let target = base.join("owned-target");
@@ -373,7 +392,7 @@ mod linked_scope_roots {
 
     #[test]
     fn broken_external_prefix_and_traversal_fail_without_creating_state() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::config::test_support::tempdir();
         let base = fs::canonicalize(d.path()).unwrap();
         let target = base.join("owned-target");
         fs::create_dir(&target).unwrap();
@@ -418,7 +437,7 @@ mod linked_scope_roots {
     #[cfg(windows)]
     #[test]
     fn canonical_prefix_never_changes_unresolved_dos_component_identity() {
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::config::test_support::tempdir();
         fs::create_dir(d.path().join("agent")).unwrap();
         for base in [d.path().to_path_buf(), fs::canonicalize(d.path()).unwrap()] {
             for suffix in [
@@ -445,7 +464,7 @@ mod linked_scope_roots {
     #[test]
     fn incomplete_journal_through_external_alias_still_blocks_mutation() {
         for style in STYLES {
-            let d = tempfile::tempdir().unwrap();
+            let d = crate::config::test_support::tempdir();
             let base = fs::canonicalize(d.path()).unwrap();
             let physical = base.join("physical");
             fs::create_dir(&physical).unwrap();

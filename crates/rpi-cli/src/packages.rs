@@ -990,8 +990,8 @@ mod tests {
         let _guard = crate::config::test_support::env_lock()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let agent = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
+        let agent = crate::config::test_support::tempdir();
+        let project = crate::config::test_support::tempdir();
         let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
         std::env::set_var(crate::config::CONFIG_DIR_ENV, agent.path());
         std::fs::write(agent.path().join("native-packages.json"), data).unwrap();

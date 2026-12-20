@@ -13,8 +13,8 @@ fn options(op: &str, kind: Kind, name: &str, source: Option<PathBuf>) -> Options
         ..Default::default()
     }
 }
-fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
-    let d = tempfile::tempdir().unwrap();
+pub(super) fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let d = crate::config::test_support::tempdir();
     let root = d.path().join("native");
     let source = d.path().join("source");
     put(
