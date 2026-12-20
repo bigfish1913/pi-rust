@@ -371,6 +371,7 @@ impl HostApi {
             register_argument_suggester: Some(trampoline_register_argument_suggester),
             register_tool_live: Some(trampoline_register_tool_live),
             unregister_tool_live: Some(trampoline_unregister_tool_live),
+            register_before_provider_headers: Some(trampoline_register_before_provider_headers),
             runtime_action: runtime_action_fn,
             dispatch_event: Some(trampoline_dispatch_event),
             user_data: ud,
@@ -1197,6 +1198,20 @@ extern "C" fn trampoline_register_command_completions(
             _ => -1,
         }
     })
+}
+
+extern "C" fn trampoline_register_before_provider_headers(
+    handler: rpi_plugin_sdk::BeforeProviderHeadersFn,
+    free: FreeStringFn,
+    data: *mut c_void,
+) -> i32 {
+    with_current_api(|api| {
+        api.with_registry(|reg| {
+            reg.register_before_provider_headers(handler, free, data);
+        })
+    })
+    .flatten()
+    .map_or(-1, |_| 0)
 }
 
 /// `register_before_agent_start` trampoline. Same shape as

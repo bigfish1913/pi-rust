@@ -1094,6 +1094,11 @@ pub type ResourcesDiscoverFn = extern "C" fn(
 pub type BeforeAgentStartFn =
     extern "C" fn(event_json: StbStringRef, out: *mut StbString, user_data: *mut c_void) -> i32;
 
+/// JSON header transform with the same output ownership and thread-safety
+/// contract as [`BeforeAgentStartFn`]. See [`PluginApi::register_before_provider_headers`].
+pub type BeforeProviderHeadersFn =
+    extern "C" fn(event_json: StbStringRef, out: *mut StbString, user_data: *mut c_void) -> i32;
+
 /// `tool_result` transform signature: pi's `tool_result` handler, which may
 /// return a changed `content` / `details` for a finished tool call
 /// (`ToolResultEventResult`). The [`EventTag::ToolResult`] broadcast only
@@ -2196,6 +2201,21 @@ pub struct PluginApi {
     /// Calls already in flight finish and destroy their own step handles; no
     /// new call is admitted for a removed tool.
     pub unregister_tool_live: Option<extern "C" fn(token: i32, host_handle: *mut c_void) -> i32>,
+
+    /// Register a request-scoped header transformer during plugin registration.
+    /// The host passes JSON with `headers`, `sessionId`, `agentId`, `provider`
+    /// and `model`. Return `{"headers":{"X-Trace":"value","X-Old":null}}` via
+    /// the output slot. Names are case insensitive. Later handlers see prior
+    /// changes. Invalid patches and nonzero returns leave headers unchanged.
+    /// Use `string_handler!` and `callbacks::free_string`. Older hosts expose
+    /// `None` through `register_entrypoint`. Observer events remain read-only.
+    pub register_before_provider_headers: Option<
+        extern "C" fn(
+            handler: BeforeProviderHeadersFn,
+            plugin_free_string: FreeStringFn,
+            user_data: *mut c_void,
+        ) -> i32,
+    >,
 }
 unsafe impl Send for PluginApi {}
 unsafe impl Sync for PluginApi {}
@@ -2810,6 +2830,7 @@ mod tests {
             register_argument_suggester: None,
             register_tool_live: None,
             unregister_tool_live: None,
+            register_before_provider_headers: None,
         };
         // All optional slots are null → plugin must degrade.
         assert!(api.register_tool.is_none());
@@ -2953,10 +2974,9 @@ mod tests {
             register_tool_live + size_of::<usize>(),
             "unregister_tool_live must be appended after register_tool_live"
         );
-        assert_eq!(
-            size_of::<PluginApi>(),
-            unregister_tool_live + size_of::<usize>()
-        );
+        let headers = core::mem::offset_of!(PluginApi, register_before_provider_headers);
+        assert_eq!(headers, unregister_tool_live + size_of::<usize>());
+        assert_eq!(size_of::<PluginApi>(), headers + size_of::<usize>());
         assert_eq!(align_of::<PluginApi>(), align_of::<*const ()>());
     }
 
@@ -3071,6 +3091,7 @@ mod tests {
             register_argument_suggester: None,
             register_tool_live: None,
             unregister_tool_live: None,
+            register_before_provider_headers: None,
         }
     }
 
@@ -3235,6 +3256,7 @@ mod tests {
             core::mem::offset_of!(PluginApi, register_plugin_lifecycle),
             core::mem::offset_of!(PluginApi, register_tool_prompt),
             core::mem::offset_of!(PluginApi, register_oauth_provider_cancellable),
+            core::mem::offset_of!(PluginApi, register_before_provider_headers),
         ] {
             let mut api = entrypoint_test_api();
             api.struct_size = size as u32;
@@ -3256,6 +3278,7 @@ mod tests {
                 register_entrypoint(old.as_ptr().cast(), |api| {
                     called = true;
                     assert_eq!(api.struct_size, size as u32);
+                    assert!(api.register_before_provider_headers.is_none());
                     assert!(api.register_streaming_provider.is_none());
                     assert!(api.register_tool_with_wake.is_none());
                     assert!(api.register_plugin_lifecycle.is_none());
