@@ -283,6 +283,10 @@ if [ -z "${INSTALL_DIR}" ]; then
     INSTALL_DIR="${HOME}/.local/bin"
   fi
 fi
+# A literal --dir=-name is a relative path, even for utilities that parse options.
+case "${INSTALL_DIR}" in
+  -*) INSTALL_DIR="./${INSTALL_DIR}" ;;
+esac
 mkdir -p "${INSTALL_DIR}"
 
 dest="${INSTALL_DIR}/${BIN}"
