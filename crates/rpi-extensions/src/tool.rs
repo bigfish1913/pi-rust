@@ -44,17 +44,35 @@ use crate::loader::PluginKeepalive;
 // PluginToolHandle — the 4-fn bundle + the plugin's free_string
 // ---------------------------------------------------------------------------
 
-/// The plugin's per-tool lifecycle bundle the host holds after a successful
-/// `register_tool`. All fields are fn pointers (Copy), so the handle is `Copy`:
-/// cloning duplicates the pointers, not any allocation. A registered tool is
-/// driven by at most one [`PluginToolAdapter`] at a time, but the handle is
-/// copied through the registry snapshot path, hence `Copy`.
-///
-/// `plugin_free_string` is the fn the **plugin** exports to free the
-/// [`StbString`]s it *produces* (schema strings, terminal result, pending
-/// progress). The host calls it for each such string it receives.
+/// An opaque copyable binding to the owning session's native callbacks or
+/// deferred plugin slot. Always pair it with that session's keepalive.
 #[derive(Clone, Copy)]
-pub struct PluginToolHandle {
+pub struct PluginToolHandle(pub(crate) ToolSource);
+
+#[derive(Clone, Copy)]
+pub(crate) enum ToolSource {
+    Native(ToolFunctions),
+    // Index into the adapter's session keepalive, never a pointer to unloaded code.
+    Deferred(usize),
+}
+
+impl PluginToolHandle {
+    pub(crate) fn native(functions: ToolFunctions) -> Self {
+        Self(ToolSource::Native(functions))
+    }
+    #[cfg(test)]
+    pub(crate) fn native_mut(&mut self) -> &mut ToolFunctions {
+        match &mut self.0 {
+            ToolSource::Native(functions) => functions,
+            ToolSource::Deferred(_) => {
+                unreachable!("native registration constructs a concrete handle")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ToolFunctions {
     pub(crate) execute_fn: ToolExecuteFn,
     pub(crate) set_waker_fn: Option<rpi_plugin_sdk::ToolSetWakerFn>,
     pub(crate) poll_fn: ToolPollFn,
@@ -768,9 +786,20 @@ impl AgentTool for PluginToolAdapter {
             ))
         })?;
 
-        if self.handle.set_waker_fn.is_some() {
+        let functions = match self.handle.0 {
+            ToolSource::Native(functions) => functions,
+            ToolSource::Deferred(index) => {
+                let loading = self.keepalive.resolve_tool(index, &self.schema);
+                tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => return Err(AgentError::Abort),
+                    result = loading => result.map_err(AgentError::State)?,
+                }
+            }
+        };
+        if functions.set_waker_fn.is_some() {
             return self
-                .execute_wake(tool_call_id, params, signal, on_update)
+                .execute_wake(functions, tool_call_id, params, signal, on_update)
                 .await;
         }
 
@@ -785,8 +814,7 @@ impl AgentTool for PluginToolAdapter {
         let invocation_signal = signal.child_token();
         let _cancel_on_drop = CancelOnDrop(cancel_flag.clone(), invocation_signal.clone());
         let background = rpi_agent::tool_execution_scope::track_background_tool();
-        let invocation = self
-            .handle
+        let invocation = functions
             .runtime_handle
             .and_then(crate::ActionBridge::resolve_handle)
             .map(|bridge| {
@@ -822,12 +850,12 @@ impl AgentTool for PluginToolAdapter {
         let params_json = serde_json::to_string(&params).unwrap_or_else(|_| "null".to_string());
         let params_stb = StbString::from_string(params_json);
         let tool_call_id = tool_call_id.to_owned();
-        let plugin_free = self.handle.plugin_free_string;
+        let plugin_free = functions.plugin_free_string;
 
-        let execute_fn = self.handle.execute_fn;
-        let poll_fn = self.handle.poll_fn;
-        let cancel_fn = self.handle.cancel_fn;
-        let destroy_fn = self.handle.destroy_fn;
+        let execute_fn = functions.execute_fn;
+        let poll_fn = functions.poll_fn;
+        let cancel_fn = functions.cancel_fn;
+        let destroy_fn = functions.destroy_fn;
 
         let result_envelope = self.schema.parameters.as_value()["x-rpi-result-envelope"] == 1;
         let schema_name = self.schema.name.clone();
@@ -1052,8 +1080,8 @@ mod tests {
         reset_counters();
         PRODUCER_FREES.store(0, Ordering::SeqCst);
         let mut handle = stub_handle();
-        handle.poll_fn = poll_with_callback;
-        handle.plugin_free_string = counted_plugin_free;
+        handle.native_mut().poll_fn = poll_with_callback;
+        handle.native_mut().plugin_free_string = counted_plugin_free;
         let adapter = PluginToolAdapter::new(
             Tool {
                 name: "producer-check".into(),
@@ -1176,7 +1204,7 @@ mod tests {
     use rpi_plugin_sdk::callbacks::free_string as stub_free;
 
     fn stub_handle() -> PluginToolHandle {
-        PluginToolHandle {
+        PluginToolHandle::native(crate::tool::ToolFunctions {
             execute_fn: stub_execute,
             set_waker_fn: None,
             poll_fn: stub_poll,
@@ -1184,7 +1212,7 @@ mod tests {
             destroy_fn: stub_destroy,
             plugin_free_string: stub_free,
             runtime_handle: None,
-        }
+        })
     }
 
     fn echo_adapter() -> PluginToolAdapter {
@@ -1386,9 +1414,9 @@ mod tests {
         let scope = Arc::new(rpi_agent::tool_execution_scope::ToolExecutionScope::default());
         for wake in [false, true] {
             let mut adapter = echo_adapter().with_context(ToolCallContext::new("project-cwd"));
-            adapter.handle.runtime_handle = Some(bridge.user_data() as usize);
-            adapter.handle.poll_fn = binding_poll;
-            adapter.handle.set_waker_fn = wake.then_some(binding_waker);
+            adapter.handle.native_mut().runtime_handle = Some(bridge.user_data() as usize);
+            adapter.handle.native_mut().poll_fn = binding_poll;
+            adapter.handle.native_mut().set_waker_fn = wake.then_some(binding_waker);
             for independent in [false, true] {
                 let call = adapter.execute(
                     "context",
@@ -1415,10 +1443,10 @@ mod tests {
             for mode in ["legacy", "envelope", "structured-error", "plain-error"] {
                 reset_counters();
                 let mut adapter = echo_adapter().with_context(ToolCallContext::new("business-cwd"));
-                adapter.handle.runtime_handle = Some(bridge.user_data() as usize);
-                adapter.handle.poll_fn = binding_poll;
+                adapter.handle.native_mut().runtime_handle = Some(bridge.user_data() as usize);
+                adapter.handle.native_mut().poll_fn = binding_poll;
                 if wake {
-                    adapter.handle.set_waker_fn = Some(binding_waker);
+                    adapter.handle.native_mut().set_waker_fn = Some(binding_waker);
                 }
                 if mode != "legacy" {
                     adapter.schema.parameters =
@@ -1472,9 +1500,9 @@ mod tests {
         for wake in [false, true] {
             for mode in ["legacy", "envelope", "structured-error", "plain-error"] {
                 let mut adapter = echo_adapter();
-                adapter.handle.poll_fn = binding_poll;
+                adapter.handle.native_mut().poll_fn = binding_poll;
                 if wake {
-                    adapter.handle.set_waker_fn = Some(binding_waker);
+                    adapter.handle.native_mut().set_waker_fn = Some(binding_waker);
                 }
                 if mode != "legacy" {
                     adapter.schema.parameters =
@@ -1537,9 +1565,9 @@ mod tests {
                     *TERMINAL.lock().unwrap() =
                         super::result_envelope_tests::envelope(is_error).to_string();
                     let mut adapter = echo_adapter();
-                    adapter.handle.poll_fn = envelope_poll;
+                    adapter.handle.native_mut().poll_fn = envelope_poll;
                     if wake {
-                        adapter.handle.set_waker_fn = Some(no_wake);
+                        adapter.handle.native_mut().set_waker_fn = Some(no_wake);
                     }
                     if opt_in {
                         adapter.schema.parameters =
@@ -1571,9 +1599,9 @@ mod tests {
             let mut adapter = echo_adapter();
             adapter.schema.parameters =
                 rpi_ai::types::Schema::new(json!({"x-rpi-result-envelope":1}));
-            adapter.handle.poll_fn = envelope_poll;
+            adapter.handle.native_mut().poll_fn = envelope_poll;
             if wake {
-                adapter.handle.set_waker_fn = Some(no_wake);
+                adapter.handle.native_mut().set_waker_fn = Some(no_wake);
             }
             let mut invalid = vec![json!({})];
             for image in super::result_envelope_tests::invalid_images() {
@@ -1695,7 +1723,7 @@ mod tests {
             parameters: rpi_ai::types::Schema::new(serde_json::json!({})),
             constrained_sampling: None,
         };
-        let handle = PluginToolHandle {
+        let handle = PluginToolHandle::native(crate::tool::ToolFunctions {
             execute_fn: slow_execute,
             set_waker_fn: None,
             poll_fn: slow_poll,
@@ -1703,7 +1731,7 @@ mod tests {
             destroy_fn: slow_destroy,
             plugin_free_string: stub_free,
             runtime_handle: None,
-        };
+        });
         let adapter = PluginToolAdapter::new(tool, handle, PluginKeepalive::empty());
         let on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync> = Arc::new(|_| {});
         let signal = CancellationToken::new();

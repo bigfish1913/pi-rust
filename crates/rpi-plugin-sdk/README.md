@@ -104,6 +104,35 @@ schema still makes it callable. Older plugins remain compatible: neither
 is `None`; skip metadata registration, **not** tool registration. The CLI does not
 invent rules for external tools (including `todo`); extensions must opt in.
 
+### Deferred loading for static tools
+
+A self-contained plugin that only registers fixed tools and their prompt
+metadata can opt into deferred loading inside `export_plugin!`.
+
+```rust,ignore
+if let Some(declare) = api.declare {
+    declare(rpi_plugin_sdk::StbStringRef::from_str(r#"{"lazyTools":true}"#));
+}
+```
+
+This declaration promises that loading and registration have no required
+side effects. Tool names, schemas and prompt metadata must stay identical
+across sessions, working directories, settings and environment changes. Do
+not opt in if the extension needs initialization at startup, sibling files
+next to its library, runtime registration, workers or lifecycle callbacks.
+Handlers, commands, providers, stdio owners and other mixed registrations load
+eagerly. Older hosts ignore the declaration.
+
+Ordinary CLI discovery records eligible registrations in the private agent
+home under `cache/plugin-tools-v1`. An unavailable cache falls back to normal
+loading. The first launch opens the plugin and writes metadata. On later
+launches the host advertises the same tools in discovery order before RPC
+readiness. Filtering and prompt contributions still apply. The first call
+loads a private copy on a blocking worker, verifies the image digest and
+registration, and shares the result with concurrent calls. A changed plugin
+or a mismatched registration fails the call. Use `/reload` to rediscover it.
+Exact resource selection and shared Host image loading remain eager.
+
 ## Editor draft and completion
 
 Pi exposes `ui.getEditorText()` and `ui.addAutocompleteProvider()`; rpi mirrors

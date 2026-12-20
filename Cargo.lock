@@ -2251,6 +2251,7 @@ dependencies = [
  "http",
  "libc",
  "libloading",
+ "ring",
  "rpi-agent",
  "rpi-ai",
  "rpi-plugin-sdk",
