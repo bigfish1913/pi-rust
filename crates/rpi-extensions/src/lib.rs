@@ -774,6 +774,12 @@ extern "C" fn trampoline_declare(json: StbStringRef) -> i32 {
                 return false;
             };
             if value.get("ownsStdio").and_then(serde_json::Value::as_bool) == Some(true) {
+                // A failed claim can also poison a different stdio owner. Check
+                // before touching the session's shared lifecycle in either case.
+                if reg.deferred_registration {
+                    reg.record_stdio_claim();
+                    return false;
+                }
                 if let Some(bridge) = &api.action_bridge {
                     if bridge.stdio_lifecycle().claims_disabled() {
                         // Record the request so the loader also skips plugins that ignore

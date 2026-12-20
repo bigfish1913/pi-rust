@@ -55,7 +55,7 @@ pub enum PluginLoadError {
     Symbol { path: PathBuf, error: String },
     #[error("register returned nonzero code {code} for {path}")]
     RegisterReturned { path: PathBuf, code: i32 },
-    #[error("plugin {path} requires process stdio, which is unavailable in a shared Host")]
+    #[error("plugin {path} cannot take ownership of process stdio during this registration")]
     StdioUnavailable { path: PathBuf },
     /// ABI version reported by the plugin mismatches the host's. Skip + diag.
     #[error(
@@ -281,7 +281,14 @@ fn load_one_owned(
     host_guard: Option<Arc<dyn Send + Sync>>,
 ) -> Result<LoadedPlugin, OwnedLoadFailure> {
     let library = open_library(path, module)?;
-    register_library(path, library, diagnostics, action_bridge, host_guard)
+    register_library(
+        path,
+        library,
+        diagnostics,
+        action_bridge,
+        host_guard,
+        ExtensionRegistry::new(),
+    )
 }
 
 fn open_library(path: &Path, module: &Path) -> Result<Library, PluginLoadError> {
@@ -297,6 +304,7 @@ fn register_library(
     diagnostics: Arc<dyn PluginDiagnostics>,
     action_bridge: Option<Arc<ActionBridge>>,
     host_guard: Option<Arc<dyn Send + Sync>>,
+    registry: ExtensionRegistry,
 ) -> Result<LoadedPlugin, OwnedLoadFailure> {
     let path = path.to_path_buf();
     // Track ownership immediately after opening, INCLUDING symbol lookup
@@ -344,7 +352,6 @@ fn register_library(
         .unwrap_or_else(|| "<unknown-plugin>".to_string());
 
     // 3. Build a fresh registry + HostApi + vtable for this plugin.
-    let registry = ExtensionRegistry::new();
     let host_api = match action_bridge {
         Some(bridge) => HostApi::with_action_bridge(
             plugin_name.clone(),
@@ -404,10 +411,11 @@ fn register_library(
     };
 
     if registry.declared_owns_stdio()
-        && host_api
-            .action_bridge
-            .as_ref()
-            .is_some_and(|bridge| bridge.stdio_lifecycle().claims_disabled())
+        && (registry.deferred_registration
+            || host_api
+                .action_bridge
+                .as_ref()
+                .is_some_and(|bridge| bridge.stdio_lifecycle().claims_disabled()))
     {
         return Err(OwnedLoadFailure::retaining(
             PluginLoadError::StdioUnavailable { path },
@@ -962,6 +970,7 @@ fn load_session_mixed_impl(
                 diagnostics.clone(),
                 action_bridge.clone(),
                 guard,
+                ExtensionRegistry::new(),
             )
             .map_err(|failure| failure.error)
         });
@@ -1213,9 +1222,9 @@ mod tests {
         }
     }
 
-    struct CdylibFixture {
+    pub(super) struct CdylibFixture {
         dir: PathBuf,
-        path: PathBuf,
+        pub(super) path: PathBuf,
     }
 
     impl Drop for CdylibFixture {
@@ -1224,7 +1233,7 @@ mod tests {
         }
     }
 
-    fn build_cdylib_fixture(name: &str, source: &str) -> CdylibFixture {
+    pub(super) fn build_cdylib_fixture(name: &str, source: &str) -> CdylibFixture {
         static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
         let unique = NEXT_FIXTURE.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::var_os("RPI_TEST_GUARD_PROCESS_DIR")

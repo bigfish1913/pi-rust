@@ -288,14 +288,21 @@ impl DeferredPlugin {
         {
             return Err("plugin changed after discovery, reload extensions".into());
         }
-        let plugin = load_one_guarded(
+        if self.closing.load(Ordering::SeqCst) {
+            return Err("plugin session closed".into());
+        }
+        let mut registry = ExtensionRegistry::new();
+        registry.deferred_registration = true;
+        let library = open_library(&self.path, &module).map_err(|e| e.to_string())?;
+        let plugin = register_library(
             &self.path,
-            &module,
+            library,
             self.diagnostics.clone(),
             bridge,
             Some(Arc::new((self.guard.clone(), dir))),
+            registry,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|failure| failure.error.to_string())?;
         if declarations(&plugin).as_ref() != Some(&self.manifest.tools)
             || Version::read(&self.path).as_ref() != Some(&self.manifest.version)
         {
@@ -374,5 +381,64 @@ impl PluginKeepalive {
                 _ => None,
             })
             .ok_or_else(|| "unrecognized deferred tool".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn deferred_registration_cannot_claim_stdio_or_poison_an_existing_owner() {
+        let offset = std::mem::offset_of!(rpi_plugin_sdk::PluginApi, declare);
+        let fixture = super::super::tests::build_cdylib_fixture(
+            "lazy_stdio",
+            &format!(
+                r##"
+            #[repr(C)]
+            struct Text {{ ptr: *const u8, len: usize }}
+            #[no_mangle]
+            pub extern "C" fn rpi_plugin_register(api: *const u8) -> i32 {{
+                let declare: extern "C" fn(Text) -> i32 = unsafe {{ std::ptr::read_unaligned(api.add({offset}).cast()) }};
+                let text = br#"{{"ownsStdio":true}}"#;
+                declare(Text {{ ptr: text.as_ptr(), len: text.len() }});
+                0 // Ignore the registration error to exercise host-side enforcement.
+            }}
+        "##
+            ),
+        );
+        let path = &fixture.path;
+        let deferred = DeferredPlugin {
+            path: path.clone(),
+            cache: path.with_extension("tools"),
+            manifest: Manifest {
+                version: Version::read(path).unwrap(),
+                sha256: digest(path).unwrap(),
+                tools: vec![],
+            },
+            diagnostics: Arc::new(NullDiagnostics),
+            guard: None,
+            loading: tokio::sync::Mutex::new(()),
+            loaded: OnceLock::new(),
+            closing: AtomicBool::new(false),
+        };
+        let host = Arc::new(crate::actions::runtime_tests::Host::default());
+        let bridge = ActionBridge::new(tokio::runtime::Handle::current(), host);
+        let stdio = bridge.stdio_lifecycle();
+        let error = deferred
+            .load(Some(bridge.clone()))
+            .err()
+            .expect("unexpected activation");
+        assert!(
+            error.contains("cannot take ownership of process stdio"),
+            "{error}"
+        );
+        stdio
+            .claim(0, "original")
+            .expect("late registration stole stdio");
+        assert!(deferred.load(Some(bridge)).is_err());
+        stdio
+            .validate()
+            .expect("late registration poisoned the existing owner");
     }
 }
