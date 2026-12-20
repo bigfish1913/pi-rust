@@ -157,6 +157,22 @@ class RustfsMirrorTests(unittest.TestCase):
         self.assertCountEqual(self.heads, expected)
         self.assertEqual(self.uploads, [missing_archive])
 
+    def test_head_metadata_uses_case_insensitive_keys_but_rejects_conflicts(self):
+        self.assertEqual(self.mirror(), 0)
+        self.uploads.clear()
+        for obj in self.objects.values():
+            obj["Metadata"] = {"Sha256": obj["Metadata"]["sha256"]}
+        self.assertEqual(self.mirror(), 0)
+        self.assertEqual(self.uploads, [])
+
+        archive = next(name for name in self.assets if name.endswith(".zip"))
+        self.objects[archive]["Metadata"]["SHA256"] = "0" * 64
+        with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
+            with self.assertRaisesRegex(RuntimeError, "failed for 1 of 13"):
+                self.mirror()
+        self.assertIn("different hash", diagnostics.getvalue())
+        self.assertEqual(self.uploads, [])
+
     def test_client_is_isolated_and_uploads_overlap_before_manifest(self):
         workers = threading.Barrier(2, timeout=5)
         pair = set(sorted(self.assets, key=lambda name: (len(name), name))[:2])

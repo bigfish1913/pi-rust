@@ -675,7 +675,7 @@ mod tests {
     }
 
     fn initial_project(source: &str) -> tempfile::TempDir {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::config::test_support::tempdir();
         std::fs::create_dir(temp.path().join("src")).unwrap();
         std::fs::write(temp.path().join("src/lib.rs"), source).unwrap();
         std::fs::write(

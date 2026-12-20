@@ -19,7 +19,7 @@ mod instruction_resources {
     }
     #[test]
     fn frozen_instructions_configure_raw_prompt_without_harness_or_session() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::config::test_support::tempdir();
         let frozen = resources(root.path());
         let mut prompt = Some("base {{literal}}".to_string());
         let mut provenance = rpi_harness::types::AgentHarnessResources::empty();

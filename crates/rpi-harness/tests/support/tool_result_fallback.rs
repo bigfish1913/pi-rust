@@ -274,6 +274,27 @@ async fn failed_settle_and_fallback_keep_one_reserved_result_through_jsonl_reope
     drop(harness);
     drop(storage);
     for _ in 0..2 {
+        // The frame writer may still hold a Session clone after its sender
+        // drops. Wait for its actual lease to drain before testing recovery.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(format!("{path}.lock"))
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match fs2::FileExt::try_lock_exclusive(&lock) {
+                    Ok(()) => break,
+                    Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    }
+                    Err(e) => panic!("failed to probe writer lease: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("frame writer did not release the writer lease");
+        drop(lock);
         let reopened = JsonlSessionStorage::load(
             fs.clone(),
             &path,

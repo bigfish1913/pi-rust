@@ -351,8 +351,9 @@ pub mod json {
 /// host parses it into its native `schemars::Schema`).
 ///
 /// All three are owning [`StbString`]s the **plugin** produced; the **host**
-/// frees them via the plugin's `free_string` (passed to [`ToolExecuteFn`] /
-/// `register_tool`).
+/// frees them via the plugin's `free_string` supplied at registration.
+/// Copying this struct only copies pointers. For live registration from Rust,
+/// use [`LiveToolSchema`] with [`register_tool_live`].
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct StableToolSchema {
@@ -2147,6 +2148,54 @@ pub struct PluginApi {
             user_data: *mut c_void,
         ) -> i32,
     >,
+    /// Register a tool after `rpi_plugin_register` has returned, appended
+    /// after `register_argument_suggester` so every earlier offset stays
+    /// valid; older hosts supply `None`.
+    ///
+    /// Same schema and `execute → poll → cancel → destroy` handle contract as
+    /// [`PluginApi::register_tool`], but callable from any plugin thread while
+    /// the registration is still active. `host_handle` must be the value the
+    /// plugin captured from [`PluginApi::user_data`] during registration; the
+    /// host uses it to recover the session bridge (the same pattern as
+    /// [`PluginApi::runtime_action`]). The host borrows the schema struct but
+    /// takes ownership of all three strings on every call. It frees them with
+    /// `plugin_free_string` before returning, including on error. Never reuse
+    /// or free those fields or their copies after the call.
+    ///
+    /// Returns a positive opaque token on success that identifies the tool for
+    /// [`PluginApi::unregister_tool_live`], or a negative error code:
+    /// [`REGISTER_TOOL_LIVE_UNSUPPORTED`], [`REGISTER_TOOL_LIVE_INVALID_SCHEMA`],
+    /// [`REGISTER_TOOL_LIVE_DUPLICATE_NAME`], [`REGISTER_TOOL_LIVE_CAPACITY`],
+    /// or [`REGISTER_TOOL_LIVE_UNAVAILABLE`] (sealed session, invalidated
+    /// registration, or a host that cannot refresh its live tool set).
+    ///
+    /// The host refreshes its tool list on change. New tools become visible to
+    /// the model on the next run, not the run already in flight. A host that
+    /// does not support live updates leaves this slot `None`.
+    pub register_tool_live: Option<
+        extern "C" fn(
+            schema: *const StableToolSchema,
+            execute_fn: ToolExecuteFn,
+            poll_fn: ToolPollFn,
+            cancel_fn: ToolCancelFn,
+            destroy_fn: ToolDestroyFn,
+            plugin_free_string: FreeStringFn,
+            host_handle: *mut c_void,
+        ) -> i32,
+    >,
+    /// Remove a tool registered through [`PluginApi::register_tool_live`],
+    /// appended after `register_tool_live`; older hosts supply `None`.
+    ///
+    /// `token` is the positive token returned by `register_tool_live`.
+    /// Returns `0` when the tool was removed (or already invalidated with its
+    /// registration), or a negative error code:
+    /// [`REGISTER_TOOL_LIVE_UNSUPPORTED`], [`REGISTER_TOOL_LIVE_UNKNOWN_TOKEN`],
+    /// or [`REGISTER_TOOL_LIVE_UNAVAILABLE`] while the registration is already
+    /// shutting down.
+    ///
+    /// Calls already in flight finish and destroy their own step handles; no
+    /// new call is admitted for a removed tool.
+    pub unregister_tool_live: Option<extern "C" fn(token: i32, host_handle: *mut c_void) -> i32>,
 }
 unsafe impl Send for PluginApi {}
 unsafe impl Sync for PluginApi {}
@@ -2247,6 +2296,100 @@ pub fn register_command_completions(
             user_data,
         ),
         None => -1,
+    }
+}
+
+/// Returned when the host has no live tool registration slot or its
+/// `struct_size` does not reach it.
+pub const REGISTER_TOOL_LIVE_UNSUPPORTED: i32 = -1;
+/// Returned when the live tool schema is null, not an object, or otherwise
+/// rejected.
+pub const REGISTER_TOOL_LIVE_INVALID_SCHEMA: i32 = -2;
+/// Returned when a tool with the same name is already registered.
+pub const REGISTER_TOOL_LIVE_DUPLICATE_NAME: i32 = -3;
+/// Returned when the session's dynamic tool table is full.
+pub const REGISTER_TOOL_LIVE_CAPACITY: i32 = -4;
+/// Returned when the registration is shutting down or the session cannot
+/// accept live tool changes.
+pub const REGISTER_TOOL_LIVE_UNAVAILABLE: i32 = -5;
+/// Returned by `unregister_tool_live` for a token that is unknown or already
+/// removed.
+pub const REGISTER_TOOL_LIVE_UNKNOWN_TOKEN: i32 = -6;
+
+/// Borrowed inputs for [`register_tool_live`]. The caller retains all strings.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveToolSchema<'a> {
+    pub name: &'a str,
+    pub description: &'a str,
+    /// JSON-encoded JSON Schema for the tool's parameters.
+    pub parameters: &'a str,
+}
+
+/// Register a tool at runtime (see [`PluginApi::register_tool_live`]).
+///
+/// Returns [`REGISTER_TOOL_LIVE_UNSUPPORTED`] without allocating if the host
+/// lacks the slot. Otherwise the host receives fresh copies of the strings
+/// and frees them before returning a positive token or a negative error code.
+/// The borrowed schema can be reused after either outcome.
+///
+/// ```
+/// use rpi_plugin_sdk::{register_tool_live, LiveToolSchema, PluginApi,
+///     ToolExecuteFn, ToolPollFn, ToolCancelFn, ToolDestroyFn};
+/// # fn install(api: &PluginApi, execute: ToolExecuteFn, poll: ToolPollFn,
+/// #            cancel: ToolCancelFn, destroy: ToolDestroyFn) -> i32 {
+/// let schema = LiveToolSchema {
+///     name: "echo",
+///     description: "Echo a message",
+///     parameters: r#"{"type":"object"}"#,
+/// };
+/// register_tool_live(api, schema, execute, poll, cancel, destroy)
+/// # }
+/// ```
+pub fn register_tool_live(
+    api: &PluginApi,
+    schema: LiveToolSchema<'_>,
+    execute_fn: ToolExecuteFn,
+    poll_fn: ToolPollFn,
+    cancel_fn: ToolCancelFn,
+    destroy_fn: ToolDestroyFn,
+) -> i32 {
+    let end = core::mem::offset_of!(PluginApi, register_tool_live) + core::mem::size_of::<usize>();
+    if (api.struct_size as usize) < end {
+        return REGISTER_TOOL_LIVE_UNSUPPORTED;
+    }
+    let Some(register) = api.register_tool_live else {
+        return REGISTER_TOOL_LIVE_UNSUPPORTED;
+    };
+    let owned = StableToolSchema {
+        name: StbString::from_string(schema.name.to_owned()),
+        description: StbString::from_string(schema.description.to_owned()),
+        parameters: StbString::from_string(schema.parameters.to_owned()),
+    };
+    register(
+        &owned,
+        execute_fn,
+        poll_fn,
+        cancel_fn,
+        destroy_fn,
+        callbacks::free_string,
+        api.user_data,
+    )
+}
+
+/// Remove a runtime-registered tool (see [`PluginApi::unregister_tool_live`]).
+///
+/// Returns `0` when the tool was removed, [`REGISTER_TOOL_LIVE_UNKNOWN_TOKEN`]
+/// for an unknown token, or [`REGISTER_TOOL_LIVE_UNSUPPORTED`] when the host
+/// predates the slot.
+pub fn unregister_tool_live(api: &PluginApi, token: i32) -> i32 {
+    let end =
+        core::mem::offset_of!(PluginApi, unregister_tool_live) + core::mem::size_of::<usize>();
+    if (api.struct_size as usize) < end {
+        return REGISTER_TOOL_LIVE_UNSUPPORTED;
+    }
+    match api.unregister_tool_live {
+        Some(unregister) => unregister(token, api.user_data),
+        None => REGISTER_TOOL_LIVE_UNSUPPORTED,
     }
 }
 
@@ -2665,6 +2808,8 @@ mod tests {
             register_autocomplete_provider: None,
             register_command_completions: None,
             register_argument_suggester: None,
+            register_tool_live: None,
+            unregister_tool_live: None,
         };
         // All optional slots are null → plugin must degrade.
         assert!(api.register_tool.is_none());
@@ -2796,9 +2941,21 @@ mod tests {
             command_completions + size_of::<usize>(),
             "register_argument_suggester must be appended after register_command_completions"
         );
+        let register_tool_live = core::mem::offset_of!(PluginApi, register_tool_live);
+        assert_eq!(
+            register_tool_live,
+            argument_suggester + size_of::<usize>(),
+            "register_tool_live must be appended after register_argument_suggester"
+        );
+        let unregister_tool_live = core::mem::offset_of!(PluginApi, unregister_tool_live);
+        assert_eq!(
+            unregister_tool_live,
+            register_tool_live + size_of::<usize>(),
+            "unregister_tool_live must be appended after register_tool_live"
+        );
         assert_eq!(
             size_of::<PluginApi>(),
-            argument_suggester + size_of::<usize>()
+            unregister_tool_live + size_of::<usize>()
         );
         assert_eq!(align_of::<PluginApi>(), align_of::<*const ()>());
     }
@@ -2912,6 +3069,118 @@ mod tests {
             register_autocomplete_provider: None,
             register_command_completions: None,
             register_argument_suggester: None,
+            register_tool_live: None,
+            unregister_tool_live: None,
+        }
+    }
+
+    mod live_tools {
+        use super::*;
+
+        const SCHEMA: LiveToolSchema<'static> = LiveToolSchema {
+            name: "echo",
+            description: "Echo a message",
+            parameters: r#"{"type":"object"}"#,
+        };
+
+        fn install(api: &PluginApi, schema: LiveToolSchema<'_>) -> i32 {
+            extern "C" fn execute(
+                _: StbStringRef,
+                _: StbString,
+                _: Option<FreeStringFn>,
+            ) -> StepHandle {
+                ptr::null_mut()
+            }
+            extern "C" fn poll(
+                _: StepHandle,
+                _: Option<ToolPartialCb>,
+                _: *mut c_void,
+            ) -> StepResult {
+                StepResult::done(StbString::empty())
+            }
+            extern "C" fn noop(_: StepHandle) {}
+            register_tool_live(api, schema, execute, poll, noop, noop)
+        }
+
+        #[derive(Default)]
+        struct Host {
+            status: i32,
+            received: [String; 3],
+            frees: usize,
+        }
+
+        extern "C" fn register(
+            schema: *const StableToolSchema,
+            _: ToolExecuteFn,
+            _: ToolPollFn,
+            _: ToolCancelFn,
+            _: ToolDestroyFn,
+            free: FreeStringFn,
+            handle: *mut c_void,
+        ) -> i32 {
+            // SAFETY: the test lends the host exclusively for this synchronous
+            // call. The helper transfers each field once, even on rejection.
+            let (host, schema) = unsafe { (&mut *handle.cast::<Host>(), &*schema) };
+            host.received = [schema.name, schema.description, schema.parameters].map(|field| {
+                let text = stb_text!(field);
+                // SAFETY: return each owned field to its producer exactly once.
+                unsafe { free(field) };
+                host.frees += 1;
+                text
+            });
+            host.status
+        }
+
+        #[test]
+        fn missing_or_short_slots_skip_the_host() {
+            let mut api = entrypoint_test_api();
+            assert_eq!(install(&api, SCHEMA), REGISTER_TOOL_LIVE_UNSUPPORTED);
+            assert_eq!(
+                unregister_tool_live(&api, 1),
+                REGISTER_TOOL_LIVE_UNSUPPORTED
+            );
+
+            let mut host = Host::default();
+            api.user_data = ptr::from_mut(&mut host).cast();
+            api.register_tool_live = Some(register);
+            api.struct_size = core::mem::offset_of!(PluginApi, register_tool_live) as u32;
+            assert_eq!(install(&api, SCHEMA), REGISTER_TOOL_LIVE_UNSUPPORTED);
+            api.struct_size = core::mem::offset_of!(PluginApi, unregister_tool_live) as u32 - 1;
+            assert_eq!(install(&api, SCHEMA), REGISTER_TOOL_LIVE_UNSUPPORTED);
+            assert_eq!(host.frees, 0);
+        }
+
+        #[test]
+        fn host_reclaims_fresh_copies_on_success_and_error() {
+            let mut api = entrypoint_test_api();
+            api.register_tool_live = Some(register);
+            // Exactly enough room for registration, without the removal slot.
+            api.struct_size = core::mem::offset_of!(PluginApi, unregister_tool_live) as u32;
+            let name = String::from(SCHEMA.name);
+            let schema = LiveToolSchema {
+                name: &name,
+                ..SCHEMA
+            };
+            reset_freed();
+            for status in [
+                42,
+                REGISTER_TOOL_LIVE_DUPLICATE_NAME,
+                REGISTER_TOOL_LIVE_UNAVAILABLE,
+            ] {
+                let mut host = Host {
+                    status,
+                    ..Host::default()
+                };
+                api.user_data = ptr::from_mut(&mut host).cast();
+                assert_eq!(install(&api, schema), status);
+                assert_eq!(
+                    host.received,
+                    [schema.name, schema.description, schema.parameters]
+                );
+                assert_eq!(host.frees, 3);
+                assert_eq!(freed_count(), 0, "must not use the host's deallocator");
+            }
+            assert_eq!(name, SCHEMA.name);
         }
     }
 
