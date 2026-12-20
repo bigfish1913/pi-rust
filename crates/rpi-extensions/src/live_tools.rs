@@ -176,8 +176,19 @@ impl LiveToolTable {
 
     /// Check admission against the original token, even if the name has been reused.
     pub(crate) fn admits(&self, token: i32) -> bool {
+        self.registration_owner(token).is_some()
+    }
+
+    pub(crate) fn registration_owner(&self, token: i32) -> Option<u64> {
         let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        inner.is_active() && inner.entries.iter().any(|entry| entry.token == token)
+        if !inner.is_active() {
+            return None;
+        }
+        inner
+            .entries
+            .iter()
+            .find(|entry| entry.token == token)
+            .map(|entry| entry.owner)
     }
 
     /// Live entries in registration order.

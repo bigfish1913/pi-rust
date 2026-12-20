@@ -2631,9 +2631,7 @@ where
         true,
     );
     let active = if let Some(controller_tools) = controller_tools {
-        match prepare_rpc_reload_tools(harness, &extension_session, &mut tools, controller_tools)
-            .await
-        {
+        match prepare_rpc_reload_tools(harness, &extension_session, &mut tools, controller_tools) {
             Ok(active) => active,
             Err(error) => {
                 return ReloadOutcome {
@@ -2952,7 +2950,7 @@ where
 /// Prepare the legacy RPC selection for the candidate registry. An empty
 /// selection is the legacy all-tools sentinel, so an explicit selection must
 /// retain at least one registered tool to keep its meaning across reloads.
-async fn prepare_rpc_reload_tools(
+fn prepare_rpc_reload_tools(
     harness: &AgentHarness,
     session: &ExtensionSession,
     tools: &mut Vec<HarnessTool>,
@@ -2978,27 +2976,29 @@ async fn prepare_rpc_reload_tools(
         ));
     }
 
-    let prior_tools = harness
-        .get_tools()
-        .await
+    let prior = harness
+        .tool_registry_snapshot()
         .map_err(|error| error.to_string())?;
-    let mut active = harness
-        .lane("main")
-        .get_active_tools()
-        .await
-        .map_err(|error| error.to_string())?;
+    let prior_tools = prior.tools;
+    let mut active = prior.selected;
     tools.extend(
         prior_tools
             .iter()
             .filter(|tool| controller_tools.contains(&tool.tool.schema().name))
             .cloned(),
     );
-    if !active.is_empty() {
+    if !prior.implicit_all {
         active.retain(|name| {
-            prior_tools
-                .iter()
-                .any(|tool| &tool.tool.schema().name == name)
-                && tools.iter().any(|tool| &tool.tool.schema().name == name)
+            // A fresh plugin registration cannot inherit the prior one's selection.
+            prior.effective.contains(name)
+                && prior_tools.iter().any(|old| {
+                    &old.tool.schema().name == name
+                        && tools.iter().any(|new| {
+                            &new.tool.schema().name == name
+                                && new.tool.live_registration_owner()
+                                    == old.tool.live_registration_owner()
+                        })
+                })
         });
         if active.is_empty() {
             return Err("no explicitly selected tool would remain available (an empty selection enables all tools)".into());

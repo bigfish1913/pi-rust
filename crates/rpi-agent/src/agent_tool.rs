@@ -33,6 +33,12 @@ pub trait AgentTool: Send + Sync {
     /// Human-readable label for UI display.
     fn label(&self) -> &str;
 
+    /// Session-local owner of a dynamically registered tool. A replacement
+    /// from the same owner may retain an explicit selection across refreshes.
+    fn live_registration_owner(&self) -> Option<u64> {
+        None
+    }
+
     /// Per-tool execution-mode override. `Sequential` forces one-at-a-time for
     /// the whole batch when any tool in it returns `Sequential`; `Parallel`
     /// (default) allows concurrency.

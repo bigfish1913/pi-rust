@@ -2325,7 +2325,7 @@ where
             }
             "get_available_thinking_levels" => Ok(rpc_get_available_thinking_levels(&lane).await),
             "set_thinking_level" => rpc_set_thinking_level(&lane, &msg).await,
-            "get_available_tools" => rpc_get_available_tools(&lane, harness).await,
+            "get_available_tools" => rpc_get_available_tools(harness),
             "set_active_tools" => {
                 let result = rpc_set_active_tools(&lane, &msg).await;
                 controller_selected_tools |= result.is_ok();
@@ -3951,10 +3951,9 @@ async fn rpc_configure_external_tools(
         .transpose()?;
     let definitions: Vec<ExternalToolDefinition> =
         serde_json::from_value(msg["tools"].clone()).map_err(|e| e.to_string())?;
-    let mut registry = harness.get_tools().await.map_err(|e| e.to_string())?;
-    registry.retain(|tool| !old_names.contains(&tool.tool.schema().name));
     // Reserve security/native names even when unavailable or disabled at launch.
-    let mut reserved = [
+    // The harness checks all current registry names when it commits the delta.
+    let reserved = [
         "read",
         "write",
         "edit",
@@ -3974,50 +3973,35 @@ async fn rpc_configure_external_tools(
     .iter()
     .map(|name| name.to_string())
     .collect::<Vec<_>>();
-    reserved.extend(registry.iter().map(|tool| tool.tool.schema().name.clone()));
     validate_external_tool_definitions(&definitions, &reserved).map_err(|e| e.to_string())?;
     let names = definitions
         .iter()
         .map(|def| def.name.clone())
         .collect::<Vec<_>>();
-    let mut active = lane.get_active_tools().await.map_err(|e| e.to_string())?;
-    active.retain(|name| !old_names.contains(name));
-    active.extend(names.clone());
-    registry.extend(
-        definitions
-            .into_iter()
-            .map(|def| HarnessTool::new(create_external_tool(def, backend.clone()))),
-    );
-    harness
-        .set_client_tools(registry, active.clone(), prompt_append)
+    let incoming = definitions
+        .into_iter()
+        .map(|def| HarnessTool::new(create_external_tool(def, backend.clone())))
+        .collect();
+    let active = harness
+        .update_client_tools(old_names, incoming, prompt_append)
         .map_err(|e| e.to_string())?;
     *old_names = names.clone();
     Ok(serde_json::json!({"tools": names, "activeTools": active}))
 }
 
-async fn rpc_get_available_tools(
-    lane: &Arc<dyn AgentLane>,
-    harness: &AgentHarness,
-) -> Result<serde_json::Value, String> {
-    let editable = !harness.has_exact_resources();
-    // An empty list has policy-dependent meaning. A failed read must never
-    // appear as a valid empty selection in an editable picker.
-    let context = harness
-        .execution_context()
-        .map_err(|error| error.to_string())?;
-    let effective: Vec<String> =
-        serde_json::from_value(context["tools"].clone()).map_err(|error| error.to_string())?;
+fn rpc_get_available_tools(harness: &AgentHarness) -> Result<serde_json::Value, String> {
+    let registry = harness
+        .tool_registry_snapshot()
+        .map_err(|e| e.to_string())?;
+    let editable = !registry.exact;
+    let effective = registry.effective;
     let active = if editable {
-        lane.get_active_tools()
-            .await
-            .map_err(|error| error.to_string())?
+        registry.selected
     } else {
         effective.clone()
     };
-    let tools = harness
-        .get_tools()
-        .await
-        .map_err(|error| error.to_string())?
+    let tools = registry
+        .tools
         .iter()
         .map(|tool| tool.tool.schema().name.clone())
         .collect::<Vec<_>>();

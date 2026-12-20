@@ -97,6 +97,12 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 .await
                 .unwrap()
                 .contains(&"live_echo".to_string()));
+            let owner = live.live_registration_owner().expect("live tool owner");
+            harness
+                .lane("main")
+                .set_active_tools(vec!["live_echo".into()])
+                .await
+                .unwrap();
             invoke(&live, "echo").await.unwrap();
             assert_eq!(harness.get_system_prompt().await.unwrap().unwrap(), prompt);
             invoke(&echo, "unregister").await.unwrap();
@@ -107,6 +113,11 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 .await
                 .unwrap_err()
                 .contains("no longer registered"));
+            assert_eq!(next.live_registration_owner(), Some(owner));
+            assert_eq!(
+                harness.tool_registry_snapshot().unwrap().effective,
+                ["live_echo"]
+            );
             invoke(&next, "echo").await.unwrap();
 
             // Rebuild from the current extension snapshot, not cached prompt metadata.
@@ -126,6 +137,7 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 .unwrap();
             invoke(&fresh.tool, "register").await.unwrap();
             let fresh_live = wait_for_live(&harness, true).await.unwrap();
+            assert_ne!(fresh_live.live_registration_owner().unwrap(), owner);
             invoke(&fresh_live, "echo").await.unwrap();
             let prompt = harness.get_system_prompt().await.unwrap().unwrap();
             assert!(prompt.contains(snippet));
