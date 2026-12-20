@@ -635,6 +635,56 @@ mod shell_jobs {
     }
 }
 
+async fn wait_for_shell(
+    child: &mut tokio::process::Child,
+) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(target_os = "macos")]
+    {
+        // A missed SIGCHLD wakeup can leave a shared Host holding the session
+        // writer even after timeout or cancellation. Recheck only our child.
+        loop {
+            tokio::select! {
+                status = child.wait() => return status,
+                () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+                    if let Some(status) = child.try_wait()? {
+                        return Ok(status);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    child.wait().await
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn shell_exit_does_not_depend_on_a_signal_driver_wakeup() {
+    use std::time::Duration;
+    use tokio::runtime::Builder;
+
+    // Keep the child's signal driver alive but unpolled. Only the timer on
+    // the waiting runtime is running, so SIGCHLD cannot wake this waiter.
+    let driver = Builder::new_current_thread().enable_all().build().unwrap();
+    let mut child = {
+        let _guard = driver.enter();
+        tokio::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 0.1; exit 17"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let timer = Builder::new_current_thread().enable_time().build().unwrap();
+    timer.block_on(async {
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep(Duration::from_secs(3)) => panic!("missed child exit"),
+            status = wait_for_shell(&mut child) => assert_eq!(status.unwrap().code(), Some(17)),
+        }
+        assert_eq!(child.id(), None);
+    });
+}
+
 // A tool or harness can drop exec before its cancellation branch is polled.
 // Own the process group until wait() has actually reaped the shell. The guard
 // must be synchronous: Drop runs while the async execution future is unwinding.
@@ -1774,7 +1824,7 @@ impl OsExecutionEnv {
                     }
                 };
                 tokio::select! {
-                    status = child.wait() => return status,
+                    status = wait_for_shell(&mut child) => return status,
                     () = expired => timed_out = true,
                     () = cancelled => {}
                 }
@@ -1782,7 +1832,7 @@ impl OsExecutionEnv {
                 if let Some(pid) = child.id() {
                     kill_process_tree(pid).await;
                 }
-                child.wait().await
+                wait_for_shell(&mut child).await
             };
             tokio::pin!(status_fut, stdout_task, stderr_task);
             let (mut stdout_done, mut stderr_done) = (false, false);
