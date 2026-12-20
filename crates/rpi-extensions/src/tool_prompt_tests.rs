@@ -23,7 +23,7 @@ fn registry() -> ExtensionRegistry {
             parameters: rpi_ai::types::Schema::new(serde_json::json!({"type":"object"})),
             constrained_sampling: None,
         },
-        PluginToolHandle {
+        PluginToolHandle::native(crate::tool::ToolFunctions {
             execute_fn: execute,
             poll_fn: poll,
             cancel_fn: cleanup,
@@ -31,7 +31,7 @@ fn registry() -> ExtensionRegistry {
             plugin_free_string: host_free_string,
             set_waker_fn: None,
             runtime_handle: None,
-        },
+        }),
     );
     registry
 }

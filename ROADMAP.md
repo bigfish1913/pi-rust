@@ -76,8 +76,10 @@ The one real startup cost is **plugin loading**, and it scales with what the use
 installed: the same measurement reads ~100 ms on a machine whose
 `~/.rpi/agent/extensions` holds 25 plugin DLLs. So the work here is:
 
-- make extension discovery and loading lazy (or parallel) so startup does not
-  scale with the number of installed plugins;
+- Ordinary CLI discovery now caches opted-in static tool registrations. Extend
+  coverage only where startup behavior can be preserved. Windows serializes
+  `LoadLibrary` under its loader lock, limiting gains from parallel opens.
+  See [plugin startup measurements](docs/performance/benchmark-vs-pi.md#native-plugin-startup).
 - keep the RPC `ready` marker honest — it must keep meaning "commands are being
   accepted", not "the work was deferred somewhere later".
 

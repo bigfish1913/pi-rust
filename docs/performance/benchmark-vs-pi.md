@@ -154,3 +154,31 @@ node scripts/bench-vs-pi.mjs --pi .bench/node_modules/.bin/pi --runs 11 --warmup
 
 Standalone rpi numbers (binary size, `--version` timing) come from
 `sh scripts/bench.sh`.
+
+## Native plugin startup
+
+Build the host and native fixture in the same configuration. On macOS run
+
+```sh
+cargo build --locked --release -p rpi-cli -p plugin-stub
+python3 scripts/bench-plugin-startup.py --rpi target/release/rpi --stub target/release/libplugin_stub.dylib
+```
+
+Use `libplugin_stub.so` on Linux or `rpi.exe` and `plugin_stub.dll` on Windows.
+The script alternates two isolated agent homes using the same directory
+with 0, 7 and 25 copies of a static tool. Each trial spawns a fresh offline RPC process, times the response
+to `get_state`, and checks that `get_available_tools` contains exactly one
+`echo` when copies are installed. It warms OS file verification before the
+measurements. The `eager_ms` and `hit_ms` columns are medians of nine launches by default.
+`first_fill_ms` is one launch with no metadata cached. A separate diagnostic
+launch reports the sum of eager open and registration times. The copies share
+a tool name, so this measures library loading and duplicate resolution. It
+does not measure the cost of a large prompt or the first tool invocation.
+
+For an existing installation, set `RPI_PLUGIN_TIMINGS=1` when starting the CLI.
+Each successful discovery entry prints its ordinal, `open_ns`, `register_ns`
+and `deferred` on stderr. A deferred entry reports zero for both operations.
+Discovery, metadata reads, cache writes, and tool merging are outside these two
+intervals. Compare runs on the same machine with the same extensions and trust
+settings. Event handlers, commands, providers and stdio owners still register
+at startup. Parallel calls to `LoadLibrary` contend for the Windows loader lock.

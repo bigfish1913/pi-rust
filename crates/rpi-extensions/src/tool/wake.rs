@@ -61,7 +61,7 @@ impl Drop for WakeRegistration {
 }
 
 struct DriverState {
-    functions: PluginToolHandle,
+    functions: ToolFunctions,
     handle: usize,
     callback: PartialCallbackContext,
     registration: WakeRegistration,
@@ -188,6 +188,7 @@ impl Drop for CancelOnDrop {
 impl PluginToolAdapter {
     pub(super) async fn execute_wake(
         &self,
+        functions: ToolFunctions,
         tool_call_id: &str,
         params: Value,
         signal: CancellationToken,
@@ -195,8 +196,7 @@ impl PluginToolAdapter {
     ) -> Result<AgentToolResult, AgentError> {
         let signal = signal.child_token();
         let _cancel_on_drop = CancelOnDrop(signal.clone());
-        let invocation = self
-            .handle
+        let invocation = functions
             .runtime_handle
             .and_then(crate::ActionBridge::resolve_handle)
             .map(|bridge| {
@@ -227,11 +227,11 @@ impl PluginToolAdapter {
         let (sender, mut partials) = mpsc::unbounded_channel();
         let (done_tx, mut done_rx) = oneshot::channel();
         let driver = Driver(Some(DriverState {
-            functions: self.handle,
+            functions,
             handle: 0,
             callback: PartialCallbackContext {
                 sender,
-                plugin_free: self.handle.plugin_free_string,
+                plugin_free: functions.plugin_free_string,
                 public_binding,
             },
             registration: WakeRegistration::new(),
@@ -453,7 +453,7 @@ mod tests {
                     parameters: rpi_ai::types::Schema::new(serde_json::json!({})),
                     constrained_sampling: None,
                 },
-                PluginToolHandle {
+                PluginToolHandle::native(crate::tool::ToolFunctions {
                     execute_fn: execute,
                     poll_fn: poll,
                     cancel_fn: cancel,
@@ -461,7 +461,7 @@ mod tests {
                     plugin_free_string: host_free_string,
                     set_waker_fn: Some(set_waker),
                     runtime_handle: None,
-                },
+                }),
                 keepalive,
             )),
         )
@@ -634,7 +634,7 @@ mod tests {
                     for _ in 0..population {
                         let state = Arc::new(State::default());
                         let (id, mut adapter) = adapter(&state);
-                        if !wake { Arc::get_mut(&mut adapter).unwrap().handle.set_waker_fn = None; }
+                        if !wake { Arc::get_mut(&mut adapter).unwrap().handle.native_mut().set_waker_fn = None; }
                         let signal = signal.clone();
                         tasks.push(tokio::spawn(async move {
                             adapter.execute(&id, Value::Null, signal, Arc::new(|_| {})).await
