@@ -773,6 +773,14 @@ pub struct PendingResume {
 /// effects while the user only ever sees a crash.
 pub const MAX_RESUME_ATTEMPTS: u32 = 3;
 
+/// Explicit live selection that may re-pin to a matching registration after
+/// a full reload. Provenance must match exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveSelectionContinuation {
+    pub name: String,
+    pub source: String,
+}
+
 /// Registry and selection observed under the same lock as live refresh.
 pub struct ToolRegistrySnapshot {
     /// Installed tools in registry order.
@@ -806,6 +814,9 @@ struct HarnessInner {
     follow_tool_registry: bool,
     // Retain the original owner while an explicitly selected name is absent.
     selected_live_owners: BTreeMap<String, u64>,
+    // Explicit live selections carried across a full reload re-pin only to a
+    // later registration from the same host-derived source.
+    pending_live_selections: BTreeMap<String, String>,
     exact_resources: bool,
     reviewed_live: bool,
     require_native_durable: bool,
@@ -879,6 +890,7 @@ impl HarnessInner {
             .filter(|name| {
                 self.tools.iter().any(|t| {
                     t.tool.schema().name == **name
+                        && !self.pending_live_selections.contains_key(*name)
                         && (self.follow_tool_registry
                             || t.tool.live_registration_owner()
                                 == self.selected_live_owners.get(*name).copied())
@@ -901,6 +913,7 @@ impl HarnessInner {
 
     fn select_tools(&mut self, names: Vec<String>, follow: bool) {
         self.selected_live_owners = Self::live_owners(&self.tools, &names);
+        self.pending_live_selections.clear();
         self.active_tool_names = names;
         self.follow_tool_registry = follow || self.active_tool_names.is_empty();
     }
@@ -1318,26 +1331,14 @@ impl AgentHarness {
             skill_execution_env: None,
             model: options.model,
             thinking_level: options.thinking_level,
-            follow_tool_registry: options.active_tool_names.is_empty()
-                || options
-                    .tools
-                    .iter()
-                    .all(|t| options.active_tool_names.contains(&t.tool.schema().name)),
+            follow_tool_registry: options.active_tool_names.is_empty(),
             selected_live_owners: HarnessInner::live_owners(
                 &options.tools,
                 &options.active_tool_names,
             ),
             live_prompts: false,
-            active_tool_names: if !options.active_tool_names.is_empty()
-                && options
-                    .tools
-                    .iter()
-                    .all(|t| options.active_tool_names.contains(&t.tool.schema().name))
-            {
-                discovery::defaults(&options.tools)
-            } else {
-                options.active_tool_names
-            },
+            active_tool_names: options.active_tool_names,
+            pending_live_selections: BTreeMap::new(),
             exact_resources: false,
             reviewed_live: false,
             require_native_durable: options.require_native_durable,
@@ -2843,6 +2844,23 @@ impl AgentHarness {
         Ok(inner.tools.clone())
     }
 
+    /// Keep a materialized all-tools selection in sync with later registry
+    /// additions. Explicit selections stay frozen unless they are empty.
+    pub fn set_follow_tool_registry(&self, follow: bool) -> HarnessResult<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        if inner.exact_resources {
+            return Err(HarnessError::io("exact resources are sealed"));
+        }
+        inner.follow_tool_registry = follow || inner.active_tool_names.is_empty();
+        if follow && !inner.active_tool_names.is_empty() {
+            inner.active_tool_names = discovery::defaults(&inner.tools);
+        }
+        Ok(())
+    }
+
     /// Read installed tools and both views of their selection atomically.
     pub fn tool_registry_snapshot(&self) -> HarnessResult<ToolRegistrySnapshot> {
         let inner = self.inner.lock().unwrap();
@@ -2982,6 +3000,34 @@ impl AgentHarness {
             inner.selected_live_owners = HarnessInner::live_owners(&tools, &active);
             inner.active_tool_names = active;
             inner.follow_tool_registry = false;
+        } else {
+            for candidate in &tools {
+                let name = &candidate.tool.schema().name;
+                let Some(expected_source) = inner.pending_live_selections.get(name).cloned() else {
+                    continue;
+                };
+                if !inner.active_tool_names.contains(name)
+                    || inner.selected_live_owners.contains_key(name)
+                {
+                    continue;
+                }
+                match (
+                    candidate.tool.live_registration_owner(),
+                    candidate.tool.live_registration_source(),
+                ) {
+                    (Some(owner), Some(source)) if source == expected_source => {
+                        inner.selected_live_owners.insert(name.clone(), owner);
+                        inner.pending_live_selections.remove(name);
+                    }
+                    (Some(_), _) | (None, _) => {
+                        // A rejected continuation must not match an unowned static binding.
+                        inner.pending_live_selections.remove(name);
+                        inner
+                            .active_tool_names
+                            .retain(|candidate| candidate != name);
+                    }
+                }
+            }
         }
         // Leave explicit lists intact, including temporarily absent names.
         // snapshot_config intersects them with the registry. Pruning the last
@@ -3022,6 +3068,24 @@ impl AgentHarness {
         system_prompt: Option<String>,
         live_prompts: bool,
     ) -> HarnessResult<()> {
+        self.set_tools_and_prompt_with_continuations(
+            tools,
+            active_names,
+            system_prompt,
+            live_prompts,
+            &[],
+        )
+        .await
+    }
+
+    pub async fn set_tools_and_prompt_with_continuations(
+        &self,
+        tools: Vec<HarnessTool>,
+        active_names: Option<Vec<String>>,
+        system_prompt: Option<String>,
+        live_prompts: bool,
+        continue_live_selections: &[LiveSelectionContinuation],
+    ) -> HarnessResult<()> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err(HarnessError::closed());
@@ -3035,6 +3099,15 @@ impl AgentHarness {
         let active = active_names.unwrap_or_else(|| discovery::defaults(&tools));
         let retired = std::mem::replace(&mut inner.tools, tools);
         inner.select_tools(active, follow);
+        for continuation in continue_live_selections {
+            if inner.active_tool_names.contains(&continuation.name)
+                && !inner.selected_live_owners.contains_key(&continuation.name)
+            {
+                inner
+                    .pending_live_selections
+                    .insert(continuation.name.clone(), continuation.source.clone());
+            }
+        }
         inner.system_prompt = system_prompt;
         inner.live_prompts = live_prompts;
         drop(inner);
@@ -3100,6 +3173,9 @@ impl AgentHarness {
         // Only a new explicit selection may change its pinned owner.
         for tool in &incoming {
             inner.selected_live_owners.remove(&tool.tool.schema().name);
+            inner
+                .pending_live_selections
+                .remove(&tool.tool.schema().name);
         }
         let retired = std::mem::replace(&mut inner.tools, tools);
         inner.active_tool_names = active.clone();
@@ -5972,7 +6048,7 @@ impl AgentHarness {
             signal.clone(),
             Arc::clone(&context_write_error),
         ));
-        if let Some(discovery) = discovery {
+        if let Some(discovery) = discovery.clone() {
             config.after_tool_results = Some(
                 discovery.bind(
                     &mut agent_context.tools,
@@ -6046,11 +6122,16 @@ impl AgentHarness {
         let result = loop {
             // An attempt owns its history. A retry reloads the durable branch
             // below, so retaining a deep copy of these messages is unnecessary.
-            let attempt_context = AgentContext {
+            let mut attempt_context = AgentContext {
                 system_prompt: agent_context.system_prompt.clone(),
                 messages: std::mem::take(&mut agent_context.messages),
                 tools: agent_context.tools.clone(),
             };
+            if retry_attempt > 0 {
+                if let Some(run) = &discovery {
+                    run.restore(&mut attempt_context);
+                }
+            }
             // Entering from an assistant runs that message's tools as its very
             // first action, which is exactly why it is never retried (see below).
             let attempt_result = if from_assistant {
