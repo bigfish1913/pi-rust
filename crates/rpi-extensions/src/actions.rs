@@ -1000,6 +1000,7 @@ pub struct ActionBridge {
     tool_program: Option<Arc<rpi_agent::tool_program::ToolProgram>>,
     stdio: crate::StdioLifecycle,
     plugin_identity: Option<(u64, String)>,
+    plugin_source: Option<String>,
     component_owners: Arc<std::sync::Mutex<Vec<u64>>>,
     /// Captured at build time from a thread running the target runtime.
     pub(crate) runtime: Handle,
@@ -1111,6 +1112,7 @@ impl ActionBridge {
             tool_program,
             stdio: self.stdio.clone(),
             plugin_identity: self.plugin_identity.clone(),
+            plugin_source: self.plugin_source.clone(),
             component_owners: self.component_owners.clone(),
             runtime: self.runtime.clone(),
             host: self.host.clone(),
@@ -1185,6 +1187,7 @@ impl ActionBridge {
             execution_context: None,
             stdio: crate::StdioLifecycle::default(),
             plugin_identity: None,
+            plugin_source: None,
             component_owners: Arc::new(std::sync::Mutex::new(Vec::new())),
             runtime,
             host,
@@ -1227,6 +1230,7 @@ impl ActionBridge {
             execution_context: None,
             stdio: crate::StdioLifecycle::default(),
             plugin_identity: None,
+            plugin_source: None,
             component_owners: Arc::new(std::sync::Mutex::new(Vec::new())),
             runtime,
             host,
@@ -1255,6 +1259,7 @@ impl ActionBridge {
             execution_context: None,
             stdio: crate::StdioLifecycle::default(),
             plugin_identity: None,
+            plugin_source: None,
             component_owners: Arc::new(std::sync::Mutex::new(Vec::new())),
             runtime,
             host,
@@ -1267,7 +1272,12 @@ impl ActionBridge {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn for_plugin(&self, name: &str) -> Arc<Self> {
+        self.for_plugin_with_source(name, name)
+    }
+
+    pub(crate) fn for_plugin_with_source(&self, name: &str, source: &str) -> Arc<Self> {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let owner = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         self.component_owners
@@ -1281,6 +1291,7 @@ impl ActionBridge {
             component_owners: self.component_owners.clone(),
             stdio: self.stdio.clone(),
             plugin_identity: Some((owner, name.to_owned())),
+            plugin_source: Some(source.to_owned()),
             runtime: self.runtime.clone(),
             host: self.host.clone(),
             reload: self.reload.clone(),
@@ -1354,6 +1365,13 @@ impl ActionBridge {
             return None;
         }
         self.plugin_identity.as_ref().map(|(id, _)| *id)
+    }
+
+    pub(crate) fn live_tool_source(&self) -> Option<&str> {
+        if self.invocation.is_some() || !self.is_active() {
+            return None;
+        }
+        self.plugin_source.as_deref()
     }
 
     pub(crate) fn retire_live_tools(&self) {

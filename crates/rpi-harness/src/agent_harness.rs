@@ -31,7 +31,7 @@
 //! `RunOutcome::Suspended` (the operation stays open until `resume`). All
 //! rejections are `Result<T, HarnessError>`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -771,6 +771,14 @@ pub struct PendingResume {
 /// effects while the user only ever sees a crash.
 pub const MAX_RESUME_ATTEMPTS: u32 = 3;
 
+/// Explicit live selection that may re-pin to a matching registration after
+/// a full reload. Provenance must match exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveSelectionContinuation {
+    pub name: String,
+    pub source: String,
+}
+
 /// Registry and selection observed under the same lock as live refresh.
 pub struct ToolRegistrySnapshot {
     /// Installed tools in registry order.
@@ -805,9 +813,9 @@ struct HarnessInner {
     follow_tool_registry: bool,
     // Retain the original owner while an explicitly selected name is absent.
     selected_live_owners: BTreeMap<String, u64>,
-    // Explicit live selections carried across a full reload re-pin to the next
-    // live registration of the same name.
-    pending_live_selections: BTreeSet<String>,
+    // Explicit live selections carried across a full reload re-pin only to a
+    // later registration from the same host-derived source.
+    pending_live_selections: BTreeMap<String, String>,
     exact_resources: bool,
     require_native_durable: bool,
     experimental_durable: Option<crate::durable::ExperimentalDurablePolicy>,
@@ -1319,7 +1327,7 @@ impl AgentHarness {
                 &options.tools,
                 &options.active_tool_names,
             ),
-            pending_live_selections: BTreeSet::new(),
+            pending_live_selections: BTreeMap::new(),
             active_tool_names: options.active_tool_names,
             exact_resources: false,
             require_native_durable: options.require_native_durable,
@@ -2927,12 +2935,24 @@ impl AgentHarness {
         }
         for candidate in &tools {
             let name = &candidate.tool.schema().name;
-            if let Some(owner) = candidate.tool.live_registration_owner() {
-                if inner.pending_live_selections.contains(name)
-                    && inner.active_tool_names.contains(name)
-                    && !inner.selected_live_owners.contains_key(name)
-                {
+            let Some(expected_source) = inner.pending_live_selections.get(name).cloned() else {
+                continue;
+            };
+            if !inner.active_tool_names.contains(name)
+                || inner.selected_live_owners.contains_key(name)
+            {
+                continue;
+            }
+            match (
+                candidate.tool.live_registration_owner(),
+                candidate.tool.live_registration_source(),
+            ) {
+                (Some(owner), Some(source)) if source == expected_source => {
                     inner.selected_live_owners.insert(name.clone(), owner);
+                    inner.pending_live_selections.remove(name);
+                }
+                (Some(_), _) | (None, _) => {
+                    // A different or unverifiable source claimed the name.
                     inner.pending_live_selections.remove(name);
                 }
             }
@@ -2976,7 +2996,7 @@ impl AgentHarness {
         tools: Vec<HarnessTool>,
         active_names: Option<Vec<String>>,
         system_prompt: Option<String>,
-        continue_live_selections: &[String],
+        continue_live_selections: &[LiveSelectionContinuation],
     ) -> HarnessResult<()> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
@@ -2992,11 +3012,13 @@ impl AgentHarness {
             .unwrap_or_else(|| tools.iter().map(|t| t.tool.schema().name.clone()).collect());
         let retired = std::mem::replace(&mut inner.tools, tools);
         inner.select_tools(active, follow);
-        for name in continue_live_selections {
-            if inner.active_tool_names.contains(name)
-                && !inner.selected_live_owners.contains_key(name)
+        for continuation in continue_live_selections {
+            if inner.active_tool_names.contains(&continuation.name)
+                && !inner.selected_live_owners.contains_key(&continuation.name)
             {
-                inner.pending_live_selections.insert(name.clone());
+                inner
+                    .pending_live_selections
+                    .insert(continuation.name.clone(), continuation.source.clone());
             }
         }
         inner.system_prompt = system_prompt;

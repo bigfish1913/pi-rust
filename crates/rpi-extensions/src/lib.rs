@@ -281,11 +281,23 @@ impl HostApi {
     pub fn with_action_bridge(
         name: impl Into<String>,
         registry: ExtensionRegistry,
+        diagnostics: Arc<dyn PluginDiagnostics>,
+        action_bridge: Arc<ActionBridge>,
+    ) -> Arc<Self> {
+        let name = name.into();
+        Self::with_action_bridge_source(name.clone(), name, registry, diagnostics, action_bridge)
+    }
+
+    pub(crate) fn with_action_bridge_source(
+        name: impl Into<String>,
+        source: impl Into<String>,
+        registry: ExtensionRegistry,
         _diagnostics: Arc<dyn PluginDiagnostics>,
         action_bridge: Arc<ActionBridge>,
     ) -> Arc<Self> {
         let name = name.into();
-        let action_bridge = action_bridge.for_plugin(&name);
+        let source = source.into();
+        let action_bridge = action_bridge.for_plugin_with_source(&name, &source);
         Arc::new(Self {
             lifecycle: Mutex::new(Vec::new()),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
@@ -604,7 +616,10 @@ extern "C" fn trampoline_register_tool_live(
             plugin_free_string,
             runtime_handle: Some(host_handle as usize),
         });
-        bridge.live_tools().register(owner, tool, handle)
+        let source = bridge.live_tool_source().map(str::to_owned);
+        bridge
+            .live_tools()
+            .register_with_source(owner, source.as_deref(), tool, handle)
     })
 }
 

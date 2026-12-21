@@ -351,10 +351,17 @@ fn register_library(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "<unknown-plugin>".to_string());
 
+    // Host-derived provenance: the canonical library path survives reloads of
+    // the same file while distinguishing another library claiming a tool name.
+    let source_identity = std::fs::canonicalize(&path)
+        .unwrap_or_else(|_| path.clone())
+        .to_string_lossy()
+        .into_owned();
     // 3. Build a fresh registry + HostApi + vtable for this plugin.
     let host_api = match action_bridge {
-        Some(bridge) => HostApi::with_action_bridge(
+        Some(bridge) => HostApi::with_action_bridge_source(
             plugin_name.clone(),
+            source_identity,
             registry,
             Arc::clone(&diagnostics),
             bridge,

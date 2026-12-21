@@ -8,6 +8,7 @@ use rpi_ai::types::{Schema, Tool};
 
 struct ProbeTool {
     owner: Option<u64>,
+    source: Option<String>,
     schema: Tool,
 }
 
@@ -18,6 +19,9 @@ impl AgentTool for ProbeTool {
     }
     fn live_registration_owner(&self) -> Option<u64> {
         self.owner
+    }
+    fn live_registration_source(&self) -> Option<&str> {
+        self.source.as_deref()
     }
     fn label(&self) -> &str {
         "probe"
@@ -38,8 +42,13 @@ fn probe_tool(name: &str) -> HarnessTool {
 }
 
 fn owned_probe(name: &str, owner: Option<u64>) -> HarnessTool {
+    owned_probe_from(name, owner, None)
+}
+
+fn owned_probe_from(name: &str, owner: Option<u64>, source: Option<&str>) -> HarnessTool {
     HarnessTool::new(Arc::new(ProbeTool {
         owner,
+        source: source.map(str::to_owned),
         schema: Tool {
             name: name.to_string(),
             description: "probe".to_string(),
@@ -521,20 +530,26 @@ async fn explicit_follow_flag_tracks_live_and_controller_tools() {
 }
 
 #[tokio::test]
-async fn reload_live_selection_re_pins_only_the_next_live_owner() {
+async fn reload_live_selection_re_pins_same_source_only() {
     let harness = harness().await;
     harness
         .set_tools_and_system_prompt_with_live_continuations(
             vec![],
             Some(vec!["query".into()]),
             None,
-            &["query".into()],
+            &[LiveSelectionContinuation {
+                name: "query".into(),
+                source: "/plugins/a.dll".into(),
+            }],
         )
         .await
         .unwrap();
     assert_eq!(effective(&harness), serde_json::json!([]));
     harness
-        .replace_live_tools(&[], vec![owned_probe("query", Some(9))])
+        .replace_live_tools(
+            &[],
+            vec![owned_probe_from("query", Some(9), Some("/plugins/a.dll"))],
+        )
         .unwrap();
     assert_eq!(effective(&harness), serde_json::json!(["query"]));
     let current = harness
@@ -547,8 +562,47 @@ async fn reload_live_selection_re_pins_only_the_next_live_owner() {
     harness
         .replace_live_tools(
             &[Arc::downgrade(&current.tool)],
-            vec![owned_probe("query", Some(10))],
+            vec![owned_probe_from("query", Some(10), Some("/plugins/a.dll"))],
         )
         .unwrap();
     assert_eq!(effective(&harness), serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn reload_live_selection_ignores_a_different_or_missing_source() {
+    for source in [Some("/plugins/b.dll"), None] {
+        let harness = harness().await;
+        harness
+            .set_tools_and_system_prompt_with_live_continuations(
+                vec![],
+                Some(vec!["query".into()]),
+                None,
+                &[LiveSelectionContinuation {
+                    name: "query".into(),
+                    source: "/plugins/a.dll".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        harness
+            .replace_live_tools(&[], vec![owned_probe_from("query", Some(9), source)])
+            .unwrap();
+        assert_eq!(effective(&harness), serde_json::json!([]));
+        // The mismatched source consumed the continuation; a later matching
+        // registration still requires a fresh explicit selection.
+        let current = harness
+            .get_tools()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|tool| tool.tool.schema().name == "query")
+            .unwrap();
+        harness
+            .replace_live_tools(
+                &[Arc::downgrade(&current.tool)],
+                vec![owned_probe_from("query", Some(10), Some("/plugins/a.dll"))],
+            )
+            .unwrap();
+        assert_eq!(effective(&harness), serde_json::json!([]));
+    }
 }
