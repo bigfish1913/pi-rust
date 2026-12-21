@@ -172,10 +172,16 @@ By default, stdin EOF lets an already accepted prompt finish. A controller that
 owns a `rpi --mode rpc` child can set `RPI_RPC_CANCEL_ON_EOF=1` **in that child's
 environment** to cancel an accepted prompt on EOF instead. On Unix, such a
 child also shuts down when its parent exits, even if another process still
-holds the stdin pipe open. Only `1` enables the opt-in; the CLI consumes this
-setting so its tool subprocesses do not inherit it. Shared Host
-daemons do not bind their lifetime to the client that launched them; closing
-one Host socket only ends that connection's session.
+holds the stdin pipe open. Only `1` enables the opt-in. The CLI consumes this
+setting so its tool subprocesses do not inherit it.
+
+On Unix, `rpi --host --mode rpc` applies the same parent-exit opt-in to the
+stdio bridge. If its controller exits during startup, the bridge stops waiting
+for the Host handshake. For an open session it closes its request stream and
+waits for the Host to finish cancellation and release the session writer.
+The existing ten-second watchdog bounds this wait. A forced bridge exit does
+not prove that cleanup has finished. The shared Host and its other sessions
+remain available. Ordinary stdin EOF still forwards the Host's final replies.
 
 Ready also includes:
 

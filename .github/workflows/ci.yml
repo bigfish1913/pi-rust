@@ -380,6 +380,11 @@ jobs:
           python-version: '3.12'
       - name: Build native CLI
         run: cargo build -p rpi-cli --bin rpi --release --locked --target ${{ matrix.target }}
+      - name: Check macOS child reaping and Host writer release
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: >-
+          cargo test -p rpi-tools -p rpi-cli --test macos_child_wait --test local_host
+          --release --locked --target ${{ matrix.target }} -- reaps_
       - name: Start native CLI through linked external prefixes
         shell: bash
         run: |

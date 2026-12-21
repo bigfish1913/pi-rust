@@ -27,6 +27,8 @@ impl AiProvider for Probe {
     ) -> rpi_ai::AssistantMessageEventStream {
         {
             let mut seen = self.0.lock().unwrap();
+            assert!(!model.headers.as_ref().unwrap().contains_key("X-Delete"));
+            assert_eq!(model.headers.as_ref().unwrap()["X-Keep"], "keep");
             seen.calls += 1;
             seen.history = context.messages.as_ptr() as usize;
             seen.header = options
@@ -79,7 +81,13 @@ impl ProviderHooks for Hook {
             assert_eq!(pointer, context.messages.as_ptr() as usize);
             assert_eq!(model.id, "m");
             Some(SimpleStreamOptionsPatch {
-                headers: Some([("x-hook".into(), Some("awaited".into()))].into()),
+                headers: Some(
+                    [
+                        ("x-hook".into(), Some("awaited".into())),
+                        ("x-delete".into(), None),
+                    ]
+                    .into(),
+                ),
                 ..Default::default()
             })
         })
@@ -103,12 +111,19 @@ async fn request_waits_for_real_worker_then_applies_patch_without_copying_histor
         },
     )
     .unwrap();
-    let model = Model::new(
+    let mut model = Model::new(
         "m",
         "M",
         rpi_ai::Api::Faux,
         "awaited-probe",
         "http://localhost",
+    );
+    model.headers = Some(
+        [
+            ("X-Delete".into(), "old".into()),
+            ("X-Keep".into(), "keep".into()),
+        ]
+        .into(),
     );
     let context = Context::new(vec![rpi_ai::UserMessage::new(
         "large history".repeat(4096),
@@ -129,6 +144,7 @@ async fn request_waits_for_real_worker_then_applies_patch_without_copying_histor
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     release.send(()).unwrap();
     opening.await.result().await.unwrap();
+    assert_eq!(model.headers.unwrap()["X-Delete"], "old");
     let seen = seen.lock().unwrap();
     assert_eq!(seen.calls, 1);
     assert_eq!(seen.history, context.messages.as_ptr() as usize);

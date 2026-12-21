@@ -3334,6 +3334,18 @@ fn load_extensions_from_dirs(
     let agent_dir = home.root().ok();
     let (dirs, files) =
         registry_aware_extension_inputs(dirs, &args.extension, agent_dir.as_deref());
+    // Only ordinary discovery may publish cached declarations. Exact selections
+    // and shared image isolation keep their existing eager validation.
+    if let (Some(root), None) = (&agent_dir, host_plugin_images) {
+        return rpi_extensions::load_session_cached(
+            &dirs,
+            &files,
+            diagnostics,
+            action_bridge,
+            host_guard,
+            &root.join("cache/plugin-tools-v1"),
+        );
+    }
     load_extension_inputs(
         &dirs,
         &files,

@@ -49,7 +49,7 @@ fn requires_auth_default() -> bool {
 
 /// Explicit system-prompt contributions, separate from the provider-facing
 /// schema. No snippet means the tool remains callable but is not listed.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ToolPromptMetadata {
     pub prompt_snippet: Option<String>,
@@ -101,10 +101,8 @@ impl ExtensionTool {
         }
     }
 
-    /// The plugin-side function handles backing this tool. `Copy` (fn pointers
-    /// + a `FreeStringFn`), so handing it out is free. Public so the host
-    /// (e.g. rpi-cli's session builder) can wrap a registered tool in a
-    /// [`PluginToolAdapter`](crate::PluginToolAdapter) outside this crate.
+    /// Pass this opaque binding and the session keepalive to the adapter.
+    /// Reading the binding does not load a deferred plugin.
     pub fn handle(&self) -> PluginToolHandle {
         self.handle
     }
@@ -233,7 +231,7 @@ pub struct ResourcesDiscoverHandler {
 unsafe impl Send for ResourcesDiscoverHandler {}
 unsafe impl Sync for ResourcesDiscoverHandler {}
 
-/// A registered `before_agent_start` handler (system-prompt transform). Same
+/// A registered prompt or provider-header JSON transform. Same
 /// ownership shape as [`ResourcesDiscoverHandler`]: the handler produces a
 /// **plugin-owned** `out` [`StbString`] the host reclaims via the plugin's own
 /// `plugin_free_string`, which therefore travels alongside. `user_data` is the
@@ -243,15 +241,18 @@ unsafe impl Sync for ResourcesDiscoverHandler {}
 /// callable from any thread and `user_data` is valid for the registry's
 /// lifetime; the host never frees `user_data`.
 #[derive(Clone, Copy)]
-pub struct BeforeAgentStartHandler {
+pub struct JsonTransformHandler {
     pub handler: BeforeAgentStartFn,
     pub plugin_free_string: FreeStringFn,
     pub user_data: *mut std::ffi::c_void,
 }
 // SAFETY: fn pointers + an opaque plugin pointer the plugin warrants is
 // thread-safe; the host only reads `user_data` through `handler`.
-unsafe impl Send for BeforeAgentStartHandler {}
-unsafe impl Sync for BeforeAgentStartHandler {}
+unsafe impl Send for JsonTransformHandler {}
+unsafe impl Sync for JsonTransformHandler {}
+
+pub type BeforeAgentStartHandler = JsonTransformHandler;
+pub type BeforeProviderHeadersHandler = JsonTransformHandler;
 
 /// A registered `tool_result` transform. Same ownership shape as
 /// [`BeforeAgentStartHandler`]: the plugin-owned `out` is reclaimed through the
@@ -442,6 +443,9 @@ pub fn platform_allows(platforms: &[String]) -> bool {
 /// collision (a later registration for an existing name is dropped, not an
 /// overwrite). Event handlers accumulate (multiple per tag — fan-out).
 pub struct ExtensionRegistry {
+    pub(crate) lazy_tools: bool,
+    /// Set by the loader only. A late registration cannot renegotiate stdio.
+    pub(crate) deferred_registration: bool,
     tools: Vec<ExtensionTool>,
     commands: Vec<RegisteredCommand>,
     flags: Vec<RegisteredFlag>,
@@ -461,6 +465,7 @@ pub struct ExtensionRegistry {
     /// returns the prompt to install), not a fire-and-forget event subscription,
     /// so it is not indexed by a tag. Chained in registration order.
     before_agent_start: Vec<BeforeAgentStartHandler>,
+    before_provider_headers: Vec<BeforeProviderHeadersHandler>,
     /// `tool_result` transforms, chained in registration order.
     tool_result: Vec<ToolResultHandler>,
     /// Autocomplete providers registered by plugins (pi's
@@ -513,6 +518,8 @@ impl ExtensionRegistry {
         let handlers: [Vec<RegisteredHandler>; EVENT_TAG_COUNT] =
             std::array::from_fn(|_| Vec::new());
         Self {
+            lazy_tools: false,
+            deferred_registration: false,
             tools: Vec::new(),
             commands: Vec::new(),
             flags: Vec::new(),
@@ -520,6 +527,7 @@ impl ExtensionRegistry {
             handlers,
             resources_discover: Vec::new(),
             before_agent_start: Vec::new(),
+            before_provider_headers: Vec::new(),
             tool_result: Vec::new(),
             autocomplete: Vec::new(),
             argument_suggesters: Vec::new(),
@@ -533,6 +541,10 @@ impl ExtensionRegistry {
             ephemeral_stdio_session: false,
             active: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    pub(crate) fn registered_tools(&self) -> &[ExtensionTool] {
+        &self.tools
     }
 
     /// Register a tool. Returns `true` if a **prior** tool of the same name was
@@ -763,6 +775,9 @@ impl ExtensionRegistry {
                 }
             }
         }
+        if let Some(lazy) = value.get("lazyTools").and_then(|v| v.as_bool()) {
+            self.lazy_tools = lazy;
+        }
         self.apply_declaration(priority, platforms);
         true
     }
@@ -799,6 +814,20 @@ impl ExtensionRegistry {
             user_data,
         });
         false
+    }
+
+    pub fn register_before_provider_headers(
+        &mut self,
+        handler: rpi_plugin_sdk::BeforeProviderHeadersFn,
+        plugin_free_string: FreeStringFn,
+        user_data: *mut std::ffi::c_void,
+    ) {
+        self.before_provider_headers
+            .push(BeforeProviderHeadersHandler {
+                handler,
+                plugin_free_string,
+                user_data,
+            });
     }
 
     /// Register a `tool_result` transform. Multiple handlers are kept and
@@ -981,6 +1010,7 @@ impl ExtensionRegistry {
             handlers,
             resources_discover: self.resources_discover.clone(),
             before_agent_start: self.before_agent_start.clone(),
+            before_provider_headers: self.before_provider_headers.clone(),
             tool_result: self.tool_result.clone(),
             autocomplete: self.autocomplete.clone(),
             argument_suggesters: self.argument_suggesters.clone(),
@@ -1069,6 +1099,8 @@ impl ExtensionRegistry {
             .append(&mut other.resources_discover);
         self.before_agent_start
             .append(&mut other.before_agent_start);
+        self.before_provider_headers
+            .append(&mut other.before_provider_headers);
         self.tool_result.append(&mut other.tool_result);
         self.autocomplete.append(&mut other.autocomplete);
         for suggester in other.argument_suggesters.drain(..) {
@@ -1158,6 +1190,7 @@ pub struct RegistrySnapshot {
     handlers: [Vec<RegisteredHandler>; EVENT_TAG_COUNT],
     resources_discover: Vec<ResourcesDiscoverHandler>,
     before_agent_start: Vec<BeforeAgentStartHandler>,
+    before_provider_headers: Vec<BeforeProviderHeadersHandler>,
     tool_result: Vec<ToolResultHandler>,
     autocomplete: Vec<RegisteredAutocompleteProvider>,
     argument_suggesters: Vec<ArgumentSuggester>,
@@ -1257,6 +1290,10 @@ impl RegistrySnapshot {
     /// no plugin registered a discovery handler.
     pub fn resources_discover(&self) -> &[ResourcesDiscoverHandler] {
         &self.resources_discover
+    }
+
+    pub fn before_provider_headers(&self) -> &[BeforeProviderHeadersHandler] {
+        &self.before_provider_headers
     }
 
     /// The `before_agent_start` system-prompt transformers, registration order.

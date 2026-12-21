@@ -30,7 +30,7 @@ async fn partials_arrive_while_the_foreign_poll_is_still_running() {
     RELEASE.store(false, Ordering::Release);
     let adapter = PluginToolAdapter::new(
         schema(),
-        PluginToolHandle {
+        PluginToolHandle::native(crate::tool::ToolFunctions {
             execute_fn: consume_execute,
             set_waker_fn: None,
             poll_fn: streaming_poll,
@@ -38,7 +38,7 @@ async fn partials_arrive_while_the_foreign_poll_is_still_running() {
             destroy_fn: noop,
             plugin_free_string: crate::host_free_string,
             runtime_handle: None,
-        },
+        }),
         PluginKeepalive::empty(),
     );
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

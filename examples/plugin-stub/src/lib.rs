@@ -686,6 +686,17 @@ rpi_plugin_sdk::export_plugin!(|api| {
         }
     }
 
+    // Run this fixture in static tool-only mode for lazy discovery tests.
+    if let Ok(lazy) = std::env::var("RPI_PLUGIN_STUB_LAZY_TOOLS") {
+        if lazy == "0" {
+            return 0;
+        }
+        let rc = api.declare.unwrap()(StbStringRef::from_str(r#"{"lazyTools":true}"#));
+        if rc != 0 || lazy != "mixed" {
+            return rc;
+        }
+    }
+
     if let Ok(command_name) = std::env::var("RPI_PLUGIN_STUB_COMMAND_NAME") {
         let Some(register_command) = api.register_command else {
             return 3;

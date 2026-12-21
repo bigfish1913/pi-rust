@@ -635,6 +635,31 @@ mod shell_jobs {
     }
 }
 
+/// Wait for one owned child, retaining Tokio's cancellation-safe wait semantics.
+/// On macOS a missed SIGCHLD must not strand a shell or a Host worker.
+/// The fallback uses a shared timer independent of the caller's Tokio drivers.
+pub async fn wait_for_child(
+    child: &mut tokio::process::Child,
+) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(target_os = "macos")]
+    {
+        // A missed SIGCHLD wakeup can leave a shared Host holding the session
+        // writer even after timeout or cancellation. Recheck only our child.
+        loop {
+            tokio::select! {
+                status = child.wait() => return status,
+                () = futures_timer::Delay::new(std::time::Duration::from_millis(500)) => {
+                    if let Some(status) = child.try_wait()? {
+                        return Ok(status);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    child.wait().await
+}
+
 // A tool or harness can drop exec before its cancellation branch is polled.
 // Own the process group until wait() has actually reaped the shell. The guard
 // must be synchronous: Drop runs while the async execution future is unwinding.
@@ -1499,7 +1524,7 @@ async fn drain_shell_pipe(
     cancel: Option<&CancellationToken>,
 ) {
     use tokio::io::AsyncReadExt;
-    use tokio::time::{timeout, Duration, Instant};
+    use tokio::time::{Duration, Instant};
 
     let Some(mut pipe) = pipe else { return };
     let mut buffer = [0u8; 8192];
@@ -1528,9 +1553,22 @@ async fn drain_shell_pipe(
                 return 0;
             }
             let started = Instant::now();
-            let result = timeout(drain_budget, &mut read).await;
+            // A descendant may hold a pipe open after its parent has exited.
+            // Even this final read must work on an I/O-only macOS runtime.
+            #[cfg(target_os = "macos")]
+            let count = tokio::select! {
+                biased;
+                result = &mut read => result.unwrap_or(0),
+                () = futures_timer::Delay::new(drain_budget) => 0,
+            };
+            #[cfg(not(target_os = "macos"))]
+            let count = tokio::time::timeout(drain_budget, &mut read)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(0);
             drain_budget = drain_budget.saturating_sub(started.elapsed());
-            result.ok().and_then(Result::ok).unwrap_or(0)
+            count
         };
         let count = tokio::select! {
             biased;
@@ -1774,7 +1812,7 @@ impl OsExecutionEnv {
                     }
                 };
                 tokio::select! {
-                    status = child.wait() => return status,
+                    status = wait_for_child(&mut child) => return status,
                     () = expired => timed_out = true,
                     () = cancelled => {}
                 }
@@ -1782,7 +1820,7 @@ impl OsExecutionEnv {
                 if let Some(pid) = child.id() {
                     kill_process_tree(pid).await;
                 }
-                child.wait().await
+                wait_for_child(&mut child).await
             };
             tokio::pin!(status_fut, stdout_task, stderr_task);
             let (mut stdout_done, mut stderr_done) = (false, false);

@@ -3,13 +3,10 @@
 //! rpi-ai's [`ProviderHooks`] slot, so every provider call fans the live
 //! request/response context out to the subscribed plugins.
 //!
-//! **Observer semantics (v1):** the SDK `EventHandlerFn` returns `i32` (no
-//! result payload), so a handler observes the request/response — it can record
-//! state, rotate an external token store, emit diagnostics — but cannot PATCH
-//! the live `SimpleStreamOptions`. The `before_request` hook therefore returns
-//! `None` (no patch); a future ABI extension (an `out` pointer on the handler)
-//! would unlock the patch path. The harness treats a `None` return as
-//! "leave opts untouched", so the observer path is safe.
+//! Event subscribers remain read-only. A separate registration can return a
+//! request-local header patch after observers have seen the original options.
+
+mod headers;
 
 use std::sync::{Arc, Mutex};
 
@@ -98,7 +95,7 @@ impl ExtensionProviderHooks {
         .iter()
         .any(|t| !snapshot.handlers_for(*t).is_empty());
         let transforms_prompt = !snapshot.before_agent_start().is_empty();
-        if !observes_events && !transforms_prompt {
+        if !observes_events && !transforms_prompt && snapshot.before_provider_headers().is_empty() {
             return None;
         }
         Some(Self {
@@ -175,11 +172,7 @@ impl ProviderHooks for ExtensionProviderHooks {
         forced.map(patch)
     }
 
-    /// Fan the planned request out to `BeforeProviderRequest` +
-    /// `BeforeProviderHeaders` subscribers. Returns `None` for the stream options
-    /// — observer-only (the event handler ABI has no result channel); a plugin's
-    /// influence on the *prompt* travels through [`Self::transform_context`]
-    /// instead.
+    /// Notify observers before applying separately registered header transforms.
     fn before_request(
         &self,
         model: &Model,
@@ -245,7 +238,7 @@ impl ProviderHooks for ExtensionProviderHooks {
             EventTag::BeforeProviderHeaders,
             &headers.to_string(),
         );
-        None
+        self.transform_headers(model, opts)
     }
 
     /// Fan the terminal assistant message out to `AfterProviderResponse`
