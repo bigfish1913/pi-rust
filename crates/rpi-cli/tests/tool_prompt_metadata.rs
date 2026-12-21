@@ -1,6 +1,6 @@
 //! Build `plugin-stub` before running this test to exercise the real native ABI.
 use rpi_cli::args::Args;
-use rpi_cli::session::{build, reload_extension_resources};
+use rpi_cli::session::{build, reload_extension_resources, reload_extension_resources_preserving};
 
 #[test]
 fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
@@ -202,6 +202,10 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 );
                 invoke(&echo, "batch").await.unwrap();
                 let registered = wait_for_live(&harness, "live_echo", true).await.unwrap();
+                assert!(
+                    registered.live_registration_source().is_some(),
+                    "batch registrations carry the same source proof as individual registrations"
+                );
                 let snapshot = harness.tool_registry_snapshot().unwrap();
                 assert_eq!(snapshot.effective, ["echo", "live_echo"]);
                 assert_eq!(
@@ -308,7 +312,7 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 assert_ne!(replacement, original);
                 assert_eq!(probe_identity(&peer).await, other);
 
-                // Only the static selection can survive a new registration owner.
+                // An explicit mixed selection can re-pin only the same library.
                 harness
                     .lane("main")
                     .set_active_tools(vec!["echo".into(), "live_echo".into()])
@@ -321,11 +325,15 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
             drop(tools);
 
             // Rebuild from the current extension snapshot, not cached prompt metadata.
-            let outcome = reload_extension_resources(&harness, &context).await;
+            let outcome = if previous.is_some() {
+                reload_extension_resources_preserving(&harness, &context, &[]).await
+            } else {
+                reload_extension_resources(&harness, &context).await
+            };
             assert!(!outcome.had_errors, "{}", outcome.summary);
-            if let Some((next, owner, replacement)) = previous {
+            if let Some((ref next, owner, replacement)) = previous {
                 wait_for_live(&harness, "live_echo", false).await;
-                assert!(invoke(&next, "echo")
+                assert!(invoke(next, "echo")
                     .await
                     .unwrap_err()
                     .contains("no longer registered"));
@@ -342,8 +350,9 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 assert_ne!(probe_identity(&fresh_live).await, replacement);
                 assert_eq!(
                     harness.tool_registry_snapshot().unwrap().effective,
-                    ["echo"]
+                    ["echo", "live_echo"]
                 );
+                invoke(&fresh_live, "echo").await.unwrap();
                 harness.lane("main").set_active_tools(vec![]).await.unwrap();
             }
             let prompt = harness.get_system_prompt().await.unwrap().unwrap();
