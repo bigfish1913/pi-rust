@@ -1307,11 +1307,9 @@ fn require_published_release<'a>(previous: Option<&'a Receipt>, name: &str) -> R
 
 fn mutate(root: &Path, o: &Options, release: Option<&str>) -> Result<Value> {
     let installing = o.op == "install";
-    let _lease = if installing {
-        shared_lease(root)?
-    } else {
-        mutation_lease(root)?
-    };
+    // Two installers can share the scope lease. Inspect the journal only
+    // after acquiring publication ownership, when no writer can be mid-commit.
+    let _lease = Lease::acquire(root, !installing, true)?.ok_or("missing resource lease")?;
     let _publication = if installing {
         publication_lease(root, true, true)?
     } else {
