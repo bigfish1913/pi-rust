@@ -58,19 +58,17 @@ fn valid_name(name: &str) -> bool {
 // plugin libraries or exposing a pointer or live registration token on the wire.
 struct Binding {
     tool: Weak<dyn AgentTool>,
-    session: String,
     id: String,
 }
 impl Binding {
-    fn new(tool: &Arc<dyn AgentTool>, session: &str) -> Self {
+    fn new(tool: &Arc<dyn AgentTool>) -> Self {
         Self {
             tool: Arc::downgrade(tool),
-            session: session.to_owned(),
             id: format!("{:x}", Sha256::digest(uuid::Uuid::new_v4().as_bytes())),
         }
     }
-    fn matches(&self, tool: &Arc<dyn AgentTool>, session: &str) -> bool {
-        self.session == session && self.tool.ptr_eq(&Arc::downgrade(tool))
+    fn matches(&self, tool: &Arc<dyn AgentTool>) -> bool {
+        self.tool.ptr_eq(&Arc::downgrade(tool))
     }
 }
 
@@ -80,6 +78,7 @@ const MAX_IDS: usize = 4096;
 const MAX_RESULTS: usize = 32;
 #[derive(Default)]
 pub(crate) struct Calls {
+    binding_id: String,
     bindings: HashMap<String, Binding>,
     active: Option<(String, CancellationToken)>,
     used: HashSet<uuid::Uuid>,
@@ -95,6 +94,14 @@ impl Drop for Calls {
 }
 
 impl Calls {
+    /// Cancellation requests do not release admission. The task drops its
+    /// receipt reference only after the tool and its background work drain.
+    pub(crate) fn pending(&self) -> bool {
+        self.results
+            .back()
+            .is_some_and(|(_, receipt)| receipt.get().is_none() && Arc::strong_count(receipt) > 1)
+    }
+
     pub(crate) fn dispatch(
         &mut self,
         harness: &AgentHarness,
@@ -108,6 +115,17 @@ impl Calls {
             .ok_or("missing request id")?;
         let request: Request =
             serde_json::from_value(msg).map_err(|_| "invalid session tool request")?;
+        let binding_id = harness.session().binding_id();
+        if self.binding_id != binding_id {
+            if let Some((_, signal)) = self.active.take() {
+                signal.cancel();
+            }
+            self.bindings.clear();
+            self.results.clear();
+            // `used` belongs to the connection. Losing access to a receipt
+            // must never allow a second admission of the same call ID.
+            self.binding_id.clone_from(&binding_id);
+        }
         match request {
             Request::List { names } => {
                 if names.is_empty()
@@ -121,15 +139,14 @@ impl Calls {
                 let mut truncated = false;
                 self.bindings
                     .retain(|_, binding| binding.tool.strong_count() > 0);
-                let session = harness.session_id();
                 for tool in harness.session_tools(&names).map_err(|e| e.to_string())? {
                     let schema = tool.schema();
                     let binding = self
                         .bindings
                         .entry(schema.name.clone())
-                        .or_insert_with(|| Binding::new(&tool, &session));
-                    if !binding.matches(&tool, &session) {
-                        *binding = Binding::new(&tool, &session);
+                        .or_insert_with(|| Binding::new(&tool));
+                    if !binding.matches(&tool) {
+                        *binding = Binding::new(&tool);
                     }
                     let item = json!({"name":schema.name,"schemaId":binding.id,"parameters":schema.parameters,"description":schema.description});
                     let bytes = item.to_string().len() + 1;
@@ -169,12 +186,7 @@ impl Calls {
                 schema_id: expected,
                 arguments,
             } => {
-                if busy
-                    || self
-                        .active
-                        .as_ref()
-                        .is_some_and(|(_, signal)| !signal.is_cancelled())
-                {
+                if busy || self.pending() {
                     return Err("session busy".into());
                 }
                 let uuid = uuid::Uuid::parse_str(&call_id).map_err(|_| "invalid callId")?;
@@ -193,12 +205,11 @@ impl Calls {
                 let mut tools = harness
                     .session_tools(std::slice::from_ref(&name))
                     .map_err(|e| e.to_string())?;
-                let session = harness.session_id();
                 if tools.len() != 1
                     || !self
                         .bindings
                         .get(&name)
-                        .is_some_and(|b| b.id == expected && b.matches(&tools[0], &session))
+                        .is_some_and(|b| b.id == expected && b.matches(&tools[0]))
                 {
                     return Err("tool unavailable or changed".into());
                 }
@@ -220,9 +231,11 @@ impl Calls {
                 let output = out.clone();
                 let task = tokio::spawn(async move {
                     let result = owner
-                        .call_session_tool(call, tool, session, signal.clone())
+                        .call_bound_session_tool(call, tool, binding_id.clone(), signal.clone())
                         .await;
-                    let data = if signal.is_cancelled() {
+                    let data = if owner.session().binding_id() != binding_id {
+                        Err("tool session changed".to_string())
+                    } else if signal.is_cancelled() {
                         Ok(json!({"callId":call_id,"cancelled":true}))
                     } else {
                         result
