@@ -952,10 +952,16 @@ impl RuntimeActionHost for HarnessActionHost {
         Ok(serde_json::Value::Null)
     }
 
-    async fn get_active_tools(
-        &self,
-        _args: serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
+    async fn get_active_tools(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        if args["includeMetadata"] == true {
+            let registry = self
+                .harness()?
+                .tool_registry_snapshot()
+                .map_err(|e| e.to_string())?;
+            return Ok(
+                serde_json::json!({"tools":registry.selected, "catalog":registry.catalog(args["liveOnly"]==true,args["includeSchemas"]==true)}),
+            );
+        }
         let lane = self.harness()?.lane("main");
         let tools = lane.get_active_tools().await.map_err(|e| e.to_string())?;
         Ok(serde_json::json!({ "tools": tools }))

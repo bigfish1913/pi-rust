@@ -38,22 +38,14 @@ pub(super) async fn current_capabilities(
 /// prompt-template registry) does not trigger a second resource scan.
 pub(super) async fn capabilities_from_resources(
     harness: &AgentHarness,
-    lane: &Arc<dyn AgentLane>,
+    _lane: &Arc<dyn AgentLane>,
     resources: &rpi_harness::types::AgentHarnessResources,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mut active_tools = lane.get_active_tools().await.unwrap_or_default();
-    // AgentHarness uses an empty active-name list as the default "all tools"
-    // state. Do not expose that implementation sentinel as `Tools (0) none`
-    // in the welcome banner.
-    if active_tools.is_empty() {
-        active_tools = harness
-            .get_tools()
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|tool| tool.tool.schema().name.clone())
-            .collect();
-    }
+    // Empty overrides follow activation defaults, which can exclude live tools.
+    let active_tools = harness
+        .tool_registry_snapshot()
+        .map(|registry| registry.effective)
+        .unwrap_or_default();
     let skills: Vec<String> = resources
         .skills
         .as_deref()

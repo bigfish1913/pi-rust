@@ -2325,7 +2325,7 @@ where
             }
             "get_available_thinking_levels" => Ok(rpc_get_available_thinking_levels(&lane).await),
             "set_thinking_level" => rpc_set_thinking_level(&lane, &msg).await,
-            "get_available_tools" => rpc_get_available_tools(harness),
+            "get_available_tools" => rpc_get_available_tools(harness, &msg),
             "set_active_tools" => {
                 let result = rpc_set_active_tools(&lane, &msg).await;
                 controller_selected_tools |= result.is_ok();
@@ -3989,10 +3989,15 @@ async fn rpc_configure_external_tools(
     Ok(serde_json::json!({"tools": names, "activeTools": active}))
 }
 
-fn rpc_get_available_tools(harness: &AgentHarness) -> Result<serde_json::Value, String> {
+fn rpc_get_available_tools(
+    harness: &AgentHarness,
+    args: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
     let registry = harness
         .tool_registry_snapshot()
         .map_err(|e| e.to_string())?;
+    let catalog = (args["includeMetadata"] == true)
+        .then(|| registry.catalog(args["liveOnly"] == true, args["includeSchemas"] == true));
     let editable = !registry.exact;
     let effective = registry.effective;
     let active = if editable {
@@ -4005,12 +4010,16 @@ fn rpc_get_available_tools(harness: &AgentHarness) -> Result<serde_json::Value, 
         .iter()
         .map(|tool| tool.tool.schema().name.clone())
         .collect::<Vec<_>>();
-    Ok(serde_json::json!({
+    let mut response = serde_json::json!({
         "tools": tools,
         "activeTools": active,
         "effectiveActiveTools": effective,
         "toolsEditable": editable
-    }))
+    });
+    if let Some(catalog) = catalog {
+        response["catalog"] = catalog;
+    }
+    Ok(response)
 }
 
 fn rpc_model_id(msg: &serde_json::Value) -> Option<&str> {

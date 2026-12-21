@@ -152,6 +152,46 @@ rpi_plugin_sdk::export_plugin!(|api| {
 返回的新正整数令牌替换旧令牌。失败时保留原绑定。旧宿主缺少更新槽位时返回
 `REGISTER_TOOL_LIVE_UNSUPPORTED`。先注销再注册会产生空档，不能保证失败时保留原工具。
 
+### 批量发布和按需搜索
+
+使用 SDK 默认的 `json` 功能时，`replace_live_tools` 可一次撤销和发布多项定义。每批共用一组
+生命周期回调。下面的插件把一个工具设为按需搜索，把另一个工具留给用户手动启用。
+
+```rust
+let definitions = [
+    serde_json::json!({
+        "name":"lookup_order", "description":"按订单编号查询状态",
+        "parameters":{"type":"object", "properties":{"id":{"type":"string"}}, "required":["id"]},
+        "exposure":"deferred", "promptSnippet":"查询订单状态",
+        "promptGuidelines":["调用 lookup_order 前确认订单编号。"]
+    }),
+    serde_json::json!({
+        "name":"order_report", "description":"生成订单报告",
+        "parameters":{"type":"object"}, "defaultActive":false
+    }),
+];
+let tokens = rpi_plugin_sdk::replace_live_tools(
+    &api, &[], &definitions, execute, poll, cancel, destroy,
+)?;
+```
+
+第二个参数列出本次要撤销的旧令牌。空数组表示只新增，定义数组为空则只撤销。成功时按定义顺序
+返回新令牌，未列出的工具保持不变。重复名称、其他实例的令牌、无效字段或超出配额会拒绝整批。
+批量 JSON 最多 1 MiB，每会话最多 128 个动态工具，定义含提示单项最多 64 KiB，合计最多 512 KiB。
+旧宿主缺少批量接口时返回 `REGISTER_TOOL_LIVE_UNSUPPORTED`。插件应保留原调度表，避免逐条重试造成部分生效。
+
+`defaultActive` 默认开启。设为 `false` 后工具保留在目录中，可用 `/tools` 或 `SetActiveTools`
+显式启用。`exposure` 默认 `direct`。设为 `deferred` 后，模型先调用 `tool_search`，例如
+`{"query":"lookup_order","limit":1}`。搜索按名称和描述匹配，默认返回 5 项，最多 8 项。
+只有成功搜索命中的工具会从下一次模型请求起加载参数定义和提示，作用域限本次运行。提示只加入
+宿主生成的系统提示，显式指定的系统提示保持原样。工具白名单须同时允许 `tool_search` 和候选工具。
+禁用搜索不会将候选工具改成直接暴露。调用仍经过参数校验和审批。
+
+查询时在 RPC `get_available_tools` 或插件 `GetActiveTools` 参数中传 `{"includeMetadata":true}`，
+可从 `catalog` 读取工具来源、激活状态、默认选择、暴露方式和是否可搜索。`liveOnly` 限定动态工具，
+`includeSchemas` 增加参数定义。`active` 指允许参与运行，按需工具在搜索前不会向模型声明。
+动态工具的 `ownerId` 标识本次插件注册实例。受限的调用上下文只能查询自身范围内的名称。
+
 ### 可选：共享插件映像
 
 Unix 上的 `rpi --host [area]` 在同一区域的 Host 进程内并发运行多个独立会话。

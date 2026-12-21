@@ -1558,6 +1558,7 @@ pub async fn build_prepared(
         None => AgentHarness::create(options).await,
     }
     .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
+    harness.enable_live_prompts(prompt_sources.generated);
     harness.set_skill_execution_env(env_dyn);
     harness.set_compaction_model_overrides(saved_settings.compaction_model_overrides());
     harness_create.finish();
@@ -1847,8 +1848,7 @@ impl LiveToolRefresher {
         }
         let tools = live_extension_tools(&session, &previous.args, &self.tool_context);
         let next = AppliedLiveTools::new(previous.args.clone(), revision, &tools);
-        // Live schemas have no prompt snippets or guidelines and cannot
-        // shadow static tools. The composed prompt is therefore unchanged.
+        // The harness derives live hints from this same registry snapshot.
         harness
             .replace_live_tools(&previous.bindings, tools)
             .map_err(|e| e.to_string())?;
@@ -2911,7 +2911,7 @@ where
     }
 
     if let Err(error) = harness
-        .set_tools_and_system_prompt(tools, active, Some(system_prompt))
+        .set_tools_and_prompt_policy(tools, active, Some(system_prompt), prompt_sources.generated)
         .await
     {
         return ReloadOutcome {
@@ -3561,6 +3561,7 @@ fn merge_extension_tools(
 
 fn live_tool_allowed(name: &str, args: &Args) -> bool {
     tool_name_allowed(name, args)
+        && name != rpi_harness::agent_harness::SEARCH_NAME
         && builtin_tools::get(name).is_none()
         && !matches!(
             name,
@@ -3581,21 +3582,33 @@ fn live_extension_tools(
     let Some(table) = session.live_tools() else {
         return Vec::new();
     };
-    table
+    let mut tools: Vec<_> = table
         .entries()
         .into_iter()
         .filter(|entry| {
             live_tool_allowed(&entry.tool.tool.name, args)
                 && seen.insert(entry.tool.tool.name.clone())
         })
-        .map(|entry| {
+        .filter_map(|entry| {
             let et = entry.tool;
             let adapter = PluginToolAdapter::new(et.tool.clone(), et.handle(), session.keepalive())
                 .with_live_registration(table.clone(), entry.token)
                 .with_context(tool_context.clone());
-            HarnessTool::new(Arc::new(adapter))
+            rpi_agent::AgentTool::live_registration_owner(&adapter)
+                .map(|_| HarnessTool::new(Arc::new(adapter)))
         })
-        .collect()
+        .collect();
+    let search = rpi_harness::agent_harness::SEARCH_NAME;
+    if !args.no_builtin_tools
+        && tool_name_allowed(search, args)
+        && !seen.contains(search)
+        && tools
+            .iter()
+            .any(|t| t.tool.live_metadata().is_some_and(|m| m.deferred))
+    {
+        tools.push(rpi_harness::agent_harness::search_tool());
+    }
+    tools
 }
 
 /// Build the tool list per `--tools`/`--exclude-tools`/`--no-tools`/

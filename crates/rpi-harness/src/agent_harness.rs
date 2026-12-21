@@ -31,6 +31,8 @@
 //! `RunOutcome::Suspended` (the operation stays open until `resume`). All
 //! rejections are `Result<T, HarnessError>`.
 
+mod discovery;
+pub use discovery::{search_tool, SEARCH_NAME};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -798,6 +800,7 @@ struct HarnessInner {
     model: Model,
     thinking_level: ThinkingLevel,
     active_tool_names: Vec<String>,
+    live_prompts: bool,
     // The CLI materializes its initial all-tools default. An explicit lane
     // selection, even one naming every current tool, freezes that list.
     follow_tool_registry: bool,
@@ -852,17 +855,23 @@ struct HarnessInner {
 }
 
 impl HarnessInner {
-    fn implicit_all(&self) -> bool {
-        !self.exact_resources && self.follow_tool_registry && self.active_tool_names.is_empty()
+    fn live_prompt(&self) -> Option<String> {
+        let mut base = self.system_prompt.clone();
+        if self.live_prompts {
+            let active = self.effective_tool_names();
+            discovery::append_prompt(
+                base.get_or_insert_with(String::new),
+                self.tools
+                    .iter()
+                    .filter(|t| !discovery::deferred(t) && active.contains(&t.tool.schema().name)),
+            );
+        }
+        base
     }
 
     fn effective_tool_names(&self) -> Vec<String> {
-        if self.implicit_all() {
-            return self
-                .tools
-                .iter()
-                .map(|t| t.tool.schema().name.clone())
-                .collect();
+        if !self.exact_resources && self.follow_tool_registry {
+            return discovery::defaults(&self.tools);
         }
         self.active_tool_names
             .iter()
@@ -1317,7 +1326,17 @@ impl AgentHarness {
                 &options.tools,
                 &options.active_tool_names,
             ),
-            active_tool_names: options.active_tool_names,
+            live_prompts: false,
+            active_tool_names: if !options.active_tool_names.is_empty()
+                && options
+                    .tools
+                    .iter()
+                    .all(|t| options.active_tool_names.contains(&t.tool.schema().name))
+            {
+                discovery::defaults(&options.tools)
+            } else {
+                options.active_tool_names
+            },
             exact_resources: false,
             require_native_durable: options.require_native_durable,
             experimental_durable,
@@ -2914,12 +2933,17 @@ impl AgentHarness {
         // snapshot_config intersects them with the registry. Pruning the last
         // selected name here would turn a denial into legacy empty-means-all.
         if inner.follow_tool_registry && !inner.active_tool_names.is_empty() {
-            inner.active_tool_names = tools.iter().map(|t| t.tool.schema().name.clone()).collect();
+            inner.active_tool_names = discovery::defaults(&tools);
         }
         let retired = std::mem::replace(&mut inner.tools, tools);
         drop(inner);
         drop(retired);
         Ok(())
+    }
+
+    /// Opt into rendering plugin hints only with a host-generated base prompt.
+    pub fn enable_live_prompts(&self, enabled: bool) {
+        self.inner.lock().unwrap().live_prompts = enabled;
     }
 
     /// Replace the tool registry, active selection and system prompt under one
@@ -2932,6 +2956,18 @@ impl AgentHarness {
         active_names: Option<Vec<String>>,
         system_prompt: Option<String>,
     ) -> HarnessResult<()> {
+        self.set_tools_and_prompt_policy(tools, active_names, system_prompt, false)
+            .await
+    }
+
+    /// Install the base prompt and opt in to per-run live hints atomically.
+    pub async fn set_tools_and_prompt_policy(
+        &self,
+        tools: Vec<HarnessTool>,
+        active_names: Option<Vec<String>>,
+        system_prompt: Option<String>,
+        live_prompts: bool,
+    ) -> HarnessResult<()> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err(HarnessError::closed());
@@ -2942,11 +2978,11 @@ impl AgentHarness {
             ));
         }
         let follow = active_names.is_none();
-        let active = active_names
-            .unwrap_or_else(|| tools.iter().map(|t| t.tool.schema().name.clone()).collect());
+        let active = active_names.unwrap_or_else(|| discovery::defaults(&tools));
         let retired = std::mem::replace(&mut inner.tools, tools);
         inner.select_tools(active, follow);
         inner.system_prompt = system_prompt;
+        inner.live_prompts = live_prompts;
         drop(inner);
         drop(retired);
         Ok(())
@@ -2991,7 +3027,7 @@ impl AgentHarness {
             }
         }
         if inner.follow_tool_registry {
-            active = tools.iter().map(|t| t.tool.schema().name.clone()).collect();
+            active = discovery::defaults(&tools);
         }
         // A controller update must not re-authorize a replaced live tool by name.
         // Only a new explicit selection may change its pinned owner.
@@ -3033,8 +3069,7 @@ impl AgentHarness {
             ));
         }
         let follow = active_names.is_none();
-        let active = active_names
-            .unwrap_or_else(|| tools.iter().map(|t| t.tool.schema().name.clone()).collect());
+        let active = active_names.unwrap_or_else(|| discovery::defaults(&tools));
         inner.tools = tools;
         inner.select_tools(active, follow);
         if let Some(append) = client_prompt {
@@ -3233,7 +3268,7 @@ impl AgentHarness {
         if inner.closed {
             return Err(HarnessError::closed());
         }
-        Ok(inner.system_prompt.clone())
+        Ok(inner.live_prompt())
     }
 
     // ---- B5d: reload mutation setters -------------------------------------
@@ -3264,6 +3299,7 @@ impl AgentHarness {
             return Err(HarnessError::io("exact resources are restart-required"));
         }
         inner.system_prompt = prompt;
+        inner.live_prompts = false;
         Ok(())
     }
 
@@ -4454,6 +4490,7 @@ impl AgentHarness {
             model: inner.model.clone(),
             thinking_level: inner.model.clamp_thinking_level(inner.thinking_level),
             active_tool_names: inner.effective_tool_names(),
+            live_prompts: inner.live_prompts,
             tools: inner.tools.clone(),
             system_prompt: inner.system_prompt.clone(),
             client_prompt_append: inner.client_prompt_append.clone(),
@@ -5554,13 +5591,28 @@ impl AgentHarness {
             let path = self.branch_path_oldest_first(None).await?;
             build_session_context_owned(path, &build_opts)
         };
-        let system_prompt = Self::compose_prompt(
+        let mut system_prompt = Self::compose_prompt(
             snap.system_prompt.as_deref(),
             snap.client_prompt_append.as_deref(),
             &snap.resources,
             &snap.active_tool_names,
         );
-        let tools = Self::active_tools(&snap.tools, &snap.active_tool_names);
+        if snap.live_prompts {
+            discovery::append_prompt(
+                &mut system_prompt,
+                snap.tools.iter().filter(|t| {
+                    !discovery::deferred(t)
+                        && snap.active_tool_names.contains(&t.tool.schema().name)
+                }),
+            );
+        }
+        let mut tools = Self::active_tools(&snap.tools, &snap.active_tool_names);
+        let discovery = discovery::prepare(
+            &mut tools,
+            &snap.tools,
+            &snap.active_tool_names,
+            snap.live_prompts,
+        );
 
         let mut agent_context = AgentContext {
             system_prompt,
@@ -5853,6 +5905,17 @@ impl AgentHarness {
             signal.clone(),
             Arc::clone(&context_write_error),
         ));
+        if let Some(discovery) = discovery {
+            config.after_tool_results = Some(
+                discovery.bind(
+                    &mut agent_context.tools,
+                    config
+                        .after_tool_results
+                        .take()
+                        .expect("installed context boundary"),
+                ),
+            );
+        }
         config.prepare_next_turn = Some(self.context_boundary_hook(
             None,
             Arc::clone(&settle_state),
@@ -6373,6 +6436,7 @@ struct ConfigSnapshot {
     model: Model,
     thinking_level: ThinkingLevel,
     active_tool_names: Vec<String>,
+    live_prompts: bool,
     tools: Vec<HarnessTool>,
     system_prompt: Option<String>,
     // Child harnesses inherit the host prompt, while only this session's

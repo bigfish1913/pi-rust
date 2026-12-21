@@ -373,6 +373,9 @@ pub fn create_external_tool(
 
 #[async_trait]
 impl AgentTool for ExternalTool {
+    fn tool_source(&self) -> &'static str {
+        "controller"
+    }
     fn schema(&self) -> &Tool {
         &self.schema
     }

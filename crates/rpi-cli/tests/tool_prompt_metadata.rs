@@ -113,6 +113,44 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
             drop(tools);
 
             if std::env::var_os("RPI_PLUGIN_STUB_LIVE_FIXTURE").is_some() {
+                invoke(&echo, "batch").await.unwrap();
+                let registered = wait_for_live(&harness, "live_echo", true).await.unwrap();
+                let snapshot = harness.tool_registry_snapshot().unwrap();
+                assert_eq!(snapshot.effective, ["echo", "live_echo"]);
+                assert_eq!(
+                    harness.lane("main").get_active_tools().await.unwrap(),
+                    ["echo", "live_echo"]
+                );
+                let catalog = snapshot.catalog(true, false);
+                assert_eq!(catalog.as_array().unwrap().len(), 2);
+                assert_eq!(catalog[1]["defaultActive"], false);
+                assert_eq!(catalog[1]["active"], false);
+                assert!(catalog[1].get("parameters").is_none());
+                let live_prompt = harness.get_system_prompt().await.unwrap().unwrap();
+                assert!(live_prompt.contains("Echo a live value"));
+                assert_eq!(live_prompt.matches("Use live echo carefully").count(), 1);
+                assert!(!live_prompt.contains("Opt-in peer"));
+                harness
+                    .lane("main")
+                    .set_active_tools(vec!["live_peer".into()])
+                    .await
+                    .unwrap();
+                let live_prompt = harness.get_system_prompt().await.unwrap().unwrap();
+                assert!(live_prompt.contains("Opt-in peer"));
+                assert!(!live_prompt.contains("Echo a live value"));
+                harness
+                    .lane("main")
+                    .set_active_tools(vec!["echo".into()])
+                    .await
+                    .unwrap();
+                invoke(&echo, "clear_batch").await.unwrap();
+                wait_for_live(&harness, "live_echo", false).await;
+                assert_eq!(harness.get_system_prompt().await.unwrap().unwrap(), prompt);
+                assert!(invoke(&registered, "echo")
+                    .await
+                    .unwrap_err()
+                    .contains("no longer registered"));
+                harness.lane("main").set_active_tools(vec![]).await.unwrap();
                 // Exercise the SDK through the real library after registration.
                 invoke(&echo, "register").await.unwrap();
                 let live = wait_for_live(&harness, "live_echo", true).await.unwrap();
@@ -121,7 +159,11 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                     .get_active_tools()
                     .await
                     .unwrap()
-                    .contains(&"live_echo".to_string()));
+                    .is_empty());
+                assert_eq!(
+                    harness.tool_registry_snapshot().unwrap().effective,
+                    ["echo", "live_echo"]
+                );
                 let owner = live.live_registration_owner().expect("live tool owner");
                 harness
                     .lane("main")
@@ -248,8 +290,24 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
             assert_eq!(prompt.matches(rule).count(), 1);
 
             // An explicit system prompt remains an exact replacement.
+            context.args.tools = Some(vec!["echo".into(), "live_echo".into()]);
             context.args.system_prompt = Some("CUSTOM PROMPT".into());
             reload_extension_resources(&harness, &context).await;
+            if std::env::var_os("RPI_PLUGIN_STUB_LIVE_FIXTURE").is_some() {
+                let echo = wait_for_live(&harness, "echo", true).await.unwrap();
+                invoke(&echo, "batch").await.unwrap();
+                wait_for_live(&harness, "live_echo", true).await.unwrap();
+                assert_eq!(
+                    harness
+                        .tool_registry_snapshot()
+                        .unwrap()
+                        .catalog(true, false)
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
             assert_eq!(
                 harness.get_system_prompt().await.unwrap().as_deref(),
                 Some("CUSTOM PROMPT")

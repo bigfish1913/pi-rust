@@ -7,6 +7,7 @@ use rpi_ai::providers::faux::{FauxProvider, FauxScript};
 use rpi_ai::types::{Schema, Tool};
 
 struct ProbeTool {
+    metadata: Option<rpi_agent::agent_tool::LiveToolMetadata>,
     owner: Option<u64>,
     schema: Tool,
 }
@@ -15,6 +16,9 @@ struct ProbeTool {
 impl AgentTool for ProbeTool {
     fn schema(&self) -> &Tool {
         &self.schema
+    }
+    fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
+        self.metadata.as_ref()
     }
     fn live_registration_owner(&self) -> Option<u64> {
         self.owner
@@ -39,6 +43,7 @@ fn probe_tool(name: &str) -> HarnessTool {
 
 fn owned_probe(name: &str, owner: Option<u64>) -> HarnessTool {
     HarnessTool::new(Arc::new(ProbeTool {
+        metadata: None,
         owner,
         schema: Tool {
             name: name.to_string(),
@@ -435,4 +440,95 @@ async fn client_tool_update_sees_live_registry_and_keeps_removals() {
         effective(&harness),
         serde_json::json!(["read", "live_probe"])
     );
+}
+
+#[tokio::test]
+async fn deferred_discovery_requires_an_executed_search_and_active_candidate_in_this_run() {
+    use rpi_ai::types::{ToolResultMessage, ToolResultRole};
+    let deferred = |name: &str, enabled| {
+        HarnessTool::new(Arc::new(ProbeTool {
+            metadata: Some(rpi_agent::agent_tool::LiveToolMetadata {
+                deferred: true,
+                default_active: enabled,
+                prompt_snippet: Some(format!("hint for {name}")),
+                prompt_guidelines: vec!["One search rule".into()],
+            }),
+            owner: Some(1),
+            schema: probe_tool(name).tool.schema().clone(),
+        }))
+    };
+    let harness = harness().await;
+    let registry = vec![
+        search_tool(),
+        deferred("lookup", true),
+        deferred("lookup_extra", false),
+    ];
+    harness
+        .set_tools_and_prompt_policy(registry.clone(), None, Some("base".into()), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        harness.get_system_prompt().await.unwrap().as_deref(),
+        Some("base")
+    );
+    let snapshot = harness.tool_registry_snapshot().unwrap();
+    assert_eq!(snapshot.effective, [SEARCH_NAME, "lookup"]);
+    let mut tools = AgentHarness::active_tools(&registry, &snapshot.effective);
+    let search = discovery::prepare(&mut tools, &registry, &snapshot.effective, true).unwrap();
+    let hook = search.bind(&mut tools, Arc::new(|_| Box::pin(async { None })));
+    assert_eq!(tools.len(), 1);
+    let context = AgentContext {
+        tools,
+        ..Default::default()
+    };
+    let assistant = AssistantMessage::empty(rpi_ai::Api::Faux, "faux", "model", 1);
+    let result = ToolResultMessage {
+        role: ToolResultRole,
+        tool_call_id: "query".into(),
+        tool_name: SEARCH_NAME.into(),
+        content: vec![],
+        details: None,
+        usage: None,
+        added_tool_names: vec!["lookup_extra".into()],
+        is_error: false,
+        timestamp: 0,
+    };
+    let apply = |result: &ToolResultMessage| {
+        hook(ShouldStopAfterTurnContext {
+            context: &context,
+            tool_results: std::slice::from_ref(result),
+            message: &assistant,
+            new_messages: &[],
+        })
+    };
+    assert!(apply(&result).await.is_none());
+    let run_search = || {
+        context.tools[0].execute(
+            "query",
+            serde_json::json!({"query":"lookup"}),
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+    };
+    assert_eq!(run_search().await.unwrap().added_tool_names, ["lookup"]);
+    assert!(apply(&ToolResultMessage {
+        is_error: true,
+        ..result.clone()
+    })
+    .await
+    .is_none());
+    assert!(apply(&result).await.is_none());
+    run_search().await.unwrap();
+    let next = apply(&result).await.unwrap().context.unwrap();
+    assert_eq!(next.tools.len(), 2);
+    assert_eq!(next.tools[1].schema().name, "lookup");
+    assert!(next.system_prompt.contains("hint for lookup"));
+    assert!(!next.system_prompt.contains("lookup_extra"));
+    assert_eq!(next.system_prompt.matches("One search rule").count(), 1);
+    assert_eq!(context.tools.len(), 1);
+    // An explicitly disabled search tool must never cause direct fallback.
+    let only = vec!["lookup".to_string()];
+    let mut tools = AgentHarness::active_tools(&registry, &only);
+    assert!(discovery::prepare(&mut tools, &registry, &only, true).is_none());
+    assert!(tools.is_empty());
 }
