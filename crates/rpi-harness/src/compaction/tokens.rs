@@ -237,6 +237,26 @@ pub fn estimate_tokens(message: &AgentMessage) -> i64 {
     div_ceil(chars as i64, 4)
 }
 
+/// Estimate the outgoing request with the same text/image heuristic used by
+/// compaction. Excludes transport overhead and provider-specific tokenization.
+pub(crate) fn request_tokens(ctx: &rpi_ai::Context) -> usize {
+    let mut bytes = ctx.system_prompt.as_ref().map_or(0, String::len);
+    for message in &ctx.messages {
+        bytes = bytes.saturating_add(match message {
+            Message::User(user) => match &user.content {
+                rpi_ai::types::UserContent::Text(t) => t.len(),
+                rpi_ai::types::UserContent::Blocks(b) => estimate_text_and_image_chars_content(b),
+            },
+            Message::Assistant(a) => estimate_assistant_chars(a),
+            Message::ToolResult(r) => estimate_text_and_image_chars_content(&r.content),
+        });
+    }
+    for tool in &ctx.tools {
+        bytes = bytes.saturating_add(serde_json::to_vec(tool).map_or(0, |s| s.len()));
+    }
+    bytes.div_ceil(4)
+}
+
 fn estimate_message_chars(message: &AgentMessage) -> usize {
     match message {
         AgentMessage::User(u) => match &u.content {

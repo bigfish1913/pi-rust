@@ -19,13 +19,13 @@ operation fields. The session ID can be null on a sessionless request.
 | `before_session_switch` | `lane`, `targetSessionId` | Guard the live session swap. |
 | `before_session_fork` | `lane`, `cwd` | Guard the interactive storage fork. |
 | `before_session_tree` | `lane`, `targetId`, `summarize`, `label`, `customInstructions` | Guard tree navigation. |
-| `before_compact` | `lane`, `runId`, `reason`, `customInstructions` | Guard manual compaction. |
+| `before_compact` | `lane`, `runId`, `reason`, `customInstructions` | Guard manual or threshold compaction. |
 | `before_provider_request` | `provider`, `model`, `messageCount`, `tools` (names) | Reject a chat request before dispatch. |
 
 Return `{}` or `{"action":"continue"}` to allow the next callback,
 `{"action":"replace","value":...}` to update the next callback's input,
 `{"action":"block","reason":"..."}` to stop, or
-`{"action":"handled","value":"output"}` to finish a user shell request.
+`{"action":"handled","value":"output"}` to finish a user shell request or provide a custom summary.
 No callback can synthesize a successful tool search, select a different tool,
 or skip approval by returning `handled`. Recorded provider tool calls do not
 execute again. Direct RPC calls and nested tool programs use the same checks.
@@ -37,3 +37,87 @@ In-process native code can keep running after cancellation. The host keeps its
 library mapped and counts it against 32 concurrent workers until it exits.
 Avoid re-entering the same operation from its own callback. This interface is
 for trusted native code and provides no sandbox.
+
+## Context for one request
+
+Register a named source with `register_context_source(api, name, callback, data)`.
+Names contain 1–49 ASCII letters, digits, dots, underscores or hyphens. The
+callback receives `source`, `latestUser` (the last projected user message),
+`sessionId`, `provider`, `model`, `window` and `estimatedTokens`. Return
+`continue` to contribute nothing or `{"action":"handled","value":"memory"}`
+to append text to the request system prompt. Each source sees the same
+pre-injection request. Contributions follow registration order, with at most
+128 nonblank contributions and 256 KiB of text in total.
+
+Use `register_context_transform` to register `transform_context` after the
+legacy prompt transform and source contributions, before `before_provider_request`.
+The input includes `provider`, `model`, `window`, `estimatedTokens`,
+`systemPrompt`, `sources` and `value`. Each
+source describes a projected message by role and timestamp. User and tool result sources list
+editable text with its original block index. Tool results include `toolName`
+and `toolCallId`. The projection omits image data, signed text, assistant
+reasoning, tool arguments and opaque result details. Indices describe the provider
+request and can change between calls.
+
+Each replacement supplies the complete patch. `value` starts as `{}` and holds
+the previous callback's patch. Use the following shape to keep messages from
+user message 2 onwards and edit its first block.
+
+```json
+{
+  "action": "replace",
+  "value": {
+    "dropBefore": 2,
+    "systemPrompt": "Answer briefly.",
+    "userText": [{"index": 2, "block": 0, "text": "Summarize this task."}]
+  }
+}
+```
+
+All fields are optional. A nonzero cut must start at a user message. Each
+`userText` edit selects a distinct unsigned user text block in the retained range.
+`toolText` takes the same edit shape for tool result text and preserves its call
+ID and error status. The host rejects unknown fields and invalid targets. It
+estimates the resulting messages, system prompt and tools using the compaction
+heuristic, and rejects an edited request over a known model window. Provider
+framing and tokenization can change the actual usage.
+The next request starts from the original stored conversation. The tool list,
+call identities and execution grants stay under host control.
+
+## Context budget
+
+Call `RuntimeActionId::GetContextUsage` (35) with `{}` to read the main session
+estimate used by the CLI. The result contains `sessionId`, `tokens`, `window`,
+`percent`, `threshold`, `reserveTokens`, `keepRecentTokens`, `compactionEnabled`,
+`estimated` and `trailingTokens`. The additional `inventory` lists named
+`sources` in registration order and counts `transformers` and `compactionHandlers`.
+This is a session estimate before request-only
+edits. Storage failure, an unsupported host or a session change during the
+query returns an error. No transcript or child-agent controls are returned.
+
+## Custom compaction
+
+Use `register_compaction_handler` for `custom_compaction`.
+`before_compact` runs for explicit requests and automatic threshold cuts. After
+the host prepares a cut, `custom_compaction` receives `lane`, `runId`, `reason`
+(`manual` or `threshold`), `customInstructions`, `tokensBefore`, `reserveTokens`,
+`keepRecentTokens`, `retainedCount`, `previousSummary`, `splitTurn`, `history`
+and `turnPrefix`. The last two fields contain the same serialized conversation
+text used for built-in summaries, which may include sensitive tool data and
+reasoning. Register this callback only in a trusted plugin.
+
+Return `{"action":"handled","value":"The user selected the second draft."}`
+to supply a summary. Returning `continue` throughout the chain uses built-in
+summarization. A block or invalid summary fails the operation without a model
+fallback. The host validates the summary, preserves the retained tail, appends
+file metadata and writes the compaction entry without attributing model usage
+to a plugin. A rejection after tool execution settles that run before any
+further model request.
+
+Run the loopback test with a freshly built CLI and fixture. Use the platform's
+library suffix in the second argument.
+
+```sh
+cargo build --locked -p rpi-cli -p plugin-stub
+python3 -B scripts/native-context-smoke.py target/debug/rpi target/debug/libplugin_stub.dylib
+```

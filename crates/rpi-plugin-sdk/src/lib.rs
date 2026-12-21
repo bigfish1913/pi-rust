@@ -1349,6 +1349,9 @@ pub enum RuntimeActionId {
     /// `notifyType` (`info`, `warning`, or `error`). The action acknowledges
     /// queueing without waiting for the user's response.
     UiNotify = 34,
+    /// Read the current main session context estimate, window and compaction
+    /// settings. Accepts `{}`. No messages, credentials or control handles.
+    GetContextUsage = 35,
 }
 
 /// Error returned when a plugin passes a numeric runtime-action id that this
@@ -1403,6 +1406,7 @@ impl TryFrom<u32> for RuntimeActionId {
             32 => Ok(Self::GetEditorText),
             33 => Ok(Self::IndependentRun),
             34 => Ok(Self::UiNotify),
+            35 => Ok(Self::GetContextUsage),
             other => Err(UnknownRuntimeActionId(other)),
         }
     }
@@ -1450,6 +1454,7 @@ impl RuntimeActionId {
         Self::GetEditorText,
         Self::IndependentRun,
         Self::UiNotify,
+        Self::GetContextUsage,
     ];
 
     /// The highest defined action id.
@@ -2278,6 +2283,9 @@ unsafe impl Sync for PluginApi {}
 /// `{"action":"replace","value":...}` for input text and tool arguments.
 /// `before_user_bash` may return `{"action":"handled","value":"output"}`
 /// to finish without launching a shell. Empty or malformed output fails closed.
+/// `transform_context` replaces a request-only patch. `custom_compaction`
+/// may handle a prepared cut with a summary string. See the host's native
+/// execution hooks documentation for the input and patch formats.
 /// Returns -1 on an old host, 2 for an unknown hook and 0 on success.
 pub fn register_execution_hook(
     api: &PluginApi,
@@ -2298,6 +2306,36 @@ pub fn register_execution_hook(
             data,
         )
     })
+}
+
+/// Supply request-local system text from a named context source. The callback
+/// can continue without contributing or return `{"action":"handled","value":"..."}`.
+/// Use `GetContextUsage` to inspect the active source inventory.
+pub fn register_context_source(
+    api: &PluginApi,
+    name: &str,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, &format!("context_source:{name}"), handler, data)
+}
+
+/// Apply a request-local context patch after all sources have contributed.
+pub fn register_context_transform(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "transform_context", handler, data)
+}
+
+/// Supply a summary for a host-selected compaction cut.
+pub fn register_compaction_handler(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "custom_compaction", handler, data)
 }
 
 /// Register an OAuth provider whose action callback can observe cancellation.
@@ -3179,6 +3217,7 @@ mod tests {
             RuntimeActionId::GetEditorText,
             RuntimeActionId::IndependentRun,
             RuntimeActionId::UiNotify,
+            RuntimeActionId::GetContextUsage,
         ];
 
         // Stable wire ids must not depend on which proposal was merged first.
@@ -3207,7 +3246,8 @@ mod tests {
         assert!(RuntimeActionId::ALL.contains(&RuntimeActionId::GetEditorText));
         assert_eq!(u32::from(RuntimeActionId::IndependentRun), 33);
         assert_eq!(u32::from(RuntimeActionId::UiNotify), 34);
-        assert_eq!(RuntimeActionId::MAX, 34);
+        assert_eq!(u32::from(RuntimeActionId::GetContextUsage), 35);
+        assert_eq!(RuntimeActionId::MAX, 35);
         // One past the highest defined id is rejected (nothing is silently
         // accepted), and so is the u32 ceiling.
         let one_past_last = RuntimeActionId::MAX + 1;

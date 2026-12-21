@@ -3628,36 +3628,49 @@ pub(crate) async fn rpc_navigate(
 /// The estimate uses the active compaction boundary and adjusts provider usage
 /// for tools whose result bodies expire before the next request.
 async fn rpc_context_usage(lane: &Arc<dyn AgentLane>, harness: &AgentHarness) -> serde_json::Value {
-    use rpi_harness::compaction::{build_session_context, estimate_context_tokens};
-    use rpi_harness::session::types::{BranchBounds, EntryOrder, EntryQuery};
-
-    let estimate = match harness.context_usage().await {
-        Ok(Some(estimate)) => estimate,
-        Ok(None) => {
-            // Legacy/custom backends keep the original default projection.
-            let entries = harness
-                .find_entries_on_branch(
-                    &EntryQuery {
-                        order: Some(EntryOrder::OldestFirst),
-                        ..Default::default()
-                    },
-                    &BranchBounds::default(),
-                )
-                .await
-                .unwrap_or_default();
-            estimate_context_tokens(&build_session_context(&entries).messages)
-        }
-        // State polling has always been best effort: a read failure yielded
-        // an empty estimate. Do not retry a supported backend by reading all
-        // bodies again, or turn its failure into an "unsupported" capability.
-        Err(_) => estimate_context_tokens(&[]),
-    };
+    // Preserve best-effort polling even when an indexed record cannot be read.
+    let estimate = context_estimate(harness)
+        .await
+        .unwrap_or_else(|_| rpi_harness::compaction::estimate_context_tokens(&[]));
     let window = lane
         .get_model()
         .await
         .ok()
         .map(|model| model.context_window)
         .unwrap_or(0);
+    context_usage_json(harness, estimate, window)
+}
+
+/// A plugin making a budget decision must distinguish an unavailable estimate
+/// from an empty session. Only legacy stores fall back to a full projection.
+pub(crate) async fn context_estimate(
+    harness: &AgentHarness,
+) -> Result<rpi_harness::compaction::ContextUsageEstimate, String> {
+    use rpi_harness::compaction::{build_session_context, estimate_context_tokens};
+    use rpi_harness::session::types::{BranchBounds, EntryOrder, EntryQuery};
+    if let Some(estimate) = harness.context_usage().await.map_err(|e| e.to_string())? {
+        return Ok(estimate);
+    }
+    let entries = harness
+        .find_entries_on_branch(
+            &EntryQuery {
+                order: Some(EntryOrder::OldestFirst),
+                ..Default::default()
+            },
+            &BranchBounds::default(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(estimate_context_tokens(
+        &build_session_context(&entries).messages,
+    ))
+}
+
+pub(crate) fn context_usage_json(
+    harness: &AgentHarness,
+    estimate: rpi_harness::compaction::ContextUsageEstimate,
+    window: u64,
+) -> serde_json::Value {
     let settings = harness.compaction_settings();
     let window = window as i64;
     let threshold = window - settings.reserve_tokens;

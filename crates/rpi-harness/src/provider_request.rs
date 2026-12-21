@@ -1,5 +1,6 @@
 //! Provider request preparation shared by native Mini and persistent sessions.
 
+mod context;
 use std::borrow::Cow;
 
 use rpi_ai::{
@@ -28,6 +29,13 @@ pub async fn open_provider_stream(
         if let Some(patch) = hooks.transform_context(model, &context) {
             if patch != ContextPatch::default() {
                 patch.apply(context.to_mut());
+            }
+        }
+        if hooks.has_execution_hook("transform_context")
+            || hooks.has_execution_hook("context_source")
+        {
+            if let Err(reason) = context::transform(hooks, model, &mut context, &options).await {
+                return blocked_stream(model, reason).await;
             }
         }
         if hooks.has_execution_hook("before_provider_request") {
@@ -65,7 +73,7 @@ async fn blocked_stream(model: &Model, reason: String) -> AssistantMessageEventS
         &model.provider,
         &model.id,
         rpi_ai::types::StopReason::Error,
-        reason,
+        format!("Extension rejected request: {reason}"),
         0,
     );
     producer

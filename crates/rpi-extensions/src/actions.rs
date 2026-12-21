@@ -956,6 +956,14 @@ pub trait RuntimeActionHost: Send + Sync {
         Err("child observations are not supported by this host".into())
     }
 
+    /// Aggregate context usage only. Embedders must opt in explicitly.
+    async fn get_context_usage(
+        &self,
+        _args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err("context usage lookup is not configured".into())
+    }
+
     /// `GetSessionBranch` — query custom entries on the current main branch.
     /// Required: non-empty `customTypes` string array. Optional: `afterSeq`
     /// (exclusive), `limit` (positive), `order` (`oldestFirst` default or
@@ -1714,6 +1722,7 @@ async fn dispatch(
         // tick, so this needs no harness call either.
         RuntimeActionId::GetEditorText => editor_text.handle_get(args),
         RuntimeActionId::GetSessionBranch => host.get_session_branch(args).await,
+        RuntimeActionId::GetContextUsage => host.get_context_usage(args).await,
         RuntimeActionId::GetExecutionContext => host.get_execution_context(args).await,
         RuntimeActionId::ToolProgram => Err("ToolProgram requires a live invocation bridge".into()),
         RuntimeActionId::IndependentRun => Err("IndependentRun requires a plugin bridge".into()),
@@ -2198,8 +2207,13 @@ mod tests {
         );
         // UiNotify writes only to the UI mailbox.
         assert_eq!(RuntimeActionId::try_from(34), Ok(RuntimeActionId::UiNotify));
+        // GetContextUsage only returns aggregate counts for this session.
+        assert_eq!(
+            RuntimeActionId::try_from(35),
+            Ok(RuntimeActionId::GetContextUsage)
+        );
         assert!(
-            RuntimeActionId::try_from(35).is_err(),
+            RuntimeActionId::try_from(36).is_err(),
             "a new RuntimeActionId was added: re-verify that host-only child-agent control \
              (un-owner-scoped roster/stop) is still unreachable from the plugin ABI"
         );

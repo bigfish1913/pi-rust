@@ -5802,7 +5802,8 @@ impl AgentHarness {
                             let _progress = crate::events::CompactionProgressGuard::new(
                                 &self.bus, &self.lane, false,
                             );
-                            compact(&prep, &llm_opts).await
+                            self.compact_prepared(&run_id, false, &prep, &llm_opts)
+                                .await
                         } {
                             Ok(result) => {
                                 let _ = self
@@ -6011,6 +6012,9 @@ impl AgentHarness {
         }
         // Shared fail-closed exit for execution checkpoints and context writes.
         let context_write_error = Arc::new(Mutex::new(None));
+        // A policy denial is terminal. Unlike a failed journal write, it must
+        // settle already executed tools and close the run without recovery.
+        let summary_rejection = Arc::new(Mutex::new(None));
         agent_context.tools = agent_context
             .tools
             .into_iter()
@@ -6046,6 +6050,7 @@ impl AgentHarness {
                 let compaction_signal = signal.clone();
                 let compaction_run_id = run_id.clone();
                 let compaction_error = Arc::clone(&context_write_error);
+                let rejection = Arc::clone(&summary_rejection);
                 if enabled && model.context_window > 0 && provider.is_some() {
                     let cut_for_hook = Arc::clone(&post_compaction_cut);
                     Some(Arc::new(move |ctx: ShouldStopAfterTurnContext<'_>| -> BoxFuture<'static, Option<rpi_agent::AgentLoopTurnUpdate>> {
@@ -6061,6 +6066,7 @@ impl AgentHarness {
                         let stream_options = stream_options.clone();
                         let compaction_run_id = compaction_run_id.clone();
                         let compaction_error = Arc::clone(&compaction_error);
+                        let rejection=Arc::clone(&rejection);
                         let context = ctx.context.clone();
                         let new_messages_len = ctx.new_messages.len();
                         Box::pin(async move {
@@ -6077,8 +6083,21 @@ impl AgentHarness {
                                 message: message.clone(), terminate: None,
                             })).collect();
                             let prep = match prepare_compaction(&entries, settings) { Ok(Some(p)) => p, _ => return None };
-                            let opts = CompactionLlmOptions { provider, model: model.clone(), api_key: None, signal: compaction_signal, thinking_level: None, retry: None, custom_instructions: None, stream_options };
-                            let result = match { let _progress = crate::events::CompactionProgressGuard::new(&harness.bus, &harness.lane, false); compact(&prep, &opts).await } { Ok(r) => r, Err(_) => return None };
+                            let opts = CompactionLlmOptions { provider, model: model.clone(), api_key: None, signal: compaction_signal.clone(), thinking_level: None, retry: None, custom_instructions: None, stream_options };
+                            let result = {
+                                let _progress = crate::events::CompactionProgressGuard::new(&harness.bus, &harness.lane, false);
+                                match harness.extension_summary(&compaction_run_id,false,&prep,&opts).await {
+                                    Ok(Some(result)) => result,
+                                    Ok(None) => compact(&prep,&opts).await.ok()?,
+                                    Err(error) => {
+                                        if !compaction_signal.is_cancelled() {
+                                            rejection.lock().unwrap().get_or_insert(error.message);
+                                            compaction_signal.cancel();
+                                        }
+                                        return None;
+                                    }
+                                }
+                            };
                             // Mid-loop compaction fires because the turn pushed the
                             // context over the threshold.
                             if harness.persist_compaction_entry(&compaction_run_id, &result, CompactionReason::Threshold).await.is_err() { return None; }
@@ -6476,6 +6495,26 @@ impl AgentHarness {
             }
         };
 
+        let rejection = summary_rejection.lock().unwrap().take();
+        if let Some(message) = rejection {
+            let leaf_id = self
+                .session
+                .view(&self.lane)
+                .get_leaf_id()
+                .await
+                .map_err(session_to_harness_err)?
+                .unwrap_or_default();
+            outcome = HarnessRunOutcome::Failed {
+                leaf_id,
+                error: OperationError {
+                    code: "compaction_failed".into(),
+                    message,
+                },
+                final_entry_id: None,
+                final_message: None,
+            };
+        }
+
         // Suspended operations remain open; all terminal paths share one ACK.
         self.finish_run_result(&run_id, &mut outcome).await?;
 
@@ -6509,6 +6548,65 @@ impl AgentHarness {
             .await?;
         }
         Ok(())
+    }
+
+    async fn compact_prepared(
+        &self,
+        run_id: &str,
+        manual: bool,
+        prep: &crate::compaction::CompactionPreparation,
+        opts: &CompactionLlmOptions,
+    ) -> Result<crate::compaction::CompactResult, crate::compaction::CompactionError> {
+        match self.extension_summary(run_id, manual, prep, opts).await? {
+            Some(result) => Ok(result),
+            None => compact(prep, opts).await,
+        }
+    }
+
+    async fn extension_summary(
+        &self,
+        run_id: &str,
+        manual: bool,
+        prep: &crate::compaction::CompactionPreparation,
+        opts: &CompactionLlmOptions,
+    ) -> Result<Option<crate::compaction::CompactResult>, crate::compaction::CompactionError> {
+        use crate::compaction::{serialize_conversation, CompactionError};
+        if !manual {
+            let event =
+                serde_json::json!({"runId":run_id,"reason":"threshold","customInstructions":null});
+            self.check_operation("before_compact", event, opts.signal.clone())
+                .await
+                .map_err(|e| CompactionError::summarization_failed(e.to_string()))?;
+        }
+        let hooks = self.inner.lock().unwrap().provider_hooks.clone();
+        if hooks.is_some_and(|h| h.has_execution_hook("custom_compaction")) {
+            let render = |messages: &[AgentMessage]| {
+                serialize_conversation(&harness_convert_to_llm(messages.to_vec()))
+            };
+            let event = serde_json::json!({
+                "runId":run_id,"reason":if manual{"manual"}else{"threshold"},
+                "tokensBefore":prep.tokens_before,"retainedCount":prep.retained_tail.len(),
+                "reserveTokens":prep.settings.reserve_tokens,"keepRecentTokens":prep.settings.keep_recent_tokens,
+                "customInstructions":opts.custom_instructions,"previousSummary":prep.previous_summary,
+                "history":render(&prep.messages_to_summarize),"splitTurn":prep.is_split_turn,
+                "turnPrefix":render(&prep.turn_prefix_messages)
+            });
+            let decision = self
+                .check_operation("custom_compaction", event, opts.signal.clone())
+                .await
+                .map_err(|e| CompactionError::summarization_failed(e.to_string()))?;
+            if opts.signal.is_cancelled() {
+                return Err(CompactionError::aborted("compaction cancelled"));
+            }
+            if let Some(serde_json::Value::String(summary)) = decision {
+                return crate::compaction::compaction::custom_summary(prep, summary).map(Some);
+            } else if decision.is_some() {
+                return Err(CompactionError::summarization_failed(
+                    "expected a summary string",
+                ));
+            }
+        }
+        Ok(None)
     }
 
     /// Explicit compaction. Drives `prepare_compaction` + `compact` and
@@ -6623,7 +6721,7 @@ impl AgentHarness {
                         let _progress = crate::events::CompactionProgressGuard::new(
                             &self.bus, &self.lane, true,
                         );
-                        compact(&prep, &llm_opts).await
+                        self.compact_prepared(&run_id, true, &prep, &llm_opts).await
                     } {
                         Ok(result) => {
                             let entry = self
