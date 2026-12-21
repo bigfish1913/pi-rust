@@ -1293,6 +1293,37 @@ async fn drive_tool_calls_while<F: std::future::Future>(
     }
 }
 
+/// Execute exactly one controller-selected tool. Limit the nested tool-program
+/// context to that tool, and reuse the ordinary validator, veto and result hooks.
+pub async fn run_direct_tool(
+    tool: Arc<dyn AgentTool>,
+    call: ToolCall,
+    config: &AgentLoopConfig,
+) -> Result<(AgentToolResult, bool), AgentError> {
+    let mut message = AssistantMessage::empty(
+        config.model.api.clone(),
+        &config.model.provider,
+        &config.model.id,
+        0,
+    );
+    message.content.push(Content::ToolCall(call.clone()));
+    let mut context = AgentContext::new(Vec::new());
+    context.tools.push(tool);
+    // No provider turn or transcript is created. Discard progress, not the
+    // final transformed result. Never accumulate unbounded partial outputs.
+    let emit: Arc<dyn AgentEmitter> = Arc::new(crate::events::BroadcastEmitter::new(1).0);
+    let result = run_one_tool_call(
+        &Arc::new(context),
+        &Arc::new(message),
+        &call,
+        config,
+        &emit,
+        None,
+    )
+    .await?;
+    Ok((result.result, result.is_error))
+}
+
 /// Shared core for the sequential path: prepare → execute → finalize.
 pub(crate) async fn run_one_tool_call(
     current_context: &Arc<AgentContext>,
@@ -1458,6 +1489,45 @@ async fn prepare_tool_call(
                 run_result_hooks: true,
             };
         }
+    };
+
+    // Native transforms run before every approval gate, including nested
+    // ToolProgram calls and the controller's single-tool execution path.
+    let validated_args = if let Some(hooks) = config
+        .provider_hooks
+        .as_ref()
+        .filter(|h| h.has_execution_hook("before_tool_call"))
+    {
+        let event = serde_json::json!({"toolName":tool_call.name,"toolCallId":tool_call.id,
+            "sessionId":config.session_id,"nested":program.is_some(),"value":validated_args});
+        let decision = hooks
+            .execution_hook("before_tool_call", event, config.signal.clone())
+            .await;
+        match decision {
+            Ok(None) => validated_args,
+            Ok(Some(value)) => {
+                prepared_tool_call.arguments = value;
+                match validate_tool_arguments(tool.schema(), &prepared_tool_call) {
+                    Ok(args) => args,
+                    Err(error) => {
+                        return Prepared::Immediate {
+                            result: create_error_tool_result(&error.to_string()),
+                            is_error: true,
+                            run_result_hooks: true,
+                        }
+                    }
+                }
+            }
+            Err(reason) => {
+                return Prepared::Immediate {
+                    result: create_error_tool_result(&reason),
+                    is_error: true,
+                    run_result_hooks: true,
+                }
+            }
+        }
+    } else {
+        validated_args
     };
 
     // before_tool_call hook (may block + set terminate, may replace args).

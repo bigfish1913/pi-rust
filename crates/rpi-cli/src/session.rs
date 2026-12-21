@@ -1482,6 +1482,10 @@ pub async fn build_prepared(
         None => Some(crate::approval_gate::hook(approval_binding)),
     };
 
+    let command_templates = prompt_templates
+        .iter()
+        .map(|template| template.name.clone())
+        .collect();
     let options = AgentHarnessOptions {
         model: resolved.model.clone(),
         thinking_level: resolved.thinking_level,
@@ -1798,6 +1802,16 @@ pub async fn build_prepared(
         live_refresher.run().map_err(BuildError::HarnessCreate)?;
     }
 
+    if !shared_host && !harness.has_exact_resources() {
+        for warning in activate_plugin_routes(
+            home,
+            &extension_session,
+            &reload_context.tool_context,
+            command_templates,
+        ) {
+            eprintln!("{warning}");
+        }
+    }
     Ok((harness, event_rx, reload_context))
 }
 
@@ -2979,6 +2993,17 @@ where
     }
     harness.set_skill_execution_env(env.clone());
     *ctx.execution_env.lock().unwrap() = env;
+    if ctx.host_plugin_images.is_none() && !harness.has_exact_resources() {
+        for warning in activate_plugin_routes(
+            &ctx.home,
+            &extension_session,
+            &ctx.tool_context,
+            prompt_templates.iter().map(|t| t.name.clone()).collect(),
+        ) {
+            warnings = true;
+            details.push(warning);
+        }
+    }
 
     let summary = format!(
         "Reloaded {} plugin(s), {} skill(s), {} prompt(s).",
@@ -3593,6 +3618,65 @@ fn load_extension_inputs(
         return images.load_session(dirs, files, diagnostics, action_bridge, host_guard);
     }
     rpi_extensions::load_session_mixed_guarded(dirs, files, diagnostics, action_bridge, host_guard)
+}
+
+/// User-only opt-in. Project settings and extension metadata cannot authorize
+/// a route. Invalid policy disables only the affected channel type.
+fn activate_plugin_routes(
+    home: &crate::config::AgentHome,
+    session: &ExtensionSession,
+    context: &rpi_extensions::ToolCallContext,
+    mut reserved: Vec<String>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !session.is_empty() {
+        let commands = load_plugin_routes(home, "plugin-commands.json").and_then(|grants| {
+            if grants.is_empty() {
+                return Ok(());
+            }
+            reserved.extend(crate::interactive_tui::builtin_reserved_names(true));
+            // Frontend-only commands using an otherwise grantable prefix.
+            reserved.extend(["resume-pending", "draft-next", "detach-images"].map(str::to_owned));
+            session.activate_live_commands(&grants, reserved, context.clone())
+        });
+        if let Err(e) = commands {
+            warnings.push(format!("warning: plugin-commands.json: {e}"));
+        }
+        let events = load_plugin_routes(home, "plugin-events.json")
+            .and_then(|routes| session.activate_plugin_events(&routes, context.clone()));
+        if let Err(e) = events {
+            warnings.push(format!("warning: plugin-events.json: {e}"));
+        }
+        let services = load_plugin_routes(home, "plugin-services.json")
+            .and_then(|routes| session.activate_plugin_services(&routes, context.clone()));
+        if let Err(e) = services {
+            warnings.push(format!("warning: plugin-services.json: {e}"));
+        }
+    }
+    warnings
+}
+
+fn load_plugin_routes<T: serde::de::DeserializeOwned>(
+    home: &crate::config::AgentHome,
+    name: &str,
+) -> Result<Vec<T>, String> {
+    use std::io::Read;
+    let path = home.root().map_err(|e| e.to_string())?.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.is_file() => return Err("expected a regular policy file".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+        Ok(_) => (),
+    }
+    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(65537)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > 65536 {
+        return Err("configuration exceeds 64 KiB".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
 /// The host permanently owns both durable public names.
@@ -4270,6 +4354,14 @@ pub(crate) async fn fork_session_storage(
     use rpi_harness::session::jsonl::{JsonlSessionRepo, JsonlSessionRepoOptions};
     use rpi_tools::FileSystem;
 
+    harness
+        .check_operation(
+            "before_session_fork",
+            serde_json::json!({"cwd":cwd}),
+            Default::default(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
     let env = Arc::new(OsExecutionEnv::with_cwd(PathBuf::from(cwd)));
     let fs: Arc<dyn FileSystem> = env.clone();
     let repo = JsonlSessionRepo::with_env_cwd(JsonlSessionRepoOptions {

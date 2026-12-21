@@ -429,6 +429,7 @@ async fn rpc_state_keeps_best_effort_usage_and_does_not_read_snapshot_labels() {
     assert!(snapshot.active.is_none());
     assert!(lane.active_operation().await.unwrap().is_none());
     assert!(harness.context_usage().await.is_err());
+    assert!(context_estimate(&harness).await.is_err());
     let state = rpc_get_state(&lane, &harness).await;
     assert_eq!(state["context"]["tokens"], 0);
     assert_eq!(state["context"]["trailingTokens"], 0);

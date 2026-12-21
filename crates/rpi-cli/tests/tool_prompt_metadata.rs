@@ -25,15 +25,27 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
         }
         // Lazy discovery is an opt-in contract for static tools. Keep the
         // live registration fixture in its own eagerly loaded process.
-        for (lazy, live) in [(false, false), (true, false), (false, true)] {
+        for (lazy, live, policy) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
             let temp = tempfile::tempdir().unwrap();
             let mut command = std::process::Command::new(&executable);
             command
+                .env_remove("RPI_PLUGIN_STUB_CONTEXT")
+                .env_remove("RPI_PLUGIN_STUB_POLICY")
                 .env_remove("RPI_PLUGIN_STUB_LAZY_TOOLS")
                 .env_remove("RPI_PLUGIN_STUB_LIVE_FIXTURE")
                 .env_remove("RPI_PLUGIN_STUB_REGISTRATION_LOG");
+            if policy {
+                command.env("RPI_PLUGIN_STUB_POLICY", "1");
+            }
             if live {
-                command.env("RPI_PLUGIN_STUB_LIVE_FIXTURE", "1");
+                command
+                    .env("RPI_PLUGIN_STUB_LIVE_FIXTURE", "1")
+                    .env("RPI_PLUGIN_STUB_CONTEXT", "1");
             }
             let log = temp.path().join("registrations");
             if lazy {
@@ -118,8 +130,76 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 .find(|tool| tool.tool.schema().name == "echo")
                 .unwrap();
             assert!(echo.tool.schema().description.contains("Echoes back"));
+            if std::env::var_os("RPI_PLUGIN_STUB_POLICY").is_some() {
+                use serde_json::json;
+                for (text, error, expected) in [
+                    ("rewrite", false, "transformed"),
+                    ("deny", true, "fixture denied"),
+                    ("invalid", true, "text"),
+                    ("original", false, "original"),
+                ] {
+                    let call = serde_json::from_value(
+                        json!({"id":text,"name":"echo","arguments":{"text":text}}),
+                    )
+                    .unwrap();
+                    let (result, is_error) = harness
+                        .call_session_tool(
+                            call,
+                            echo.tool.clone(),
+                            harness.session_id(),
+                            Default::default(),
+                        )
+                        .await
+                        .unwrap();
+                    let content = serde_json::to_string(&result.content).unwrap();
+                    assert_eq!(error, is_error, "{content}");
+                    assert!(content.contains(expected), "{content}");
+                }
+                let lane = harness.lane("main");
+                let leaf = lane.get_leaf_id().await.unwrap();
+                assert!(lane
+                    .prompt_text("deny", vec![])
+                    .await
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("fixture denied"));
+                assert!(lane.compact(None).await.is_err());
+                assert!(lane.navigate_tree(None, false, None, None).await.is_err());
+                assert_eq!(lane.get_leaf_id().await.unwrap(), leaf);
+                assert_eq!(
+                    harness
+                        .check_operation(
+                            "before_user_bash",
+                            json!({"command":"ignored"}),
+                            Default::default()
+                        )
+                        .await
+                        .unwrap(),
+                    Some(json!("handled by fixture"))
+                );
+                return;
+            }
             let previous = if live_fixture {
                 let echo = echo.tool.clone();
+                let budget = echo
+                    .execute(
+                        "usage",
+                        serde_json::json!({"text":"usage","liveFixture":"context_usage"}),
+                        Default::default(),
+                        std::sync::Arc::new(|_| {}),
+                    )
+                    .await
+                    .unwrap();
+                let usage = &budget.details["context"];
+                assert_eq!(usage["sessionId"], harness.session_id(), "{usage}");
+                assert_eq!(usage["inventory"],serde_json::json!({"sources":["fixture.memory"],"transformers":1,"compactionHandlers":1}));
+                assert_eq!(usage["tokens"], 0);
+                assert!(usage["window"].as_u64().unwrap() > 0);
+                assert_eq!(
+                    usage["threshold"].as_i64().unwrap(),
+                    usage["window"].as_i64().unwrap() - usage["reserveTokens"].as_i64().unwrap()
+                );
                 invoke(&echo, "batch").await.unwrap();
                 let registered = wait_for_live(&harness, "live_echo", true).await.unwrap();
                 assert!(

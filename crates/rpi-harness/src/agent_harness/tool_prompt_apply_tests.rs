@@ -658,6 +658,175 @@ async fn live_grants_are_excluded_by_harness_admission_without_an_rpc_prompt() {
 }
 
 #[tokio::test]
+async fn controller_catalog_excludes_search_and_non_direct_bindings_and_rechecks_identity() {
+    use rpi_agent::agent_tool::{LiveToolExposure, LiveToolMetadata};
+    let harness = harness().await;
+    let live = |name: &str, exposure| {
+        HarnessTool::new(Arc::new(ProbeTool {
+            metadata: Some(LiveToolMetadata {
+                exposure,
+                ..Default::default()
+            }),
+            owner: Some(1),
+            source: None,
+            schema: probe_tool(name).tool.schema().clone(),
+        }))
+    };
+    let direct = live("direct", LiveToolExposure::Direct);
+    harness
+        .set_tools(
+            vec![
+                direct.clone(),
+                search_tool(),
+                probe_tool("codemode"),
+                live("hidden", LiveToolExposure::CodeMode),
+                live("later", LiveToolExposure::Deferred),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let names = ["direct", "tool_search", "codemode", "hidden", "later"].map(str::to_owned);
+    let listed = harness.session_tools(&names).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(Arc::ptr_eq(&listed[0], &direct.tool));
+    harness
+        .set_tools(vec![live("direct", LiveToolExposure::Direct)], None)
+        .await
+        .unwrap();
+    let Content::ToolCall(call) = Content::tool_call("id", "direct", serde_json::json!({})) else {
+        unreachable!()
+    };
+    assert!(harness
+        .call_session_tool(
+            call,
+            listed[0].clone(),
+            harness.session_id(),
+            CancellationToken::new()
+        )
+        .await
+        .is_err());
+    assert!(harness.active_operation_snapshot().is_none());
+}
+
+#[tokio::test]
+async fn direct_slot_ignores_both_run_stops_but_allows_abort() {
+    let harness = harness().await;
+    let (id, signal, _) = {
+        let _gate = harness.message_writes.lock().await;
+        harness
+            .acquire_slot_locked(OperationKind::Run, true)
+            .unwrap()
+    };
+    assert!(!harness.stop_run_if_current(&id).unwrap());
+    assert!(!harness.stop_preserving_queue().unwrap());
+    assert!(!signal.is_cancelled());
+    assert_eq!(harness.abort().await.unwrap().run_id, id);
+    assert!(signal.is_cancelled());
+    harness.release_run(&id);
+}
+
+#[tokio::test]
+async fn direct_slot_never_accepts_streaming_or_lane_steering_messages() {
+    let harness = harness().await;
+    let (id, _, _) = {
+        let _gate = harness.message_writes.lock().await;
+        harness
+            .acquire_slot_locked(OperationKind::Run, true)
+            .unwrap()
+    };
+    let lane = harness.lane("main");
+    let message = || AgentMessage::User(rpi_ai::types::UserMessage::new("not for the next run", 0));
+    for kind in [QueueKind::Steer, QueueKind::FollowUp] {
+        assert!(harness
+            .admit_streaming_prompt(message(), kind, &CancellationToken::new())
+            .await
+            .is_err());
+    }
+    assert!(lane.steer(message()).await.is_err());
+    assert!(lane.follow_up(message()).await.is_err());
+    harness.release_run(&id);
+    assert!(lane.queued_messages().await.unwrap().is_empty());
+    // Explicit queue operations on a genuinely idle lane still work.
+    lane.steer(message()).await.unwrap();
+    assert_eq!(lane.queued_messages().await.unwrap().steering.len(), 1);
+}
+
+#[tokio::test]
+async fn direct_admission_rejects_an_old_binding_even_with_the_same_storage_and_tool() {
+    let harness = harness().await;
+    let tool = probe_tool("lookup");
+    harness.set_tools(vec![tool.clone()], None).await.unwrap();
+    let old = harness.session().binding_id();
+    let same = Session::new(harness.session().storage(), None);
+    harness.set_session(same).await.unwrap();
+    let Content::ToolCall(call) = Content::tool_call("probe", "lookup", serde_json::json!({}))
+    else {
+        unreachable!()
+    };
+    let error = harness
+        .call_bound_session_tool(call, tool.tool, old, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("session changed"));
+    assert!(harness.active_operation_snapshot().is_none());
+}
+
+#[tokio::test]
+async fn execution_hook_rewrites_before_approval_and_cannot_bypass_denial() {
+    struct Rewrite;
+    impl rpi_ai::ProviderHooks for Rewrite {
+        fn has_execution_hook(&self, kind: &str) -> bool {
+            kind == "before_tool_call"
+        }
+        fn execution_hook<'a>(
+            &'a self,
+            _: &'static str,
+            event: serde_json::Value,
+            _: CancellationToken,
+        ) -> rpi_ai::provider::ProviderHookFuture<'a, Result<Option<serde_json::Value>, String>>
+        {
+            assert_eq!(event["value"]["input"], "original");
+            Box::pin(async { Ok(Some(serde_json::json!({"input":"edited"}))) })
+        }
+    }
+    let harness = harness().await;
+    let probe = probe_tool("probe");
+    harness.set_tools(vec![probe.clone()], None).await.unwrap();
+    {
+        let mut inner = harness.inner.lock().unwrap();
+        inner.provider_hooks = Some(Arc::new(Rewrite));
+        inner.before_tool_call = Some(Arc::new(|ctx, _| {
+            assert_eq!(ctx.args["input"], "edited");
+            assert_eq!(ctx.tool_call.arguments, *ctx.args);
+            Box::pin(async {
+                Some(rpi_agent::BeforeToolCallResult {
+                    block: true,
+                    reason: Some("denied after edit".into()),
+                    terminate: false,
+                    args: None,
+                })
+            })
+        }));
+    }
+    let Content::ToolCall(call) =
+        Content::tool_call("call", "probe", serde_json::json!({"input":"original"}))
+    else {
+        unreachable!()
+    };
+    let (result, error) = harness
+        .call_session_tool(call, probe.tool, harness.session_id(), Default::default())
+        .await
+        .unwrap();
+    assert!(
+        error
+            && serde_json::to_string(&result.content)
+                .unwrap()
+                .contains("denied after edit")
+    );
+}
+
+#[tokio::test]
 async fn explicit_full_selection_at_creation_stays_frozen() {
     let provider = FauxProvider::new(FauxScript::new().with_text("unused"));
     let harness = AgentHarness::create(AgentHarnessOptions {
@@ -781,4 +950,148 @@ async fn reload_live_selection_ignores_a_different_or_missing_source() {
             .unwrap();
         assert_eq!(effective(&harness), serde_json::json!([]));
     }
+}
+
+#[tokio::test]
+async fn custom_compaction_preserves_tail_and_skips_summary_model_for_manual_and_threshold() {
+    use serde_json::Value;
+    struct Summary(Arc<Mutex<Vec<Value>>>);
+    impl rpi_ai::ProviderHooks for Summary {
+        fn has_execution_hook(&self, kind: &str) -> bool {
+            matches!(kind, "before_compact" | "custom_compaction")
+        }
+        fn execution_hook<'a>(
+            &'a self,
+            kind: &'static str,
+            mut event: Value,
+            _: CancellationToken,
+        ) -> rpi_ai::provider::ProviderHookFuture<'a, Result<Option<Value>, String>> {
+            event["kind"] = kind.into();
+            self.0.lock().unwrap().push(event);
+            Box::pin(async move {
+                Ok((kind == "custom_compaction")
+                    .then(|| Value::String("A summary of earlier turns.".into())))
+            })
+        }
+    }
+    for manual in [true, false] {
+        let seen = Arc::new(Mutex::new(vec![]));
+        let provider = FauxProvider::new(FauxScript::new().with_text("done"));
+        let mut model = provider.default_model().clone();
+        model.context_window = 80;
+        let harness = AgentHarness::create(AgentHarnessOptions {
+            model,
+            models: vec![provider.clone()],
+            provider_hooks: Some(Arc::new(Summary(seen.clone()))),
+            compaction: CompactionSettings {
+                enabled: true,
+                reserve_tokens: 30,
+                keep_recent_tokens: 2,
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        for text in ["history ".repeat(100), "latest".into()] {
+            harness
+                .append_message(AgentMessage::User(rpi_ai::types::UserMessage::new(text, 1)))
+                .await
+                .unwrap();
+        }
+        let lane = harness.lane("main");
+        if manual {
+            let result = lane.compact(Some("focus")).await.unwrap();
+            let CompactionOutcome::Completed {
+                entry: Entry::Compaction(entry),
+                ..
+            } = result.outcome
+            else {
+                panic!("expected compaction")
+            };
+            assert!(entry.summary.contains("earlier turns"));
+            assert!(entry.usage.is_none());
+            assert!(entry
+                .retained_tail
+                .iter()
+                .any(|m| matches!(m,AgentMessage::User(u) if u.content.as_text()==Some("latest"))));
+        } else {
+            let result = lane.prompt_text("next", vec![]).await.unwrap();
+            assert!(
+                matches!(result.outcome, HarnessRunOutcome::Completed { .. }),
+                "{:?}",
+                result.outcome
+            );
+        }
+        assert_eq!(
+            provider.state().call_count.load(Ordering::SeqCst),
+            usize::from(!manual)
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[0]["kind"], "before_compact");
+        assert_eq!(seen[1]["kind"], "custom_compaction");
+        assert_eq!(
+            seen[1]["reason"],
+            if manual { "manual" } else { "threshold" }
+        );
+        assert_eq!(seen[0]["runId"], seen[1]["runId"]);
+        assert!(seen[1]["history"].as_str().unwrap().contains("history"));
+    }
+}
+
+#[tokio::test]
+async fn rejected_mid_loop_custom_compaction_prevents_the_next_provider_call() {
+    struct Reject;
+    impl rpi_ai::ProviderHooks for Reject {
+        fn has_execution_hook(&self, kind: &str) -> bool {
+            kind == "custom_compaction"
+        }
+        fn execution_hook<'a>(
+            &'a self,
+            _: &'static str,
+            event: serde_json::Value,
+            _: CancellationToken,
+        ) -> rpi_ai::provider::ProviderHookFuture<'a, Result<Option<serde_json::Value>, String>>
+        {
+            assert_eq!(event["reason"], "threshold");
+            Box::pin(async { Err("summary veto".into()) })
+        }
+    }
+    let provider = FauxProvider::new(
+        FauxScript::new()
+            .with_tool_call(
+                "probe",
+                serde_json::json!({"text":"large argument ".repeat(100)}),
+            )
+            .with_text("unreachable"),
+    );
+    let mut model = provider.default_model().clone();
+    model.context_window = 100;
+    let harness = AgentHarness::create(AgentHarnessOptions {
+        model,
+        models: vec![provider.clone()],
+        tools: vec![probe_tool("probe")],
+        provider_hooks: Some(Arc::new(Reject)),
+        compaction: CompactionSettings {
+            enabled: true,
+            reserve_tokens: 30,
+            keep_recent_tokens: 2,
+        },
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let result = harness
+        .lane("main")
+        .prompt_text("start", vec![])
+        .await
+        .unwrap();
+    assert!(
+        matches!(&result.outcome,HarnessRunOutcome::Failed{error,..} if error.message.contains("summary veto")),
+        "{:?}",
+        result.outcome
+    );
+    assert_eq!(provider.state().call_count.load(Ordering::SeqCst), 1);
+    assert!(!harness.lane("main").has_pending_resume().await);
+    assert!(harness.active_operation_snapshot().is_none());
 }

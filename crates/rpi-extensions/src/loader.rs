@@ -84,6 +84,7 @@ pub struct LoadedPlugin {
     pub library: std::mem::ManuallyDrop<Library>,
     /// Where it was loaded from (for diagnostics).
     pub path: PathBuf,
+    event_path: Option<PathBuf>,
     /// ABI version (always [`RPI_PLUGIN_ABI_VERSION_UNIFIED`] for plugins
     /// loaded by this version of the loader).
     pub abi_version: u32,
@@ -108,6 +109,9 @@ impl LoadedPlugin {
     /// Reject new background work and cancel existing work without waiting.
     pub fn begin_shutdown(&self) {
         if let Some(bridge) = &self.action_bridge {
+            bridge.commands.close();
+            bridge.plugin_events.close();
+            bridge.services.close();
             bridge.retire_live_tools();
         }
         if let Some(api) = &self.host_api {
@@ -119,6 +123,9 @@ impl LoadedPlugin {
 impl Drop for LoadedPlugin {
     fn drop(&mut self) {
         if let Some(bridge) = &self.action_bridge {
+            bridge.commands.close();
+            bridge.plugin_events.close();
+            bridge.services.close();
             bridge.retire_live_tools();
         }
         // The last keepalive has gone: all FFI calls and plugin-owned string
@@ -313,6 +320,7 @@ fn register_library(
     // failure. OS library close errors must not bypass cleanup evidence.
     let abi_version = RPI_PLUGIN_ABI_VERSION_UNIFIED;
     let mut loaded = LoadedPlugin {
+        event_path: None,
         action_bridge: None,
         library: std::mem::ManuallyDrop::new(library),
         path: path.clone(),
@@ -694,6 +702,73 @@ impl ExtensionSession {
         self.snapshot.as_deref()
     }
 
+    fn routable_plugins(&self) -> impl Iterator<Item = (&Path, &Arc<ActionBridge>)> {
+        self.keepalive.plugins.iter().filter_map(|plugin| {
+            Some((
+                plugin.event_path.as_deref()?,
+                plugin.action_bridge.as_ref()?,
+            ))
+        })
+    }
+
+    /// Activate explicitly granted routes only after this load commits. The
+    /// lookup uses retained registrations, never a plugin-supplied name.
+    pub fn activate_plugin_events(
+        &self,
+        routes: &[crate::PluginEventRoute],
+        context: crate::ToolCallContext,
+    ) -> Result<(), String> {
+        let Some(snapshot) = self.snapshot() else {
+            return Ok(());
+        };
+        crate::plugin_events::activate(
+            self.routable_plugins(),
+            routes,
+            &self.keepalive,
+            snapshot.active_flag(),
+            context,
+        )
+    }
+
+    /// Activate explicitly granted routes only after this load commits. The
+    /// lookup uses retained registrations, never a plugin-supplied name.
+    pub fn activate_plugin_services(
+        &self,
+        routes: &[crate::PluginServiceRoute],
+        context: crate::ToolCallContext,
+    ) -> Result<(), String> {
+        let Some(snapshot) = self.snapshot() else {
+            return Ok(());
+        };
+        crate::plugin_services::activate(
+            self.routable_plugins(),
+            routes,
+            &self.keepalive,
+            snapshot.active_flag(),
+            context,
+        )
+    }
+
+    /// Install user-approved command namespaces after resources and tools commit.
+    pub fn activate_live_commands(
+        &self,
+        grants: &[crate::LiveCommandGrant],
+        reserved: Vec<String>,
+        context: crate::ToolCallContext,
+    ) -> Result<(), String> {
+        if let Some(snapshot) = self.snapshot() {
+            crate::live_commands::activate(
+                self.routable_plugins(),
+                grants,
+                reserved,
+                &self.keepalive,
+                snapshot,
+                context,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Resolve the actual loaded artifact for one active registration, never a
     /// plugin-supplied display name or a filename match.
     pub fn live_owner_path(&self, owner: u64) -> Option<&Path> {
@@ -1002,6 +1077,7 @@ fn load_session_mixed_impl(
                 if let Some(entry) = cache {
                     entry.publish(&identity, &plugin);
                 }
+                plugin.event_path = canonical;
                 session_registry.absorb(std::mem::take(&mut plugin.registry));
                 loaded_paths.push(path);
                 loaded.push(plugin);

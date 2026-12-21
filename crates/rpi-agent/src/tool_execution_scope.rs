@@ -5,6 +5,7 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 
 tokio::task_local! {
+    static FOREGROUND: Arc<ToolExecutionScope>;
     static CURRENT: Arc<ToolExecutionScope>;
     static INVOCATION_SIGNAL: tokio_util::sync::CancellationToken;
 }
@@ -42,6 +43,15 @@ impl ToolExecutionScope {
     /// Tokio installs the identity only while polling or dropping the future.
     pub fn run<F: Future>(self: &Arc<Self>, future: F) -> impl Future<Output = F::Output> {
         CURRENT.scope(self.clone(), future)
+    }
+
+    /// Track blocking callbacks of a main-session tool without assigning it
+    /// a child identity or masking an existing child scope.
+    pub fn run_foreground<F: Future>(
+        self: &Arc<Self>,
+        future: F,
+    ) -> impl Future<Output = F::Output> {
+        FOREGROUND.scope(self.clone(), future)
     }
 
     /// Foreground cancellation is not proof that foreign code has returned.
@@ -92,12 +102,9 @@ impl Drop for BackgroundToolGuard {
     }
 }
 pub fn track_background_tool() -> Option<BackgroundToolGuard> {
-    CURRENT
-        .try_with(|scope| {
-            scope.pending.fetch_add(1, Ordering::AcqRel);
-            BackgroundToolGuard(scope.clone())
-        })
-        .ok()
+    let scope = current_scope().or_else(|| FOREGROUND.try_with(Clone::clone).ok())?;
+    scope.pending.fetch_add(1, Ordering::AcqRel);
+    Some(BackgroundToolGuard(scope))
 }
 
 #[cfg(test)]

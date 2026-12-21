@@ -956,6 +956,14 @@ pub trait RuntimeActionHost: Send + Sync {
         Err("child observations are not supported by this host".into())
     }
 
+    /// Aggregate context usage only. Embedders must opt in explicitly.
+    async fn get_context_usage(
+        &self,
+        _args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err("context usage lookup is not configured".into())
+    }
+
     /// `GetSessionBranch` — query custom entries on the current main branch.
     /// Required: non-empty `customTypes` string array. Optional: `afterSeq`
     /// (exclusive), `limit` (positive), `order` (`oldestFirst` default or
@@ -1000,6 +1008,9 @@ pub trait RuntimeActionHost: Send + Sync {
 /// owns its invocation bridge through its last foreign callback. Failed reloads
 /// and dropped candidate sessions cannot leave dereferenceable dangling pointers.
 pub struct ActionBridge {
+    pub(crate) plugin_events: crate::plugin_events::Endpoint,
+    pub(crate) commands: crate::live_commands::Endpoint,
+    pub(crate) services: crate::plugin_services::Endpoint,
     /// Some(child) only for a live host-created tool invocation.
     invocation: Option<ToolInvocation>,
     execution_context: Option<serde_json::Value>,
@@ -1117,6 +1128,9 @@ impl ActionBridge {
             execution_context,
             tool_program,
             stdio: self.stdio.clone(),
+            plugin_events: Default::default(),
+            commands: Default::default(),
+            services: Default::default(),
             plugin_identity: self.plugin_identity.clone(),
             plugin_source: self.plugin_source.clone(),
             component_owners: self.component_owners.clone(),
@@ -1192,6 +1206,9 @@ impl ActionBridge {
             tool_program: None,
             execution_context: None,
             stdio: crate::StdioLifecycle::default(),
+            plugin_events: Default::default(),
+            commands: Default::default(),
+            services: Default::default(),
             plugin_identity: None,
             plugin_source: None,
             component_owners: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1235,6 +1252,9 @@ impl ActionBridge {
             tool_program: None,
             execution_context: None,
             stdio: crate::StdioLifecycle::default(),
+            plugin_events: Default::default(),
+            commands: Default::default(),
+            services: Default::default(),
             plugin_identity: None,
             plugin_source: None,
             component_owners: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1264,6 +1284,9 @@ impl ActionBridge {
             tool_program: None,
             execution_context: None,
             stdio: crate::StdioLifecycle::default(),
+            plugin_events: Default::default(),
+            commands: Default::default(),
+            services: Default::default(),
             plugin_identity: None,
             plugin_source: None,
             component_owners: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1296,6 +1319,9 @@ impl ActionBridge {
             execution_context: None,
             component_owners: self.component_owners.clone(),
             stdio: self.stdio.clone(),
+            plugin_events: Default::default(),
+            commands: Default::default(),
+            services: Default::default(),
             plugin_identity: Some((owner, name.to_owned())),
             plugin_source: (!source.is_empty()).then(|| source.to_owned()),
             runtime: self.runtime.clone(),
@@ -1376,6 +1402,28 @@ impl ActionBridge {
             return None;
         }
         self.plugin_identity.as_ref().map(|(id, _)| *id)
+    }
+
+    pub(crate) fn service_owner(&self) -> Option<(u64, &str)> {
+        if CURRENT_INVOCATION.with(|slot| slot.borrow().is_some()) {
+            return None;
+        }
+        self.event_owner()
+    }
+
+    pub(crate) fn event_owner(&self) -> Option<(u64, &str)> {
+        let owner = self.live_tool_owner()?;
+        CURRENT_INVOCATION.with(|slot| {
+            if let Some(call) = slot.borrow().as_ref() {
+                if call.is_independent_invocation()
+                    || !call.is_active()
+                    || call.plugin_identity.as_ref().map(|p| p.0) != Some(owner)
+                {
+                    return None;
+                }
+            }
+            Some((owner, self.plugin_identity.as_ref()?.1.as_str()))
+        })
     }
 
     pub(crate) fn live_tool_source(&self) -> Option<&str> {
@@ -1732,6 +1780,7 @@ async fn dispatch(
         // tick, so this needs no harness call either.
         RuntimeActionId::GetEditorText => editor_text.handle_get(args),
         RuntimeActionId::GetSessionBranch => host.get_session_branch(args).await,
+        RuntimeActionId::GetContextUsage => host.get_context_usage(args).await,
         RuntimeActionId::GetExecutionContext => host.get_execution_context(args).await,
         RuntimeActionId::ToolProgram => Err("ToolProgram requires a live invocation bridge".into()),
         RuntimeActionId::IndependentRun => Err("IndependentRun requires a plugin bridge".into()),
@@ -2216,8 +2265,13 @@ mod tests {
         );
         // UiNotify writes only to the UI mailbox.
         assert_eq!(RuntimeActionId::try_from(34), Ok(RuntimeActionId::UiNotify));
+        // GetContextUsage only returns aggregate counts for this session.
+        assert_eq!(
+            RuntimeActionId::try_from(35),
+            Ok(RuntimeActionId::GetContextUsage)
+        );
         assert!(
-            RuntimeActionId::try_from(35).is_err(),
+            RuntimeActionId::try_from(36).is_err(),
             "a new RuntimeActionId was added: re-verify that host-only child-agent control \
              (un-owner-scoped roster/stop) is still unreachable from the plugin ABI"
         );
