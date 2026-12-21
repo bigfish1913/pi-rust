@@ -95,6 +95,7 @@ impl LiveToolTable {
             }
             let mut found = 0;
             let mut names = state.statics.clone();
+            names.extend(state.controller.iter().cloned());
             for entry in &state.entries {
                 if remove.contains(&entry.token) && entry.owner == owner {
                     found += 1;

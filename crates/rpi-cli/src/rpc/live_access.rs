@@ -23,6 +23,7 @@ pub(crate) fn supported(context: &ReloadContext) -> bool {
 
 pub(crate) fn command(
     context: Option<&ReloadContext>,
+    harness: &rpi_harness::agent_harness::AgentHarness,
     state: &Value,
     msg: &Value,
     busy: bool,
@@ -63,12 +64,21 @@ pub(crate) fn command(
         {
             return Err("unavailable plugin or reserved tool name".into());
         }
-        table.review_names(
-            change.expected_revision,
-            change.owner_id,
-            &change.names,
-            change.allow,
-        )?;
+        let apply = || {
+            table.review_names(
+                change.expected_revision,
+                change.owner_id,
+                &change.names,
+                change.allow,
+            )
+        };
+        if change.allow {
+            // The RPC flag covers prompt preparation. Plugin-initiated turns
+            // enter the Harness directly and must be checked at commit too.
+            harness.grant_live_tools_when_idle(apply)?;
+        } else {
+            apply()?;
+        }
         context.live_refresher.run()?;
     }
     let mut result = table.review_state()?;

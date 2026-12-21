@@ -746,7 +746,8 @@ pub(crate) mod tests {
             replace(7, &[first, first], json!([])),
             REGISTER_TOOL_LIVE_UNKNOWN_TOKEN
         );
-        for name in ["static", "two", "x"] {
+        table.set_controller_names(&["controller".into()]).unwrap();
+        for name in ["static", "two", "x", "controller"] {
             assert_eq!(
                 replace(7, &[first], json!([def("x"), def(name)])),
                 REGISTER_TOOL_LIVE_DUPLICATE_NAME

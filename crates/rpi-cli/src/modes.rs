@@ -2127,6 +2127,7 @@ where
             "get_live_tool_access" | "set_live_tool_access" if live_review => {
                 crate::rpc::live_access::command(
                     reload.as_ref(),
+                    harness,
                     &ready["resourceState"],
                     &msg,
                     run_active.load(std::sync::atomic::Ordering::Acquire),
@@ -4002,6 +4003,7 @@ async fn rpc_configure_external_tools(
         "ask_user",
         "plan_mode_start",
         "plan_mode_complete",
+        rpi_harness::agent_harness::SEARCH_NAME,
     ]
     .iter()
     .map(|name| name.to_string())

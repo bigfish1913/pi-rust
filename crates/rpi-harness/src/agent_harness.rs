@@ -2872,6 +2872,23 @@ impl AgentHarness {
         self.seal_resource_policy(active, false)
     }
 
+    /// Commit a controller grant while idle under the same lock as run admission.
+    /// The callback may only update the live table. Refresh the catalog after
+    /// returning, and never gate a revocation on idleness.
+    pub fn grant_live_tools_when_idle(
+        &self,
+        grant: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let inner = self.inner.lock().map_err(|_| "harness unavailable")?;
+        if inner.closed || !inner.reviewed_live {
+            return Err("live review unavailable".into());
+        }
+        if inner.active_run.is_some() {
+            return Err("wait for the active run before granting tools".into());
+        }
+        grant()
+    }
+
     /// Only the exact default profile can opt into a separately reviewed live table.
     pub fn seal_reviewed_resources(&self, active: Vec<String>) -> HarnessResult<()> {
         self.seal_resource_policy(active, true)

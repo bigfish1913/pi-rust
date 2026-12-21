@@ -610,3 +610,31 @@ async fn program_only_hints_stay_out_of_search_and_current_access_requires_both_
         );
     }
 }
+
+#[tokio::test]
+async fn live_grants_are_excluded_by_harness_admission_without_an_rpc_prompt() {
+    let harness = harness().await;
+    harness.seal_reviewed_resources(Vec::new()).unwrap();
+    let mut revision = 0;
+    let (id, _, _) = harness.acquire_run(OperationKind::Run).await.unwrap();
+    let error = harness
+        .grant_live_tools_when_idle(|| {
+            revision += 1;
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(error.contains("active run"));
+    assert_eq!(revision, 0);
+    harness.release_run(&id);
+    harness
+        .grant_live_tools_when_idle(|| {
+            assert!(
+                harness.inner.try_lock().is_err(),
+                "grant must exclude new admission"
+            );
+            revision += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(revision, 1);
+}
