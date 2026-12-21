@@ -48,6 +48,9 @@ impl LiveToolTable {
         assert!(state.active.is_none());
         state.review = Some(Review::default());
     }
+    pub(crate) fn review_revision(&self) -> Option<u64> {
+        self.inner.lock().ok()?.review.as_ref().map(|r| r.revision)
+    }
     pub fn review_required(&self) -> bool {
         self.inner.lock().unwrap().review.is_some()
     }

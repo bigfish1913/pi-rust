@@ -717,6 +717,9 @@ fn prepare_extensions_inner(
     let cwd_str = cwd.to_string_lossy().to_string();
     let tool_context = rpi_extensions::ToolCallContext::new(cwd_str.clone());
     tool_context.set_project_resources_allowed(project_trusted);
+    if let Some(path) = home.explicit_path() {
+        tool_context.set_agent_dir(path.to_string_lossy().into_owned());
+    }
     if !project_trusted && args.verbose {
         eprintln!(
             "warning: current-project settings, resources, and discovered extensions are explicitly disabled (use --approve or /trust yes to re-enable)"
@@ -759,6 +762,9 @@ fn prepare_extensions_inner(
             .with_ephemeral_sessions_only(args.mini)
             .with_process_identity(!shared_host)
             .with_native_durable(args.native_durable),
+    );
+    action_host.set_project_startup_approved(
+        project_trusted && explicit_project_approval(home, args, cwd),
     );
     let host_arc: Arc<dyn rpi_extensions::RuntimeActionHost> = action_host.clone();
     // `runtime` is reused below (B5c: `PluggableProvider` needs a captured
@@ -2468,6 +2474,9 @@ where
         };
     let cwd_str = ctx.cwd.to_string_lossy().to_string();
     let project_trusted = resolve_project_trust_for(&ctx.home, &effective_args, &ctx.cwd);
+    ctx.action_host.set_project_startup_approved(
+        project_trusted && explicit_project_approval(&ctx.home, &effective_args, &ctx.cwd),
+    );
     if !project_trusted {
         ctx.tool_context.set_project_resources_allowed(false);
     }
@@ -3264,6 +3273,14 @@ fn build_models_with_extensions(
     runtime: tokio::runtime::Handle,
 ) -> Vec<Arc<dyn Provider>> {
     build_models_with_extensions_for_reload(&resolved.providers, extension_session, runtime)
+}
+
+// Ambient project discovery defaults to true. Starting a background process
+// from a project file additionally requires an affirmative trust decision.
+fn explicit_project_approval(home: &crate::config::AgentHome, args: &Args, cwd: &Path) -> bool {
+    args.trust_override
+        .or_else(|| home.project_trust_decision(cwd).ok().flatten())
+        == Some(true)
 }
 
 /// Resolve project resource loading without prompting. Explicit CLI overrides
@@ -7397,6 +7414,16 @@ mod tests {
         assert!(!resolve_project_trust(&args, &untrusted));
         // A directory with no stored decision loads by default.
         assert!(resolve_project_trust(&args, &launch));
+        let home = crate::config::AgentHome::process();
+        assert!(!explicit_project_approval(&home, &args, &launch));
+        home.set_project_trust(&launch, Some(true)).unwrap();
+        assert!(explicit_project_approval(&home, &args, &launch));
+        assert!(!explicit_project_approval(&home, &args, &untrusted));
+        let denied = Args {
+            trust_override: Some(false),
+            ..Args::default()
+        };
+        assert!(!explicit_project_approval(&home, &denied, &launch));
     }
 }
 

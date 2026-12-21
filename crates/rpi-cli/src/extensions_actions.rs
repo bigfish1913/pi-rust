@@ -160,6 +160,7 @@ pub struct HarnessActionHost {
     /// tool state keyed off the old id would otherwise keep serving the session
     /// it named before the swap.
     tool_context: rpi_extensions::ToolCallContext,
+    project_startup_approved: std::sync::atomic::AtomicBool,
     independent_runs: independent_runs::IndependentRuns,
     side_questions: crate::side_questions::SideQuestions,
     #[allow(dead_code)]
@@ -206,6 +207,7 @@ impl HarnessActionHost {
                 cwd,
                 cli_flags,
                 tool_context,
+                project_startup_approved: Default::default(),
                 independent_runs: independent_runs::IndependentRuns::default(),
                 side_questions: crate::side_questions::SideQuestions::default(),
                 runtime,
@@ -231,6 +233,11 @@ impl HarnessActionHost {
             self.side_questions.wait_shutdown(),
         );
         children.and(questions)
+    }
+
+    pub(crate) fn set_project_startup_approved(&self, approved: bool) {
+        self.project_startup_approved
+            .store(approved, std::sync::atomic::Ordering::Release);
     }
 
     pub fn set_catalog(&self, catalog: Vec<rpi_ai::Model>) {
@@ -607,6 +614,21 @@ pub(crate) fn assistant_text(msg: &rpi_ai::types::AssistantMessage) -> String {
 impl RuntimeActionHost for HarnessActionHost {
     fn supports_live_tools(&self) -> bool {
         true
+    }
+
+    fn live_discovery_context(&self, anchor: &str) -> Option<serde_json::Value> {
+        let snapshot = self.harness().ok()?.tool_registry_snapshot().ok()?;
+        if !snapshot.effective.iter().any(|name| name == anchor) {
+            return None;
+        }
+        let mut context = self.tool_context.to_json()?;
+        context["projectStartupApproved"] = serde_json::json!(
+            context["projectResourcesAllowed"] == true
+                && self
+                    .project_startup_approved
+                    .load(std::sync::atomic::Ordering::Acquire)
+        );
+        Some(context)
     }
 
     async fn extension_tools_changed(&self) {

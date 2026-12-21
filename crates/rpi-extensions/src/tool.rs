@@ -479,6 +479,7 @@ struct ToolCallContextState {
     cwd: Option<String>,
     session_id: Option<String>,
     project_resources_allowed: Option<bool>,
+    agent_dir: Option<String>,
 }
 
 impl Default for ToolCallContext {
@@ -499,6 +500,7 @@ impl ToolCallContext {
                 cwd: (!cwd.is_empty()).then_some(cwd),
                 session_id: None,
                 project_resources_allowed: None,
+                agent_dir: None,
             }))),
         }
     }
@@ -537,6 +539,15 @@ impl ToolCallContext {
         if let ToolCallContextBinding::Late(inner) = &self.binding {
             if let Ok(mut state) = inner.write() {
                 state.project_resources_allowed = Some(allowed);
+            }
+        }
+    }
+
+    /// Match foreground and background lookups when a shared host supplies a home.
+    pub fn set_agent_dir(&self, dir: String) {
+        if let ToolCallContextBinding::Late(inner) = &self.binding {
+            if let Ok(mut state) = inner.write() {
+                state.agent_dir = Some(dir);
             }
         }
     }
@@ -589,6 +600,9 @@ impl ToolCallContext {
         let mut object = serde_json::Map::new();
         if let Some(cwd) = &state.cwd {
             object.insert("cwd".to_string(), Value::String(cwd.clone()));
+        }
+        if let Some(dir) = &state.agent_dir {
+            object.insert("agentDir".into(), Value::String(dir.clone()));
         }
         if let Some(allowed) = state.project_resources_allowed {
             object.insert("projectResourcesAllowed".into(), Value::Bool(allowed));

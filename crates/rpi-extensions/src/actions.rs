@@ -876,6 +876,12 @@ pub trait RuntimeActionHost: Send + Sync {
         false
     }
 
+    /// Registration workers use this synchronous snapshot so shutdown never
+    /// waits on a task queued on the very runtime joining the worker.
+    fn live_discovery_context(&self, _anchor: &str) -> Option<serde_json::Value> {
+        None
+    }
+
     /// Called after a plugin registers or removes a tool at runtime. The
     /// default keeps older hosts source-compatible; hosts that own a live
     /// harness refresh their tool list and system prompt here.
@@ -1937,6 +1943,15 @@ fn run_action(
             .cloned()
             .unwrap_or_default();
         let _ = tx.send(Ok(serde_json::json!({"tools":tools})));
+    } else if action == RuntimeActionId::GetActiveTools && args.get("liveDiscovery").is_some() {
+        let discovery = args["liveDiscovery"]
+            .as_str()
+            .filter(|_| bridge.live_tool_owner().is_some() && bridge.live_tools().is_active())
+            .and_then(|anchor| host.live_discovery_context(anchor));
+        let _ = tx.send(Ok(serde_json::json!({
+            "liveDiscovery":discovery,
+            "reviewRevision":bridge.live_tools().review_revision(),
+        })));
     } else if action == RuntimeActionId::GetActiveTools && args.get("livePublication").is_some() {
         let result = bridge
             .live_tool_owner()

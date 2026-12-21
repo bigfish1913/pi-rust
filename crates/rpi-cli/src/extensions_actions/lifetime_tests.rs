@@ -361,3 +361,41 @@ async fn abort_reclaims_on_an_idle_lane_and_keeps_queue_kinds() {
     assert_eq!(again["steer"], json!([]));
     assert_eq!(again["followUp"], json!([]));
 }
+
+#[tokio::test]
+async fn background_discovery_requires_an_active_anchor_and_current_project_approval() {
+    let ctx = rpi_extensions::ToolCallContext::new("/workspace");
+    ctx.set_session_id("first");
+    ctx.set_agent_dir("/shared/agent".into());
+    ctx.set_project_resources_allowed(true);
+    let (host, cell) = HarnessActionHost::new_empty(
+        vec![],
+        std::env::temp_dir(),
+        Handle::current(),
+        BTreeMap::new(),
+        ctx.clone(),
+    );
+    assert!(host.live_discovery_context("tool_search").is_none());
+    let provider = FauxProvider::new(FauxScript::new());
+    let parent = AgentHarness::create(AgentHarnessOptions {
+        model: provider.default_model().clone(),
+        models: vec![provider],
+        tools: vec![rpi_harness::agent_harness::search_tool()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    HarnessActionHost::set_harness(&cell, Arc::new(parent.clone()));
+    let current = || host.live_discovery_context("tool_search").unwrap();
+    assert_eq!(current()["projectStartupApproved"], false);
+    assert_eq!(current()["agentDir"], "/shared/agent");
+    assert!(host.live_discovery_context("disabled").is_none());
+    host.set_project_startup_approved(true);
+    assert_eq!(current()["projectStartupApproved"], true);
+    ctx.set_session_id("second");
+    ctx.set_project_resources_allowed(false);
+    assert_eq!(current()["sessionId"], "second");
+    assert_eq!(current()["projectStartupApproved"], false);
+    drop(parent);
+    assert!(host.live_discovery_context("tool_search").is_none());
+}

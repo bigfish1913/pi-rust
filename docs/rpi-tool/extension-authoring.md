@@ -192,6 +192,17 @@ let tokens = rpi_plugin_sdk::replace_live_tools(
 `includeSchemas` 增加参数定义。`active` 指允许参与运行，按需工具在搜索前不会向模型声明。
 动态工具的 `ownerId` 标识本次插件注册实例。受限的调用上下文只能查询自身范围内的名称。
 
+### 后台工具发现
+
+原生插件的注册工作线程可调用 `GetActiveTools` 并传入 `{"liveDiscovery":"mcp_list"}`。
+这里的名称是启动后台发现所需的已激活入口。宿主确认该入口有效且当前注册表允许动态工具后，
+在 `liveDiscovery` 中返回当前工具上下文，包含 `cwd`、可选 `sessionId` 和 `projectResourcesAllowed`。
+显式设置的 Agent 主目录由 `agentDir` 提供。使用项目文件在后台启动服务还需 `projectStartupApproved`
+为真。此字段要求显式 `--approve` 或已保存的项目信任决定。旧宿主缺少上下文时，插件应保持手动发现。
+
+`reviewRevision` 变化表示应重新查询本实例获准的名称。后台发现只连接用户明确选择的服务，
+不得自行授予工具权限。退出时取消并回收发现线程，连接恢复后重新获取工具目录，不重放执行请求。
+
 ### 精确资源会话的临时授权
 
 选择 `only` 或 `none` 时动态表始终封闭。`default` 模式加载原生扩展时，支持审核的宿主在

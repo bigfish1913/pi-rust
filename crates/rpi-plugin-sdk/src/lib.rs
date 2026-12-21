@@ -1181,6 +1181,10 @@ pub enum RuntimeActionId {
     /// owner-only preflight. On reviewed hosts this records proposed names and
     /// returns `reviewed`, `allowed` names and `current` tokens for this owner.
     /// It never grants access. Do not forward the response to the model.
+    /// `{"liveDiscovery":"anchor_tool"}` from a registration worker returns
+    /// `liveDiscovery` with the host tool context when the anchor is active.
+    /// Require `projectStartupApproved: true` before starting background
+    /// processes from project configuration. Missing context disables startup.
     GetActiveTools = 4,
     SetActiveTools = 5,
     SetModel = 6,
