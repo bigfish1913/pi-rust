@@ -704,6 +704,12 @@ impl RuntimeActionHost for HarnessActionHost {
                     .commands()
                     .iter()
                     .map(|c| (c.name.clone(), c.description.clone()))
+                    .chain(
+                        snapshot
+                            .live_commands()
+                            .into_iter()
+                            .map(|c| (c.name().to_owned(), c.description().to_owned())),
+                    )
                     .collect()
             })
             .unwrap_or_default();
