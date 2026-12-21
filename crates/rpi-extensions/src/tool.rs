@@ -476,6 +476,9 @@ struct AgentToolCallContext {
 
 #[derive(Debug, Default)]
 struct ToolCallContextState {
+    session_generation: u64,
+    live_command_names: std::collections::HashSet<String>,
+    service_ids: Arc<crate::plugin_services::CallIds>,
     cwd: Option<String>,
     session_id: Option<String>,
     project_resources_allowed: Option<bool>,
@@ -499,6 +502,9 @@ impl ToolCallContext {
             binding: ToolCallContextBinding::Late(Arc::new(RwLock::new(ToolCallContextState {
                 cwd: (!cwd.is_empty()).then_some(cwd),
                 session_id: None,
+                session_generation: 0,
+                live_command_names: Default::default(),
+                service_ids: Default::default(),
                 project_resources_allowed: None,
                 agent_dir: None,
             }))),
@@ -528,6 +534,7 @@ impl ToolCallContext {
     pub fn set_session_id(&self, session_id: impl Into<String>) {
         if let ToolCallContextBinding::Late(inner) = &self.binding {
             if let Ok(mut state) = inner.write() {
+                state.session_generation = state.session_generation.wrapping_add(1);
                 state.session_id = Some(session_id.into());
             }
         }
@@ -565,6 +572,56 @@ impl ToolCallContext {
         match &self.binding {
             ToolCallContextBinding::Agent(context) => Some(context.cwd.clone()),
             ToolCallContextBinding::Late(inner) => inner.read().ok().and_then(|s| s.cwd.clone()),
+        }
+    }
+
+    /// Remember local names across reloads so withdrawn commands cannot turn
+    /// into model prompts when their publisher or grant disappears.
+    pub fn was_live_command(&self, name: &str) -> bool {
+        match &self.binding {
+            ToolCallContextBinding::Late(inner) => inner.read().map_or(true, |state| {
+                state
+                    .live_command_names
+                    .contains(name.trim_start_matches('/'))
+            }),
+            ToolCallContextBinding::Agent(_) => false,
+        }
+    }
+    pub(crate) fn record_live_command_names(
+        &self,
+        generation: u64,
+        names: std::collections::HashSet<String>,
+    ) -> bool {
+        let ToolCallContextBinding::Late(inner) = &self.binding else {
+            return false;
+        };
+        let Ok(mut state) = inner.write() else {
+            return false;
+        };
+        if state.session_generation != generation
+            || state.live_command_names.union(&names).count() > 4096
+        {
+            return false;
+        }
+        state.live_command_names.extend(names);
+        true
+    }
+
+    /// Keep accepted IDs across resource reloads on the same CLI binding.
+    pub(crate) fn service_ids(&self) -> Option<Arc<crate::plugin_services::CallIds>> {
+        match &self.binding {
+            ToolCallContextBinding::Late(inner) => Some(inner.read().ok()?.service_ids.clone()),
+            ToolCallContextBinding::Agent(_) => None,
+        }
+    }
+
+    pub(crate) fn event_session(&self) -> Option<(String, u64)> {
+        match &self.binding {
+            ToolCallContextBinding::Agent(agent) => Some((agent.session_id.clone()?, 0)),
+            ToolCallContextBinding::Late(inner) => {
+                let state = inner.read().ok()?;
+                Some((state.session_id.clone()?, state.session_generation))
+            }
         }
     }
 

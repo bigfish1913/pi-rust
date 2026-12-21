@@ -133,6 +133,14 @@ rpi_plugin_sdk::execute_handler! {
                     "unregister" => {
                         rpi_plugin_sdk::unregister_tool_live(api, tokens[0]);
                     }
+                    "context_usage" => {
+                        let mut raw=StbString::empty();
+                        let rc=(api.runtime_action)(rpi_plugin_sdk::RuntimeActionId::GetContextUsage.into(),StbStringRef::from_str("{}"),&mut raw,api.user_data);
+                        // SAFETY: runtime_action transfers its owned buffer with the host deallocator.
+                        let output=unsafe{rpi_plugin_sdk::callbacks::OwnedString::from_raw(raw,Some(api.free_string))};
+                        if rc!=0{return std::ptr::null_mut();}
+                        identity=serde_json::from_str(&output.as_str_lossy()).ok();
+                    }
                     "probe" => {
                         // Dispatch by the SDK receipt, never by the model's arguments.
                         let context = &parsed[rpi_plugin_sdk::HOST_CONTEXT_KEY];
@@ -669,10 +677,69 @@ rpi_plugin_sdk::string_handler! {
     }
 }
 
+rpi_plugin_sdk::string_handler! {
+    fn fixture_policy(input,out,_user_data) {
+        use serde_json::{json,Value};
+        let Ok(event)=serde_json::from_str::<Value>(input) else {return 1;};
+        let response=match event["kind"].as_str().unwrap_or_default() {
+            "context_source" if event["source"]=="fixture.memory" && event["estimatedTokens"].is_number()=>json!({"action":"handled","value":"fixture memory"}),
+            "transform_context"=> {
+                if !event["systemPrompt"].as_str().is_some_and(|s|s.ends_with("fixture memory")){return 1;}
+                let Some(sources)=event["sources"].as_array() else{return 1;};
+                let Some(index)=sources.iter().rposition(|s|s["role"]=="user") else{return 1;};
+                json!({"action":"replace","value":{"systemPrompt":"temporary system prompt","userText":[{"index":index,"block":0,"text":"temporary user text"}]}})
+            }
+            "custom_compaction" if event["customInstructions"]=="bad"=>json!({"action":"handled","value":"# Heading"}),
+            "custom_compaction"=>json!({"action":"handled","value":"Native summary of the recorded conversation."}),
+            "before_tool_call"=>match event["value"]["text"].as_str(){
+                Some("rewrite")=>json!({"action":"replace","value":{"text":"transformed"}}),
+                Some("invalid")=>json!({"action":"replace","value":{}}),
+                Some("deny")=>json!({"action":"block","reason":"fixture denied"}),
+                _=>json!({}),
+            },
+            "before_input" if event["value"]=="rewrite"=>json!({"action":"replace","value":"transformed"}),
+            "before_user_bash"=>json!({"action":"handled","value":"handled by fixture"}),
+            _=>json!({"action":"block","reason":"fixture denied"}),
+        };
+        i32::from(!out.write(response.to_string()))
+    }
+}
+
 // The SDK macro exports the unified `rpi_plugin_register` symbol and applies
 // the version/null checks before running our registration body. Return 0 on
 // success; nonzero means the host logs and skips this plugin.
 rpi_plugin_sdk::export_plugin!(|api| {
+    if std::env::var_os("RPI_PLUGIN_STUB_CONTEXT").is_some() {
+        let data = std::ptr::null_mut();
+        if rpi_plugin_sdk::register_context_source(api, "fixture.memory", fixture_policy, data) != 0
+            || rpi_plugin_sdk::register_context_transform(api, fixture_policy, data) != 0
+            || rpi_plugin_sdk::register_compaction_handler(api, fixture_policy, data) != 0
+        {
+            return 1;
+        }
+    }
+    if std::env::var_os("RPI_PLUGIN_STUB_POLICY").is_some() {
+        for kind in [
+            "before_tool_call",
+            "before_input",
+            "before_user_bash",
+            "before_provider_request",
+            "before_compact",
+            "before_session_tree",
+            "before_session_switch",
+            "before_session_fork",
+        ] {
+            if rpi_plugin_sdk::register_execution_hook(
+                api,
+                kind,
+                fixture_policy,
+                std::ptr::null_mut(),
+            ) != 0
+            {
+                return 1;
+            }
+        }
+    }
     if std::env::var_os("RPI_PLUGIN_STUB_LIVE_FIXTURE").is_some() {
         *LIVE_FIXTURE.lock().unwrap() = Some((*api, [0; 2]));
     }

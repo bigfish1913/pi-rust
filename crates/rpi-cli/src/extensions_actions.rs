@@ -704,6 +704,12 @@ impl RuntimeActionHost for HarnessActionHost {
                     .commands()
                     .iter()
                     .map(|c| (c.name.clone(), c.description.clone()))
+                    .chain(
+                        snapshot
+                            .live_commands()
+                            .into_iter()
+                            .map(|c| (c.name().to_owned(), c.description().to_owned())),
+                    )
                     .collect()
             })
             .unwrap_or_default();
@@ -942,6 +948,35 @@ impl RuntimeActionHost for HarnessActionHost {
             .await
             .map_err(|e| e.to_string())?;
         Ok(serde_json::json!({ "entryId": id }))
+    }
+
+    async fn get_context_usage(
+        &self,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        if !args.as_object().is_some_and(|object| object.is_empty()) {
+            return Err("GetContextUsage expects an empty object".into());
+        }
+        let harness = self.harness()?;
+        let session = harness.session_id();
+        let estimate = crate::modes::context_estimate(&harness).await?;
+        let window = harness
+            .lane("main")
+            .get_model()
+            .await
+            .map_err(|e| e.to_string())?
+            .context_window;
+        let mut result = crate::modes::context_usage_json(&harness, estimate, window);
+        if session != harness.session_id() {
+            return Err("session changed during context lookup".into());
+        }
+        result["sessionId"] = serde_json::json!(session);
+        result["inventory"] = match self.registry_snapshot() {
+            Some(snapshot) if snapshot.is_active() => snapshot.context_inventory(),
+            Some(_) => return Err("extension registry retired".into()),
+            None => serde_json::json!({"sources":[],"transformers":0,"compactionHandlers":0}),
+        };
+        Ok(result)
     }
 
     async fn get_session_branch(

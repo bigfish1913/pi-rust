@@ -95,7 +95,7 @@ impl AgentHarness {
             pending_message_count: None,
             before_tool_call: snap.before_tool_call,
             after_tool_call: snap.after_tool_call,
-            provider_hooks: None,
+            provider_hooks: snap.provider_hooks,
             tool_execution: snap.tool_execution.to_agent_mode(),
             thinking_level: snap.thinking_level,
             api_key: None,

@@ -2,7 +2,10 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use rpi_harness::{agent_harness::AgentLane, messages::bash_execution_message};
+use rpi_harness::{
+    agent_harness::{AgentHarness, AgentLane},
+    messages::bash_execution_message,
+};
 use rpi_tools::{
     shell_output::{execute_shell_with_capture, ShellCaptureOptions},
     ExecutionEnv,
@@ -17,6 +20,44 @@ pub(crate) fn enabled() -> bool {
     std::env::var_os("RPI_RPC_LOCAL_USER_SHELL").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
+/// Run the check inside the cancellable worker so the RPC reader can
+/// still service aborts and plugin UI requests while the callback runs.
+pub(crate) async fn capture_user_shell(
+    harness: &AgentHarness,
+    env: &Arc<dyn ExecutionEnv>,
+    command: &str,
+    excluded: bool,
+    source: &str,
+    options: ShellCaptureOptions<'_>,
+) -> Result<rpi_tools::shell_output::ShellCaptureResult, String> {
+    let signal = options.cancel.cloned().unwrap_or_default();
+    let event = json!({"command":command,"excludeFromContext":excluded,"source":source});
+    let decision = harness
+        .check_operation("before_user_bash", event, signal.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    if signal.is_cancelled() {
+        return Err("Shell command cancelled".into());
+    }
+    if let Some(value) = decision {
+        let output = value.as_str().ok_or("invalid handled output")?;
+        let truncation = rpi_tools::truncate::truncate_tail(output, Default::default());
+        return Ok(rpi_tools::shell_output::ShellCaptureResult {
+            output: truncation.content.clone(),
+            truncated: truncation.truncated,
+            truncation,
+            last_line_bytes: output.lines().next_back().map_or(0, str::len),
+            full_output_path: None,
+            cancelled: false,
+            exit_code: Some(0),
+            execution_error: None,
+        });
+    }
+    execute_shell_with_capture(env, command, options)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) struct UserShell {
     id: String,
     cancel: CancellationToken,
@@ -26,6 +67,7 @@ pub(crate) struct UserShell {
 impl UserShell {
     pub(crate) fn start(
         request: &Value,
+        harness: AgentHarness,
         lane: Arc<dyn AgentLane>,
         env: Arc<dyn ExecutionEnv>,
         cwd: PathBuf,
@@ -58,7 +100,7 @@ impl UserShell {
                 return_execution_errors: true,
                 ..Default::default()
             };
-            let capture = execute_shell_with_capture(&env, &command, options);
+            let capture = capture_user_shell(&harness, &env, &command, excluded, "rpc", options);
             tokio::pin!(capture);
             let result = loop {
                 tokio::select! {

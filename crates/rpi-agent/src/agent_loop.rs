@@ -1491,6 +1491,45 @@ async fn prepare_tool_call(
         }
     };
 
+    // Native transforms run before every approval gate, including nested
+    // ToolProgram calls and the controller's single-tool execution path.
+    let validated_args = if let Some(hooks) = config
+        .provider_hooks
+        .as_ref()
+        .filter(|h| h.has_execution_hook("before_tool_call"))
+    {
+        let event = serde_json::json!({"toolName":tool_call.name,"toolCallId":tool_call.id,
+            "sessionId":config.session_id,"nested":program.is_some(),"value":validated_args});
+        let decision = hooks
+            .execution_hook("before_tool_call", event, config.signal.clone())
+            .await;
+        match decision {
+            Ok(None) => validated_args,
+            Ok(Some(value)) => {
+                prepared_tool_call.arguments = value;
+                match validate_tool_arguments(tool.schema(), &prepared_tool_call) {
+                    Ok(args) => args,
+                    Err(error) => {
+                        return Prepared::Immediate {
+                            result: create_error_tool_result(&error.to_string()),
+                            is_error: true,
+                            run_result_hooks: true,
+                        }
+                    }
+                }
+            }
+            Err(reason) => {
+                return Prepared::Immediate {
+                    result: create_error_tool_result(&reason),
+                    is_error: true,
+                    run_result_hooks: true,
+                }
+            }
+        }
+    } else {
+        validated_args
+    };
+
     // before_tool_call hook (may block + set terminate, may replace args).
     // TS hands the callback `args` by reference and lets JS mutate it in place;
     // Rust hands an immutable borrow, so a rewrite is signalled by
