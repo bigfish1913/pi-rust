@@ -890,6 +890,7 @@ where
             .map(|ctx| ctx.action_bridge.clone());
         let parent_id = harness.session().storage().metadata().id.clone();
         let extension_ui = extension_ui.clone();
+        let command_session = extension_session.clone();
         let mailbox = ui_dialog.clone();
         let out = stdout.clone();
         let ready = events_ready.clone();
@@ -902,6 +903,7 @@ where
             }
             let mut shown = std::collections::HashSet::new();
             let mut status_revision = None;
+            let mut commands = crate::rpc::ui_bridge::CommandChanges::default();
             let mut side_revision = None;
             loop {
                 // A stop signalled during this drain must trigger a final drain.
@@ -939,6 +941,13 @@ where
                     shown.insert(request.request_id);
                 }
                 if let Some(ui) = &extension_ui {
+                    if commands.changed(ui, command_session.as_ref()) {
+                        write_line(
+                            &out,
+                            &serde_json::json!({"type":"extension_commands_changed"}),
+                        )
+                        .await;
+                    }
                     for event in ui.events(&mut status_revision) {
                         write_line(&out, &event).await;
                     }
@@ -2393,6 +2402,11 @@ where
             "get_commands" => {
                 let current = extension_session.as_ref().and_then(|cell| cell.lock().ok()?.snapshot_arc());
                 let mut data = rpc_get_commands(current.as_deref().or(oauth_snapshot.as_deref()));
+                // A local frontend must not forward a withdrawn slash command
+                // to the model even if it never saw the original catalog.
+                if let (Some(context),Some(name))=(reload.as_ref(),msg["checkCommand"].as_str()) {
+                    data["wasLiveCommand"]=serde_json::json!(context.tool_context.was_live_command(name));
+                }
                 if msg["includeBuiltins"] == true {
                     data["builtins"] = serde_json::json!(crate::interactive_tui::build_builtin_commands_for_abi(native_durable)
                         .into_iter().map(|(name, description)| serde_json::json!({"name":name,"description":description})).collect::<Vec<_>>());
