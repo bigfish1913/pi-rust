@@ -1558,6 +1558,9 @@ pub async fn build_prepared(
         None => AgentHarness::create(options).await,
     }
     .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
+    harness
+        .set_follow_tool_registry(resource_selection.is_none())
+        .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
     harness.set_skill_execution_env(env_dyn);
     harness.set_compaction_model_overrides(saved_settings.compaction_model_overrides());
     harness_create.finish();
@@ -2641,9 +2644,9 @@ where
         &ctx.tool_context,
         true,
     );
-    let active = if let Some(controller_tools) = controller_tools {
+    let reload_selection = if let Some(controller_tools) = controller_tools {
         match prepare_rpc_reload_tools(harness, &extension_session, &mut tools, controller_tools) {
-            Ok(active) => active,
+            Ok(selection) => selection,
             Err(error) => {
                 return ReloadOutcome {
                     summary: format!("Reload rejected: {error}"),
@@ -2655,7 +2658,7 @@ where
             }
         }
     } else {
-        active_tool_names(&tools, &effective_args)
+        PreparedReloadSelection::follow()
     };
 
     // Candidate loading and provider resolution above are not yet published to
@@ -2697,7 +2700,10 @@ where
     // Drain any old refresh and suspend publication while the session and
     // harness point at different generations. Never wait on plugin callbacks
     // with the refresher lock held.
-    *ctx.live_refresher.applied.lock().unwrap() = None;
+    *ctx.live_refresher
+        .applied
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = None;
     let old_session = {
         let mut session_guard = ctx.extension_session.lock().unwrap();
         let old_session = std::mem::replace(&mut *session_guard, extension_session.clone());
@@ -2833,13 +2839,12 @@ where
     }
 
     // Re-compose the system prompt against the candidate's effective tools.
-    let prompt_tools = if active.is_empty() {
-        tools
+    let prompt_tools = match &reload_selection.active {
+        Some(active) if !active.is_empty() => active.clone(),
+        _ => tools
             .iter()
             .map(|tool| tool.tool.schema().name.clone())
-            .collect()
-    } else {
-        active.clone()
+            .collect(),
     };
     let prompt_metadata = extension_tool_prompt_metadata(&extension_session);
     let prior_reasoning_replayed = rpi_ai::model::prior_reasoning_is_replayed(&ctx.resolved_model);
@@ -2923,7 +2928,12 @@ where
     }
 
     if let Err(error) = harness
-        .set_tools_and_system_prompt(tools, controller_tools.map(|_| active), Some(system_prompt))
+        .set_tools_and_system_prompt_with_live_continuations(
+            tools,
+            reload_selection.active,
+            Some(system_prompt),
+            &reload_selection.continue_live_selections,
+        )
         .await
     {
         return ReloadOutcome {
@@ -2934,7 +2944,10 @@ where
             project_trusted: Some(project_trusted),
         };
     }
-    *ctx.live_refresher.applied.lock().unwrap() = applied;
+    *ctx.live_refresher
+        .applied
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = applied;
     if let Err(error) = ctx.live_refresher.run() {
         eprintln!("warning: could not refresh live extension tools: {error}");
     }
@@ -2958,6 +2971,24 @@ where
     }
 }
 
+#[derive(Debug)]
+struct PreparedReloadSelection {
+    // None means the legacy all-tools sentinel continues to follow the registry.
+    active: Option<Vec<String>>,
+    // Explicitly selected live names absent from the candidate re-pin on the
+    // next live registration of that name after reload.
+    continue_live_selections: Vec<String>,
+}
+
+impl PreparedReloadSelection {
+    fn follow() -> Self {
+        Self {
+            active: None,
+            continue_live_selections: Vec::new(),
+        }
+    }
+}
+
 /// Prepare the legacy RPC selection for the candidate registry. An empty
 /// selection is the legacy all-tools sentinel, so an explicit selection must
 /// retain at least one registered tool to keep its meaning across reloads.
@@ -2966,7 +2997,7 @@ fn prepare_rpc_reload_tools(
     session: &ExtensionSession,
     tools: &mut Vec<HarnessTool>,
     controller_tools: &[String],
-) -> Result<Vec<String>, String> {
+) -> Result<PreparedReloadSelection, String> {
     let plugin_tools = session
         .snapshot()
         .into_iter()
@@ -2998,24 +3029,46 @@ fn prepare_rpc_reload_tools(
             .filter(|tool| controller_tools.contains(&tool.tool.schema().name))
             .cloned(),
     );
-    if !prior.implicit_all {
-        active.retain(|name| {
-            // A fresh plugin registration cannot inherit the prior one's selection.
-            prior.effective.contains(name)
-                && prior_tools.iter().any(|old| {
-                    &old.tool.schema().name == name
-                        && tools.iter().any(|new| {
-                            &new.tool.schema().name == name
-                                && new.tool.live_registration_owner()
-                                    == old.tool.live_registration_owner()
-                        })
-                })
-        });
-        if active.is_empty() {
-            return Err("no explicitly selected tool would remain available (an empty selection enables all tools)".into());
-        }
+    // A materialized default selection keeps following the registry.
+    if prior.follow_tool_registry && !prior.exact {
+        return Ok(PreparedReloadSelection::follow());
     }
-    Ok(active)
+    let mut continue_live_selections = Vec::new();
+    active.retain(|name| {
+        let Some(old) = prior_tools
+            .iter()
+            .find(|tool| &tool.tool.schema().name == name)
+        else {
+            return false;
+        };
+        if !prior.effective.contains(name) {
+            return false;
+        }
+        let old_owner = old.tool.live_registration_owner();
+        let candidate = tools.iter().find(|tool| &tool.tool.schema().name == name);
+        let Some(new) = candidate else {
+            // A live tool registers again after its plugin reloads.
+            if old_owner.is_some() {
+                continue_live_selections.push(name.clone());
+                return true;
+            }
+            return false;
+        };
+        let new_owner = new.tool.live_registration_owner();
+        if new_owner == old_owner {
+            return true;
+        }
+        // Full reload replaces every plugin owner; a live-to-live match is
+        // the next generation of the selected registration.
+        old_owner.is_some() && new_owner.is_some()
+    });
+    if active.is_empty() {
+        return Err("no explicitly selected tool would remain available (an empty selection enables all tools)".into());
+    }
+    Ok(PreparedReloadSelection {
+        active: Some(active),
+        continue_live_selections,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7380,6 +7433,59 @@ mod tests {
         assert!(!resolve_project_trust(&args, &untrusted));
         // A directory with no stored decision loads by default.
         assert!(resolve_project_trust(&args, &launch));
+    }
+
+    #[tokio::test]
+    async fn rpc_reload_keeps_materialized_follow_selection() {
+        use rpi_ai::providers::faux::{FauxProvider, FauxScript};
+        let provider = FauxProvider::new(FauxScript::new().with_text("unused"));
+        let tool = rpi_harness::types::HarnessTool::new(crate::docs_tool::create_docs_tool());
+        let harness = AgentHarness::create(AgentHarnessOptions {
+            model: provider.default_model().clone(),
+            models: vec![provider],
+            tools: vec![tool],
+            active_tool_names: vec!["docs".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        harness.set_follow_tool_registry(true).unwrap();
+        let mut candidate = vec![rpi_harness::types::HarnessTool::new(
+            crate::docs_tool::create_docs_tool(),
+        )];
+        let selection = prepare_rpc_reload_tools(
+            &harness,
+            &rpi_extensions::ExtensionSession::none(),
+            &mut candidate,
+            &[],
+        )
+        .unwrap();
+        assert!(selection.active.is_none());
+    }
+
+    #[tokio::test]
+    async fn rpc_reload_rejects_explicit_selection_that_would_become_empty() {
+        use rpi_ai::providers::faux::{FauxProvider, FauxScript};
+        let provider = FauxProvider::new(FauxScript::new().with_text("unused"));
+        let tool = rpi_harness::types::HarnessTool::new(crate::docs_tool::create_docs_tool());
+        let harness = AgentHarness::create(AgentHarnessOptions {
+            model: provider.default_model().clone(),
+            models: vec![provider],
+            tools: vec![tool],
+            active_tool_names: vec!["docs".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut candidate = Vec::new();
+        let error = prepare_rpc_reload_tools(
+            &harness,
+            &rpi_extensions::ExtensionSession::none(),
+            &mut candidate,
+            &[],
+        )
+        .unwrap_err();
+        assert!(error.contains("no explicitly selected tool"), "{error}");
     }
 }
 

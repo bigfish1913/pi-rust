@@ -463,3 +463,92 @@ async fn client_tool_update_sees_live_registry_and_keeps_removals() {
         serde_json::json!(["read", "live_probe"])
     );
 }
+
+#[tokio::test]
+async fn explicit_full_selection_at_creation_stays_frozen() {
+    let provider = FauxProvider::new(FauxScript::new().with_text("unused"));
+    let harness = AgentHarness::create(AgentHarnessOptions {
+        model: provider.default_model().clone(),
+        models: vec![provider],
+        tools: vec![probe_tool("read")],
+        active_tool_names: vec!["read".into()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(
+        !harness
+            .tool_registry_snapshot()
+            .unwrap()
+            .follow_tool_registry
+    );
+    harness
+        .replace_live_tools(&[], vec![owned_probe("live", Some(1))])
+        .unwrap();
+    assert_eq!(effective(&harness), serde_json::json!(["read"]));
+}
+
+#[tokio::test]
+async fn explicit_follow_flag_tracks_live_and_controller_tools() {
+    let provider = FauxProvider::new(FauxScript::new().with_text("unused"));
+    let harness = AgentHarness::create(AgentHarnessOptions {
+        model: provider.default_model().clone(),
+        models: vec![provider],
+        tools: vec![probe_tool("read")],
+        active_tool_names: vec!["read".into()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    harness.set_follow_tool_registry(true).unwrap();
+    assert!(
+        harness
+            .tool_registry_snapshot()
+            .unwrap()
+            .follow_tool_registry
+    );
+    harness
+        .replace_live_tools(&[], vec![owned_probe("live", Some(1))])
+        .unwrap();
+    assert_eq!(effective(&harness), serde_json::json!(["read", "live"]));
+    harness
+        .update_client_tools(&[], vec![probe_tool("remote")], None)
+        .unwrap();
+    assert_eq!(
+        effective(&harness),
+        serde_json::json!(["read", "live", "remote"])
+    );
+}
+
+#[tokio::test]
+async fn reload_live_selection_re_pins_only_the_next_live_owner() {
+    let harness = harness().await;
+    harness
+        .set_tools_and_system_prompt_with_live_continuations(
+            vec![],
+            Some(vec!["query".into()]),
+            None,
+            &["query".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(effective(&harness), serde_json::json!([]));
+    harness
+        .replace_live_tools(&[], vec![owned_probe("query", Some(9))])
+        .unwrap();
+    assert_eq!(effective(&harness), serde_json::json!(["query"]));
+    let current = harness
+        .get_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|tool| tool.tool.schema().name == "query")
+        .unwrap();
+    harness
+        .replace_live_tools(
+            &[Arc::downgrade(&current.tool)],
+            vec![owned_probe("query", Some(10))],
+        )
+        .unwrap();
+    assert_eq!(effective(&harness), serde_json::json!([]));
+}

@@ -1,6 +1,6 @@
 //! Build `plugin-stub` before running this test to exercise the real native ABI.
 use rpi_cli::args::Args;
-use rpi_cli::session::{build, reload_extension_resources};
+use rpi_cli::session::{build, reload_extension_resources, reload_extension_resources_preserving};
 
 #[test]
 fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
@@ -160,9 +160,13 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
             drop(tools);
 
             // Rebuild from the current extension snapshot, not cached prompt metadata.
-            let outcome = reload_extension_resources(&harness, &context).await;
+            let outcome = if previous.is_some() {
+                reload_extension_resources_preserving(&harness, &context, &[]).await
+            } else {
+                reload_extension_resources(&harness, &context).await
+            };
             assert!(!outcome.had_errors, "{}", outcome.summary);
-            if let Some((next, owner)) = previous {
+            if let Some((ref next, owner)) = previous {
                 wait_for_live(&harness, false).await;
                 assert!(invoke(&next, "echo")
                     .await
@@ -178,11 +182,21 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 invoke(&fresh.tool, "register").await.unwrap();
                 let fresh_live = wait_for_live(&harness, true).await.unwrap();
                 assert_ne!(fresh_live.live_registration_owner().unwrap(), owner);
+                assert_eq!(
+                    harness.tool_registry_snapshot().unwrap().effective,
+                    ["live_echo"]
+                );
                 invoke(&fresh_live, "echo").await.unwrap();
             }
             let prompt = harness.get_system_prompt().await.unwrap().unwrap();
-            assert!(prompt.contains(snippet));
-            assert_eq!(prompt.matches(rule).count(), 1);
+            if previous.is_some() {
+                // The explicit live-only selection survived; echo is inactive.
+                assert!(!prompt.contains(snippet));
+                assert!(!prompt.contains(rule));
+            } else {
+                assert!(prompt.contains(snippet));
+                assert_eq!(prompt.matches(rule).count(), 1);
+            }
 
             // A loaded tool's contributions disappear when it is inactive.
             context.args.tools = Some(vec!["read".into()]);

@@ -31,7 +31,7 @@
 //! `RunOutcome::Suspended` (the operation stays open until `resume`). All
 //! rejections are `Result<T, HarnessError>`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -781,6 +781,8 @@ pub struct ToolRegistrySnapshot {
     pub effective: Vec<String>,
     /// Exact sessions reject all registry mutations.
     pub exact: bool,
+    /// Whether active names follow later registry additions.
+    pub follow_tool_registry: bool,
     /// Distinguishes the legacy all sentinel from losing the final selected tool.
     pub implicit_all: bool,
 }
@@ -803,6 +805,9 @@ struct HarnessInner {
     follow_tool_registry: bool,
     // Retain the original owner while an explicitly selected name is absent.
     selected_live_owners: BTreeMap<String, u64>,
+    // Explicit live selections carried across a full reload re-pin to the next
+    // live registration of the same name.
+    pending_live_selections: BTreeSet<String>,
     exact_resources: bool,
     require_native_durable: bool,
     experimental_durable: Option<crate::durable::ExperimentalDurablePolicy>,
@@ -891,6 +896,7 @@ impl HarnessInner {
 
     fn select_tools(&mut self, names: Vec<String>, follow: bool) {
         self.selected_live_owners = Self::live_owners(&self.tools, &names);
+        self.pending_live_selections.clear();
         self.active_tool_names = names;
         self.follow_tool_registry = follow || self.active_tool_names.is_empty();
     }
@@ -1308,15 +1314,12 @@ impl AgentHarness {
             skill_execution_env: None,
             model: options.model,
             thinking_level: options.thinking_level,
-            follow_tool_registry: options.active_tool_names.is_empty()
-                || options
-                    .tools
-                    .iter()
-                    .all(|t| options.active_tool_names.contains(&t.tool.schema().name)),
+            follow_tool_registry: options.active_tool_names.is_empty(),
             selected_live_owners: HarnessInner::live_owners(
                 &options.tools,
                 &options.active_tool_names,
             ),
+            pending_live_selections: BTreeSet::new(),
             active_tool_names: options.active_tool_names,
             exact_resources: false,
             require_native_durable: options.require_native_durable,
@@ -2822,6 +2825,17 @@ impl AgentHarness {
         Ok(inner.tools.clone())
     }
 
+    /// Keep a materialized all-tools selection in sync with later registry
+    /// additions. Explicit selections stay frozen unless they are empty.
+    pub fn set_follow_tool_registry(&self, follow: bool) -> HarnessResult<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        inner.follow_tool_registry = follow || inner.active_tool_names.is_empty();
+        Ok(())
+    }
+
     /// Read installed tools and both views of their selection atomically.
     pub fn tool_registry_snapshot(&self) -> HarnessResult<ToolRegistrySnapshot> {
         let inner = self.inner.lock().unwrap();
@@ -2841,6 +2855,7 @@ impl AgentHarness {
             selected: inner.active_tool_names.clone(),
             effective,
             exact: inner.exact_resources,
+            follow_tool_registry: inner.follow_tool_registry,
             implicit_all: inner.implicit_all(),
         })
     }
@@ -2910,6 +2925,18 @@ impl AgentHarness {
                 tools.push(candidate);
             }
         }
+        for candidate in &tools {
+            let name = &candidate.tool.schema().name;
+            if let Some(owner) = candidate.tool.live_registration_owner() {
+                if inner.pending_live_selections.contains(name)
+                    && inner.active_tool_names.contains(name)
+                    && !inner.selected_live_owners.contains_key(name)
+                {
+                    inner.selected_live_owners.insert(name.clone(), owner);
+                    inner.pending_live_selections.remove(name);
+                }
+            }
+        }
         // Leave explicit lists intact, including temporarily absent names.
         // snapshot_config intersects them with the registry. Pruning the last
         // selected name here would turn a denial into legacy empty-means-all.
@@ -2932,6 +2959,25 @@ impl AgentHarness {
         active_names: Option<Vec<String>>,
         system_prompt: Option<String>,
     ) -> HarnessResult<()> {
+        self.set_tools_and_system_prompt_with_live_continuations(
+            tools,
+            active_names,
+            system_prompt,
+            &[],
+        )
+        .await
+    }
+
+    /// Like [`Self::set_tools_and_system_prompt`], and remembers explicitly
+    /// selected live names that are temporarily absent so the next live
+    /// registration of that name re-pins and re-activates them.
+    pub async fn set_tools_and_system_prompt_with_live_continuations(
+        &self,
+        tools: Vec<HarnessTool>,
+        active_names: Option<Vec<String>>,
+        system_prompt: Option<String>,
+        continue_live_selections: &[String],
+    ) -> HarnessResult<()> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err(HarnessError::closed());
@@ -2946,6 +2992,13 @@ impl AgentHarness {
             .unwrap_or_else(|| tools.iter().map(|t| t.tool.schema().name.clone()).collect());
         let retired = std::mem::replace(&mut inner.tools, tools);
         inner.select_tools(active, follow);
+        for name in continue_live_selections {
+            if inner.active_tool_names.contains(name)
+                && !inner.selected_live_owners.contains_key(name)
+            {
+                inner.pending_live_selections.insert(name.clone());
+            }
+        }
         inner.system_prompt = system_prompt;
         drop(inner);
         drop(retired);
@@ -3010,6 +3063,9 @@ impl AgentHarness {
         // Only a new explicit selection may change its pinned owner.
         for tool in &incoming {
             inner.selected_live_owners.remove(&tool.tool.schema().name);
+            inner
+                .pending_live_selections
+                .remove(&tool.tool.schema().name);
         }
         let retired = std::mem::replace(&mut inner.tools, tools);
         inner.active_tool_names = active.clone();
