@@ -545,13 +545,17 @@ async fn run_daemon(
                 let mut input = BufReader::new(input);
                 // This peer owns no session. Shutdown need not wait for it to
                 // finish a partial handshake or drain an error response.
+                let reject = async {
+                    if matches!(
+                        timeout(WRITE_TIMEOUT, read_json::<OpenSession>(&mut input)).await,
+                        Ok(Ok(Some(_)))
+                    ) {
+                        let _ = write_json(&mut output, &OpenReply::Error { message }).await;
+                    }
+                };
                 tokio::select! {
                     _ = shutdown.cancelled() => {}
-                    _ = async {
-                        if matches!(timeout(WRITE_TIMEOUT, read_json::<OpenSession>(&mut input)).await, Ok(Ok(Some(_)))) {
-                            let _ = write_json(&mut output, &OpenReply::Error { message }).await;
-                        }
-                    } => {}
+                    () = reject => {}
                 }
             });
         }
