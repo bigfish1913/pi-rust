@@ -251,14 +251,41 @@ pub(super) fn prepare(
         .find(|t| t.schema().name == SEARCH_NAME)
         .expect("active search binding");
     *slot = search.clone();
-    Some(Discovery { search, prompt })
+    Some(Discovery {
+        search,
+        prompt,
+        unlocked: Default::default(),
+    })
 }
 
+#[derive(Clone)]
 pub(super) struct Discovery {
+    unlocked: Arc<Mutex<BTreeMap<String, Arc<dyn AgentTool>>>>,
     search: Arc<Search>,
     prompt: bool,
 }
 impl Discovery {
+    // Only successful searches in this run contribute to a retry. Keep the
+    // original guarded adapter, never re-resolve an old grant by name.
+    pub(super) fn restore(&self, ctx: &mut AgentContext) {
+        let unlocked = self.unlocked.lock().unwrap();
+        let mut hints = Vec::new();
+        for candidate in &self.search.candidates {
+            let name = &candidate.tool.schema().name;
+            if let Some(tool) = unlocked.get(name) {
+                if candidate.tool.is_current()
+                    && !ctx.tools.iter().any(|t| &t.schema().name == name)
+                {
+                    ctx.tools.push(tool.clone());
+                    hints.push(candidate);
+                }
+            }
+        }
+        if self.prompt && !hints.is_empty() {
+            append_prompt(&mut ctx.system_prompt, hints.into_iter());
+        }
+    }
+
     pub(super) fn bind(
         self,
         tools: &mut Vec<Arc<dyn AgentTool>>,
@@ -303,6 +330,10 @@ impl Discovery {
                     && !ctx.context.tools.iter().any(|t| &t.schema().name == name)
                 {
                     if let Some(tool) = hidden.get(name) {
+                        self.unlocked
+                            .lock()
+                            .unwrap()
+                            .insert(name.clone(), tool.clone());
                         add.push(tool.clone());
                         metadata.push(t);
                     }

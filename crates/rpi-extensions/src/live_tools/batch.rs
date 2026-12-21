@@ -32,7 +32,17 @@ pub(super) fn metadata_size(m: &LiveToolMetadata) -> usize {
 }
 
 impl LiveToolTable {
+    #[cfg(test)]
     pub(crate) fn replace_batch(&self, owner: u64, input: &[u8], handle: PluginToolHandle) -> i32 {
+        self.replace_batch_from(owner, None, input, handle)
+    }
+    pub(crate) fn replace_batch_from(
+        &self,
+        owner: u64,
+        source: Option<&str>,
+        input: &[u8],
+        handle: PluginToolHandle,
+    ) -> i32 {
         let Ok(batch) = serde_json::from_slice::<Batch>(input) else {
             return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
         };
@@ -79,6 +89,7 @@ impl LiveToolTable {
             tool.prompt = prompt;
             incoming.push(LiveToolEntry {
                 token: 0,
+                source: source.map(str::to_owned),
                 owner,
                 tool,
                 metadata,

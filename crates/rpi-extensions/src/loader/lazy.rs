@@ -296,6 +296,7 @@ impl DeferredPlugin {
         let library = open_library(&self.path, &module).map_err(|e| e.to_string())?;
         let plugin = register_library(
             &self.path,
+            None,
             library,
             self.diagnostics.clone(),
             bridge,
