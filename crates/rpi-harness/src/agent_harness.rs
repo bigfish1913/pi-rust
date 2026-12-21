@@ -2892,6 +2892,23 @@ impl AgentHarness {
         self.seal_resource_policy(active, false)
     }
 
+    /// Commit a controller grant while idle under the same lock as run admission.
+    /// The callback may only update the live table. Refresh the catalog after
+    /// returning, and never gate a revocation on idleness.
+    pub fn grant_live_tools_when_idle(
+        &self,
+        grant: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let inner = self.inner.lock().map_err(|_| "harness unavailable")?;
+        if inner.closed || !inner.reviewed_live {
+            return Err("live review unavailable".into());
+        }
+        if inner.active_run.is_some() {
+            return Err("wait for the active run before granting tools".into());
+        }
+        grant()
+    }
+
     /// Only the exact default profile can opt into a separately reviewed live table.
     pub fn seal_reviewed_resources(&self, active: Vec<String>) -> HarnessResult<()> {
         self.seal_resource_policy(active, true)
@@ -3053,6 +3070,18 @@ impl AgentHarness {
         incoming: Vec<HarnessTool>,
         prompt_append: Option<String>,
     ) -> HarnessResult<Vec<String>> {
+        self.update_client_tools_with_reservation(previous, incoming, prompt_append, || Ok(()))
+    }
+
+    /// Reserve controller names in the plugin registry as the last fallible
+    /// step under the Harness lock. The callback must not re-enter the Harness.
+    pub fn update_client_tools_with_reservation(
+        &self,
+        previous: &[String],
+        incoming: Vec<HarnessTool>,
+        prompt_append: Option<String>,
+        reserve: impl FnOnce() -> Result<(), String>,
+    ) -> HarnessResult<Vec<String>> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err(HarnessError::closed());
@@ -3086,6 +3115,7 @@ impl AgentHarness {
         if inner.follow_tool_registry {
             active = discovery::defaults(&tools);
         }
+        reserve().map_err(HarnessError::io)?;
         // A controller update must not re-authorize a replaced live tool by name.
         // Only a new explicit selection may change its pinned owner.
         for tool in &incoming {

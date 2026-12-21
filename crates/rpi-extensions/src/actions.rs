@@ -1347,6 +1347,12 @@ impl ActionBridge {
         self.live_tools.require_review();
     }
 
+    /// Reserve the current RPC controller names before publishing its bindings.
+    /// A fresh reload bridge can reserve them before loading plugin code.
+    pub fn set_controller_tool_names(&self, names: &[String]) -> Result<(), String> {
+        self.live_tools.set_controller_names(names)
+    }
+
     /// Disable live tools for this session, including plugins loaded later.
     pub fn seal_live_tools(&self) {
         self.live_tools.seal();

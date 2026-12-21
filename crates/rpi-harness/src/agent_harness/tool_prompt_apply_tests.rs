@@ -246,6 +246,33 @@ async fn controller_delta_keeps_registrations_and_removals_during_validation() {
 }
 
 #[tokio::test]
+async fn rejected_controller_reservation_preserves_the_installed_batch() {
+    let harness = harness().await;
+    harness
+        .update_client_tools(&[], vec![probe_tool("prior")], Some("prior prompt".into()))
+        .unwrap();
+    let result = harness.update_client_tools_with_reservation(
+        &["prior".into()],
+        vec![probe_tool("new")],
+        None,
+        || Err("registration pending".into()),
+    );
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("registration pending"));
+    assert_eq!(effective(&harness), serde_json::json!(["prior"]));
+    assert_eq!(
+        harness
+            .snapshot_config()
+            .unwrap()
+            .client_prompt_append
+            .as_deref(),
+        Some("prior prompt")
+    );
+}
+
+#[tokio::test]
 async fn controller_delta_rechecks_collisions_before_mutating_tools_or_prompt() {
     let harness = harness().await;
     harness
@@ -582,6 +609,34 @@ async fn program_only_hints_stay_out_of_search_and_current_access_requires_both_
             false
         );
     }
+}
+
+#[tokio::test]
+async fn live_grants_are_excluded_by_harness_admission_without_an_rpc_prompt() {
+    let harness = harness().await;
+    harness.seal_reviewed_resources(Vec::new()).unwrap();
+    let mut revision = 0;
+    let (id, _, _) = harness.acquire_run(OperationKind::Run).await.unwrap();
+    let error = harness
+        .grant_live_tools_when_idle(|| {
+            revision += 1;
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(error.contains("active run"));
+    assert_eq!(revision, 0);
+    harness.release_run(&id);
+    harness
+        .grant_live_tools_when_idle(|| {
+            assert!(
+                harness.inner.try_lock().is_err(),
+                "grant must exclude new admission"
+            );
+            revision += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(revision, 1);
 }
 
 #[tokio::test]

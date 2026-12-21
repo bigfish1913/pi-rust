@@ -2185,6 +2185,7 @@ where
                     harness,
                     run_active.load(std::sync::atomic::Ordering::Acquire),
                     &external_tools,
+                    extension_session.as_ref(),
                     &mut external_names,
                     &msg,
                 )
@@ -2219,6 +2220,7 @@ where
             "get_live_tool_access" | "set_live_tool_access" if live_review => {
                 crate::rpc::live_access::command(
                     reload.as_ref(),
+                    harness,
                     &ready["resourceState"],
                     &msg,
                     run_active.load(std::sync::atomic::Ordering::Acquire),
@@ -4044,6 +4046,7 @@ async fn rpc_configure_external_tools(
     harness: &AgentHarness,
     run_active: bool,
     backend: &Arc<crate::rpc::external_tools::ExternalTools>,
+    extension_session: Option<&crate::session::ExtensionSessionCell>,
     old_names: &mut Vec<String>,
     msg: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
@@ -4094,6 +4097,7 @@ async fn rpc_configure_external_tools(
         "ask_user",
         "plan_mode_start",
         "plan_mode_complete",
+        rpi_harness::agent_harness::SEARCH_NAME,
     ]
     .iter()
     .map(|name| name.to_string())
@@ -4107,8 +4111,20 @@ async fn rpc_configure_external_tools(
         .into_iter()
         .map(|def| HarnessTool::new(create_external_tool(def, backend.clone())))
         .collect();
+    let bridge = match extension_session {
+        Some(cell) => cell
+            .lock()
+            .map_err(|_| "extension session unavailable")?
+            .action_bridge(),
+        None => None,
+    };
     let active = harness
-        .update_client_tools(old_names, incoming, prompt_append)
+        .update_client_tools_with_reservation(old_names, incoming, prompt_append, || {
+            if let Some(bridge) = bridge.as_ref() {
+                bridge.set_controller_tool_names(&names)?;
+            }
+            Ok(())
+        })
         .map_err(|e| e.to_string())?;
     *old_names = names.clone();
     Ok(serde_json::json!({"tools": names, "activeTools": active}))
