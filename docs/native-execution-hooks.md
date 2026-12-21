@@ -15,7 +15,7 @@ operation fields. The session ID can be null on a sessionless request.
 | --- | --- | --- |
 | `before_input` | `lane`, `index`, `textBlocks`, `value` after resource expansion, before persistence | Replace one nonblank text block. Images remain intact. For image-only input `textBlocks` is zero, `index` is absent and `value` is null. |
 | `before_tool_call` | `toolName`, `toolCallId`, `nested`, `value` with validated arguments | Replace arguments. The host revalidates against the selected schema before tool approval. |
-| `before_user_bash` | `lane`, `source` (`tui` or `rpc`), `command`, `excludeFromContext` | Handle with text output and a successful exit code. No shell is launched. |
+| `before_user_bash` | `lane`, `source` (`rpc`, including the independent terminal), `command`, `excludeFromContext` | Handle with text output and a successful exit code. No shell is launched. |
 | `before_session_switch` | `lane`, `targetSessionId` | Guard the live session swap. |
 | `before_session_fork` | `lane`, `cwd` | Guard the interactive storage fork. |
 | `before_session_tree` | `lane`, `targetId`, `summarize`, `label`, `customInstructions` | Guard tree navigation. |
