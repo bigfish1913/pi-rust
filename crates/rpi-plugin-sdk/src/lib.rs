@@ -1111,7 +1111,7 @@ pub type BeforeProviderHeadersFn =
     extern "C" fn(event_json: StbStringRef, out: *mut StbString, user_data: *mut c_void) -> i32;
 
 /// `tool_result` transform signature: pi's `tool_result` handler, which may
-/// return a changed `content` / `details` for a finished tool call
+/// return changed `content`, `structuredContent` or `details` for a finished tool call
 /// (`ToolResultEventResult`). The [`EventTag::ToolResult`] broadcast only
 /// observes.
 ///
@@ -1120,8 +1120,11 @@ pub type BeforeProviderHeadersFn =
 /// `content` is the result in the shape a plugin tool returns (`text` and
 /// `image` blocks, `image` carrying base64 `data` and `mimeType`). `out` is
 /// plugin-produced JSON with the fields to replace, `{"content": [...]}`,
-/// `{"details": ...}` or both; an empty string or object leaves the result
-/// alone. It is reclaimed via the `plugin_free_string` given at registration.
+/// `{"details": ...}` or `{"structuredContent": ...}` in any combination.
+/// The optional `structuredContent` field in the event can hold any JSON value,
+/// including null. Replacing `content` without supplying `structuredContent`
+/// clears it before the next handler. An empty patch preserves all fields.
+/// The host reclaims output via `plugin_free_string` given at registration.
 ///
 /// Handlers chain in registration order, each seeing the previous one's
 /// result. A nonzero return or a panic leaves the result as it was and the

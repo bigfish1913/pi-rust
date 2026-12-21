@@ -273,6 +273,7 @@ async fn after_tool_call_overrides_usage() {
                 Box::pin(async move {
                     *observed.lock().expect("observed lock") = observed_usage;
                     Some(AfterToolCallResult {
+                        structured_content: Some(serde_json::json!({"structured_only":42})),
                         usage: Some(patched),
                         ..AfterToolCallResult::default()
                     })
@@ -326,6 +327,10 @@ async fn after_tool_call_overrides_usage() {
         is_error, result, ..
     }) = end
     {
+        assert_eq!(
+            result.structured_content,
+            Some(serde_json::json!({"structured_only":42}))
+        );
         assert!(!*is_error, "tool_execution_end should not be an error");
         assert_eq!(
             result.usage,
@@ -340,6 +345,9 @@ async fn after_tool_call_overrides_usage() {
         _ => None,
     });
     let tool_result = tool_result.expect("a toolResult message");
+    assert!(!serde_json::to_string(tool_result)
+        .unwrap()
+        .contains("structured_only"));
     assert!(!tool_result.is_error, "toolResult should not be an error");
     assert_eq!(
         tool_result.usage,

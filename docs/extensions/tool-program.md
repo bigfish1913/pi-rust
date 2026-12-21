@@ -462,6 +462,31 @@ wake-capable driver accept this payload without changing any SDK ABI slot:
 {"$rpiToolResult":1,"isError":true,"result":{"content":[{"type":"text","text":"bounded error summary"}],"details":{"summary":"retained"},"terminate":false,"usage":null,"addedToolNames":[]}}
 ```
 
+### Optional structured output
+
+A plugin can return a `structuredContent` field alongside `content` and `details`
+in its Done result or inside the version 1 envelope's `result` object.
+
+```json
+{"content":[{"type":"text","text":"Found one item"}],"structuredContent":{"ids":[42]},"details":{"elapsedMs":3},"terminate":false}
+```
+
+The host preserves any JSON value, including explicit `null`, in tool events,
+ToolProgram inline responses and retained results. An absent field stays absent.
+The host does not automatically include this field in provider message text or
+session tool messages. Plugins can still put a text projection in `content`.
+Existing result size and retention limits include the new field. Selecting
+content blocks alone does not transfer the child's structured output.
+
+A `tool_result` callback that replaces `content` clears the old structured output
+unless the same patch supplies `structuredContent`. A details-only patch preserves
+it. When redacting sensitive information, check all three fields independently.
+For example, MCP adapters may also preserve a raw response in `details`.
+This field has no effect on usage, tool grants, termination or error status.
+Older native hosts may ignore it. Rust callers constructing `AgentToolResult`
+or `AfterToolCallResult` with exhaustive literals must supply `structured_content`
+or use a default initializer. The C ABI layout is unchanged.
+
 In the inline variant, `content`, `details` and boolean `terminate` are required; `usage` (nullable)
 and `addedToolNames` are optional. The envelope requires version 1 and boolean
 `isError`. Only text and image blocks are accepted, with typed text/MIME/base64

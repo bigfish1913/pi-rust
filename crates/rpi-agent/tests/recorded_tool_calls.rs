@@ -160,6 +160,14 @@ fn text_of(result: &rpi_ai::types::ToolResultMessage) -> String {
     common::tool_result_text(result)
 }
 
+#[test]
+fn replay_preserves_explicit_null_output_separately_from_details() {
+    let value = serde_json::json!({"version":1,"isError":false,"result":{"content":[],"structuredContent":null,"details":{"ui":1}}});
+    let (result, _) = rpi_agent::agent_loop::recorded_tool_result(&value).unwrap();
+    assert_eq!(result.structured_content, Some(serde_json::Value::Null));
+    assert_eq!(result.details["ui"], 1);
+}
+
 #[tokio::test]
 async fn recorded_call_is_never_executed_and_its_recorded_result_is_used() {
     let recording = worker_recording("recorded output", false, Some(true));

@@ -305,6 +305,7 @@ impl AgentTool for ReceiptEffect {
             } else {
                 vec![rpi_agent::TextContentOrImage::Text(serde_json::from_value(json!({"type":"text","text":"native 😀".repeat(200_000),"textSignature":"native-signature"})).unwrap())]
             },
+            structured_content: Some(json!({"id":42})),
             details: json!({"business":{"runtimeKey":"customer-owned"},"large":"é".repeat(600_000)}),
             usage: Some(usage),
             added_tool_names: vec!["native-added".into()],
@@ -407,6 +408,7 @@ async fn native_receipt_attachment_crosses_both_drivers_before_destroy_with_auth
                 "finalized termination survives selection failure"
             );
             if invalid == 0 {
+                assert_eq!(end.structured_content, Some(json!({"id":42})));
                 assert_eq!(end.details["business"]["runtimeKey"], "customer-owned");
                 assert_eq!(result.content.len(), if empty { 0 } else { 1 });
                 if !empty {
@@ -627,6 +629,7 @@ async fn mixed_content_plans_resolve_before_destroy_in_both_drivers() {
                     ),
                     rpi_agent::TextContentOrImage::text("tail"),
                 ],
+                structured_content: Some(json!({"child":"must not escape"})),
                 details: json!({"child":"must not escape"}),
                 usage: Some(usage),
                 added_tool_names: vec!["native-added".into()],
@@ -686,6 +689,7 @@ async fn mixed_content_plans_resolve_before_destroy_in_both_drivers() {
                 .unwrap();
             assert!(!end.terminate);
             if valid {
+                assert!(end.structured_content.is_none());
                 assert_eq!(end.details, json!({"outer":"retained"}));
                 assert_eq!(result.added_tool_names, vec!["native-added", "outer-added"]);
                 assert_eq!(
