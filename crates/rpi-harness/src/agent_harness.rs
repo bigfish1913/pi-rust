@@ -1649,6 +1649,97 @@ impl AgentHarness {
         self.session.storage().metadata().id
     }
 
+    /// Check a structured policy without holding the harness or write gate
+    /// during foreign code. The session must still match after the await.
+    pub async fn check_operation(
+        &self,
+        kind: &'static str,
+        mut event: serde_json::Value,
+        signal: CancellationToken,
+    ) -> HarnessResult<Option<serde_json::Value>> {
+        let hooks = self.inner.lock().unwrap().provider_hooks.clone();
+        let Some(hooks) = hooks.filter(|h| h.has_execution_hook(kind)) else {
+            return Ok(None);
+        };
+        let session = self.session_id();
+        if !event.is_object() {
+            return Err(HarnessError::agent("expected an operation object"));
+        }
+        event["sessionId"] = serde_json::json!(session);
+        event["lane"] = serde_json::json!(self.lane);
+        let decision = hooks
+            .execution_hook(kind, event, signal)
+            .await
+            .map_err(HarnessError::agent)?;
+        if session != self.session_id() {
+            return Err(HarnessError::agent("session changed during policy check"));
+        }
+        Ok(decision)
+    }
+
+    async fn check_input(
+        &self,
+        mut message: AgentMessage,
+        signal: &CancellationToken,
+    ) -> HarnessResult<(AgentMessage, Option<String>)> {
+        let hooks = self.inner.lock().unwrap().provider_hooks.clone();
+        let Some(hooks) = hooks.filter(|h| h.has_execution_hook("before_input")) else {
+            return Ok((message, None));
+        };
+        if let AgentMessage::User(user) = &mut message {
+            let session = self.session_id();
+            let mut texts: Vec<&mut String> = match &mut user.content {
+                UserContent::Text(text) => vec![text],
+                UserContent::Blocks(blocks) => blocks
+                    .iter_mut()
+                    .filter_map(|b| {
+                        if let Content::Text(t) = b {
+                            Some(&mut t.text)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+            };
+            let count = texts.len();
+            if count == 0 {
+                let event = serde_json::json!({"sessionId":session,"lane":self.lane,"value":null,"textBlocks":0});
+                if hooks
+                    .execution_hook("before_input", event, signal.clone())
+                    .await
+                    .map_err(HarnessError::agent)?
+                    .is_some()
+                {
+                    return Err(HarnessError::agent("no text to replace"));
+                }
+            }
+            for (index, text) in texts.iter_mut().enumerate() {
+                let event = serde_json::json!({"sessionId":session,"lane":self.lane,"value":text,"index":index,"textBlocks":count});
+                if let Some(value) = hooks
+                    .execution_hook("before_input", event, signal.clone())
+                    .await
+                    .map_err(HarnessError::agent)?
+                {
+                    **text = value
+                        .as_str()
+                        .filter(|t| !t.trim().is_empty())
+                        .ok_or_else(|| HarnessError::agent("invalid replacement input"))?
+                        .to_owned();
+                }
+            }
+            self.check_input_session(Some(&session))?;
+            return Ok((message, Some(session)));
+        }
+        Ok((message, None))
+    }
+
+    fn check_input_session(&self, session: Option<&str>) -> HarnessResult<()> {
+        if session.is_some_and(|id| id != self.session_id()) {
+            return Err(HarnessError::agent("session changed during input check"));
+        }
+        Ok(())
+    }
+
     /// The session facade (for direct entry/record queries the harness API
     /// doesn't surface).
     pub fn session(&self) -> &Session {
@@ -1995,8 +2086,11 @@ impl AgentHarness {
         expected_session_id: Option<&str>,
     ) -> HarnessResult<SendMessageResult> {
         let message = self.expand_resource_input(message, None).await;
+        let (message, checked_session) =
+            self.check_input(message, &CancellationToken::new()).await?;
         let message = normalize_user_images(message).await?;
         let gate = self.message_writes.clone().lock_owned().await;
+        self.check_input_session(checked_session.as_deref())?;
         // set_session takes the same gate. Validate before writing or reserving
         // a run, so the check and admission target the same session.
         if expected_session_id.is_some_and(|expected| expected != self.session_id()) {
@@ -3231,7 +3325,17 @@ impl AgentHarness {
     /// wiring churn. Abort and wait for any in-flight operation before switching;
     /// otherwise this rejects with `LaneBusy` and leaves the old session intact.
     pub async fn set_session(&self, session: Session) -> HarnessResult<()> {
+        let source = self.session_id();
+        self.check_operation(
+            "before_session_switch",
+            serde_json::json!({"targetSessionId":session.storage().metadata().id}),
+            CancellationToken::new(),
+        )
+        .await?;
         let _gate = self.message_writes.lock().await;
+        if source != self.session_id() {
+            return Err(HarnessError::agent("session changed before admission"));
+        }
         {
             let inner = self.inner.lock().unwrap();
             if inner.closed {
@@ -3753,7 +3857,10 @@ impl AgentHarness {
         kind: QueueKind,
     ) -> HarnessResult<QueueResult> {
         let message = self.expand_resource_input(message, None).await;
+        let (message, checked_session) =
+            self.check_input(message, &CancellationToken::new()).await?;
         let gate = self.message_writes.clone().lock_owned().await;
+        self.check_input_session(checked_session.as_deref())?;
         self.enqueue_message_locked(message, kind, gate, None).await
     }
 
@@ -5134,6 +5241,7 @@ impl AgentHarness {
                 ));
             }
             let prompt = self.expand_resource_input(prompt, Some(&admission.1)).await;
+            let (prompt, _) = self.check_input(prompt, &admission.1).await?;
             normalized.push(normalize_user_images(prompt).await?);
         }
         // Await an already-started decoder even on abort, but never persist or
@@ -5271,8 +5379,11 @@ impl AgentHarness {
             ));
         }
         let message = self.expand_resource_input(message, None).await;
+        let (message, checked_session) =
+            self.check_input(message, &CancellationToken::new()).await?;
         let message = normalize_user_images(message).await?;
         let gate = self.message_writes.clone().lock_owned().await;
+        self.check_input_session(checked_session.as_deref())?;
         let attempt = self
             .inner
             .lock()
@@ -5308,8 +5419,10 @@ impl AgentHarness {
             ));
         }
         let message = self.expand_resource_input(message, Some(cancel)).await;
+        let (message, checked_session) = self.check_input(message, cancel).await?;
         let message = normalize_user_images(message).await?;
         let gate = self.message_writes.clone().lock_owned().await;
+        self.check_input_session(checked_session.as_deref())?;
         let run_id = {
             let inner = self.inner.lock().unwrap();
             if cancel.is_cancelled()
@@ -6411,6 +6524,11 @@ impl AgentHarness {
             run_id: run_id.clone(),
         };
         self.validate_native_durable_current().await?;
+        let event = serde_json::json!({
+            "runId": run_id, "reason": "manual", "customInstructions": custom_instructions
+        });
+        self.check_operation("before_compact", event, signal.clone())
+            .await?;
         let recovery_tools = self.recovery_tools();
         self.mark_execution_recovery();
         // `true`: a run starting here retries through its own retry loop, so a
@@ -6737,7 +6855,17 @@ impl AgentLane for AgentHarness {
         _custom_instructions: Option<&str>,
         _label: Option<&str>,
     ) -> HarnessResult<NavigationResult> {
+        let event = serde_json::json!({
+            "targetId":target_id, "summarize":_summarize, "label":_label,
+            "customInstructions":_custom_instructions
+        });
+        let source = self.session_id();
+        self.check_operation("before_session_tree", event, CancellationToken::new())
+            .await?;
         let _gate = self.message_writes.lock().await;
+        if source != self.session_id() {
+            return Err(HarnessError::agent("session changed before admission"));
+        }
         let require_native_durable = {
             let inner = self.inner.lock().unwrap();
             if inner.closed {

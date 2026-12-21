@@ -26,6 +26,8 @@ pub struct RegistrationInventory {
     pub before_agent_start: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub before_provider_headers: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub execution_hooks: Vec<String>,
     pub tool_result: usize,
     pub autocomplete: usize,
     pub argument_suggesters: Vec<String>,
@@ -52,6 +54,7 @@ impl Default for RegistrationInventory {
             resources_discover: 0,
             before_agent_start: 0,
             before_provider_headers: 0,
+            execution_hooks: vec![],
             tool_result: 0,
             autocomplete: 0,
             argument_suggesters: Vec::new(),
@@ -89,6 +92,11 @@ impl ExtensionRegistry {
             resources_discover: self.resources_discover.len(),
             before_agent_start: self.before_agent_start.len(),
             before_provider_headers: self.before_provider_headers.len(),
+            execution_hooks: self
+                .execution_hooks
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect(),
             tool_result: self.tool_result.len(),
             autocomplete: self.autocomplete.len(),
             argument_suggesters: self

@@ -689,3 +689,57 @@ async fn controller_catalog_excludes_search_and_non_direct_bindings_and_rechecks
         .is_err());
     assert!(harness.active_operation_snapshot().is_none());
 }
+
+#[tokio::test]
+async fn execution_hook_rewrites_before_approval_and_cannot_bypass_denial() {
+    struct Rewrite;
+    impl rpi_ai::ProviderHooks for Rewrite {
+        fn has_execution_hook(&self, kind: &str) -> bool {
+            kind == "before_tool_call"
+        }
+        fn execution_hook<'a>(
+            &'a self,
+            _: &'static str,
+            event: serde_json::Value,
+            _: CancellationToken,
+        ) -> rpi_ai::provider::ProviderHookFuture<'a, Result<Option<serde_json::Value>, String>>
+        {
+            assert_eq!(event["value"]["input"], "original");
+            Box::pin(async { Ok(Some(serde_json::json!({"input":"edited"}))) })
+        }
+    }
+    let harness = harness().await;
+    let probe = probe_tool("probe");
+    harness.set_tools(vec![probe.clone()], None).await.unwrap();
+    {
+        let mut inner = harness.inner.lock().unwrap();
+        inner.provider_hooks = Some(Arc::new(Rewrite));
+        inner.before_tool_call = Some(Arc::new(|ctx, _| {
+            assert_eq!(ctx.args["input"], "edited");
+            assert_eq!(ctx.tool_call.arguments, *ctx.args);
+            Box::pin(async {
+                Some(rpi_agent::BeforeToolCallResult {
+                    block: true,
+                    reason: Some("denied after edit".into()),
+                    terminate: false,
+                    args: None,
+                })
+            })
+        }));
+    }
+    let Content::ToolCall(call) =
+        Content::tool_call("call", "probe", serde_json::json!({"input":"original"}))
+    else {
+        unreachable!()
+    };
+    let (result, error) = harness
+        .call_session_tool(call, probe.tool, harness.session_id(), Default::default())
+        .await
+        .unwrap();
+    assert!(
+        error
+            && serde_json::to_string(&result.content)
+                .unwrap()
+                .contains("denied after edit")
+    );
+}

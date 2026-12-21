@@ -466,6 +466,7 @@ pub struct ExtensionRegistry {
     /// so it is not indexed by a tag. Chained in registration order.
     before_agent_start: Vec<BeforeAgentStartHandler>,
     before_provider_headers: Vec<BeforeProviderHeadersHandler>,
+    pub(crate) execution_hooks: Vec<(String, JsonTransformHandler)>,
     /// `tool_result` transforms, chained in registration order.
     tool_result: Vec<ToolResultHandler>,
     /// Autocomplete providers registered by plugins (pi's
@@ -528,6 +529,7 @@ impl ExtensionRegistry {
             resources_discover: Vec::new(),
             before_agent_start: Vec::new(),
             before_provider_headers: Vec::new(),
+            execution_hooks: Vec::new(),
             tool_result: Vec::new(),
             autocomplete: Vec::new(),
             argument_suggesters: Vec::new(),
@@ -1011,6 +1013,7 @@ impl ExtensionRegistry {
             resources_discover: self.resources_discover.clone(),
             before_agent_start: self.before_agent_start.clone(),
             before_provider_headers: self.before_provider_headers.clone(),
+            execution_hooks: self.execution_hooks.clone(),
             tool_result: self.tool_result.clone(),
             autocomplete: self.autocomplete.clone(),
             argument_suggesters: self.argument_suggesters.clone(),
@@ -1101,6 +1104,7 @@ impl ExtensionRegistry {
             .append(&mut other.before_agent_start);
         self.before_provider_headers
             .append(&mut other.before_provider_headers);
+        self.execution_hooks.append(&mut other.execution_hooks);
         self.tool_result.append(&mut other.tool_result);
         self.autocomplete.append(&mut other.autocomplete);
         for suggester in other.argument_suggesters.drain(..) {
@@ -1191,6 +1195,7 @@ pub struct RegistrySnapshot {
     resources_discover: Vec<ResourcesDiscoverHandler>,
     before_agent_start: Vec<BeforeAgentStartHandler>,
     before_provider_headers: Vec<BeforeProviderHeadersHandler>,
+    pub(crate) execution_hooks: Vec<(String, JsonTransformHandler)>,
     tool_result: Vec<ToolResultHandler>,
     autocomplete: Vec<RegisteredAutocompleteProvider>,
     argument_suggesters: Vec<ArgumentSuggester>,

@@ -95,7 +95,11 @@ impl ExtensionProviderHooks {
         .iter()
         .any(|t| !snapshot.handlers_for(*t).is_empty());
         let transforms_prompt = !snapshot.before_agent_start().is_empty();
-        if !observes_events && !transforms_prompt && snapshot.before_provider_headers().is_empty() {
+        if !observes_events
+            && !transforms_prompt
+            && snapshot.before_provider_headers().is_empty()
+            && snapshot.execution_hooks.is_empty()
+        {
             return None;
         }
         Some(Self {
@@ -123,6 +127,25 @@ impl ExtensionProviderHooks {
 }
 
 impl ProviderHooks for ExtensionProviderHooks {
+    fn has_execution_hook(&self, kind: &str) -> bool {
+        self.snapshot.has_execution_hook(kind)
+    }
+    fn execution_hook<'a>(
+        &'a self,
+        kind: &'static str,
+        mut event: serde_json::Value,
+        signal: tokio_util::sync::CancellationToken,
+    ) -> rpi_ai::provider::ProviderHookFuture<'a, Result<Option<serde_json::Value>, String>> {
+        self.decorate(&mut event);
+        Box::pin(crate::execution_hook::apply(
+            self.snapshot.clone(),
+            self._keepalive.clone(),
+            kind,
+            event,
+            signal,
+        ))
+    }
+
     /// pi's `transform_context` / `before_agent_start`-returns-`systemPrompt`:
     /// let a plugin replace the prompt the request carries.
     ///

@@ -2261,9 +2261,44 @@ pub struct PluginApi {
             host_handle: *mut c_void,
         ) -> i32,
     >,
+    /// Optional named JSON guard or transformer. Borrowed input, producer-owned
+    /// response and thread-safe user data follow `BeforeAgentStartFn`. See
+    /// [`register_execution_hook`] for supported operations and return values.
+    pub register_execution_hook:
+        Option<extern "C" fn(StbStringRef, BeforeAgentStartFn, FreeStringFn, *mut c_void) -> i32>,
 }
 unsafe impl Send for PluginApi {}
 unsafe impl Sync for PluginApi {}
+
+/// Register during plugin initialization. `before_input`, `before_tool_call`,
+/// `before_user_bash`, `before_session_switch`, `before_session_fork`,
+/// `before_session_tree`, `before_compact` and `before_provider_request` receive
+/// an object with `kind`, `sessionId` and operation fields. Return `{}` or
+/// `{"action":"continue"}`, `{"action":"block","reason":"..."}`, or
+/// `{"action":"replace","value":...}` for input text and tool arguments.
+/// `before_user_bash` may return `{"action":"handled","value":"output"}`
+/// to finish without launching a shell. Empty or malformed output fails closed.
+/// Returns -1 on an old host, 2 for an unknown hook and 0 on success.
+pub fn register_execution_hook(
+    api: &PluginApi,
+    kind: &str,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    let end =
+        core::mem::offset_of!(PluginApi, register_execution_hook) + core::mem::size_of::<usize>();
+    if (api.struct_size as usize) < end {
+        return -1;
+    }
+    api.register_execution_hook.map_or(-1, |register| {
+        register(
+            StbStringRef::from_str(kind),
+            handler,
+            callbacks::free_string,
+            data,
+        )
+    })
+}
 
 /// Register an OAuth provider whose action callback can observe cancellation.
 ///
@@ -2951,6 +2986,7 @@ mod tests {
             register_before_provider_headers: None,
             update_tool_live: None,
             replace_live_tools: None,
+            register_execution_hook: None,
         };
         // All optional slots are null → plugin must degrade.
         assert!(api.register_tool.is_none());
@@ -3100,7 +3136,9 @@ mod tests {
         assert_eq!(update, headers + size_of::<usize>());
         let batch = core::mem::offset_of!(PluginApi, replace_live_tools);
         assert_eq!(batch, update + size_of::<usize>());
-        assert_eq!(size_of::<PluginApi>(), batch + size_of::<usize>());
+        let hook = core::mem::offset_of!(PluginApi, register_execution_hook);
+        assert_eq!(hook, batch + size_of::<usize>());
+        assert_eq!(size_of::<PluginApi>(), hook + size_of::<usize>());
         assert_eq!(align_of::<PluginApi>(), align_of::<*const ()>());
     }
 
@@ -3218,6 +3256,7 @@ mod tests {
             register_before_provider_headers: None,
             update_tool_live: None,
             replace_live_tools: None,
+            register_execution_hook: None,
         }
     }
 
@@ -3383,7 +3422,7 @@ mod tests {
             let mut api = entrypoint_test_api();
             assert_eq!(submit(&api), Err(REGISTER_TOOL_LIVE_UNSUPPORTED));
             api.replace_live_tools = Some(replace);
-            api.struct_size -= 1;
+            api.struct_size = core::mem::offset_of!(PluginApi, register_execution_hook) as u32 - 1;
             assert_eq!(submit(&api), Err(REGISTER_TOOL_LIVE_UNSUPPORTED));
             api.struct_size += 1;
             assert_eq!(submit(&api).unwrap(), [42, 43]);

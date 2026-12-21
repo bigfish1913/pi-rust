@@ -128,6 +128,7 @@ mod actions;
 mod cleanup;
 mod editor_text;
 mod event_log;
+mod execution_hook;
 mod live_tools;
 mod loader;
 mod oauth;
@@ -374,6 +375,7 @@ impl HostApi {
             update_tool_live: Some(trampoline_update_tool_live),
             replace_live_tools: Some(trampoline_replace_live_tools),
             register_before_provider_headers: Some(trampoline_register_before_provider_headers),
+            register_execution_hook: Some(execution_hook::register),
             runtime_action: runtime_action_fn,
             dispatch_event: Some(trampoline_dispatch_event),
             user_data: ud,

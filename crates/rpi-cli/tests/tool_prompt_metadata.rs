@@ -25,13 +25,22 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
         }
         // Lazy discovery is an opt-in contract for static tools. Keep the
         // live registration fixture in its own eagerly loaded process.
-        for (lazy, live) in [(false, false), (true, false), (false, true)] {
+        for (lazy, live, policy) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
             let temp = tempfile::tempdir().unwrap();
             let mut command = std::process::Command::new(&executable);
             command
+                .env_remove("RPI_PLUGIN_STUB_POLICY")
                 .env_remove("RPI_PLUGIN_STUB_LAZY_TOOLS")
                 .env_remove("RPI_PLUGIN_STUB_LIVE_FIXTURE")
                 .env_remove("RPI_PLUGIN_STUB_REGISTRATION_LOG");
+            if policy {
+                command.env("RPI_PLUGIN_STUB_POLICY", "1");
+            }
             if live {
                 command.env("RPI_PLUGIN_STUB_LIVE_FIXTURE", "1");
             }
@@ -118,6 +127,56 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 .find(|tool| tool.tool.schema().name == "echo")
                 .unwrap();
             assert!(echo.tool.schema().description.contains("Echoes back"));
+            if std::env::var_os("RPI_PLUGIN_STUB_POLICY").is_some() {
+                use serde_json::json;
+                for (text, error, expected) in [
+                    ("rewrite", false, "transformed"),
+                    ("deny", true, "fixture denied"),
+                    ("invalid", true, "text"),
+                    ("original", false, "original"),
+                ] {
+                    let call = serde_json::from_value(
+                        json!({"id":text,"name":"echo","arguments":{"text":text}}),
+                    )
+                    .unwrap();
+                    let (result, is_error) = harness
+                        .call_session_tool(
+                            call,
+                            echo.tool.clone(),
+                            harness.session_id(),
+                            Default::default(),
+                        )
+                        .await
+                        .unwrap();
+                    let content = serde_json::to_string(&result.content).unwrap();
+                    assert_eq!(error, is_error, "{content}");
+                    assert!(content.contains(expected), "{content}");
+                }
+                let lane = harness.lane("main");
+                let leaf = lane.get_leaf_id().await.unwrap();
+                assert!(lane
+                    .prompt_text("deny", vec![])
+                    .await
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("fixture denied"));
+                assert!(lane.compact(None).await.is_err());
+                assert!(lane.navigate_tree(None, false, None, None).await.is_err());
+                assert_eq!(lane.get_leaf_id().await.unwrap(), leaf);
+                assert_eq!(
+                    harness
+                        .check_operation(
+                            "before_user_bash",
+                            json!({"command":"ignored"}),
+                            Default::default()
+                        )
+                        .await
+                        .unwrap(),
+                    Some(json!("handled by fixture"))
+                );
+                return;
+            }
             let previous = if live_fixture {
                 let echo = echo.tool.clone();
                 invoke(&echo, "batch").await.unwrap();

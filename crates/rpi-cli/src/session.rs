@@ -4212,6 +4212,14 @@ pub(crate) async fn fork_session_storage(
     use rpi_harness::session::jsonl::{JsonlSessionRepo, JsonlSessionRepoOptions};
     use rpi_tools::FileSystem;
 
+    harness
+        .check_operation(
+            "before_session_fork",
+            serde_json::json!({"cwd":cwd}),
+            Default::default(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
     let env = Arc::new(OsExecutionEnv::with_cwd(PathBuf::from(cwd)));
     let fs: Arc<dyn FileSystem> = env.clone();
     let repo = JsonlSessionRepo::with_env_cwd(JsonlSessionRepoOptions {

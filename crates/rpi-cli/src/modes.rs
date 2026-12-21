@@ -1580,6 +1580,7 @@ where
                     let context = shell_context.expect("shell requests require a local connection");
                     crate::rpc::user_shell::UserShell::start(
                         &msg,
+                        harness.clone(),
                         lane.clone(),
                         context.shell_execution_env(),
                         context.cwd.clone(),
