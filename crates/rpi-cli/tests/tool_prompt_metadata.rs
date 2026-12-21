@@ -152,7 +152,12 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 assert_ne!(replacement, original);
                 assert_eq!(probe_identity(&peer).await, other);
 
-                // Rebuild from the current extension snapshot, not cached prompt metadata.
+                // Only the static selection can survive a new registration owner.
+                harness
+                    .lane("main")
+                    .set_active_tools(vec!["echo".into(), "live_echo".into()])
+                    .await
+                    .unwrap();
                 let outcome = reload_extension_resources(&harness, &context).await;
                 assert!(!outcome.had_errors, "{}", outcome.summary);
                 wait_for_live(&harness, "live_echo", false).await;
@@ -171,6 +176,11 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 let fresh_live = wait_for_live(&harness, "live_echo", true).await.unwrap();
                 assert_ne!(fresh_live.live_registration_owner().unwrap(), owner);
                 assert_ne!(probe_identity(&fresh_live).await, replacement);
+                assert_eq!(
+                    harness.tool_registry_snapshot().unwrap().effective,
+                    ["echo"]
+                );
+                harness.lane("main").set_active_tools(vec![]).await.unwrap();
             } else {
                 // Lazy discovery must reload without calling or loading the cached tool.
                 let outcome = reload_extension_resources(&harness, &context).await;

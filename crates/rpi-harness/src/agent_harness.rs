@@ -781,8 +781,8 @@ pub struct ToolRegistrySnapshot {
     pub effective: Vec<String>,
     /// Exact sessions reject all registry mutations.
     pub exact: bool,
-    /// Distinguishes the legacy all sentinel from losing the final selected tool.
-    pub implicit_all: bool,
+    /// Follows the default registry, including a materialized list of all tools.
+    pub follows_registry: bool,
 }
 
 /// Shared mutable state. Cloned out (field-by-field) at the start of each
@@ -2841,7 +2841,7 @@ impl AgentHarness {
             selected: inner.active_tool_names.clone(),
             effective,
             exact: inner.exact_resources,
-            implicit_all: inner.implicit_all(),
+            follows_registry: !inner.exact_resources && inner.follow_tool_registry,
         })
     }
 

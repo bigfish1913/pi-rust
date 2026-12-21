@@ -2630,21 +2630,22 @@ where
         &ctx.tool_context,
         true,
     );
-    let active = if let Some(controller_tools) = controller_tools {
-        match prepare_rpc_reload_tools(harness, &extension_session, &mut tools, controller_tools) {
-            Ok(active) => active,
-            Err(error) => {
-                return ReloadOutcome {
-                    summary: format!("Reload rejected: {error}"),
-                    had_warnings: true,
-                    details: Vec::new(),
-                    had_errors: true,
-                    project_trusted: None,
-                };
-            }
+    let active = match prepare_reload_tools(
+        harness,
+        &extension_session,
+        &mut tools,
+        controller_tools.unwrap_or_default(),
+    ) {
+        Ok(active) => active,
+        Err(error) => {
+            return ReloadOutcome {
+                summary: format!("Reload rejected: {error}"),
+                had_warnings: true,
+                details: Vec::new(),
+                had_errors: true,
+                project_trusted: None,
+            };
         }
-    } else {
-        active_tool_names(&tools, &effective_args)
     };
 
     // Candidate loading and provider resolution above are not yet published to
@@ -2822,14 +2823,12 @@ where
     }
 
     // Re-compose the system prompt against the candidate's effective tools.
-    let prompt_tools = if active.is_empty() {
+    let prompt_tools = active.clone().unwrap_or_else(|| {
         tools
             .iter()
             .map(|tool| tool.tool.schema().name.clone())
             .collect()
-    } else {
-        active.clone()
-    };
+    });
     let prompt_metadata = extension_tool_prompt_metadata(&extension_session);
     let prior_reasoning_replayed = rpi_ai::model::prior_reasoning_is_replayed(&ctx.resolved_model);
     let mut prompt_sources = PromptSources::resolve(
@@ -2912,7 +2911,7 @@ where
     }
 
     if let Err(error) = harness
-        .set_tools_and_system_prompt(tools, controller_tools.map(|_| active), Some(system_prompt))
+        .set_tools_and_system_prompt(tools, active, Some(system_prompt))
         .await
     {
         return ReloadOutcome {
@@ -2947,15 +2946,15 @@ where
     }
 }
 
-/// Prepare the legacy RPC selection for the candidate registry. An empty
+/// Preserve explicit selections even without controller tools. An empty
 /// selection is the legacy all-tools sentinel, so an explicit selection must
 /// retain at least one registered tool to keep its meaning across reloads.
-fn prepare_rpc_reload_tools(
+fn prepare_reload_tools(
     harness: &AgentHarness,
     session: &ExtensionSession,
     tools: &mut Vec<HarnessTool>,
     controller_tools: &[String],
-) -> Result<Vec<String>, String> {
+) -> Result<Option<Vec<String>>, String> {
     let plugin_tools = session
         .snapshot()
         .into_iter()
@@ -2987,24 +2986,25 @@ fn prepare_rpc_reload_tools(
             .filter(|tool| controller_tools.contains(&tool.tool.schema().name))
             .cloned(),
     );
-    if !prior.implicit_all {
-        active.retain(|name| {
-            // A fresh plugin registration cannot inherit the prior one's selection.
-            prior.effective.contains(name)
-                && prior_tools.iter().any(|old| {
-                    &old.tool.schema().name == name
-                        && tools.iter().any(|new| {
-                            &new.tool.schema().name == name
-                                && new.tool.live_registration_owner()
-                                    == old.tool.live_registration_owner()
-                        })
-                })
-        });
-        if active.is_empty() {
-            return Err("no explicitly selected tool would remain available (an empty selection enables all tools)".into());
-        }
+    if prior.follows_registry {
+        return Ok(None);
     }
-    Ok(active)
+    active.retain(|name| {
+        // A fresh plugin registration cannot inherit the prior one's selection.
+        prior.effective.contains(name)
+            && prior_tools.iter().any(|old| {
+                &old.tool.schema().name == name
+                    && tools.iter().any(|new| {
+                        &new.tool.schema().name == name
+                            && new.tool.live_registration_owner()
+                                == old.tool.live_registration_owner()
+                    })
+            })
+    });
+    if active.is_empty() {
+        return Err("no explicitly selected tool would remain available (an empty selection enables all tools)".into());
+    }
+    Ok(Some(active))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

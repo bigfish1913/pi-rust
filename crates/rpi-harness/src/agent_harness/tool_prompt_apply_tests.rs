@@ -298,7 +298,7 @@ async fn explicit_selection_follows_only_the_same_live_owner_until_reselected() 
     let snapshot = harness.tool_registry_snapshot().unwrap();
     assert_eq!(snapshot.selected, ["query"]);
     assert!(snapshot.effective.is_empty());
-    assert!(!snapshot.implicit_all);
+    assert!(!snapshot.follows_registry);
     lane.set_active_tools(vec!["query".into()]).await.unwrap();
     assert_eq!(effective(&harness), serde_json::json!(["query"]));
 }
