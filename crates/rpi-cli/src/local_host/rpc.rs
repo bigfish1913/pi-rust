@@ -9,6 +9,7 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::timeout;
 
 #[derive(Serialize, Deserialize)]
@@ -109,6 +110,36 @@ pub(super) async fn run_client(home: &AgentHome, area: &str, args: Args) -> Resu
     if !args.messages.is_empty() || !args.file_args.is_empty() {
         return Err("send Host RPC prompts over stdin".into());
     }
+    let controller_gone = crate::modes::watch_rpc_parent()
+        .map_err(|error| format!("could not watch the RPC controller: {error}"))?;
+    let mut stdout = tokio::io::stdout();
+    let (mut input, output) = tokio::select! {
+        biased;
+        _ = controller_gone.cancelled() => return Ok(0),
+        result = open_session(home, area, args, &mut stdout) => result?,
+    };
+    tokio::select! {
+        biased;
+        _ = controller_gone.cancelled() => {}
+        result = relay(&mut input, output, &mut stdout) => {
+            return result.map(|()| 0).map_err(|error| error.to_string());
+        }
+    }
+    // Dropping the relay half-closes this connection even if stdin is stuck.
+    // Wait for the daemon's EOF before the bridge exits so the writer lease
+    // is available to a reconnecting client. The parent watchdog bounds this.
+    tokio::io::copy(&mut input, &mut tokio::io::sink())
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(0)
+}
+
+async fn open_session(
+    home: &AgentHome,
+    area: &str,
+    args: Args,
+    stdout: &mut tokio::io::Stdout,
+) -> Result<(BufReader<OwnedReadHalf>, OwnedWriteHalf), String> {
     let workspace = std::env::current_dir().map_err(|error| error.to_string())?;
     let directory = host_directory(home, area)?;
     let (input, mut output) = connect(area, &directory).await?.into_split();
@@ -124,12 +155,11 @@ pub(super) async fn run_client(home: &AgentHome, area: &str, args: Args) -> Resu
         },
     )
     .await?;
-    let mut stdout = tokio::io::stdout();
     // Adapters opt in so existing stdio RPC clients still see `ready` first.
     if std::env::var_os("RPI_RPC_LOCAL_HOST_STARTUP").as_deref() == Some(std::ffi::OsStr::new("1"))
     {
         write_json(
-            &mut stdout,
+            stdout,
             &serde_json::json!({"type":"starting","protocol":"rpi","transport":"local-host","version":1}),
         )
         .await?;
@@ -143,9 +173,17 @@ pub(super) async fn run_client(home: &AgentHome, area: &str, args: Args) -> Resu
         Some(OpenReply::Error { message }) => return Err(message),
         _ => return Err("local Host closed before opening an RPC session".into()),
     }
-    // A blocked stdin read must not hold Tokio shutdown open after the daemon
-    // disconnects. The process can exit while this dedicated reader is blocked.
-    let runtime = tokio::runtime::Handle::current();
+    Ok((input, output))
+}
+
+async fn relay(
+    input: &mut BufReader<OwnedReadHalf>,
+    mut output: OwnedWriteHalf,
+    stdout: &mut tokio::io::Stdout,
+) -> io::Result<()> {
+    // Only the blocking read lives on this thread. The relay owns both socket
+    // halves, and one queued chunk bounds read-ahead for slow Hosts.
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     std::thread::Builder::new()
         .name("host-rpc-stdin".into())
         .spawn(move || {
@@ -155,10 +193,7 @@ pub(super) async fn run_client(home: &AgentHome, area: &str, args: Args) -> Resu
                 match stdin.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(length) => {
-                        if runtime
-                            .block_on(output.write_all(&buffer[..length]))
-                            .is_err()
-                        {
+                        if tx.blocking_send(buffer[..length].to_vec()).is_err() {
                             break;
                         }
                     }
@@ -166,12 +201,23 @@ pub(super) async fn run_client(home: &AgentHome, area: &str, args: Args) -> Resu
                     Err(_) => break,
                 }
             }
-            let _ = runtime.block_on(output.shutdown());
-        })
-        .map_err(|error| error.to_string())?;
-    tokio::io::copy(&mut input, &mut stdout)
-        .await
-        .map_err(|error| error.to_string())?;
-    stdout.flush().await.map_err(|error| error.to_string())?;
-    Ok(0)
+        })?;
+    let send = async move {
+        while let Some(chunk) = rx.recv().await {
+            if output.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+        // OwnedWriteHalf sends EOF on drop. Continue forwarding final replies.
+        drop(output);
+    };
+    let receive = async {
+        tokio::io::copy(input, stdout).await?;
+        stdout.flush().await
+    };
+    tokio::pin!(receive);
+    tokio::select! {
+        result = &mut receive => result,
+        () = send => receive.await,
+    }
 }

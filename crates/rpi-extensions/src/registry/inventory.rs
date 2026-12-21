@@ -24,6 +24,8 @@ pub struct RegistrationInventory {
     pub event_handlers: Vec<EventRegistration>,
     pub resources_discover: usize,
     pub before_agent_start: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub before_provider_headers: usize,
     pub tool_result: usize,
     pub autocomplete: usize,
     pub argument_suggesters: Vec<String>,
@@ -35,6 +37,10 @@ pub struct RegistrationInventory {
     pub platforms: Vec<String>,
     pub owns_stdio: bool,
 }
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
 impl Default for RegistrationInventory {
     fn default() -> Self {
         Self {
@@ -45,6 +51,7 @@ impl Default for RegistrationInventory {
             event_handlers: Vec::new(),
             resources_discover: 0,
             before_agent_start: 0,
+            before_provider_headers: 0,
             tool_result: 0,
             autocomplete: 0,
             argument_suggesters: Vec::new(),
@@ -81,6 +88,7 @@ impl ExtensionRegistry {
                 .collect(),
             resources_discover: self.resources_discover.len(),
             before_agent_start: self.before_agent_start.len(),
+            before_provider_headers: self.before_provider_headers.len(),
             tool_result: self.tool_result.len(),
             autocomplete: self.autocomplete.len(),
             argument_suggesters: self

@@ -104,6 +104,35 @@ schema still makes it callable. Older plugins remain compatible: neither
 is `None`; skip metadata registration, **not** tool registration. The CLI does not
 invent rules for external tools (including `todo`); extensions must opt in.
 
+### Deferred loading for static tools
+
+A self-contained plugin that only registers fixed tools and their prompt
+metadata can opt into deferred loading inside `export_plugin!`.
+
+```rust,ignore
+if let Some(declare) = api.declare {
+    declare(rpi_plugin_sdk::StbStringRef::from_str(r#"{"lazyTools":true}"#));
+}
+```
+
+This declaration promises that loading and registration have no required
+side effects. Tool names, schemas and prompt metadata must stay identical
+across sessions, working directories, settings and environment changes. Do
+not opt in if the extension needs initialization at startup, sibling files
+next to its library, runtime registration, workers or lifecycle callbacks.
+Handlers, commands, providers, stdio owners and other mixed registrations load
+eagerly. Older hosts ignore the declaration.
+
+Ordinary CLI discovery records eligible registrations in the private agent
+home under `cache/plugin-tools-v1`. An unavailable cache falls back to normal
+loading. The first launch opens the plugin and writes metadata. On later
+launches the host advertises the same tools in discovery order before RPC
+readiness. Filtering and prompt contributions still apply. The first call
+loads a private copy on a blocking worker, verifies the image digest and
+registration, and shares the result with concurrent calls. A changed plugin
+or a mismatched registration fails the call. Use `/reload` to rediscover it.
+Exact resource selection and shared Host image loading remain eager.
+
 ## Editor draft and completion
 
 Pi exposes `ui.getEditorText()` and `ui.addAutocompleteProvider()`; rpi mirrors
@@ -540,3 +569,30 @@ client construction/cache lookup, without network requests. It reports runtime
 and client builds plus request p50/p95 for scoped/shared resources, sequential
 calls and four concurrent accounts; every response checks account isolation.
 Timing includes request driving and is diagnostic, without pass/fail thresholds.
+
+### Request headers
+
+Use the optional `register_before_provider_headers` slot inside `export_plugin!`
+to change headers for one provider call. `BeforeProviderHeaders` observers still
+see the original options. Each writer sees the model and request headers merged
+with earlier changes, plus `provider`, `model`, `agentId` and `sessionId`.
+Identities can be null. Providers still apply their own authentication and
+transport defaults afterwards. Treat the incoming headers as sensitive.
+
+```rust
+use rpi_plugin_sdk::{callbacks::free_string, string_handler};
+string_handler! { fn tag_session(input, output, _data) {
+    let Ok(event) = serde_json::from_str::<serde_json::Value>(input) else { return 1 };
+    let Some(id) = event["sessionId"].as_str() else { return 0 };
+    let patch = serde_json::json!({"headers": {"x-session-id": id, "x-old": null}});
+    i32::from(!output.write(patch.to_string()))
+} }
+// In the registration body, if the slot is Some(register), call
+// register(tag_session, free_string, std::ptr::null_mut()).
+```
+
+A string replaces a header case-insensitively. `null` removes it. Empty output,
+a nonzero return, invalid header syntax or a patch over 64 KiB leaves the previous
+headers intact. The Shared Host profile requires an exact writer count per DLL
+in `nativeHooks.registrations[].beforeProviderHeaders` (default 0, maximum 16).
+The `beforeHeaders` observer count grants no write access.
