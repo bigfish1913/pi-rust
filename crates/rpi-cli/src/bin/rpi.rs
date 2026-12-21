@@ -60,6 +60,24 @@ fn run() -> ExitCode {
         .eq(["host", "__supervisor"]);
     #[cfg(not(target_os = "macos"))]
     let detached_supervisor = false;
+    // A launcher can block these signals before exec. Restore delivery only in
+    // dedicated Host processes, before Tokio threads inherit the same mask.
+    #[cfg(target_os = "macos")]
+    if detached_supervisor
+        || std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "__rpi_local_host")
+        || std::env::args_os().skip(1).take(2).eq(["host", "__worker"])
+    {
+        use nix::sys::signal::{SigSet, Signal};
+        let mut signals = SigSet::empty();
+        signals.add(Signal::SIGCHLD);
+        signals.add(Signal::SIGTERM);
+        if let Err(error) = signals.thread_unblock() {
+            eprintln!("error: could not unblock Host signals: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
     let mut builder = if detached_supervisor {
         tokio::runtime::Builder::new_current_thread()
     } else {

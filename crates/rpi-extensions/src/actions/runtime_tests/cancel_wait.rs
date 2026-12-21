@@ -36,7 +36,7 @@ async fn cancellation_sleeps_until_the_driver_returns_and_overrides_a_late_succe
         RELEASE.store(false, Ordering::Release);
         let adapter = PluginToolAdapter::new(
             schema(),
-            PluginToolHandle {
+            PluginToolHandle::native(crate::tool::ToolFunctions {
                 execute_fn: consume_execute,
                 set_waker_fn: None,
                 poll_fn: late_poll,
@@ -44,7 +44,7 @@ async fn cancellation_sleeps_until_the_driver_returns_and_overrides_a_late_succe
                 destroy_fn: late_destroy,
                 plugin_free_string: crate::host_free_string,
                 runtime_handle: None,
-            },
+            }),
             PluginKeepalive::empty(),
         );
         let signal = CancellationToken::new();

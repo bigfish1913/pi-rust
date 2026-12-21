@@ -11,6 +11,7 @@ use nix::{
     sys::signal::{kill, Signal},
     unistd::{getpid, getsid, setsid, Pid},
 };
+use rpi_tools::os_env::wait_for_child;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -108,7 +109,7 @@ pub(super) async fn launch(path: &Path) -> io::Result<Ready> {
     drop(socket);
     if outcome.is_err() {
         // Let a settled failure finish unlinking before returning its result.
-        let _ = tokio::time::timeout(SETTLEMENT, child.wait()).await;
+        let _ = tokio::time::timeout(SETTLEMENT, wait_for_child(&mut child)).await;
     }
     outcome
 }
@@ -337,7 +338,7 @@ async fn supervise(
                 // worker is still building state and has not sent readiness.
                 drop(socket);
                 terminate_worker(&child)?;
-                child.wait().await?;
+                wait_for_child(&mut child).await?;
                 settle_owned(session, log).await;
                 if let Some(mut launcher) = launcher.take() {
                     let _ = send(
@@ -373,7 +374,7 @@ async fn supervise(
                     socket_open = matches!(result, Ok(1));
                     intentional |= socket_open && stop_byte[0] == 1;
                 }
-                status = child.wait() => break status?,
+                status = wait_for_child(&mut child) => break status?,
             }
         };
         settle_owned(session, log).await;
