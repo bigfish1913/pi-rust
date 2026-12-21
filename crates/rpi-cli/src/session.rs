@@ -1795,6 +1795,13 @@ pub async fn build_prepared(
         live_refresher.run().map_err(BuildError::HarnessCreate)?;
     }
 
+    if !shared_host && !harness.has_exact_resources() {
+        if let Err(error) =
+            activate_plugin_events(home, &extension_session, &reload_context.tool_context)
+        {
+            eprintln!("warning: plugin-events.json: {error}");
+        }
+    }
     Ok((harness, event_rx, reload_context))
 }
 
@@ -2963,6 +2970,13 @@ where
     }
     harness.set_skill_execution_env(env.clone());
     *ctx.execution_env.lock().unwrap() = env;
+    if ctx.host_plugin_images.is_none() && !harness.has_exact_resources() {
+        if let Err(error) = activate_plugin_events(&ctx.home, &extension_session, &ctx.tool_context)
+        {
+            warnings = true;
+            details.push(format!("warning: plugin-events.json: {error}"));
+        }
+    }
 
     let summary = format!(
         "Reloaded {} plugin(s), {} skill(s), {} prompt(s).",
@@ -3535,6 +3549,38 @@ fn load_extension_inputs(
         return images.load_session(dirs, files, diagnostics, action_bridge, host_guard);
     }
     rpi_extensions::load_session_mixed_guarded(dirs, files, diagnostics, action_bridge, host_guard)
+}
+
+/// User-only opt-in. Project settings and extension metadata cannot authorize
+/// a route. Failure leaves all channels on this generation disconnected.
+fn activate_plugin_events(
+    home: &crate::config::AgentHome,
+    session: &ExtensionSession,
+    context: &rpi_extensions::ToolCallContext,
+) -> Result<(), String> {
+    use std::io::Read;
+    if session.is_empty() {
+        return Ok(());
+    }
+    let root = home.root().map_err(|e| e.to_string())?;
+    let path = root.join("plugin-events.json");
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.is_file() => return Err("expected a regular policy file".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+        Ok(_) => (),
+    }
+    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(65537)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > 65536 {
+        return Err("configuration exceeds 64 KiB".into());
+    }
+    let routes: Vec<rpi_extensions::PluginEventRoute> =
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    session.activate_plugin_events(&routes, context.clone())
 }
 
 /// The host permanently owns both durable public names.

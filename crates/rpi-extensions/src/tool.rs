@@ -476,6 +476,7 @@ struct AgentToolCallContext {
 
 #[derive(Debug, Default)]
 struct ToolCallContextState {
+    session_generation: u64,
     cwd: Option<String>,
     session_id: Option<String>,
     project_resources_allowed: Option<bool>,
@@ -499,6 +500,7 @@ impl ToolCallContext {
             binding: ToolCallContextBinding::Late(Arc::new(RwLock::new(ToolCallContextState {
                 cwd: (!cwd.is_empty()).then_some(cwd),
                 session_id: None,
+                session_generation: 0,
                 project_resources_allowed: None,
                 agent_dir: None,
             }))),
@@ -528,6 +530,7 @@ impl ToolCallContext {
     pub fn set_session_id(&self, session_id: impl Into<String>) {
         if let ToolCallContextBinding::Late(inner) = &self.binding {
             if let Ok(mut state) = inner.write() {
+                state.session_generation = state.session_generation.wrapping_add(1);
                 state.session_id = Some(session_id.into());
             }
         }
@@ -565,6 +568,16 @@ impl ToolCallContext {
         match &self.binding {
             ToolCallContextBinding::Agent(context) => Some(context.cwd.clone()),
             ToolCallContextBinding::Late(inner) => inner.read().ok().and_then(|s| s.cwd.clone()),
+        }
+    }
+
+    pub(crate) fn event_session(&self) -> Option<(String, u64)> {
+        match &self.binding {
+            ToolCallContextBinding::Agent(agent) => Some((agent.session_id.clone()?, 0)),
+            ToolCallContextBinding::Late(inner) => {
+                let state = inner.read().ok()?;
+                Some((state.session_id.clone()?, state.session_generation))
+            }
         }
     }
 

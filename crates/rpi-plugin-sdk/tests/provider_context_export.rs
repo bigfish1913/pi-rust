@@ -97,6 +97,9 @@ fn api() -> sdk::PluginApi {
         update_tool_live: None,
         replace_live_tools: None,
         register_execution_hook: None,
+        register_plugin_event: None,
+        publish_plugin_event: None,
+        unregister_plugin_event: None,
     }
 }
 

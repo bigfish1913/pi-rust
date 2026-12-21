@@ -28,6 +28,9 @@ pub struct RegistrationInventory {
     pub before_provider_headers: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub execution_hooks: Vec<String>,
+    /// Each pair holds the topic and whether this registration subscribes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugin_events: Vec<(String, bool)>,
     pub tool_result: usize,
     pub autocomplete: usize,
     pub argument_suggesters: Vec<String>,
@@ -55,6 +58,7 @@ impl Default for RegistrationInventory {
             before_agent_start: 0,
             before_provider_headers: 0,
             execution_hooks: vec![],
+            plugin_events: vec![],
             tool_result: 0,
             autocomplete: 0,
             argument_suggesters: Vec::new(),
@@ -92,6 +96,7 @@ impl ExtensionRegistry {
             resources_discover: self.resources_discover.len(),
             before_agent_start: self.before_agent_start.len(),
             before_provider_headers: self.before_provider_headers.len(),
+            plugin_events: self.plugin_events.clone(),
             execution_hooks: self
                 .execution_hooks
                 .iter()

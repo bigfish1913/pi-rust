@@ -84,6 +84,7 @@ pub struct LoadedPlugin {
     pub library: std::mem::ManuallyDrop<Library>,
     /// Where it was loaded from (for diagnostics).
     pub path: PathBuf,
+    event_path: Option<PathBuf>,
     /// ABI version (always [`RPI_PLUGIN_ABI_VERSION_UNIFIED`] for plugins
     /// loaded by this version of the loader).
     pub abi_version: u32,
@@ -108,6 +109,7 @@ impl LoadedPlugin {
     /// Reject new background work and cancel existing work without waiting.
     pub fn begin_shutdown(&self) {
         if let Some(bridge) = &self.action_bridge {
+            bridge.plugin_events.close();
             bridge.retire_live_tools();
         }
         if let Some(api) = &self.host_api {
@@ -119,6 +121,7 @@ impl LoadedPlugin {
 impl Drop for LoadedPlugin {
     fn drop(&mut self) {
         if let Some(bridge) = &self.action_bridge {
+            bridge.plugin_events.close();
             bridge.retire_live_tools();
         }
         // The last keepalive has gone: all FFI calls and plugin-owned string
@@ -311,6 +314,7 @@ fn register_library(
     // failure. OS library close errors must not bypass cleanup evidence.
     let abi_version = RPI_PLUGIN_ABI_VERSION_UNIFIED;
     let mut loaded = LoadedPlugin {
+        event_path: None,
         action_bridge: None,
         library: std::mem::ManuallyDrop::new(library),
         path: path.clone(),
@@ -683,6 +687,30 @@ impl ExtensionSession {
         self.snapshot.as_deref()
     }
 
+    /// Activate explicitly granted routes only after this load commits. The
+    /// lookup uses retained registrations, never a plugin-supplied name.
+    pub fn activate_plugin_events(
+        &self,
+        routes: &[crate::PluginEventRoute],
+        context: crate::ToolCallContext,
+    ) -> Result<(), String> {
+        let Some(snapshot) = self.snapshot() else {
+            return Ok(());
+        };
+        let plugins = self
+            .keepalive
+            .plugins
+            .iter()
+            .filter_map(|p| Some((p.event_path.as_deref()?, p.action_bridge.as_ref()?)));
+        crate::plugin_events::activate(
+            plugins,
+            routes,
+            &self.keepalive,
+            snapshot.active_flag(),
+            context,
+        )
+    }
+
     /// Resolve the actual loaded artifact for one active registration, never a
     /// plugin-supplied display name or a filename match.
     pub fn live_owner_path(&self, owner: u64) -> Option<&Path> {
@@ -912,7 +940,8 @@ fn load_session_mixed_impl(
         .chain(files.iter().cloned());
     for path in paths {
         // Repeated configured dirs, explicit files and aliases must register once.
-        let identity = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let event_path = std::fs::canonicalize(&path).ok();
+        let identity = event_path.clone().unwrap_or_else(|| path.clone());
         if !seen.insert(identity.clone()) {
             continue;
         }
@@ -990,6 +1019,7 @@ fn load_session_mixed_impl(
                 if let Some(entry) = cache {
                     entry.publish(&identity, &plugin);
                 }
+                plugin.event_path = event_path;
                 session_registry.absorb(std::mem::take(&mut plugin.registry));
                 loaded_paths.push(path);
                 loaded.push(plugin);

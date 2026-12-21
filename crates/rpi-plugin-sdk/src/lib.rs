@@ -74,6 +74,7 @@ pub mod dialogs;
 #[cfg(feature = "json")]
 pub mod events;
 pub mod handles;
+pub mod plugin_events;
 #[cfg(feature = "process")]
 pub mod process;
 #[cfg(feature = "provider")]
@@ -2271,6 +2272,12 @@ pub struct PluginApi {
     /// [`register_execution_hook`] for supported operations and return values.
     pub register_execution_hook:
         Option<extern "C" fn(StbStringRef, BeforeAgentStartFn, FreeStringFn, *mut c_void) -> i32>,
+    /// Named JSON channels are deliberately separate from the host event union.
+    /// `None` declares a publisher. A callback declares a subscription.
+    pub register_plugin_event:
+        Option<extern "C" fn(StbStringRef, Option<plugin_events::Handler>) -> i64>,
+    pub publish_plugin_event: Option<extern "C" fn(*mut c_void, i64, StbStringRef) -> i32>,
+    pub unregister_plugin_event: Option<extern "C" fn(*mut c_void, i64) -> i32>,
 }
 unsafe impl Send for PluginApi {}
 unsafe impl Sync for PluginApi {}
@@ -3025,6 +3032,9 @@ mod tests {
             update_tool_live: None,
             replace_live_tools: None,
             register_execution_hook: None,
+            register_plugin_event: None,
+            publish_plugin_event: None,
+            unregister_plugin_event: None,
         };
         // All optional slots are null → plugin must degrade.
         assert!(api.register_tool.is_none());
@@ -3176,7 +3186,20 @@ mod tests {
         assert_eq!(batch, update + size_of::<usize>());
         let hook = core::mem::offset_of!(PluginApi, register_execution_hook);
         assert_eq!(hook, batch + size_of::<usize>());
-        assert_eq!(size_of::<PluginApi>(), hook + size_of::<usize>());
+        let slot = size_of::<usize>();
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, register_plugin_event),
+            hook + slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, publish_plugin_event),
+            hook + 2 * slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, unregister_plugin_event),
+            hook + 3 * slot
+        );
+        assert_eq!(size_of::<PluginApi>(), hook + 4 * slot);
         assert_eq!(align_of::<PluginApi>(), align_of::<*const ()>());
     }
 
@@ -3297,6 +3320,9 @@ mod tests {
             update_tool_live: None,
             replace_live_tools: None,
             register_execution_hook: None,
+            register_plugin_event: None,
+            publish_plugin_event: None,
+            unregister_plugin_event: None,
         }
     }
 
