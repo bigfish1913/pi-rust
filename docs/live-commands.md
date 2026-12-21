@@ -1,7 +1,7 @@
 # Live native slash commands
 
 Trusted native plugins can add, update or withdraw slash commands while a CLI
-session is running. The terminal, `/help`, plugin `ListCommands` and RPC
+session is running. The independent terminal, `/help`, plugin `ListCommands` and RPC
 `get_commands` use the current catalog. The existing registration-time
 `register_command` API and static command results are unchanged.
 
@@ -98,6 +98,5 @@ publication rights. Refresh the catalog after reconnecting.
 {"type":"execute_command","id":"request-1","command":"todo-0","liveCommandId":"42","args":"status"}
 ```
 
-For an end-to-end check, build the companion Todo command preview and set
-`RPI_LIVE_COMMAND_TODO` to the library's absolute path when running
-`cargo test -p rpi-cli --lib live_todo_command_surfaces -- --nocapture`.
+Use the independent `rpi-tui` preview and its `pty_live_commands.py` fixture
+for terminal integration checks. The legacy built-in UI is unchanged.

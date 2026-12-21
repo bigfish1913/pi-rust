@@ -87,30 +87,22 @@ impl AutocompleteProvider for PluginCommandArguments {
         if !command.contains(char::is_whitespace) {
             return None;
         }
-        let session = self.session.lock().ok()?.clone();
-        let snapshot = session.snapshot()?;
-        if !snapshot.is_active() {
-            return None;
-        }
-        let split = command.find(char::is_whitespace)?;
-        if let Some(live) = snapshot.live_command(&command[..split]) {
-            let args = command[split..].trim_start();
-            let items: Vec<_> = live
-                .arguments()
+        let commands = {
+            let guard = self.session.lock().ok()?;
+            let snapshot = guard.snapshot_arc()?;
+            if !snapshot.is_active() {
+                return None;
+            }
+            if !snapshot
+                .commands()
                 .iter()
-                .filter(|s| s.starts_with(args))
-                .map(|s| AutocompleteItem::new(s))
-                .collect();
-            return (!items.is_empty()).then_some(AutocompleteSuggestions {
-                items,
-                start: cursor - args.len(),
-                end: cursor,
-                is_path: false,
-                source: AutocompleteSource::Other,
-            });
-        }
-        let commands = snapshot.commands();
-        command_argument_suggestions(commands, input, cursor)
+                .any(|registered| registered.completions.is_some())
+            {
+                return None;
+            }
+            snapshot.commands().to_vec()
+        };
+        command_argument_suggestions(&commands, input, cursor)
     }
 
     fn name(&self) -> &str {

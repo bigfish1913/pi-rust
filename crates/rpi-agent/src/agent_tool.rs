@@ -87,6 +87,11 @@ pub trait AgentTool: Send + Sync {
     fn tool_source(&self) -> &'static str {
         "host"
     }
+    /// Host-derived source of a dynamically registered tool. Explicit
+    /// selections only continue across reloads when this identity matches.
+    fn live_registration_source(&self) -> Option<&str> {
+        None
+    }
 
     /// Per-tool execution-mode override. `Sequential` forces one-at-a-time for
     /// the whole batch when any tool in it returns `Sequential`; `Parallel`

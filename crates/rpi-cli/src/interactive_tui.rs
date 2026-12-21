@@ -749,7 +749,7 @@ fn start_user_bash(ctx: &CommandContext, command: &str, exclude_from_context: bo
     let tx = ctx.tx.clone();
     let cwd = ctx.cwd.clone();
     let command_owned = command.to_string();
-    let harness = ctx.session.harness_arc();
+
     let run = async move {
         let comp_chunk = comp.clone();
         let tui_chunk = tui.clone();
@@ -765,15 +765,9 @@ fn start_user_bash(ctx: &CommandContext, command: &str, exclude_from_context: bo
             return_execution_errors: true,
             ..Default::default()
         };
-        let result = crate::rpc::user_shell::capture_user_shell(
-            &harness,
-            &env,
-            &command_owned,
-            exclude_from_context,
-            "tui",
-            options,
-        )
-        .await;
+        let result =
+            rpi_tools::shell_output::execute_shell_with_capture(&env, &command_owned, options)
+                .await;
 
         let (exit_code, cancelled, output, truncated, full_output_path) = match result {
             Ok(capture) => {
@@ -1792,6 +1786,7 @@ pub(crate) async fn interactive_tui_with_terminal(
 
     // The editor owns this callback, and the context owns the editor.
     let ctx_for_cb = Arc::downgrade(&ctx);
+    let registry_for_cb = registry.clone();
     editor.on_submit(Arc::new(move |text: &str| {
         let Some(ctx_for_cb) = ctx_for_cb.upgrade() else {
             return;
@@ -1801,28 +1796,8 @@ pub(crate) async fn interactive_tui_with_terminal(
             return;
         }
 
-        if text.starts_with('/') {
-            let session = ctx_for_cb.state.extension_session.clone();
-            let current = build_active_command_registry(
-                ctx_for_cb.reload_context.args.native_durable,
-                session.clone(),
-            );
-            if dispatch_slash(text, &ctx_for_cb, &current) {
-                return;
-            }
-            let token = text.split_whitespace().next().unwrap_or_default();
-            if ctx_for_cb
-                .reload_context
-                .tool_context
-                .was_live_command(token)
-            {
-                add_error_message(
-                    &ctx_for_cb.state.notice_container(),
-                    "This local command was withdrawn.",
-                );
-                ctx_for_cb.tui.request_render(false);
-                return;
-            }
+        if text.starts_with('/') && dispatch_slash(text, &ctx_for_cb, &registry_for_cb) {
+            return;
         }
 
         // User-initiated shell mode: `!command` runs in the background and is
@@ -2007,11 +1982,7 @@ pub(crate) async fn interactive_tui_with_terminal(
     let side_context = reload_context.clone();
     let side_parent = harness.clone();
     let side_keys = keybindings.clone();
-    let tick_editor = editor.clone();
-    let tick_resources = ctx.resources.clone();
-    let tick_skills = skill_commands_enabled(&saved_settings, &project_settings);
     let tick = async move {
-        let mut previous_commands = None;
         // 80ms per frame — upstream's `DEFAULT_INTERVAL_MS`, i.e. a full
         // 10-frame cycle every 800ms. The tick only *requests a repaint*; the
         // frame itself comes from elapsed wall-clock time inside the render, so
@@ -2024,35 +1995,6 @@ pub(crate) async fn interactive_tui_with_terminal(
 
         loop {
             interval.tick().await;
-            let revision = side_context
-                .extension_session
-                .lock()
-                .ok()
-                .and_then(|s| s.snapshot_arc())
-                .map(|snap| snap.live_command_revision());
-            if previous_commands != revision {
-                previous_commands = revision;
-                let registry = build_active_command_registry(
-                    side_context.args.native_durable,
-                    side_context.extension_session.clone(),
-                );
-                let commands = resource_slash_command_entries(
-                    registry.visible_entries(),
-                    &tick_resources.lock().unwrap(),
-                    tick_skills,
-                );
-                state_tick
-                    .autocomplete
-                    .set_provider(Arc::new(build_resource_autocomplete(
-                        commands,
-                        side_context.extension_session.clone(),
-                        &side_context.cwd,
-                    )));
-                if tick_editor.get_text().starts_with('/') {
-                    refresh_autocomplete(&state_tick, &tick_editor);
-                    tui_tick.request_render_reusing_scroll_content();
-                }
-            }
             // Size watchdog: re-read the window and repaint when it differs
             // from what is on screen. A resize event is only a hint (on Windows
             // its record can be delivered before the window rectangle moves),
@@ -4112,10 +4054,15 @@ pub(crate) async fn interactive_tui_with_terminal(
                     crate::session::reload_extension_resources(harness, &reload_ctx).await;
                 if !outcome.had_errors {
                     if let Ok(resources) = harness.get_resources().await {
-                        let registry = build_active_command_registry(
-                            reload_ctx.args.native_durable,
-                            reload_ctx.extension_session.clone(),
-                        );
+                        // Reinstall the resource-backed completion list from the
+                        // fresh snapshot so `/skill:<name>` candidates track the
+                        // reloaded skills (added/removed/renamed) without a
+                        // session restart. Skills and templates dispatch via
+                        // the harness (template expansion + `expand_skill_input`),
+                        // so only the list needs refreshing. The command registry
+                        // is intentionally NOT rebuilt: slash dispatch holds the
+                        // startup registry (`registry_for_cb`), and suggesting a
+                        // command dispatch does not know would be a regression.
                         let commands = resource_slash_command_entries(
                             registry.visible_entries(),
                             &resources,

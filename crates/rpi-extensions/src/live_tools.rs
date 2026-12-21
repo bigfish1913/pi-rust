@@ -51,6 +51,7 @@ fn schema_bytes(tool: &Tool) -> usize {
 pub struct LiveToolEntry {
     pub token: i32,
     pub owner: u64,
+    pub source: Option<String>,
     pub tool: ExtensionTool,
     pub metadata: LiveToolMetadata,
     bytes: usize,
@@ -224,10 +225,10 @@ impl LiveToolTable {
 
     /// Check admission against the original token, even if the name has been reused.
     pub(crate) fn admits(&self, token: i32) -> bool {
-        self.registration_owner(token).is_some()
+        self.registration_identity(token).is_some()
     }
 
-    pub(crate) fn registration_owner(&self, token: i32) -> Option<u64> {
+    pub(crate) fn registration_identity(&self, token: i32) -> Option<(u64, Option<String>)> {
         let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         if !inner.is_active() {
             return None;
@@ -236,10 +237,10 @@ impl LiveToolTable {
             .entries
             .iter()
             .find(|entry| entry.token == token)
-            .map(|entry| entry.owner)
+            .map(|entry| (entry.owner, entry.source.clone()))
     }
 
-    pub(crate) fn identity(&self, token: i32) -> Option<(u64, LiveToolMetadata)> {
+    pub(crate) fn identity(&self, token: i32) -> Option<(u64, LiveToolMetadata, Option<String>)> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !inner.is_active() {
             return None;
@@ -248,7 +249,7 @@ impl LiveToolTable {
             .entries
             .iter()
             .find(|e| e.token == token)
-            .map(|e| (e.owner, e.metadata.clone()))
+            .map(|e| (e.owner, e.metadata.clone(), e.source.clone()))
     }
 
     /// Live entries in registration order.
@@ -267,7 +268,18 @@ impl LiveToolTable {
 
     /// Register `tool` for `owner`. Returns the positive token on success or a
     /// negative `REGISTER_TOOL_LIVE_*` code.
+    #[cfg(test)]
     pub(crate) fn register(&self, owner: u64, tool: Tool, handle: PluginToolHandle) -> i32 {
+        self.register_with_source(owner, None, tool, handle)
+    }
+
+    pub(crate) fn register_with_source(
+        &self,
+        owner: u64,
+        source: Option<&str>,
+        tool: Tool,
+        handle: PluginToolHandle,
+    ) -> i32 {
         if tool.name.trim().is_empty()
             || !tool.parameters.as_value().is_object()
             || tool.name.len() > 128
@@ -301,6 +313,7 @@ impl LiveToolTable {
             inner.entries.push(LiveToolEntry {
                 token,
                 owner,
+                source: source.map(str::to_owned),
                 tool: ExtensionTool::new(tool, handle),
                 metadata: LiveToolMetadata::default(),
                 bytes,
@@ -784,6 +797,21 @@ pub(crate) mod tests {
             replace(7, &[], json!([def("x")])),
             REGISTER_TOOL_LIVE_UNAVAILABLE
         );
+    }
+
+    #[test]
+    fn live_registration_records_host_source_identity() {
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("static_tool")), [7]);
+        let token =
+            table.register_with_source(7, Some("/plugins/a.dll"), tool("dynamic"), handle());
+        assert!(token > 0);
+        assert_eq!(
+            table.registration_identity(token),
+            Some((7, Some("/plugins/a.dll".into())))
+        );
+        assert_eq!(table.entries()[0].source.as_deref(), Some("/plugins/a.dll"));
+        assert!(table.admits(token));
     }
 
     #[test]
