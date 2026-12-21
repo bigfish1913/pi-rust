@@ -749,7 +749,7 @@ fn start_user_bash(ctx: &CommandContext, command: &str, exclude_from_context: bo
     let tx = ctx.tx.clone();
     let cwd = ctx.cwd.clone();
     let command_owned = command.to_string();
-    let harness = ctx.session.harness_arc();
+
     let run = async move {
         let comp_chunk = comp.clone();
         let tui_chunk = tui.clone();
@@ -765,15 +765,9 @@ fn start_user_bash(ctx: &CommandContext, command: &str, exclude_from_context: bo
             return_execution_errors: true,
             ..Default::default()
         };
-        let result = crate::rpc::user_shell::capture_user_shell(
-            &harness,
-            &env,
-            &command_owned,
-            exclude_from_context,
-            "tui",
-            options,
-        )
-        .await;
+        let result =
+            rpi_tools::shell_output::execute_shell_with_capture(&env, &command_owned, options)
+                .await;
 
         let (exit_code, cancelled, output, truncated, full_output_path) = match result {
             Ok(capture) => {
