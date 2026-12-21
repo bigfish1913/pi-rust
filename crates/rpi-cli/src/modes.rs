@@ -1667,6 +1667,20 @@ where
                 break;
             }
             "prompt" | "resume_pending" | "compact" | "invoke_package_command" => {
+                // Cover the gap before the spawned direct call acquires its lane,
+                // and the gap between a cancellation request and settlement.
+                if session_tools.pending() {
+                    write_line(
+                        &stdout,
+                        &rpc_protocol::response(
+                            Some(id),
+                            &kind,
+                            Err("session busy with a direct tool call".into()),
+                        ),
+                    )
+                    .await;
+                    continue;
+                }
                 let msg = if kind == "invoke_package_command" {
                     match package_commands.render(&msg) {
                         Ok(prompt) => serde_json::json!({"type":"prompt", "message":prompt}),
