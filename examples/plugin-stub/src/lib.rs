@@ -68,6 +68,10 @@ struct EchoDrive {
 
 static ECHO_DRIVES: ToolHandles<EchoDrive> = ToolHandles::new();
 
+// Only the isolated live-tool test opts into this single-registration fixture.
+static LIVE_FIXTURE: std::sync::Mutex<Option<(rpi_plugin_sdk::PluginApi, [i32; 2])>> =
+    std::sync::Mutex::new(None);
+
 // ---------------------------------------------------------------------------
 // The echo tool's 4 lifecycle fns (extern "C", no captured state)
 // ---------------------------------------------------------------------------
@@ -86,11 +90,76 @@ rpi_plugin_sdk::execute_handler! {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let mut identity = None;
+        if let Some(op) = parsed.get("liveFixture").and_then(|v| v.as_str()) {
+            if let Some((api, tokens)) = LIVE_FIXTURE.lock().unwrap().as_mut() {
+                match op {
+                    "batch" | "clear_batch" => {
+                        let definitions = if op == "batch" {
+                            vec![serde_json::json!({"name":"live_echo","description":"Dynamic echo","parameters":{"type":"object"},"promptSnippet":"Echo a live value","promptGuidelines":["Use live echo carefully","Use live echo carefully"]}),
+                                 serde_json::json!({"name":"live_peer","description":"Dynamic peer","parameters":{"type":"object"},"defaultActive":false,"promptSnippet":"Opt-in peer"})]
+                        } else { Vec::new() };
+                        let remove=if op=="clear_batch" {tokens.as_slice()} else {&[]};
+                        match rpi_plugin_sdk::replace_live_tools(api,remove,&definitions,echo_execute,echo_poll,echo_cancel,echo_destroy) {
+                            Ok(next) => *tokens = next.try_into().unwrap_or_default(),
+                            Err(_) => return std::ptr::null_mut(),
+                        }
+                    }
+                    "register" | "register_peer" => {
+                        let name = if op == "register" { "live_echo" } else { "live_peer" };
+                        let registered = rpi_plugin_sdk::register_tool_live(api,
+                            rpi_plugin_sdk::LiveToolSchema {
+                                name, description: "Dynamic echo",
+                                parameters: r#"{"type":"object"}"#,
+                            }, echo_execute, echo_poll, echo_cancel, echo_destroy);
+                        if registered > 0 {
+                            tokens[usize::from(op == "register_peer")] = registered;
+                        }
+                    }
+                    "update" | "reject_update" => {
+                        let schema = rpi_plugin_sdk::LiveToolSchema {
+                            name: "live_echo", description: "Updated echo",
+                            parameters: if op == "update" {
+                                r#"{"type":"object","properties":{"text":{"type":"string","maxLength":32}}}"#
+                            } else { "[]" },
+                        };
+                        let next = rpi_plugin_sdk::update_tool_live(api, tokens[0], schema);
+                        if next > 0 {
+                            tokens[0] = next;
+                        } else if op != "reject_update" || next != rpi_plugin_sdk::REGISTER_TOOL_LIVE_INVALID_SCHEMA {
+                            return std::ptr::null_mut();
+                        }
+                    }
+                    "unregister" => {
+                        rpi_plugin_sdk::unregister_tool_live(api, tokens[0]);
+                    }
+                    "context_usage" => {
+                        let mut raw=StbString::empty();
+                        let rc=(api.runtime_action)(rpi_plugin_sdk::RuntimeActionId::GetContextUsage.into(),StbStringRef::from_str("{}"),&mut raw,api.user_data);
+                        // SAFETY: runtime_action transfers its owned buffer with the host deallocator.
+                        let output=unsafe{rpi_plugin_sdk::callbacks::OwnedString::from_raw(raw,Some(api.free_string))};
+                        if rc!=0{return std::ptr::null_mut();}
+                        identity=serde_json::from_str(&output.as_str_lossy()).ok();
+                    }
+                    "probe" => {
+                        // Dispatch by the SDK receipt, never by the model's arguments.
+                        let context = &parsed[rpi_plugin_sdk::HOST_CONTEXT_KEY];
+                        let token = context["liveToolToken"].as_i64();
+                        let name = tokens.iter().position(|&t| t > 0 && Some(i64::from(t)) == token)
+                            .map(|index| ["live_echo", "live_peer"][index]);
+                        identity = Some(serde_json::json!({
+                            "toolName": context["toolName"], "liveToolToken": token, "route": name
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        }
         ECHO_DRIVES.insert(EchoDrive {
             text: value,
-            context: (parsed.get("probeContext").and_then(|v| v.as_bool()) == Some(true))
+            context: identity.or_else(|| (parsed.get("probeContext").and_then(|v| v.as_bool()) == Some(true))
                 .then(|| parsed.get(rpi_plugin_sdk::HOST_CONTEXT_KEY).cloned())
-                .flatten(),
+                .flatten()),
             polls: 0,
         })
     }
@@ -608,10 +677,72 @@ rpi_plugin_sdk::string_handler! {
     }
 }
 
+rpi_plugin_sdk::string_handler! {
+    fn fixture_policy(input,out,_user_data) {
+        use serde_json::{json,Value};
+        let Ok(event)=serde_json::from_str::<Value>(input) else {return 1;};
+        let response=match event["kind"].as_str().unwrap_or_default() {
+            "context_source" if event["source"]=="fixture.memory" && event["estimatedTokens"].is_number()=>json!({"action":"handled","value":"fixture memory"}),
+            "transform_context"=> {
+                if !event["systemPrompt"].as_str().is_some_and(|s|s.ends_with("fixture memory")){return 1;}
+                let Some(sources)=event["sources"].as_array() else{return 1;};
+                let Some(index)=sources.iter().rposition(|s|s["role"]=="user") else{return 1;};
+                json!({"action":"replace","value":{"systemPrompt":"temporary system prompt","userText":[{"index":index,"block":0,"text":"temporary user text"}]}})
+            }
+            "custom_compaction" if event["customInstructions"]=="bad"=>json!({"action":"handled","value":"# Heading"}),
+            "custom_compaction"=>json!({"action":"handled","value":"Native summary of the recorded conversation."}),
+            "before_tool_call"=>match event["value"]["text"].as_str(){
+                Some("rewrite")=>json!({"action":"replace","value":{"text":"transformed"}}),
+                Some("invalid")=>json!({"action":"replace","value":{}}),
+                Some("deny")=>json!({"action":"block","reason":"fixture denied"}),
+                _=>json!({}),
+            },
+            "before_input" if event["value"]=="rewrite"=>json!({"action":"replace","value":"transformed"}),
+            "before_user_bash"=>json!({"action":"handled","value":"handled by fixture"}),
+            _=>json!({"action":"block","reason":"fixture denied"}),
+        };
+        i32::from(!out.write(response.to_string()))
+    }
+}
+
 // The SDK macro exports the unified `rpi_plugin_register` symbol and applies
 // the version/null checks before running our registration body. Return 0 on
 // success; nonzero means the host logs and skips this plugin.
 rpi_plugin_sdk::export_plugin!(|api| {
+    if std::env::var_os("RPI_PLUGIN_STUB_CONTEXT").is_some() {
+        let data = std::ptr::null_mut();
+        if rpi_plugin_sdk::register_context_source(api, "fixture.memory", fixture_policy, data) != 0
+            || rpi_plugin_sdk::register_context_transform(api, fixture_policy, data) != 0
+            || rpi_plugin_sdk::register_compaction_handler(api, fixture_policy, data) != 0
+        {
+            return 1;
+        }
+    }
+    if std::env::var_os("RPI_PLUGIN_STUB_POLICY").is_some() {
+        for kind in [
+            "before_tool_call",
+            "before_input",
+            "before_user_bash",
+            "before_provider_request",
+            "before_compact",
+            "before_session_tree",
+            "before_session_switch",
+            "before_session_fork",
+        ] {
+            if rpi_plugin_sdk::register_execution_hook(
+                api,
+                kind,
+                fixture_policy,
+                std::ptr::null_mut(),
+            ) != 0
+            {
+                return 1;
+            }
+        }
+    }
+    if std::env::var_os("RPI_PLUGIN_STUB_LIVE_FIXTURE").is_some() {
+        *LIVE_FIXTURE.lock().unwrap() = Some((*api, [0; 2]));
+    }
     // Exercise plugins that keep their registration state in library globals.
     static REGISTERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     if std::env::var_os("RPI_PLUGIN_STUB_REQUIRE_FRESH_IMAGE").is_some()

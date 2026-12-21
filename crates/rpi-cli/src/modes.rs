@@ -890,6 +890,7 @@ where
             .map(|ctx| ctx.action_bridge.clone());
         let parent_id = harness.session().storage().metadata().id.clone();
         let extension_ui = extension_ui.clone();
+        let command_session = extension_session.clone();
         let mailbox = ui_dialog.clone();
         let out = stdout.clone();
         let ready = events_ready.clone();
@@ -902,6 +903,7 @@ where
             }
             let mut shown = std::collections::HashSet::new();
             let mut status_revision = None;
+            let mut commands = crate::rpc::ui_bridge::CommandChanges::default();
             let mut side_revision = None;
             loop {
                 // A stop signalled during this drain must trigger a final drain.
@@ -939,6 +941,13 @@ where
                     shown.insert(request.request_id);
                 }
                 if let Some(ui) = &extension_ui {
+                    if commands.changed(ui, command_session.as_ref()) {
+                        write_line(
+                            &out,
+                            &serde_json::json!({"type":"extension_commands_changed"}),
+                        )
+                        .await;
+                    }
                     for event in ui.events(&mut status_revision) {
                         write_line(&out, &event).await;
                     }
@@ -1072,6 +1081,12 @@ where
                     && command != "get_http_idle_timeout"
             });
     }
+    let mut session_tools = crate::rpc::session_tools::Calls::default();
+    ready["sessionToolsVersion"] = serde_json::json!(1);
+    ready["supportedCommands"]
+        .as_array_mut()
+        .expect("ready lists commands")
+        .extend(crate::rpc::session_tools::COMMANDS.map(serde_json::Value::from));
     if child_observation_host(extension_session.as_ref()).is_some() {
         use crate::extensions_actions::{
             child_observation_capabilities, CHILD_OBSERVATION_COMMANDS,
@@ -1121,6 +1136,20 @@ where
         } else {
             ready["resourceState"]["enabled"] = serde_json::json!(false);
         }
+    }
+    let live_review = harness.has_exact_resources()
+        && ready["resourceState"]["enabled"] == true
+        && reload
+            .as_ref()
+            .is_some_and(crate::rpc::live_access::supported);
+    if live_review {
+        ready["supportedCommands"]
+            .as_array_mut()
+            .expect("ready lists commands")
+            .extend([
+                serde_json::json!("get_live_tool_access"),
+                serde_json::json!("set_live_tool_access"),
+            ]);
     }
     // Exact resource profiles are restart-only. Other RPC sessions service
     // the same plugin mailbox as the TUI, without blocking the calling plugin.
@@ -1286,6 +1315,31 @@ where
             .unwrap_or("")
             .to_string();
 
+        if crate::rpc::session_tools::COMMANDS.contains(&kind.as_str()) {
+            use crate::rpc::session_tools::Job;
+            let busy = run_active.load(std::sync::atomic::Ordering::Acquire);
+            match session_tools.dispatch(harness, msg, &stdout, busy) {
+                Ok(Job::Pending(task, signal)) => {
+                    command_tasks.retain(|task| !task.is_finished());
+                    command_tasks.push(RetainedRpcTask::new(task, signal));
+                }
+                Ok(Job::Immediate(value)) => {
+                    write_line(
+                        &stdout,
+                        &rpc_protocol::response(Some(id), &kind, Ok(Some(value))),
+                    )
+                    .await
+                }
+                Err(error) => {
+                    write_line(
+                        &stdout,
+                        &rpc_protocol::response(Some(id), &kind, Err(error)),
+                    )
+                    .await
+                }
+            }
+            continue;
+        }
         if crate::extensions_actions::CHILD_OBSERVATION_COMMANDS.contains(&kind.as_str()) {
             let result = crate::native_durable::parse_json(raw_line)
                 .map_err(|error| error.to_string())
@@ -1360,6 +1414,46 @@ where
                     command: rpc_protocol::Command::GetMessages(request),
                     ..
                 }) => Some(crate::rpc::message_queries::messages(&lane, harness, request).await),
+                Ok(rpc_protocol::Request {
+                    command: rpc_protocol::Command::StopRunIfCurrent { run_id },
+                    ..
+                }) => {
+                    // Reader-wide cancellation could affect a successor that is
+                    // still waiting for admission. Only signal the matching lease.
+                    Some(if run_id.is_empty() {
+                        Err("runId is required".into())
+                    } else {
+                        harness
+                            .stop_run_if_current(&run_id)
+                            .map(|stopped| serde_json::json!({"runId":run_id,"stopped":stopped}))
+                            .map_err(|error| error.to_string())
+                    })
+                }
+                Ok(rpc_protocol::Request {
+                    command:
+                        rpc_protocol::Command::QueuePromptIfCurrent {
+                            message,
+                            run_id,
+                            deliver_as,
+                        },
+                    ..
+                }) => Some(
+                    if message.trim().is_empty() || message.len() > 32768 || run_id.is_empty() {
+                        Err("expected a non-empty runId and message up to 32 KiB".into())
+                    } else {
+                        let user = UserMessage::new(message, rpc_now_ms()).into();
+                        let queue = deliver_as.queue();
+                        harness
+                            .queue_prompt_if_current(user, queue, &run_id)
+                            .await
+                            .map(|queued| {
+                                let mut data = queued_prompt_receipt(&queued.entry_id, queue);
+                                data["runId"] = run_id.into();
+                                data
+                            })
+                            .map_err(|error| error.to_string())
+                    },
+                ),
                 // The remaining handlers below still consume the original frame.
                 Ok(_) => None,
                 Err(_) => Some(Err("invalid command payload".to_string())),
@@ -1453,13 +1547,28 @@ where
                     continue;
                 }
                 command_tasks.retain(|task| !task.is_finished());
-                let snapshot = oauth_snapshot.clone();
+                // Pin the session image across the blocking callback and resolve
+                // a live name before queueing, so a replacement cannot steal it.
+                let session = extension_session
+                    .as_ref()
+                    .and_then(|cell| cell.lock().ok().map(|s| s.clone()));
+                let snapshot = session
+                    .as_ref()
+                    .and_then(|s| s.snapshot_arc())
+                    .or_else(|| oauth_snapshot.clone());
+                let live = snapshot
+                    .as_ref()
+                    .and_then(|s| s.live_command(msg["command"].as_str()?));
                 let request = msg.clone();
                 let out = stdout.clone();
                 command_tasks.push(RetainedRpcTask::new(
                     tokio::spawn(async move {
                         let result = tokio::task::spawn_blocking(move || {
-                            rpc_execute_command(snapshot.as_deref(), &request)
+                            let _session = session;
+                            if let Some(command) = live {
+                                return invoke_live_command(&command, &request);
+                            }
+                            rpc_execute_static_command(snapshot.as_deref(), &request)
                         })
                         .await
                         .unwrap_or_else(|_| Err("command task failed".into()));
@@ -1495,6 +1604,7 @@ where
                     let context = shell_context.expect("shell requests require a local connection");
                     crate::rpc::user_shell::UserShell::start(
                         &msg,
+                        harness.clone(),
                         lane.clone(),
                         context.shell_execution_env(),
                         context.cwd.clone(),
@@ -1566,6 +1676,20 @@ where
                 break;
             }
             "prompt" | "resume_pending" | "compact" | "invoke_package_command" => {
+                // Cover the gap before the spawned direct call acquires its lane,
+                // and the gap between a cancellation request and settlement.
+                if session_tools.pending() {
+                    write_line(
+                        &stdout,
+                        &rpc_protocol::response(
+                            Some(id),
+                            &kind,
+                            Err("session busy with a direct tool call".into()),
+                        ),
+                    )
+                    .await;
+                    continue;
+                }
                 let msg = if kind == "invoke_package_command" {
                     match package_commands.render(&msg) {
                         Ok(prompt) => serde_json::json!({"type":"prompt", "message":prompt}),
@@ -1607,6 +1731,19 @@ where
                         continue;
                     }
                 };
+                let return_run_id = kind == "prompt" && msg["returnRunId"] == true;
+                if return_run_id && (behavior.is_some() || msg["requireActive"] == true) {
+                    write_line(
+                        &stdout,
+                        &rpc_protocol::response(
+                            Some(id),
+                            &kind,
+                            Err("returnRunId requires an idle prompt".into()),
+                        ),
+                    )
+                    .await;
+                    continue;
+                }
                 let require_active = kind == "prompt"
                     && msg.get("requireActive").and_then(|v| v.as_bool()) == Some(true);
                 #[cfg(test)]
@@ -1722,9 +1859,19 @@ where
                         let mut execution_request =
                             rpi_harness::execution::ExecutionRequest::new(id.clone())
                                 .with_admission_cancellation(stop_task.clone());
+                        let mut receipt = serde_json::json!({"accepted": true});
                         let prepared = async {
                             let content = content?;
-                            let admission = if let Some(behavior) = behavior {
+                            let admission = if return_run_id {
+                                let (run_id, run) = execution_request
+                                    .scope(
+                                        harness_task.admit_idle_prompt(rpc_prompt_message(content)),
+                                    )
+                                    .await
+                                    .map_err(|error| error.to_string())?;
+                                receipt["runId"] = run_id.into();
+                                Some(StreamingPromptAdmission::Started(run))
+                            } else if let Some(behavior) = behavior {
                                 Some(
                                     execution_request
                                         .scope(harness_task.admit_streaming_prompt(
@@ -1758,7 +1905,6 @@ where
                             }
                         };
                         let mut submitted = submitted_task.lock().await;
-                        let mut receipt = serde_json::json!({"accepted": true});
                         let (native_run, streaming_run) = match admission {
                             Some(StreamingPromptAdmission::Queued { entry_id, run_id }) => {
                                 let queue =
@@ -2078,6 +2224,7 @@ where
                     harness,
                     run_active.load(std::sync::atomic::Ordering::Acquire),
                     &external_tools,
+                    extension_session.as_ref(),
                     &mut external_names,
                     &msg,
                 )
@@ -2108,6 +2255,15 @@ where
                 }
                 Ok(serde_json::json!({"accepted": owner.file_io.as_ref()
                     .is_some_and(|client| client.resolve_response(&reply))}))
+            }
+            "get_live_tool_access" | "set_live_tool_access" if live_review => {
+                crate::rpc::live_access::command(
+                    reload.as_ref(),
+                    harness,
+                    &ready["resourceState"],
+                    &msg,
+                    run_active.load(std::sync::atomic::Ordering::Acquire),
+                )
             }
             "get_resource_state" => {
                 if msg.as_object().is_none_or(|o| {
@@ -2246,6 +2402,11 @@ where
             "get_commands" => {
                 let current = extension_session.as_ref().and_then(|cell| cell.lock().ok()?.snapshot_arc());
                 let mut data = rpc_get_commands(current.as_deref().or(oauth_snapshot.as_deref()));
+                // A local frontend must not forward a withdrawn slash command
+                // to the model even if it never saw the original catalog.
+                if let (Some(context),Some(name))=(reload.as_ref(),msg["checkCommand"].as_str()) {
+                    data["wasLiveCommand"]=serde_json::json!(context.tool_context.was_live_command(name));
+                }
                 if msg["includeBuiltins"] == true {
                     data["builtins"] = serde_json::json!(crate::interactive_tui::build_builtin_commands_for_abi(native_durable)
                         .into_iter().map(|(name, description)| serde_json::json!({"name":name,"description":description})).collect::<Vec<_>>());
@@ -2334,7 +2495,7 @@ where
             }
             "get_available_thinking_levels" => Ok(rpc_get_available_thinking_levels(&lane).await),
             "set_thinking_level" => rpc_set_thinking_level(&lane, &msg).await,
-            "get_available_tools" => rpc_get_available_tools(&lane, harness).await,
+            "get_available_tools" => rpc_get_available_tools(harness, &msg),
             "set_active_tools" => {
                 let result = rpc_set_active_tools(&lane, &msg).await;
                 controller_selected_tools |= result.is_ok();
@@ -2351,6 +2512,7 @@ where
     // Plain stdio drains an accepted prompt after EOF. Controller-owned
     // stdio and a disconnected Host session instead cancel that run.
     // Release approvals and await settlement before tearing down the session.
+    drop(session_tools);
     ui_dialog.detach();
     drop(reload_mailbox);
     if let Some(shell) = user_shell.take() {
@@ -2561,20 +2723,55 @@ pub(crate) async fn rpc_get_available_skills(
 pub(crate) fn rpc_get_commands(
     snapshot: Option<&rpi_extensions::RegistrySnapshot>,
 ) -> serde_json::Value {
-    let commands: Vec<_> = snapshot
+    let mut commands: Vec<_> = snapshot
         .into_iter()
         .flat_map(|s| s.commands())
-        .map(
-            |command| serde_json::json!({"name": command.name, "description": command.description}),
-        )
+        .map(|command| serde_json::json!({"name":command.name,"description":command.description}))
         .collect();
-    serde_json::json!({"commands": commands})
+    if let Some(snapshot) = snapshot {
+        commands.extend(snapshot.live_commands().into_iter().map(|c|serde_json::json!({
+            "name":c.name(),"description":c.description(),"liveCommandId":c.id(),"arguments":c.arguments()
+        })));
+    }
+    serde_json::json!({"commands":commands})
 }
 
+fn invoke_live_command(
+    command: &rpi_extensions::LiveCommand,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    if request
+        .get("liveCommandId")
+        .is_some_and(|expected| expected != &command.id())
+    {
+        return Err("live command expired".into());
+    }
+    let args = match request.get("args") {
+        None => "",
+        Some(value) => value.as_str().ok_or("args must be a string")?,
+    };
+    command.invoke(args)
+}
+
+// Only Unix Host areas resolve commands through this synchronous entry.
+#[cfg(unix)]
 pub(crate) fn rpc_execute_command(
     snapshot: Option<&rpi_extensions::RegistrySnapshot>,
     request: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    if let Some(command) = snapshot.and_then(|s| s.live_command(request["command"].as_str()?)) {
+        return invoke_live_command(&command, request);
+    }
+    rpc_execute_static_command(snapshot, request)
+}
+
+fn rpc_execute_static_command(
+    snapshot: Option<&rpi_extensions::RegistrySnapshot>,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    if request.get("liveCommandId").is_some() {
+        return Err("live command expired".into());
+    }
     let name = request
         .get("command")
         .and_then(|v| v.as_str())
@@ -3509,36 +3706,49 @@ pub(crate) async fn rpc_navigate(
 /// The estimate uses the active compaction boundary and adjusts provider usage
 /// for tools whose result bodies expire before the next request.
 async fn rpc_context_usage(lane: &Arc<dyn AgentLane>, harness: &AgentHarness) -> serde_json::Value {
-    use rpi_harness::compaction::{build_session_context, estimate_context_tokens};
-    use rpi_harness::session::types::{BranchBounds, EntryOrder, EntryQuery};
-
-    let estimate = match harness.context_usage().await {
-        Ok(Some(estimate)) => estimate,
-        Ok(None) => {
-            // Legacy/custom backends keep the original default projection.
-            let entries = harness
-                .find_entries_on_branch(
-                    &EntryQuery {
-                        order: Some(EntryOrder::OldestFirst),
-                        ..Default::default()
-                    },
-                    &BranchBounds::default(),
-                )
-                .await
-                .unwrap_or_default();
-            estimate_context_tokens(&build_session_context(&entries).messages)
-        }
-        // State polling has always been best effort: a read failure yielded
-        // an empty estimate. Do not retry a supported backend by reading all
-        // bodies again, or turn its failure into an "unsupported" capability.
-        Err(_) => estimate_context_tokens(&[]),
-    };
+    // Preserve best-effort polling even when an indexed record cannot be read.
+    let estimate = context_estimate(harness)
+        .await
+        .unwrap_or_else(|_| rpi_harness::compaction::estimate_context_tokens(&[]));
     let window = lane
         .get_model()
         .await
         .ok()
         .map(|model| model.context_window)
         .unwrap_or(0);
+    context_usage_json(harness, estimate, window)
+}
+
+/// A plugin making a budget decision must distinguish an unavailable estimate
+/// from an empty session. Only legacy stores fall back to a full projection.
+pub(crate) async fn context_estimate(
+    harness: &AgentHarness,
+) -> Result<rpi_harness::compaction::ContextUsageEstimate, String> {
+    use rpi_harness::compaction::{build_session_context, estimate_context_tokens};
+    use rpi_harness::session::types::{BranchBounds, EntryOrder, EntryQuery};
+    if let Some(estimate) = harness.context_usage().await.map_err(|e| e.to_string())? {
+        return Ok(estimate);
+    }
+    let entries = harness
+        .find_entries_on_branch(
+            &EntryQuery {
+                order: Some(EntryOrder::OldestFirst),
+                ..Default::default()
+            },
+            &BranchBounds::default(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(estimate_context_tokens(
+        &build_session_context(&entries).messages,
+    ))
+}
+
+pub(crate) fn context_usage_json(
+    harness: &AgentHarness,
+    estimate: rpi_harness::compaction::ContextUsageEstimate,
+    window: u64,
+) -> serde_json::Value {
     let settings = harness.compaction_settings();
     let window = window as i64;
     let threshold = window - settings.reserve_tokens;
@@ -3928,6 +4138,7 @@ async fn rpc_configure_external_tools(
     harness: &AgentHarness,
     run_active: bool,
     backend: &Arc<crate::rpc::external_tools::ExternalTools>,
+    extension_session: Option<&crate::session::ExtensionSessionCell>,
     old_names: &mut Vec<String>,
     msg: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
@@ -3960,10 +4171,9 @@ async fn rpc_configure_external_tools(
         .transpose()?;
     let definitions: Vec<ExternalToolDefinition> =
         serde_json::from_value(msg["tools"].clone()).map_err(|e| e.to_string())?;
-    let mut registry = harness.get_tools().await.map_err(|e| e.to_string())?;
-    registry.retain(|tool| !old_names.contains(&tool.tool.schema().name));
     // Reserve security/native names even when unavailable or disabled at launch.
-    let mut reserved = [
+    // The harness checks all current registry names when it commits the delta.
+    let reserved = [
         "read",
         "write",
         "edit",
@@ -3979,63 +4189,70 @@ async fn rpc_configure_external_tools(
         "ask_user",
         "plan_mode_start",
         "plan_mode_complete",
+        rpi_harness::agent_harness::SEARCH_NAME,
     ]
     .iter()
     .map(|name| name.to_string())
     .collect::<Vec<_>>();
-    reserved.extend(registry.iter().map(|tool| tool.tool.schema().name.clone()));
     validate_external_tool_definitions(&definitions, &reserved).map_err(|e| e.to_string())?;
     let names = definitions
         .iter()
         .map(|def| def.name.clone())
         .collect::<Vec<_>>();
-    let mut active = lane.get_active_tools().await.map_err(|e| e.to_string())?;
-    active.retain(|name| !old_names.contains(name));
-    active.extend(names.clone());
-    registry.extend(
-        definitions
-            .into_iter()
-            .map(|def| HarnessTool::new(create_external_tool(def, backend.clone()))),
-    );
-    harness
-        .set_client_tools(registry, active.clone(), prompt_append)
+    let incoming = definitions
+        .into_iter()
+        .map(|def| HarnessTool::new(create_external_tool(def, backend.clone())))
+        .collect();
+    let bridge = match extension_session {
+        Some(cell) => cell
+            .lock()
+            .map_err(|_| "extension session unavailable")?
+            .action_bridge(),
+        None => None,
+    };
+    let active = harness
+        .update_client_tools_with_reservation(old_names, incoming, prompt_append, || {
+            if let Some(bridge) = bridge.as_ref() {
+                bridge.set_controller_tool_names(&names)?;
+            }
+            Ok(())
+        })
         .map_err(|e| e.to_string())?;
     *old_names = names.clone();
     Ok(serde_json::json!({"tools": names, "activeTools": active}))
 }
 
-async fn rpc_get_available_tools(
-    lane: &Arc<dyn AgentLane>,
+fn rpc_get_available_tools(
     harness: &AgentHarness,
+    args: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let editable = !harness.has_exact_resources();
-    // An empty list has policy-dependent meaning. A failed read must never
-    // appear as a valid empty selection in an editable picker.
-    let context = harness
-        .execution_context()
-        .map_err(|error| error.to_string())?;
-    let effective: Vec<String> =
-        serde_json::from_value(context["tools"].clone()).map_err(|error| error.to_string())?;
+    let registry = harness
+        .tool_registry_snapshot()
+        .map_err(|e| e.to_string())?;
+    let catalog = (args["includeMetadata"] == true)
+        .then(|| registry.catalog(args["liveOnly"] == true, args["includeSchemas"] == true));
+    let editable = !registry.exact;
+    let effective = registry.effective;
     let active = if editable {
-        lane.get_active_tools()
-            .await
-            .map_err(|error| error.to_string())?
+        registry.selected
     } else {
         effective.clone()
     };
-    let tools = harness
-        .get_tools()
-        .await
-        .map_err(|error| error.to_string())?
+    let tools = registry
+        .tools
         .iter()
         .map(|tool| tool.tool.schema().name.clone())
         .collect::<Vec<_>>();
-    Ok(serde_json::json!({
+    let mut response = serde_json::json!({
         "tools": tools,
         "activeTools": active,
         "effectiveActiveTools": effective,
         "toolsEditable": editable
-    }))
+    });
+    if let Some(catalog) = catalog {
+        response["catalog"] = catalog;
+    }
+    Ok(response)
 }
 
 fn rpc_model_id(msg: &serde_json::Value) -> Option<&str> {
@@ -4951,6 +5168,7 @@ mod tests {
     }
 
     include!("rpc/external_tools_configuration_tests.rs");
+    include!("rpc/session_tools_tests.rs");
     include!("rpc/external_tools_lifecycle_tests.rs");
     include!("rpc/external_tools_abort_outcome_tests.rs");
 

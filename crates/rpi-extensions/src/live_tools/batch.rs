@@ -1,0 +1,150 @@
+use super::*;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Batch {
+    remove: Vec<i32>,
+    tools: Vec<Definition>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Definition {
+    name: String,
+    description: String,
+    parameters: serde_json::Value,
+    #[serde(default = "enabled")]
+    default_active: bool,
+    #[serde(default)]
+    exposure: rpi_agent::agent_tool::LiveToolExposure,
+    #[serde(default)]
+    prompt_snippet: Option<String>,
+    #[serde(default)]
+    prompt_guidelines: Vec<String>,
+}
+fn enabled() -> bool {
+    true
+}
+
+pub(super) fn metadata_size(m: &LiveToolMetadata) -> usize {
+    m.prompt_snippet.as_ref().map_or(0, String::len)
+        + m.prompt_guidelines.iter().map(String::len).sum::<usize>()
+}
+
+impl LiveToolTable {
+    #[cfg(test)]
+    pub(crate) fn replace_batch(&self, owner: u64, input: &[u8], handle: PluginToolHandle) -> i32 {
+        self.replace_batch_from(owner, None, input, handle)
+    }
+    pub(crate) fn replace_batch_from(
+        &self,
+        owner: u64,
+        source: Option<&str>,
+        input: &[u8],
+        handle: PluginToolHandle,
+    ) -> i32 {
+        let Ok(batch) = serde_json::from_slice::<Batch>(input) else {
+            return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+        };
+        if batch.remove.len() > MAX_LIVE_TOOLS || batch.tools.len() > MAX_LIVE_TOOLS {
+            return REGISTER_TOOL_LIVE_CAPACITY;
+        }
+        let remove: HashSet<_> = batch.remove.iter().copied().collect();
+        if remove.len() != batch.remove.len() {
+            return REGISTER_TOOL_LIVE_UNKNOWN_TOKEN;
+        }
+        let mut incoming = Vec::with_capacity(batch.tools.len());
+        let mut bytes = 0;
+        for def in batch.tools {
+            if def.name.trim().is_empty()
+                || def.name.len() > 128
+                || !def.parameters.is_object()
+                || def.prompt_guidelines.len() > 64
+            {
+                return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+            }
+            let prompt = crate::ToolPromptMetadata {
+                prompt_snippet: def.prompt_snippet,
+                prompt_guidelines: def.prompt_guidelines,
+            }
+            .normalized();
+            let metadata = LiveToolMetadata {
+                default_active: def.default_active,
+                exposure: def.exposure,
+                prompt_snippet: prompt.prompt_snippet.clone(),
+                prompt_guidelines: prompt.prompt_guidelines.clone(),
+            };
+            let tool = Tool {
+                name: def.name,
+                description: def.description,
+                parameters: rpi_ai::types::Schema::new(def.parameters),
+                constrained_sampling: None,
+            };
+            let size = schema_bytes(&tool) + metadata_size(&metadata);
+            if size > MAX_LIVE_TOOL_SCHEMA_BYTES {
+                return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+            }
+            bytes += size;
+            let mut tool = ExtensionTool::new(tool, handle);
+            tool.prompt = prompt;
+            incoming.push(LiveToolEntry {
+                token: 0,
+                source: source.map(str::to_owned),
+                owner,
+                tool,
+                metadata,
+                bytes: size,
+            });
+        }
+        let first = {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.is_active() || !state.owners.contains(&owner) {
+                return REGISTER_TOOL_LIVE_UNAVAILABLE;
+            }
+            if remove.is_empty() && incoming.is_empty() {
+                return 0;
+            }
+            let mut found = 0;
+            let mut names = state.statics.clone();
+            names.extend(state.controller.iter().cloned());
+            for entry in &state.entries {
+                if remove.contains(&entry.token) && entry.owner == owner {
+                    found += 1;
+                } else {
+                    names.insert(entry.tool.tool.name.clone());
+                    bytes += entry.bytes;
+                }
+            }
+            if found != remove.len() {
+                return REGISTER_TOOL_LIVE_UNKNOWN_TOKEN;
+            }
+            if incoming
+                .iter()
+                .any(|e| !names.insert(e.tool.tool.name.clone()))
+            {
+                return REGISTER_TOOL_LIVE_DUPLICATE_NAME;
+            }
+            if state.entries.len() - found + incoming.len() > MAX_LIVE_TOOLS
+                || bytes > MAX_LIVE_TOOLS_TOTAL_BYTES
+            {
+                return REGISTER_TOOL_LIVE_CAPACITY;
+            }
+            if !state.permitted(owner, incoming.iter().map(|e| e.tool.tool.name.as_str())) {
+                return REGISTER_TOOL_LIVE_UNAVAILABLE;
+            }
+            let Some(first) = allocate_range(&LAST_TOKEN, incoming.len() as i32) else {
+                return REGISTER_TOOL_LIVE_CAPACITY;
+            };
+            for (i, e) in incoming.iter_mut().enumerate() {
+                e.token = first + i as i32;
+            }
+            state.entries.retain(|e| !remove.contains(&e.token));
+            state.entries.extend(incoming);
+            state.bytes = bytes;
+            self.revision.fetch_add(1, Ordering::AcqRel);
+            first
+        };
+        self.notify();
+        first
+    }
+}

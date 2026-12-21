@@ -397,11 +397,27 @@ pub type ProviderHookFuture<'a, T> =
 /// is `Option`-returning (`None` = leave options untouched); `after_response`
 /// is an observation-only callback.
 ///
-/// Implementations MUST be infallible at the API boundary — a hook error is
+/// Legacy callbacks are infallible at the API boundary — a hook error is
 /// swallowed (the run continues with the unpatched options), mirroring the
 /// "hooks must not throw" contract from pi and the harness's other hooks
 /// (`before_tool_call` etc.).
 pub trait ProviderHooks: Send + Sync {
+    /// Optional host operation policy, distinct from advisory provider events.
+    /// Callers skip serialization entirely when the operation has no policy.
+    fn has_execution_hook(&self, _kind: &str) -> bool {
+        false
+    }
+
+    /// Apply an opted-in operation policy. A rejection must prevent the operation.
+    fn execution_hook<'a>(
+        &'a self,
+        _kind: &'static str,
+        _event: serde_json::Value,
+        _signal: tokio_util::sync::CancellationToken,
+    ) -> ProviderHookFuture<'a, Result<Option<serde_json::Value>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Fired before each `stream_simple` call, with a snapshot of the model +
     /// context + opts the harness is about to pass. Return a patch that the
     /// harness applies to a clone of `ctx` before calling the provider; return

@@ -18,6 +18,18 @@ impl AgentTool for ImageTool {
     fn schema(&self) -> &Tool {
         self.0.schema()
     }
+    fn is_codemode_entry(&self) -> bool {
+        self.0.is_codemode_entry()
+    }
+    fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
+        self.0.live_metadata()
+    }
+    fn is_current(&self) -> bool {
+        self.0.is_current()
+    }
+    fn live_registration_owner(&self) -> Option<u64> {
+        self.0.live_registration_owner()
+    }
     fn label(&self) -> &str {
         self.0.label()
     }

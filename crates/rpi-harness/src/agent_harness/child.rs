@@ -19,6 +19,21 @@ impl rpi_agent::AgentTool for ChildTool {
     fn schema(&self) -> &rpi_ai::types::Tool {
         self.tool.schema()
     }
+    fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
+        self.tool.live_metadata()
+    }
+    fn live_registration_owner(&self) -> Option<u64> {
+        self.tool.live_registration_owner()
+    }
+    fn is_current(&self) -> bool {
+        self.tool.is_current()
+    }
+    fn tool_source(&self) -> &'static str {
+        self.tool.tool_source()
+    }
+    fn is_codemode_entry(&self) -> bool {
+        self.tool.is_codemode_entry()
+    }
     fn label(&self) -> &str {
         self.tool.label()
     }
@@ -164,6 +179,17 @@ impl AgentHarness {
             experimental_durable,
         )
         .await?;
+        // The parent's effective selection already accounts for explicit opt-ins.
+        {
+            let mut inner = child.inner.lock().unwrap();
+            let active = inner
+                .tools
+                .iter()
+                .map(|t| t.tool.schema().name.clone())
+                .collect();
+            inner.select_tools(active, false);
+            inner.live_prompts = snap.live_prompts;
+        }
         child.is_child = true;
         child.max_turns = Some(max_turns);
         child.inner.lock().unwrap().execution_scope = Some(execution_scope.clone());

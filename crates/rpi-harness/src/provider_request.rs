@@ -1,5 +1,6 @@
 //! Provider request preparation shared by native Mini and persistent sessions.
 
+mod context;
 use std::borrow::Cow;
 
 use rpi_ai::{
@@ -30,6 +31,22 @@ pub async fn open_provider_stream(
                 patch.apply(context.to_mut());
             }
         }
+        if hooks.has_execution_hook("transform_context")
+            || hooks.has_execution_hook("context_source")
+        {
+            if let Err(reason) = context::transform(hooks, model, &mut context, &options).await {
+                return blocked_stream(model, reason).await;
+            }
+        }
+        if hooks.has_execution_hook("before_provider_request") {
+            let event = serde_json::json!({"sessionId":options.session_id,"provider":model.provider,"model":model.id,"messageCount":context.messages.len(),"tools":context.tools.iter().map(|t|&t.name).collect::<Vec<_>>()});
+            if let Err(reason) = hooks
+                .execution_hook("before_provider_request", event, options.signal.clone())
+                .await
+            {
+                return blocked_stream(model, reason).await;
+            }
+        }
         if let Some(patch) = hooks.before_request_async(model, &context, &options).await {
             // Providers layer options on top of model defaults. Mask touched
             // defaults for this call so deleting a header cannot resurrect it.
@@ -47,4 +64,23 @@ pub async fn open_provider_stream(
     provider
         .stream_simple(&request_model, &context, &options)
         .await
+}
+
+async fn blocked_stream(model: &Model, reason: String) -> AssistantMessageEventStream {
+    let (mut producer, stream) = rpi_ai::event_stream::create_assistant_message_event_stream();
+    let error = rpi_ai::AssistantMessage::terminal(
+        model.api.clone(),
+        &model.provider,
+        &model.id,
+        rpi_ai::types::StopReason::Error,
+        format!("Extension rejected request: {reason}"),
+        0,
+    );
+    producer
+        .push(rpi_ai::types::AssistantMessageEvent::Error {
+            reason: rpi_ai::types::ErrorReason::Error,
+            error,
+        })
+        .await;
+    stream
 }

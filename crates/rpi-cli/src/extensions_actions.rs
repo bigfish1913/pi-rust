@@ -160,6 +160,7 @@ pub struct HarnessActionHost {
     /// tool state keyed off the old id would otherwise keep serving the session
     /// it named before the swap.
     tool_context: rpi_extensions::ToolCallContext,
+    project_startup_approved: std::sync::atomic::AtomicBool,
     independent_runs: independent_runs::IndependentRuns,
     side_questions: crate::side_questions::SideQuestions,
     #[allow(dead_code)]
@@ -172,6 +173,12 @@ pub struct HarnessActionHost {
     /// action then answers with an empty list rather than failing, matching
     /// the "no commands registered" case.
     registry: std::sync::RwLock<Option<std::sync::Arc<rpi_extensions::RegistrySnapshot>>>,
+    /// Refresh live tool bindings after a plugin registers or removes a
+    /// tool at runtime. Installed by `build_prepared` once the reload context
+    /// exists; `None` before that or in tests without a harness session.
+    tools_refresh: std::sync::RwLock<
+        Option<std::sync::Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>>,
+    >,
 }
 
 impl HarnessActionHost {
@@ -200,10 +207,12 @@ impl HarnessActionHost {
                 cwd,
                 cli_flags,
                 tool_context,
+                project_startup_approved: Default::default(),
                 independent_runs: independent_runs::IndependentRuns::default(),
                 side_questions: crate::side_questions::SideQuestions::default(),
                 runtime,
                 registry: std::sync::RwLock::new(None),
+                tools_refresh: std::sync::RwLock::new(None),
             },
             harness,
         )
@@ -224,6 +233,11 @@ impl HarnessActionHost {
             self.side_questions.wait_shutdown(),
         );
         children.and(questions)
+    }
+
+    pub(crate) fn set_project_startup_approved(&self, approved: bool) {
+        self.project_startup_approved
+            .store(approved, std::sync::atomic::Ordering::Release);
     }
 
     pub fn set_catalog(&self, catalog: Vec<rpi_ai::Model>) {
@@ -256,6 +270,17 @@ impl HarnessActionHost {
     pub(crate) fn with_session_dir(mut self, session_dir: PathBuf) -> Self {
         self.session_dir = session_dir;
         self
+    }
+
+    /// Install the callback that refreshes the live harness after a plugin
+    /// registers or removes a tool at runtime.
+    pub(crate) fn set_tools_refresh(
+        &self,
+        refresh: std::sync::Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>,
+    ) {
+        if let Ok(mut slot) = self.tools_refresh.write() {
+            *slot = Some(refresh);
+        }
     }
 
     /// Publish the loaded extension registry so `ListCommands` can answer.
@@ -587,6 +612,34 @@ pub(crate) fn assistant_text(msg: &rpi_ai::types::AssistantMessage) -> String {
 
 #[async_trait::async_trait]
 impl RuntimeActionHost for HarnessActionHost {
+    fn supports_live_tools(&self) -> bool {
+        true
+    }
+
+    fn live_discovery_context(&self, anchor: &str) -> Option<serde_json::Value> {
+        let snapshot = self.harness().ok()?.tool_registry_snapshot().ok()?;
+        if !snapshot.effective.iter().any(|name| name == anchor) {
+            return None;
+        }
+        let mut context = self.tool_context.to_json()?;
+        context["codeModeAvailable"] =
+            serde_json::json!(snapshot.tools.iter().any(|t| t.tool.is_codemode_entry()
+                && snapshot.effective.contains(&t.tool.schema().name)));
+        context["projectStartupApproved"] = serde_json::json!(
+            context["projectResourcesAllowed"] == true
+                && self
+                    .project_startup_approved
+                    .load(std::sync::atomic::Ordering::Acquire)
+        );
+        Some(context)
+    }
+
+    async fn extension_tools_changed(&self) {
+        let refresh = self.tools_refresh.read().ok().and_then(|slot| slot.clone());
+        if let Some(refresh) = refresh {
+            refresh().await;
+        }
+    }
     fn cancel_side_questions(&self, owner: u64) {
         self.side_questions.cancel_owner(owner);
     }
@@ -651,6 +704,12 @@ impl RuntimeActionHost for HarnessActionHost {
                     .commands()
                     .iter()
                     .map(|c| (c.name.clone(), c.description.clone()))
+                    .chain(
+                        snapshot
+                            .live_commands()
+                            .into_iter()
+                            .map(|c| (c.name().to_owned(), c.description().to_owned())),
+                    )
                     .collect()
             })
             .unwrap_or_default();
@@ -891,6 +950,35 @@ impl RuntimeActionHost for HarnessActionHost {
         Ok(serde_json::json!({ "entryId": id }))
     }
 
+    async fn get_context_usage(
+        &self,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        if !args.as_object().is_some_and(|object| object.is_empty()) {
+            return Err("GetContextUsage expects an empty object".into());
+        }
+        let harness = self.harness()?;
+        let session = harness.session_id();
+        let estimate = crate::modes::context_estimate(&harness).await?;
+        let window = harness
+            .lane("main")
+            .get_model()
+            .await
+            .map_err(|e| e.to_string())?
+            .context_window;
+        let mut result = crate::modes::context_usage_json(&harness, estimate, window);
+        if session != harness.session_id() {
+            return Err("session changed during context lookup".into());
+        }
+        result["sessionId"] = serde_json::json!(session);
+        result["inventory"] = match self.registry_snapshot() {
+            Some(snapshot) if snapshot.is_active() => snapshot.context_inventory(),
+            Some(_) => return Err("extension registry retired".into()),
+            None => serde_json::json!({"sources":[],"transformers":0,"compactionHandlers":0}),
+        };
+        Ok(result)
+    }
+
     async fn get_session_branch(
         &self,
         args: serde_json::Value,
@@ -924,10 +1012,16 @@ impl RuntimeActionHost for HarnessActionHost {
         Ok(serde_json::Value::Null)
     }
 
-    async fn get_active_tools(
-        &self,
-        _args: serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
+    async fn get_active_tools(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        if args["includeMetadata"] == true {
+            let registry = self
+                .harness()?
+                .tool_registry_snapshot()
+                .map_err(|e| e.to_string())?;
+            return Ok(
+                serde_json::json!({"tools":registry.selected, "catalog":registry.catalog(args["liveOnly"]==true,args["includeSchemas"]==true)}),
+            );
+        }
         let lane = self.harness()?.lane("main");
         let tools = lane.get_active_tools().await.map_err(|e| e.to_string())?;
         Ok(serde_json::json!({ "tools": tools }))

@@ -269,6 +269,12 @@ impl Session {
         session
     }
 
+    /// Identity of the current in-process binding. Successful storage switches
+    /// rotate it even when the same durable session is reopened. Never persist it.
+    pub fn binding_id(&self) -> String {
+        self.binding.read().unwrap().binding_id.clone()
+    }
+
     /// Read an authoritative lane leaf and explicit lane-mutation generation
     /// from one pinned storage binding. Unsupported custom storage fails closed.
     pub async fn tool_program_branch(&self, lane: &str) -> SessionResult<ToolProgramBranch> {

@@ -9,10 +9,13 @@
 //! the snapshot's `active` flag.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rpi_agent::agent_tool::LiveToolMetadata;
 use rpi_ai::types::Tool;
+mod batch;
+mod review;
 use rpi_plugin_sdk::{
     REGISTER_TOOL_LIVE_CAPACITY, REGISTER_TOOL_LIVE_DUPLICATE_NAME,
     REGISTER_TOOL_LIVE_INVALID_SCHEMA, REGISTER_TOOL_LIVE_UNAVAILABLE,
@@ -48,18 +51,41 @@ fn schema_bytes(tool: &Tool) -> usize {
 pub struct LiveToolEntry {
     pub token: i32,
     pub owner: u64,
+    pub source: Option<String>,
     pub tool: ExtensionTool,
+    pub metadata: LiveToolMetadata,
     bytes: usize,
 }
 
 struct LiveToolState {
+    review: Option<review::Review>,
     active: Option<Arc<AtomicBool>>,
     sealed: bool,
     owners: HashSet<u64>,
     statics: HashSet<String>,
+    controller: HashSet<String>,
     entries: Vec<LiveToolEntry>,
     bytes: usize,
-    next_token: Option<i32>,
+}
+
+// A shared native callback can serve several sessions, including sessionless
+// agents and overlapping generations during reload. Never recycle its key.
+static LAST_TOKEN: AtomicI32 = AtomicI32::new(0);
+
+fn allocate_token(last: &AtomicI32) -> Option<i32> {
+    allocate_range(last, 1)
+}
+
+fn allocate_range(last: &AtomicI32, count: i32) -> Option<i32> {
+    if count == 0 {
+        return Some(0);
+    }
+    #[allow(deprecated)] // Keep the workspace Rust 1.88 MSRV.
+    last.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        n.checked_add(count)
+    })
+    .ok()
+    .map(|n| n + 1)
 }
 
 /// Shared table for tools registered after `rpi_plugin_register`.
@@ -79,13 +105,14 @@ impl LiveToolTable {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(LiveToolState {
+                review: None,
                 active: None,
                 sealed: false,
                 owners: HashSet::new(),
                 statics: HashSet::new(),
+                controller: HashSet::new(),
                 entries: Vec::new(),
                 bytes: 0,
-                next_token: Some(1),
             }),
             revision: AtomicU64::new(0),
             on_change: Mutex::new(None),
@@ -111,6 +138,28 @@ impl LiveToolTable {
             .collect();
         inner.owners = owners.into_iter().collect();
         inner.active = Some(Arc::clone(snapshot.active_flag()));
+    }
+
+    // Serialized with plugin publication, including registrations that have
+    // not reached the asynchronous Harness refresh yet. Never call back into
+    // the Harness under this lock.
+    pub(crate) fn set_controller_names(&self, names: &[String]) -> Result<(), String> {
+        let mut state = self
+            .inner
+            .lock()
+            .map_err(|_| "live tool table unavailable")?;
+        if let Some(entry) = state
+            .entries
+            .iter()
+            .find(|entry| names.contains(&entry.tool.tool.name))
+        {
+            return Err(format!(
+                "reserved external tool name: {}",
+                entry.tool.tool.name
+            ));
+        }
+        state.controller = names.iter().cloned().collect();
+        Ok(())
     }
 
     /// Retire callbacks synchronously before the loader starts plugin shutdown.
@@ -176,8 +225,31 @@ impl LiveToolTable {
 
     /// Check admission against the original token, even if the name has been reused.
     pub(crate) fn admits(&self, token: i32) -> bool {
+        self.registration_identity(token).is_some()
+    }
+
+    pub(crate) fn registration_identity(&self, token: i32) -> Option<(u64, Option<String>)> {
         let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        inner.is_active() && inner.entries.iter().any(|entry| entry.token == token)
+        if !inner.is_active() {
+            return None;
+        }
+        inner
+            .entries
+            .iter()
+            .find(|entry| entry.token == token)
+            .map(|entry| (entry.owner, entry.source.clone()))
+    }
+
+    pub(crate) fn identity(&self, token: i32) -> Option<(u64, LiveToolMetadata, Option<String>)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.is_active() {
+            return None;
+        }
+        inner
+            .entries
+            .iter()
+            .find(|e| e.token == token)
+            .map(|e| (e.owner, e.metadata.clone(), e.source.clone()))
     }
 
     /// Live entries in registration order.
@@ -196,7 +268,18 @@ impl LiveToolTable {
 
     /// Register `tool` for `owner`. Returns the positive token on success or a
     /// negative `REGISTER_TOOL_LIVE_*` code.
+    #[cfg(test)]
     pub(crate) fn register(&self, owner: u64, tool: Tool, handle: PluginToolHandle) -> i32 {
+        self.register_with_source(owner, None, tool, handle)
+    }
+
+    pub(crate) fn register_with_source(
+        &self,
+        owner: u64,
+        source: Option<&str>,
+        tool: Tool,
+        handle: PluginToolHandle,
+    ) -> i32 {
         if tool.name.trim().is_empty()
             || !tool.parameters.as_value().is_object()
             || tool.name.len() > 128
@@ -215,20 +298,24 @@ impl LiveToolTable {
             if inner.tool_names().any(|name| name == tool.name.as_str()) {
                 return REGISTER_TOOL_LIVE_DUPLICATE_NAME;
             }
+            if !inner.permitted(owner, std::iter::once(tool.name.as_str())) {
+                return REGISTER_TOOL_LIVE_UNAVAILABLE;
+            }
             if inner.entries.len() >= MAX_LIVE_TOOLS
                 || inner.bytes.saturating_add(bytes) > MAX_LIVE_TOOLS_TOTAL_BYTES
             {
                 return REGISTER_TOOL_LIVE_CAPACITY;
             }
-            let Some(token) = inner.next_token else {
+            let Some(token) = allocate_token(&LAST_TOKEN) else {
                 return REGISTER_TOOL_LIVE_CAPACITY;
             };
-            inner.next_token = token.checked_add(1);
             inner.bytes = inner.bytes.saturating_add(bytes);
             inner.entries.push(LiveToolEntry {
                 token,
                 owner,
+                source: source.map(str::to_owned),
                 tool: ExtensionTool::new(tool, handle),
+                metadata: LiveToolMetadata::default(),
                 bytes,
             });
             self.revision.fetch_add(1, Ordering::AcqRel);
@@ -236,6 +323,51 @@ impl LiveToolTable {
         };
         self.notify();
         token
+    }
+
+    /// A successful replacement has one publication and a fresh admission fence.
+    pub(crate) fn update(&self, owner: u64, token: i32, tool: Tool) -> i32 {
+        let bytes = schema_bytes(&tool);
+        if bytes > MAX_LIVE_TOOL_SCHEMA_BYTES || !tool.parameters.as_value().is_object() {
+            return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+        }
+        let next = {
+            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if !inner.is_active() || !inner.owners.contains(&owner) {
+                return REGISTER_TOOL_LIVE_UNAVAILABLE;
+            }
+            let Some(index) = inner
+                .entries
+                .iter()
+                .position(|e| e.token == token && e.owner == owner)
+            else {
+                return REGISTER_TOOL_LIVE_UNKNOWN_TOKEN;
+            };
+            let old = &inner.entries[index];
+            if old.tool.tool.name != tool.name {
+                return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+            }
+            let bytes = bytes + batch::metadata_size(&old.metadata);
+            if bytes > MAX_LIVE_TOOL_SCHEMA_BYTES {
+                return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+            }
+            let total = inner.bytes - old.bytes + bytes;
+            if total > MAX_LIVE_TOOLS_TOTAL_BYTES {
+                return REGISTER_TOOL_LIVE_CAPACITY;
+            }
+            let Some(next) = allocate_token(&LAST_TOKEN) else {
+                return REGISTER_TOOL_LIVE_CAPACITY;
+            };
+            let entry = &mut inner.entries[index];
+            entry.tool.tool = tool;
+            entry.bytes = bytes;
+            entry.token = next;
+            inner.bytes = total;
+            self.revision.fetch_add(1, Ordering::AcqRel);
+            next
+        };
+        self.notify();
+        next
     }
 
     /// Remove the tool registered under `token` by `owner`. Returns `0` on
@@ -293,11 +425,15 @@ impl LiveToolState {
     }
 
     fn tool_names(&self) -> impl Iterator<Item = &str> {
-        self.statics.iter().map(String::as_str).chain(
-            self.entries
-                .iter()
-                .map(|entry| entry.tool.tool.name.as_str()),
-        )
+        self.statics
+            .iter()
+            .chain(&self.controller)
+            .map(String::as_str)
+            .chain(
+                self.entries
+                    .iter()
+                    .map(|entry| entry.tool.tool.name.as_str()),
+            )
     }
 }
 
@@ -471,17 +607,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn token_exhaustion_never_reuses_a_removed_token() {
-        let table = LiveToolTable::new();
-        table.install(&snapshot_with(tool("static")), [7]);
-        table.inner.lock().unwrap().next_token = Some(i32::MAX);
-        assert_eq!(table.register(7, tool("last"), handle()), i32::MAX);
-        assert_eq!(table.unregister(7, i32::MAX), 0);
-        assert_eq!(
-            table.register(7, tool("next"), handle()),
-            REGISTER_TOOL_LIVE_CAPACITY
-        );
-        assert_eq!(table.revision(), 2);
+    fn exhausted_token_counter_never_wraps() {
+        let last = AtomicI32::new(i32::MAX - 1);
+        assert_eq!(allocate_token(&last), Some(i32::MAX));
+        assert_eq!(allocate_token(&last), None);
+        assert_eq!(allocate_token(&last), None);
+    }
+
+    #[test]
+    fn shared_callback_tokens_distinguish_sessions_and_reload_generations() {
+        let first = LiveToolTable::new();
+        let second = LiveToolTable::new();
+        first.install(&snapshot_with(tool("static")), [7]);
+        second.install(&snapshot_with(tool("static")), [8]);
+        let a = first.register(7, tool("shared"), handle());
+        let b = second.register(8, tool("shared"), handle());
+        assert!(a > 0 && b > 0 && a != b);
+        assert_eq!(second.unregister(8, a), REGISTER_TOOL_LIVE_UNKNOWN_TOKEN);
+        first.seal();
+        assert!(!first.admits(a));
+        assert!(second.admits(b));
     }
 
     #[tokio::test]
@@ -509,6 +654,191 @@ pub(crate) mod tests {
             );
             assert!(table.entries().is_empty());
         }
+    }
+
+    #[test]
+    fn exact_review_rejects_cross_owner_and_retires_every_old_reference() {
+        use serde_json::json;
+        let table = LiveToolTable::new();
+        table.require_review();
+        table.install(&snapshot_with(tool("static")), [7, 8]);
+        assert_eq!(
+            table.register(7, tool("report"), handle()),
+            REGISTER_TOOL_LIVE_UNAVAILABLE
+        );
+        assert!(table.entries().is_empty());
+        let names = vec!["report".to_owned()];
+        assert!(table.review_names(1, 8, &names, true).is_err());
+        assert!(table.review_names(0, 7, &names, true).is_err());
+        assert!(table.review_names(1, 7, &["unseen".into()], true).is_err());
+        table.review_names(1, 7, &names, true).unwrap();
+        let first = table.register(7, tool("report"), handle());
+        assert!(first > 0);
+        assert_eq!(
+            table.publication_scope(7, &[]).unwrap()["current"],
+            json!([first])
+        );
+        assert_eq!(
+            table.publication_scope(8, &[]).unwrap()["current"],
+            json!([])
+        );
+        let batch =
+            json!({"remove":[first],"tools":[{"name":"extra","parameters":{},"description":""}]})
+                .to_string();
+        assert_eq!(
+            table.replace_batch(7, batch.as_bytes(), handle()),
+            REGISTER_TOOL_LIVE_UNAVAILABLE
+        );
+        assert!(table.admits(first));
+        assert_eq!(table.review_state().unwrap()["revision"], 3);
+        table.review_names(3, 7, &names, false).unwrap();
+        assert!(!table.admits(first));
+        assert_eq!(
+            table.update(7, first, tool("report")),
+            REGISTER_TOOL_LIVE_UNKNOWN_TOKEN
+        );
+        assert_eq!(
+            table.register(7, tool("report"), handle()),
+            REGISTER_TOOL_LIVE_UNAVAILABLE
+        );
+        assert_eq!(
+            table.register(8, tool("report"), handle()),
+            REGISTER_TOOL_LIVE_UNAVAILABLE
+        );
+        table.review_names(5, 7, &names, true).unwrap();
+        let next = table.register(7, tool("report"), handle());
+        assert!(next > 0 && next != first && !table.admits(first));
+        table.retire_owner(7);
+        assert!(!table.admits(next));
+        assert!(table.review_names(6, 7, &names, false).is_err());
+    }
+
+    #[test]
+    fn atomic_batch_is_owner_scoped_and_rejects_invalid_deltas_without_publication() {
+        use serde_json::json;
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("static")), [7, 8]);
+        let changes = Arc::new(AtomicU64::new(0));
+        let count = changes.clone();
+        table.set_on_change(Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        }));
+        let replace = |owner, remove: &[i32], tools: serde_json::Value| {
+            table.replace_batch(
+                owner,
+                json!({"remove":remove,"tools":tools})
+                    .to_string()
+                    .as_bytes(),
+                handle(),
+            )
+        };
+        let def =
+            |name: &str| json!({"name":name,"description":"demo","parameters":{"type":"object"}});
+        let mut a = def("one");
+        a["defaultActive"] = json!(false);
+        a["exposure"] = json!("deferred");
+        a["promptSnippet"] = json!("  test   prompt ");
+        a["promptGuidelines"] = json!([" rule ", "rule"]);
+        let first = replace(7, &[], json!([a, def("two")]));
+        assert!(first > 0);
+        let entries = table.entries();
+        assert_eq!(entries[1].token, first + 1);
+        let meta = &entries[0].metadata;
+        assert_eq!(
+            meta.exposure,
+            rpi_agent::agent_tool::LiveToolExposure::Deferred
+        );
+        assert!(!meta.default_active);
+        assert_eq!(meta.prompt_snippet.as_deref(), Some("test prompt"));
+        assert_eq!(meta.prompt_guidelines, ["rule"]);
+        assert_eq!(
+            replace(8, &[first], json!([def("x")])),
+            REGISTER_TOOL_LIVE_UNKNOWN_TOKEN
+        );
+        assert_eq!(
+            replace(7, &[first, first], json!([])),
+            REGISTER_TOOL_LIVE_UNKNOWN_TOKEN
+        );
+        table.set_controller_names(&["controller".into()]).unwrap();
+        for name in ["static", "two", "x", "controller"] {
+            assert_eq!(
+                replace(7, &[first], json!([def("x"), def(name)])),
+                REGISTER_TOOL_LIVE_DUPLICATE_NAME
+            );
+        }
+        let mut bad = def("bad");
+        bad["exposure"] = json!("unknown");
+        assert_eq!(
+            replace(7, &[first], json!([def("ok"), bad])),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        let mut huge = def("big");
+        huge["promptSnippet"] = json!("a".repeat(MAX_LIVE_TOOL_SCHEMA_BYTES));
+        assert_eq!(
+            replace(7, &[first], json!([huge])),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        let too_many: Vec<_> = (0..MAX_LIVE_TOOLS).map(|i| def(&format!("t{i}"))).collect();
+        assert_eq!(
+            replace(7, &[first], json!(too_many)),
+            REGISTER_TOOL_LIVE_CAPACITY
+        );
+        assert!(table.admits(first) && table.admits(first + 1));
+        assert_eq!((table.revision(), changes.load(Ordering::Relaxed)), (1, 1));
+        let next = replace(7, &[first], json!([def("one"), def("three")]));
+        assert!(next > 0 && !table.admits(first) && table.admits(first + 1));
+        assert_eq!((table.revision(), changes.load(Ordering::Relaxed)), (2, 2));
+        assert_eq!(replace(7, &[first + 1, next, next + 1], json!([])), 0);
+        assert!(table.entries().is_empty());
+        assert_eq!(table.inner.lock().unwrap().bytes, 0);
+        assert_eq!((table.revision(), changes.load(Ordering::Relaxed)), (3, 3));
+        table.seal();
+        assert_eq!(
+            replace(7, &[], json!([def("x")])),
+            REGISTER_TOOL_LIVE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn live_registration_records_host_source_identity() {
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("static_tool")), [7]);
+        let token =
+            table.register_with_source(7, Some("/plugins/a.dll"), tool("dynamic"), handle());
+        assert!(token > 0);
+        assert_eq!(
+            table.registration_identity(token),
+            Some((7, Some("/plugins/a.dll".into())))
+        );
+        assert_eq!(table.entries()[0].source.as_deref(), Some("/plugins/a.dll"));
+        assert!(table.admits(token));
+    }
+
+    #[test]
+    fn controller_reservations_fence_live_registration_before_and_after_install() {
+        let table = LiveToolTable::new();
+        // Reload installs the previous controller names before loading plugins.
+        table.set_controller_names(&["remote".into()]).unwrap();
+        let snapshot = snapshot_with(tool("static_tool"));
+        table.install(&snapshot, [7]);
+        assert_eq!(
+            table.register(7, tool("remote"), handle()),
+            REGISTER_TOOL_LIVE_DUPLICATE_NAME
+        );
+        assert_eq!(table.revision(), 0);
+        let token = table.register(7, tool("peer"), handle());
+        assert!(token > 0);
+        // Even before Harness refresh, an accepted plugin tool already owns its name.
+        assert!(table.set_controller_names(&["peer".into()]).is_err());
+        assert_eq!(
+            table.register(7, tool("remote"), handle()),
+            REGISTER_TOOL_LIVE_DUPLICATE_NAME
+        );
+        table.set_controller_names(&[]).unwrap();
+        assert!(table.register(7, tool("other"), handle()) > 0);
+        assert!(table.entries().iter().all(|e| e.tool.tool.name != "remote"));
+        assert!(table.register(7, tool("remote"), handle()) > 0);
+        assert!(table.admits(token));
     }
 
     #[test]
@@ -543,6 +873,50 @@ pub(crate) mod tests {
         assert_eq!(changes.load(Ordering::SeqCst), 2);
         assert!(table.entries().is_empty());
         assert_eq!(table.unregister(7, token), REGISTER_TOOL_LIVE_UNKNOWN_TOKEN);
+    }
+
+    #[test]
+    fn update_is_atomic_preserves_order_and_rejects_stale_or_foreign_tokens() {
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("static")), [7, 8]);
+        let first = table.register(7, tool("first"), handle());
+        for i in 1..MAX_LIVE_TOOLS {
+            assert!(table.register(7, tool(&format!("other_{i}")), handle()) > 0);
+        }
+        let revision = table.revision();
+        assert_eq!(
+            table.update(8, first, tool("first")),
+            REGISTER_TOOL_LIVE_UNKNOWN_TOKEN
+        );
+        assert_eq!(
+            table.update(7, first, tool("rename")),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        let mut new = tool("first");
+        new.description = "x".repeat(MAX_LIVE_TOOL_SCHEMA_BYTES);
+        assert_eq!(
+            table.update(7, first, new.clone()),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        assert_eq!(table.revision(), revision);
+        assert!(table.admits(first));
+        new.description = "updated".into();
+        let second = table.update(7, first, new);
+        assert!(second > 0 && table.admits(second));
+        assert!(!table.admits(first));
+        assert_eq!(table.revision(), revision + 1);
+        assert_eq!(
+            table.update(7, first, tool("first")),
+            REGISTER_TOOL_LIVE_UNKNOWN_TOKEN
+        );
+        assert_eq!(table.unregister(7, first), REGISTER_TOOL_LIVE_UNKNOWN_TOKEN);
+        assert_eq!(table.entries()[0].tool.tool.description, "updated");
+        assert_eq!(table.entries().len(), MAX_LIVE_TOOLS);
+        table.seal();
+        assert_eq!(
+            table.update(7, second, tool("first")),
+            REGISTER_TOOL_LIVE_UNAVAILABLE
+        );
     }
 
     #[test]

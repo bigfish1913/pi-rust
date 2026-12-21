@@ -20,6 +20,36 @@ use crate::error::AgentError;
 use crate::types::{AgentToolResult, ToolExecutionMode, ToolResultPartial};
 use std::sync::Arc;
 
+/// Controls where an active registration can be discovered and invoked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LiveToolExposure {
+    #[default]
+    Direct,
+    Deferred,
+    CodeMode,
+}
+
+/// Host-owned registration metadata, kept outside provider parameter schemas.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveToolMetadata {
+    pub default_active: bool,
+    pub exposure: LiveToolExposure,
+    pub prompt_snippet: Option<String>,
+    pub prompt_guidelines: Vec<String>,
+}
+
+impl Default for LiveToolMetadata {
+    fn default() -> Self {
+        Self {
+            default_active: true,
+            exposure: LiveToolExposure::Direct,
+            prompt_snippet: None,
+            prompt_guidelines: Vec::new(),
+        }
+    }
+}
+
 /// A tool the agent can call. Mirrors TS `AgentTool<TParameters, TDetails>`.
 ///
 /// Implementations are `Send + Sync` and conventionally held as
@@ -32,6 +62,36 @@ pub trait AgentTool: Send + Sync {
 
     /// Human-readable label for UI display.
     fn label(&self) -> &str;
+
+    /// Session-local owner of a dynamically registered tool. A replacement
+    /// from the same owner may retain an explicit selection across refreshes.
+    fn live_registration_owner(&self) -> Option<u64> {
+        None
+    }
+
+    fn live_metadata(&self) -> Option<&LiveToolMetadata> {
+        None
+    }
+    /// Only a trusted host binding can opt a program entry into the extra
+    /// catalog. A model-supplied name or an external tool schema is insufficient.
+    fn is_codemode_entry(&self) -> bool {
+        false
+    }
+    fn codemode_only(&self) -> bool {
+        self.live_metadata()
+            .is_some_and(|m| m.exposure == LiveToolExposure::CodeMode)
+    }
+    fn is_current(&self) -> bool {
+        true
+    }
+    fn tool_source(&self) -> &'static str {
+        "host"
+    }
+    /// Host-derived source of a dynamically registered tool. Explicit
+    /// selections only continue across reloads when this identity matches.
+    fn live_registration_source(&self) -> Option<&str> {
+        None
+    }
 
     /// Per-tool execution-mode override. `Sequential` forces one-at-a-time for
     /// the whole batch when any tool in it returns `Sequential`; `Parallel`

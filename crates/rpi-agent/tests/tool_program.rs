@@ -2435,3 +2435,145 @@ async fn content_parts_count_and_duplicate_expansion_budget() {
         parity_tool("many",Arc::new(|_,_,_| Box::pin(async {Ok(AgentToolResult {content:vec![Block::text("");257],..Default::default()})}))),
     ],common::base_config()).await;
 }
+
+/// A named tool alone is not a program binding. The host decides which
+/// registration is entitled to the extra catalog.
+struct CodeEntry(Program);
+#[async_trait::async_trait]
+impl AgentTool for CodeEntry {
+    fn schema(&self) -> &Tool {
+        self.0.schema()
+    }
+    fn label(&self) -> &str {
+        self.0.label()
+    }
+    fn execution_mode(&self) -> ToolExecutionMode {
+        ToolExecutionMode::Sequential
+    }
+    fn is_codemode_entry(&self) -> bool {
+        true
+    }
+    async fn execute(
+        &self,
+        id: &str,
+        args: Value,
+        signal: CancellationToken,
+        update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        self.0.execute(id, args, signal, update).await
+    }
+}
+
+struct CodeEffect {
+    schema: Tool,
+    metadata: rpi_agent::agent_tool::LiveToolMetadata,
+    count: Arc<AtomicUsize>,
+}
+#[async_trait::async_trait]
+impl AgentTool for CodeEffect {
+    fn schema(&self) -> &Tool {
+        &self.schema
+    }
+    fn label(&self) -> &str {
+        "code effect"
+    }
+    fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
+        Some(&self.metadata)
+    }
+    async fn execute(
+        &self,
+        _: &str,
+        _: Value,
+        _: CancellationToken,
+        _: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        assert!(rpi_agent::tool_program::is_codemode_child("effect"));
+        assert!(!rpi_agent::tool_program::is_codemode_child("other"));
+        self.count.fetch_add(1, Ordering::SeqCst);
+        Ok(AgentToolResult::text("done"))
+    }
+}
+
+#[tokio::test]
+async fn code_only_tools_require_the_recognized_root_and_each_childs_approval() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let effect: Arc<dyn AgentTool> = Arc::new(CodeEffect {
+        schema: schema("effect"),
+        count: count.clone(),
+        metadata: rpi_agent::agent_tool::LiveToolMetadata {
+            exposure: rpi_agent::agent_tool::LiveToolExposure::CodeMode,
+            ..Default::default()
+        },
+    });
+    let blocked: Body = Arc::new(|p| {
+        Box::pin(async move {
+            assert!(!p.active_tool_names().contains(&"effect".to_owned()));
+            let list = p.handle(json!({"op":"list"})).await.unwrap();
+            assert!(list["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["name"] != "effect"));
+            assert!(start_result(&p).await.is_err());
+        })
+    });
+    let program = |name: &str, body: Body| Program {
+        schema: schema(name),
+        mode: ToolExecutionMode::Sequential,
+        body,
+    };
+    run_tools(
+        vec![
+            Arc::new(program("codemode", blocked.clone())),
+            effect.clone(),
+        ],
+        common::base_config(),
+    )
+    .await;
+    let mut cfg = common::base_config();
+    let approvals = Arc::new(AtomicUsize::new(0));
+    let observed = approvals.clone();
+    cfg.before_tool_call = Some(Arc::new(move |ctx, _| {
+        let denied = ctx.tool_call.name == "effect" && observed.fetch_add(1, Ordering::SeqCst) == 0;
+        Box::pin(async move {
+            denied.then(|| BeforeToolCallResult {
+                block: true,
+                reason: Some("denied".into()),
+                ..Default::default()
+            })
+        })
+    }));
+    let parent = program(
+        "codemode",
+        Arc::new(|p| {
+            Box::pin(async move {
+                assert!(p.active_tool_names().contains(&"effect".to_owned()));
+                let other = p
+                    .handle(json!({"op":"start","name":"other","arguments":{"value":"test"}}))
+                    .await
+                    .unwrap();
+                assert_eq!(poll(&p, &other["requestId"]).await["isError"], false);
+                let invalid = p
+                    .handle(json!({"op":"start","name":"effect","arguments":{}}))
+                    .await
+                    .unwrap();
+                assert_eq!(poll(&p, &invalid["requestId"]).await["isError"], true);
+                let denied = start(&p).await;
+                assert_eq!(poll(&p, &denied).await["isError"], true);
+                let accepted = start(&p).await;
+                assert_eq!(poll(&p, &accepted).await["isError"], false);
+            })
+        }),
+    );
+    run_tools(
+        vec![
+            Arc::new(CodeEntry(parent)),
+            Arc::new(CodeEntry(program("other", blocked))),
+            effect,
+        ],
+        cfg,
+    )
+    .await;
+    assert_eq!(approvals.load(Ordering::SeqCst), 2);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}

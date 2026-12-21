@@ -12,6 +12,39 @@ pub(crate) const MAX_DRAFT_BYTES: usize = 65_536;
 const STATUS: u8 = 1;
 const DRAFT: u8 = 2;
 const WORKSPACE: u8 = 4;
+const COMMANDS: u8 = 8;
+
+/// Track the generation without holding a plugin image or a session lock
+/// between polls. A reload can restart the revision at the same number.
+#[derive(Default)]
+pub(crate) struct CommandChanges {
+    snapshot: Option<std::sync::Weak<rpi_extensions::RegistrySnapshot>>,
+    revision: (u64, u64),
+}
+impl CommandChanges {
+    pub(crate) fn changed(
+        &mut self,
+        ui: &ExtensionUi,
+        cell: Option<&crate::session::ExtensionSessionCell>,
+    ) -> bool {
+        if ui.subscriptions.load(Ordering::Acquire) & COMMANDS == 0 {
+            return false;
+        }
+        let current = cell.and_then(|cell| cell.lock().ok()?.snapshot_arc());
+        let Some(snapshot) = current else {
+            return self.snapshot.take().is_some();
+        };
+        let revision = snapshot.live_command_revision();
+        let weak = Arc::downgrade(&snapshot);
+        if self.snapshot.as_ref().is_some_and(|old| old.ptr_eq(&weak)) && self.revision == revision
+        {
+            return false;
+        }
+        self.snapshot = Some(weak);
+        self.revision = revision;
+        true
+    }
+}
 
 // A side thread can outlive the window. Keep the wire snapshot bounded and
 // select display fields explicitly; the host still owns the full history.
@@ -55,9 +88,10 @@ impl ExtensionUi {
         let status = request["status"] == true;
         let draft = request["draft"] == true;
         self.subscriptions.store(
-            u8::from(status) * STATUS
-                | u8::from(draft) * DRAFT
-                | u8::from(owned && request["workspace"] == true) * WORKSPACE,
+            (u8::from(status) * STATUS)
+                | (u8::from(draft) * DRAFT)
+                | (u8::from(owned && request["workspace"] == true) * WORKSPACE)
+                | (u8::from(owned && request["commandChanges"] == true) * COMMANDS),
             Ordering::Release,
         );
         if !draft {
@@ -336,6 +370,33 @@ mod tests {
         assert!(second["nextOffset"].is_null());
         status.remove_owner(1);
         assert!(bridge.panels_page(rev, offset).is_err());
+    }
+
+    #[test]
+    fn command_changes_are_opted_in_and_detect_reload_at_same_revision() {
+        let session = || {
+            rpi_extensions::ExtensionSession::from_parts(
+                Arc::new(rpi_extensions::ExtensionRegistry::new().snapshot()),
+                rpi_extensions::PluginKeepalive::empty(),
+                Vec::new(),
+                None,
+            )
+        };
+        let cell = Arc::new(Mutex::new(session()));
+        let ui = ExtensionUi::new(ExtensionStatusMailbox::new(), EditorTextMailbox::new());
+        let mut changes = CommandChanges::default();
+        let request = json!({"commandChanges":true});
+        assert!(!changes.changed(&ui, Some(&cell)));
+        ui.configure(&request, None, false);
+        assert!(!changes.changed(&ui, Some(&cell)));
+        ui.configure(&request, None, true);
+        assert!(changes.changed(&ui, Some(&cell)));
+        assert!(!changes.changed(&ui, Some(&cell)));
+        *cell.lock().unwrap() = session();
+        assert!(changes.changed(&ui, Some(&cell)));
+        *cell.lock().unwrap() = rpi_extensions::ExtensionSession::none();
+        assert!(changes.changed(&ui, Some(&cell)));
+        assert!(!changes.changed(&ui, Some(&cell)));
     }
 
     #[test]

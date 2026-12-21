@@ -591,6 +591,9 @@ pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
     let Some(msg) = &message.error_message else {
         return false;
     };
+    if msg.starts_with("Extension rejected request: ") {
+        return false;
+    }
     let lower = msg.to_lowercase();
     const NON_RETRYABLE: &[&str] = &[
         "gousagelimiterror",
@@ -987,11 +990,28 @@ pub async fn compact(
             (t, Some(u))
         };
 
+    Ok(finish(preparation, summary, usage))
+}
+
+/// The host owns the cut, accounting and file metadata for both paths.
+pub(crate) fn custom_summary(
+    preparation: &CompactionPreparation,
+    summary: String,
+) -> Result<CompactResult, CompactionError> {
+    validate_summary(&summary)?;
+    Ok(finish(preparation, summary, None))
+}
+
+fn finish(
+    preparation: &CompactionPreparation,
+    summary: String,
+    usage: Option<Usage>,
+) -> CompactResult {
     let (read_files, modified_files) = compute_file_lists(&preparation.file_ops);
     let file_ops_text = format_file_operations(&read_files, &modified_files);
     let summary = format!("{summary}{file_ops_text}");
 
-    Ok(CompactResult {
+    CompactResult {
         summary,
         tokens_before: preparation.tokens_before,
         usage,
@@ -1000,7 +1020,7 @@ pub async fn compact(
             read_files,
             modified_files,
         }),
-    })
+    }
 }
 
 #[cfg(test)]

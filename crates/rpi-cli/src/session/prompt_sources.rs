@@ -11,6 +11,7 @@ use crate::resource_selection::ResolvedSelection;
 
 pub(super) struct PromptSources {
     pub(super) base: String,
+    pub(super) generated: bool,
     pub(super) append: Option<String>,
     pub(super) paths: Vec<String>,
 }
@@ -28,13 +29,17 @@ impl PromptSources {
     ) -> Self {
         let discover = project_trusted && selection.is_none();
         let mut context_paths = Vec::new();
+        let mut generated = false;
         let base = match args.system_prompt.as_deref() {
             Some(input) => resolve_prompt_input(input, &mut context_paths),
             None => discover
                 .then(|| home.discover_system_prompt_file(cwd, true))
                 .flatten()
                 .and_then(|path| read_prompt_source(&path, &mut context_paths))
-                .unwrap_or_else(default_prompt),
+                .unwrap_or_else(|| {
+                    generated = true;
+                    default_prompt()
+                }),
         };
         let mut append_texts: Vec<_> = args
             .append_system_prompt
@@ -67,6 +72,7 @@ impl PromptSources {
         }
         Self {
             base,
+            generated,
             append: (!append_texts.is_empty()).then(|| append_texts.join("\n\n")),
             paths: context_paths,
         }

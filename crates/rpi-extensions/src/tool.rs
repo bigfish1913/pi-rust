@@ -476,9 +476,13 @@ struct AgentToolCallContext {
 
 #[derive(Debug, Default)]
 struct ToolCallContextState {
+    session_generation: u64,
+    live_command_names: std::collections::HashSet<String>,
+    service_ids: Arc<crate::plugin_services::CallIds>,
     cwd: Option<String>,
     session_id: Option<String>,
     project_resources_allowed: Option<bool>,
+    agent_dir: Option<String>,
 }
 
 impl Default for ToolCallContext {
@@ -498,7 +502,11 @@ impl ToolCallContext {
             binding: ToolCallContextBinding::Late(Arc::new(RwLock::new(ToolCallContextState {
                 cwd: (!cwd.is_empty()).then_some(cwd),
                 session_id: None,
+                session_generation: 0,
+                live_command_names: Default::default(),
+                service_ids: Default::default(),
                 project_resources_allowed: None,
+                agent_dir: None,
             }))),
         }
     }
@@ -526,6 +534,7 @@ impl ToolCallContext {
     pub fn set_session_id(&self, session_id: impl Into<String>) {
         if let ToolCallContextBinding::Late(inner) = &self.binding {
             if let Ok(mut state) = inner.write() {
+                state.session_generation = state.session_generation.wrapping_add(1);
                 state.session_id = Some(session_id.into());
             }
         }
@@ -537,6 +546,15 @@ impl ToolCallContext {
         if let ToolCallContextBinding::Late(inner) = &self.binding {
             if let Ok(mut state) = inner.write() {
                 state.project_resources_allowed = Some(allowed);
+            }
+        }
+    }
+
+    /// Match foreground and background lookups when a shared host supplies a home.
+    pub fn set_agent_dir(&self, dir: String) {
+        if let ToolCallContextBinding::Late(inner) = &self.binding {
+            if let Ok(mut state) = inner.write() {
+                state.agent_dir = Some(dir);
             }
         }
     }
@@ -554,6 +572,56 @@ impl ToolCallContext {
         match &self.binding {
             ToolCallContextBinding::Agent(context) => Some(context.cwd.clone()),
             ToolCallContextBinding::Late(inner) => inner.read().ok().and_then(|s| s.cwd.clone()),
+        }
+    }
+
+    /// Remember local names across reloads so withdrawn commands cannot turn
+    /// into model prompts when their publisher or grant disappears.
+    pub fn was_live_command(&self, name: &str) -> bool {
+        match &self.binding {
+            ToolCallContextBinding::Late(inner) => inner.read().map_or(true, |state| {
+                state
+                    .live_command_names
+                    .contains(name.trim_start_matches('/'))
+            }),
+            ToolCallContextBinding::Agent(_) => false,
+        }
+    }
+    pub(crate) fn record_live_command_names(
+        &self,
+        generation: u64,
+        names: std::collections::HashSet<String>,
+    ) -> bool {
+        let ToolCallContextBinding::Late(inner) = &self.binding else {
+            return false;
+        };
+        let Ok(mut state) = inner.write() else {
+            return false;
+        };
+        if state.session_generation != generation
+            || state.live_command_names.union(&names).count() > 4096
+        {
+            return false;
+        }
+        state.live_command_names.extend(names);
+        true
+    }
+
+    /// Keep accepted IDs across resource reloads on the same CLI binding.
+    pub(crate) fn service_ids(&self) -> Option<Arc<crate::plugin_services::CallIds>> {
+        match &self.binding {
+            ToolCallContextBinding::Late(inner) => Some(inner.read().ok()?.service_ids.clone()),
+            ToolCallContextBinding::Agent(_) => None,
+        }
+    }
+
+    pub(crate) fn event_session(&self) -> Option<(String, u64)> {
+        match &self.binding {
+            ToolCallContextBinding::Agent(agent) => Some((agent.session_id.clone()?, 0)),
+            ToolCallContextBinding::Late(inner) => {
+                let state = inner.read().ok()?;
+                Some((state.session_id.clone()?, state.session_generation))
+            }
         }
     }
 
@@ -590,6 +658,9 @@ impl ToolCallContext {
         if let Some(cwd) = &state.cwd {
             object.insert("cwd".to_string(), Value::String(cwd.clone()));
         }
+        if let Some(dir) = &state.agent_dir {
+            object.insert("agentDir".into(), Value::String(dir.clone()));
+        }
         if let Some(allowed) = state.project_resources_allowed {
             object.insert("projectResourcesAllowed".into(), Value::Bool(allowed));
         }
@@ -615,10 +686,22 @@ mod context_tests;
 /// an array or a scalar gets its arguments untouched; `null` (the shape a
 /// no-parameter tool call arrives in) is promoted to an object so such a tool
 /// still receives the context.
-fn inject_tool_context(params: Value, context: &ToolCallContext) -> Value {
+fn inject_tool_context(mut params: Value, context: &ToolCallContext) -> Value {
     let Some(context_json) = context.to_json() else {
+        // Unbound adapters preserve business data but cannot claim a live identity.
+        if let Some(object) = params
+            .get_mut(rpi_plugin_sdk::HOST_CONTEXT_KEY)
+            .and_then(Value::as_object_mut)
+        {
+            object.remove("toolName");
+            object.remove("liveToolToken");
+        }
         return params;
     };
+    with_host_context(params, context_json)
+}
+
+fn with_host_context(params: Value, context_json: Value) -> Value {
     match params {
         Value::Object(mut object) => {
             object.insert(rpi_plugin_sdk::HOST_CONTEXT_KEY.to_string(), context_json);
@@ -650,6 +733,9 @@ fn inject_tool_context(params: Value, context: &ToolCallContext) -> Value {
 pub struct PluginToolAdapter {
     schema: Tool,
     live_registration: Option<(Arc<crate::LiveToolTable>, i32)>,
+    live_owner: Option<u64>,
+    metadata: Option<rpi_agent::agent_tool::LiveToolMetadata>,
+    live_source: Option<String>,
     label: String,
     handle: PluginToolHandle,
     /// Injected into every call's arguments under
@@ -677,6 +763,9 @@ impl PluginToolAdapter {
             label,
             handle,
             live_registration: None,
+            live_owner: None,
+            metadata: None,
+            live_source: None,
             context: ToolCallContext::default(),
             keepalive,
         }
@@ -684,8 +773,41 @@ impl PluginToolAdapter {
 
     /// Bind a live adapter to its registration for admission of future calls.
     pub fn with_live_registration(mut self, table: Arc<crate::LiveToolTable>, token: i32) -> Self {
+        // Keep the identity available after unregister, without taking the
+        // registration lock when the harness snapshots its tool selection.
+        if let Some((owner, metadata, source)) = table.identity(token) {
+            self.live_source = source;
+            self.live_owner = Some(owner);
+            self.metadata = Some(metadata);
+        }
         self.live_registration = Some((table, token));
         self
+    }
+
+    // Both drivers use the same host-only metadata. A shared execute function
+    // must distinguish a retired registration from a new tool of the same name.
+    fn invocation_params(
+        &self,
+        params: Value,
+        invocation: Option<&Arc<crate::ActionBridge>>,
+    ) -> Value {
+        if self.live_registration.is_none() && invocation.is_none() {
+            return inject_tool_context(params, &self.context);
+        }
+        let mut context = self
+            .context
+            .to_json()
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some((_, token)) = &self.live_registration {
+            context["toolName"] = serde_json::json!(self.schema.name);
+            context["liveToolToken"] = serde_json::json!(token);
+        }
+        if let Some(invocation) = invocation {
+            context["runtimeHandle"] = serde_json::json!(invocation.user_data() as usize);
+            context["runtimeKey"] = serde_json::json!(invocation.invocation_key());
+            context["independentRun"] = serde_json::json!(invocation.is_independent_invocation());
+        }
+        with_host_context(params, context)
     }
 
     /// Attach the session's context, so each call carries `cwd` + `sessionId`.
@@ -749,6 +871,35 @@ impl AgentTool for PluginToolAdapter {
         &self.label
     }
 
+    fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
+        self.metadata.as_ref()
+    }
+    fn is_codemode_entry(&self) -> bool {
+        self.live_registration.is_none()
+            && self.schema.name == "codemode"
+            && self.schema.parameters.as_value()["x-rpi-codemode"] == 1
+            && self.execution_mode() == ToolExecutionMode::Sequential
+    }
+    fn is_current(&self) -> bool {
+        self.live_registration
+            .as_ref()
+            .is_none_or(|(table, token)| table.admits(*token))
+    }
+    fn tool_source(&self) -> &'static str {
+        if self.live_registration.is_some() {
+            "live"
+        } else {
+            "extension"
+        }
+    }
+    fn live_registration_owner(&self) -> Option<u64> {
+        self.live_owner
+    }
+
+    fn live_registration_source(&self) -> Option<&str> {
+        self.live_source.as_deref()
+    }
+
     fn execution_mode(&self) -> ToolExecutionMode {
         // A JSON Schema extension keyword works with old SDK raw registration.
         if self.schema.parameters.as_value()["x-rpi-execution-mode"] == "sequential" {
@@ -765,6 +916,11 @@ impl AgentTool for PluginToolAdapter {
         signal: CancellationToken,
         on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
     ) -> Result<AgentToolResult, AgentError> {
+        if self.codemode_only() && !rpi_agent::tool_program::is_codemode_child(&self.schema.name) {
+            return Err(AgentError::State(
+                "tool requires a CodeMode invocation".into(),
+            ));
+        }
         // In-flight calls keep their adapter and library until cleanup. A run
         // snapshot taken before unregister must not start another invocation.
         if self
@@ -830,22 +986,7 @@ impl AgentTool for PluginToolAdapter {
         //    `tool_call_id` is borrowed for the call. The host context is merged
         //    into the arguments here — after the model's arguments were parsed,
         //    before the plugin sees them, and never into the events or the log.
-        let mut params = inject_tool_context(params, &self.context);
-        if invocation.is_some() && params.is_null() {
-            params = serde_json::json!({});
-        }
-        if let (Some(invocation), Some(object)) = (&invocation, params.as_object_mut()) {
-            let context = object
-                .entry(rpi_plugin_sdk::HOST_CONTEXT_KEY)
-                .or_insert_with(|| serde_json::json!({}));
-            // Always replace any model-supplied value with host-owned identity.
-            if !context.is_object() {
-                *context = serde_json::json!({});
-            }
-            context["runtimeHandle"] = serde_json::json!(invocation.user_data() as usize);
-            context["runtimeKey"] = serde_json::json!(invocation.invocation_key());
-            context["independentRun"] = serde_json::json!(invocation.is_independent_invocation());
-        }
+        let params = self.invocation_params(params, invocation.as_ref());
         let public_binding = PublicBindingGuard::capture(&params, invocation.as_deref());
         let params_json = serde_json::to_string(&params).unwrap_or_else(|_| "null".to_string());
         let params_stb = StbString::from_string(params_json);
@@ -1801,6 +1942,21 @@ mod tests {
         );
         assert_eq!(merged["__rpi"]["cwd"], "/real");
         assert_eq!(merged["__rpi"]["sessionId"], "real-session");
+    }
+
+    #[test]
+    fn live_identity_is_host_owned_even_without_session_context() {
+        let forged = json!({"__rpi":{"toolName":"fake","liveToolToken":42,"runtimeKey":"forged"}});
+        let adapter = echo_adapter();
+        assert_eq!(
+            adapter.invocation_params(forged.clone(), None),
+            json!({"__rpi":{"runtimeKey":"forged"}})
+        );
+        let adapter = adapter.with_live_registration(Arc::new(crate::LiveToolTable::new()), 17);
+        let expected = json!({"__rpi":{"toolName":"echo","liveToolToken":17}});
+        assert_eq!(adapter.invocation_params(forged, None), expected);
+        assert_eq!(adapter.invocation_params(Value::Null, None), expected);
+        assert_eq!(adapter.invocation_params(json!([1]), None), json!([1]));
     }
 
     #[test]

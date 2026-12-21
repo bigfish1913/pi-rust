@@ -31,6 +31,8 @@
 //! `RunOutcome::Suspended` (the operation stays open until `resume`). All
 //! rejections are `Result<T, HarnessError>`.
 
+mod discovery;
+pub use discovery::{search_tool, SEARCH_NAME};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -607,6 +609,7 @@ pub trait AgentLane: Send + Sync {
 /// loop on `main`. The `signal` is a child of the harness root token; cancel it
 /// to abort. `idle` fires when the guard is released.
 struct ActiveRun {
+    direct_tool: bool,
     preserve_injected_queues: bool,
     /// Set only while the current agent-loop attempt can receive prompts.
     active_prompt_attempt: Option<String>,
@@ -771,6 +774,28 @@ pub struct PendingResume {
 /// effects while the user only ever sees a crash.
 pub const MAX_RESUME_ATTEMPTS: u32 = 3;
 
+/// Explicit live selection that may re-pin to a matching registration after
+/// a full reload. Provenance must match exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveSelectionContinuation {
+    pub name: String,
+    pub source: String,
+}
+
+/// Registry and selection observed under the same lock as live refresh.
+pub struct ToolRegistrySnapshot {
+    /// Installed tools in registry order.
+    pub tools: Vec<HarnessTool>,
+    /// Requested names, including temporary absences and the legacy all sentinel.
+    pub selected: Vec<String>,
+    /// Tools the next run is allowed to invoke.
+    pub effective: Vec<String>,
+    /// Exact sessions reject all registry mutations.
+    pub exact: bool,
+    /// Follows the default registry, including a materialized list of all tools.
+    pub follows_registry: bool,
+}
+
 /// Shared mutable state. Cloned out (field-by-field) at the start of each
 /// operation so the loop sees a consistent snapshot; setters replace fields
 /// in place.
@@ -784,7 +809,17 @@ struct HarnessInner {
     model: Model,
     thinking_level: ThinkingLevel,
     active_tool_names: Vec<String>,
+    live_prompts: bool,
+    // The CLI materializes its initial all-tools default. An explicit lane
+    // selection, even one naming every current tool, freezes that list.
+    follow_tool_registry: bool,
+    // Retain the original owner while an explicitly selected name is absent.
+    selected_live_owners: BTreeMap<String, u64>,
+    // Explicit live selections carried across a full reload re-pin only to a
+    // later registration from the same host-derived source.
+    pending_live_selections: BTreeMap<String, String>,
     exact_resources: bool,
+    reviewed_live: bool,
     require_native_durable: bool,
     experimental_durable: Option<crate::durable::ExperimentalDurablePolicy>,
     /// Harness-wide durable admission seal. It is volatile lifecycle state;
@@ -833,6 +868,57 @@ struct HarnessInner {
 }
 
 impl HarnessInner {
+    fn live_prompt(&self) -> Option<String> {
+        let mut base = self.system_prompt.clone();
+        if self.live_prompts {
+            let active = self.effective_tool_names();
+            discovery::append_prompt(
+                base.get_or_insert_with(String::new),
+                self.tools
+                    .iter()
+                    .filter(|t| !discovery::deferred(t) && active.contains(&t.tool.schema().name)),
+            );
+        }
+        base
+    }
+
+    fn effective_tool_names(&self) -> Vec<String> {
+        if !self.exact_resources && self.follow_tool_registry {
+            return discovery::defaults(&self.tools);
+        }
+        self.active_tool_names
+            .iter()
+            .filter(|name| {
+                self.tools.iter().any(|t| {
+                    t.tool.schema().name == **name
+                        && !self.pending_live_selections.contains_key(*name)
+                        && (self.follow_tool_registry
+                            || t.tool.live_registration_owner()
+                                == self.selected_live_owners.get(*name).copied())
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn live_owners(tools: &[HarnessTool], names: &[String]) -> BTreeMap<String, u64> {
+        tools
+            .iter()
+            .filter_map(|tool| {
+                let owner = tool.tool.live_registration_owner()?;
+                let name = &tool.tool.schema().name;
+                names.contains(name).then(|| (name.clone(), owner))
+            })
+            .collect()
+    }
+
+    fn select_tools(&mut self, names: Vec<String>, follow: bool) {
+        self.selected_live_owners = Self::live_owners(&self.tools, &names);
+        self.pending_live_selections.clear();
+        self.active_tool_names = names;
+        self.follow_tool_registry = follow || self.active_tool_names.is_empty();
+    }
+
     fn set_thinking_level(&mut self, level: ThinkingLevel) -> HarnessResult<()> {
         if !self.model.supported_thinking_levels().contains(&level) {
             return Err(HarnessError::agent(format!(
@@ -1067,10 +1153,20 @@ impl AgentHarness {
         })
     }
 
-    /// Cancel the current operation on this lane and preserve its pending
+    /// Cancel the current non-direct operation on this lane and preserve its pending
     /// steering and follow-up messages until a later run. Return whether there
     /// was an operation to signal, independently of its eventual settlement.
     pub fn stop_preserving_queue(&self) -> HarnessResult<bool> {
+        self.stop_matching(None)
+    }
+
+    /// Compare and signal under the same lock that publishes the active run.
+    /// Direct tool invocations have their own cancellation authority.
+    pub fn stop_run_if_current(&self, run_id: &str) -> HarnessResult<bool> {
+        self.stop_matching(Some(run_id))
+    }
+
+    fn stop_matching(&self, expected: Option<&str>) -> HarnessResult<bool> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err(HarnessError::closed());
@@ -1078,10 +1174,18 @@ impl AgentHarness {
         let Some(active) = inner
             .active_run
             .as_mut()
-            .filter(|run| run.lane == self.lane)
+            .filter(|run| run.lane == self.lane && !run.direct_tool)
         else {
             return Ok(false);
         };
+        if expected.is_some_and(|id| {
+            active.run_id != id
+                || active.kind != OperationKind::Run
+                || active.finishing
+                || active.signal.is_cancelled()
+        }) {
+            return Ok(false);
+        }
         active.preserve_injected_queues = true;
         active.signal.cancel();
         Ok(true)
@@ -1206,10 +1310,12 @@ impl AgentHarness {
             Self::finish_interrupted_operation(
                 &options.session,
                 "main",
-                if options.before_tool_call.is_none() {
-                    &options.tools
-                } else {
+                if options.before_tool_call.is_some()
+                    || Self::has_tool_policy(options.provider_hooks.as_deref())
+                {
                     &[]
+                } else {
+                    &options.tools
                 },
                 &CancellationToken::new(),
                 !died_awaiting_retry,
@@ -1246,8 +1352,16 @@ impl AgentHarness {
             skill_execution_env: None,
             model: options.model,
             thinking_level: options.thinking_level,
+            follow_tool_registry: options.active_tool_names.is_empty(),
+            selected_live_owners: HarnessInner::live_owners(
+                &options.tools,
+                &options.active_tool_names,
+            ),
+            live_prompts: false,
             active_tool_names: options.active_tool_names,
+            pending_live_selections: BTreeMap::new(),
             exact_resources: false,
+            reviewed_live: false,
             require_native_durable: options.require_native_durable,
             experimental_durable,
             durable_sealed: false,
@@ -1535,6 +1649,112 @@ impl AgentHarness {
     /// introducing an await.
     pub fn session_id(&self) -> String {
         self.session.storage().metadata().id
+    }
+
+    /// Check a structured policy without holding the harness or write gate
+    /// during foreign code. The session must still match after the await.
+    pub async fn check_operation(
+        &self,
+        kind: &'static str,
+        event: serde_json::Value,
+        signal: CancellationToken,
+    ) -> HarnessResult<Option<serde_json::Value>> {
+        self.check_bound_operation(kind, event, signal)
+            .await
+            .map(|(decision, _)| decision)
+    }
+
+    // Carry the checked binding across any subsequent wait for message_writes.
+    // Reopening the same durable session invalidates a previous decision.
+    async fn check_bound_operation(
+        &self,
+        kind: &'static str,
+        mut event: serde_json::Value,
+        signal: CancellationToken,
+    ) -> HarnessResult<(Option<serde_json::Value>, Option<String>)> {
+        let hooks = self.inner.lock().unwrap().provider_hooks.clone();
+        let Some(hooks) = hooks.filter(|h| h.has_execution_hook(kind)) else {
+            return Ok((None, None));
+        };
+        let binding = self.session.binding_id();
+        let session = self.session_id();
+        if !event.is_object() {
+            return Err(HarnessError::agent("expected an operation object"));
+        }
+        event["sessionId"] = serde_json::json!(session);
+        event["lane"] = serde_json::json!(self.lane);
+        let decision = hooks
+            .execution_hook(kind, event, signal)
+            .await
+            .map_err(HarnessError::agent)?;
+        if binding != self.session.binding_id() {
+            return Err(HarnessError::agent("session changed during policy check"));
+        }
+        Ok((decision, Some(binding)))
+    }
+
+    async fn check_input(
+        &self,
+        mut message: AgentMessage,
+        signal: &CancellationToken,
+    ) -> HarnessResult<(AgentMessage, Option<String>)> {
+        let hooks = self.inner.lock().unwrap().provider_hooks.clone();
+        let Some(hooks) = hooks.filter(|h| h.has_execution_hook("before_input")) else {
+            return Ok((message, None));
+        };
+        if let AgentMessage::User(user) = &mut message {
+            let binding = self.session.binding_id();
+            let session = self.session_id();
+            let mut texts: Vec<&mut String> = match &mut user.content {
+                UserContent::Text(text) => vec![text],
+                UserContent::Blocks(blocks) => blocks
+                    .iter_mut()
+                    .filter_map(|b| {
+                        if let Content::Text(t) = b {
+                            Some(&mut t.text)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+            };
+            let count = texts.len();
+            if count == 0 {
+                let event = serde_json::json!({"sessionId":session,"lane":self.lane,"value":null,"textBlocks":0});
+                if hooks
+                    .execution_hook("before_input", event, signal.clone())
+                    .await
+                    .map_err(HarnessError::agent)?
+                    .is_some()
+                {
+                    return Err(HarnessError::agent("no text to replace"));
+                }
+            }
+            for (index, text) in texts.iter_mut().enumerate() {
+                let event = serde_json::json!({"sessionId":session,"lane":self.lane,"value":text,"index":index,"textBlocks":count});
+                if let Some(value) = hooks
+                    .execution_hook("before_input", event, signal.clone())
+                    .await
+                    .map_err(HarnessError::agent)?
+                {
+                    **text = value
+                        .as_str()
+                        .filter(|t| !t.trim().is_empty())
+                        .ok_or_else(|| HarnessError::agent("invalid replacement input"))?
+                        .to_owned();
+                }
+            }
+            self.check_input_binding(Some(&binding))?;
+            return Ok((message, Some(binding)));
+        }
+        Ok((message, None))
+    }
+
+    fn check_input_binding(&self, binding: Option<&str>) -> HarnessResult<()> {
+        if binding.is_some_and(|id| id != self.session.binding_id()) {
+            return Err(HarnessError::agent("session changed during input check"));
+        }
+        Ok(())
     }
 
     /// The session facade (for direct entry/record queries the harness API
@@ -1883,8 +2103,11 @@ impl AgentHarness {
         expected_session_id: Option<&str>,
     ) -> HarnessResult<SendMessageResult> {
         let message = self.expand_resource_input(message, None).await;
+        let (message, checked_binding) =
+            self.check_input(message, &CancellationToken::new()).await?;
         let message = normalize_user_images(message).await?;
         let gate = self.message_writes.clone().lock_owned().await;
+        self.check_input_binding(checked_binding.as_deref())?;
         // set_session takes the same gate. Validate before writing or reserving
         // a run, so the check and admission target the same session.
         if expected_session_id.is_some_and(|expected| expected != self.session_id()) {
@@ -2751,9 +2974,74 @@ impl AgentHarness {
         Ok(inner.tools.clone())
     }
 
+    /// Keep a materialized all-tools selection in sync with later registry
+    /// additions. Explicit selections stay frozen unless they are empty.
+    pub fn set_follow_tool_registry(&self, follow: bool) -> HarnessResult<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        if inner.exact_resources {
+            return Err(HarnessError::io("exact resources are sealed"));
+        }
+        inner.follow_tool_registry = follow || inner.active_tool_names.is_empty();
+        if follow && !inner.active_tool_names.is_empty() {
+            inner.active_tool_names = discovery::defaults(&inner.tools);
+        }
+        Ok(())
+    }
+
+    /// Read installed tools and both views of their selection atomically.
+    pub fn tool_registry_snapshot(&self) -> HarnessResult<ToolRegistrySnapshot> {
+        let inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        let names = inner.effective_tool_names();
+        let effective = inner
+            .tools
+            .iter()
+            .map(|t| &t.tool.schema().name)
+            .filter(|name| names.contains(name))
+            .cloned()
+            .collect();
+        Ok(ToolRegistrySnapshot {
+            tools: inner.tools.clone(),
+            selected: inner.active_tool_names.clone(),
+            effective,
+            exact: inner.exact_resources,
+            follows_registry: !inner.exact_resources && inner.follow_tool_registry,
+        })
+    }
+
     /// Seal the host's exact startup selection. Empty means no tools. Resource
     /// mutations require a restart; the legacy defaults are unchanged until sealed.
     pub fn seal_resources(&self, active: Vec<String>) -> HarnessResult<()> {
+        self.seal_resource_policy(active, false)
+    }
+
+    /// Commit a controller grant while idle under the same lock as run admission.
+    /// The callback may only update the live table. Refresh the catalog after
+    /// returning, and never gate a revocation on idleness.
+    pub fn grant_live_tools_when_idle(
+        &self,
+        grant: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let inner = self.inner.lock().map_err(|_| "harness unavailable")?;
+        if inner.closed || !inner.reviewed_live {
+            return Err("live review unavailable".into());
+        }
+        if inner.active_run.is_some() {
+            return Err("wait for the active run before granting tools".into());
+        }
+        grant()
+    }
+
+    /// Only the exact default profile can opt into a separately reviewed live table.
+    pub fn seal_reviewed_resources(&self, active: Vec<String>) -> HarnessResult<()> {
+        self.seal_resource_policy(active, true)
+    }
+    fn seal_resource_policy(&self, active: Vec<String>, reviewed: bool) -> HarnessResult<()> {
         let mut inner = self.inner.lock().unwrap();
         if inner.exact_resources {
             return Err(HarnessError::io("exact resources already sealed"));
@@ -2763,8 +3051,9 @@ impl AgentHarness {
                 return Err(HarnessError::io(format!("unknown selected tool: {name}")));
             }
         }
-        inner.active_tool_names = active;
+        inner.select_tools(active, false);
         inner.exact_resources = true;
+        inner.reviewed_live = reviewed;
         Ok(())
     }
 
@@ -2782,6 +3071,248 @@ impl AgentHarness {
         active_names: Option<Vec<String>>,
     ) -> HarnessResult<()> {
         self.replace_tools(tools, active_names, None)
+    }
+
+    /// Replace only adapters previously installed by the live registry. A host
+    /// or controller may have taken over a name since the last notification.
+    /// Match by identity, and resolve collisions against the *current* registry
+    /// under the same lock used by lane selection and run admission.
+    pub fn replace_live_tools(
+        &self,
+        previous: &[std::sync::Weak<dyn AgentTool>],
+        live: Vec<HarnessTool>,
+    ) -> HarnessResult<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        let eligible = |t: &HarnessTool| {
+            (t.tool.live_registration_owner().is_some() && t.tool.live_metadata().is_some())
+                || (t.tool.tool_source() == "search" && t.tool.schema().name == SEARCH_NAME)
+        };
+        if inner.exact_resources && (!inner.reviewed_live || live.iter().any(|t| !eligible(t))) {
+            return Err(HarnessError::io(
+                "exact resources are restart-required; tool registry mutation unsupported",
+            ));
+        }
+        let mut tools = inner.tools.clone();
+        tools.retain(|t| {
+            (inner.exact_resources && !eligible(t))
+                || !previous
+                    .iter()
+                    .any(|old| old.ptr_eq(&Arc::downgrade(&t.tool)))
+        });
+        for candidate in live {
+            if !tools
+                .iter()
+                .any(|t| t.tool.schema().name == candidate.tool.schema().name)
+            {
+                tools.push(candidate);
+            }
+        }
+        if inner.reviewed_live {
+            // Preserve the sealed static set. Only default-active reviewed live
+            // bindings and the scoped search helper can join it.
+            let mut active: Vec<_> = inner
+                .tools
+                .iter()
+                .filter(|t| !eligible(t) && inner.active_tool_names.contains(&t.tool.schema().name))
+                .map(|t| t.tool.schema().name.clone())
+                .collect();
+            active.extend(
+                tools
+                    .iter()
+                    .filter(|t| {
+                        eligible(t) && t.tool.live_metadata().is_none_or(|m| m.default_active)
+                    })
+                    .map(|t| t.tool.schema().name.clone()),
+            );
+            inner.selected_live_owners = HarnessInner::live_owners(&tools, &active);
+            inner.active_tool_names = active;
+            inner.follow_tool_registry = false;
+        } else {
+            for candidate in &tools {
+                let name = &candidate.tool.schema().name;
+                let Some(expected_source) = inner.pending_live_selections.get(name).cloned() else {
+                    continue;
+                };
+                if !inner.active_tool_names.contains(name)
+                    || inner.selected_live_owners.contains_key(name)
+                {
+                    continue;
+                }
+                match (
+                    candidate.tool.live_registration_owner(),
+                    candidate.tool.live_registration_source(),
+                ) {
+                    (Some(owner), Some(source)) if source == expected_source => {
+                        inner.selected_live_owners.insert(name.clone(), owner);
+                        inner.pending_live_selections.remove(name);
+                    }
+                    (Some(_), _) | (None, _) => {
+                        // A rejected continuation must not match an unowned static binding.
+                        inner.pending_live_selections.remove(name);
+                        inner
+                            .active_tool_names
+                            .retain(|candidate| candidate != name);
+                    }
+                }
+            }
+        }
+        // Leave explicit lists intact, including temporarily absent names.
+        // snapshot_config intersects them with the registry. Pruning the last
+        // selected name here would turn a denial into legacy empty-means-all.
+        if inner.follow_tool_registry && !inner.active_tool_names.is_empty() {
+            inner.active_tool_names = discovery::defaults(&tools);
+        }
+        let retired = std::mem::replace(&mut inner.tools, tools);
+        drop(inner);
+        drop(retired);
+        Ok(())
+    }
+
+    /// Opt into rendering plugin hints only with a host-generated base prompt.
+    pub fn enable_live_prompts(&self, enabled: bool) {
+        self.inner.lock().unwrap().live_prompts = enabled;
+    }
+
+    /// Replace the tool registry, active selection and system prompt under one
+    /// `inner` lock, so an update cannot be observed half-applied (e.g. a run
+    /// admitted between [`Self::set_tools`] and [`Self::set_system_prompt`]).
+    /// Rejects closed harnesses and sealed exact resources like both setters.
+    pub async fn set_tools_and_system_prompt(
+        &self,
+        tools: Vec<HarnessTool>,
+        active_names: Option<Vec<String>>,
+        system_prompt: Option<String>,
+    ) -> HarnessResult<()> {
+        self.set_tools_and_prompt_policy(tools, active_names, system_prompt, false)
+            .await
+    }
+
+    /// Install the base prompt and opt in to per-run live hints atomically.
+    pub async fn set_tools_and_prompt_policy(
+        &self,
+        tools: Vec<HarnessTool>,
+        active_names: Option<Vec<String>>,
+        system_prompt: Option<String>,
+        live_prompts: bool,
+    ) -> HarnessResult<()> {
+        self.set_tools_and_prompt_with_continuations(
+            tools,
+            active_names,
+            system_prompt,
+            live_prompts,
+            &[],
+        )
+        .await
+    }
+
+    pub async fn set_tools_and_prompt_with_continuations(
+        &self,
+        tools: Vec<HarnessTool>,
+        active_names: Option<Vec<String>>,
+        system_prompt: Option<String>,
+        live_prompts: bool,
+        continue_live_selections: &[LiveSelectionContinuation],
+    ) -> HarnessResult<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        if inner.exact_resources {
+            return Err(HarnessError::io(
+                "exact resources are restart-required; tool registry mutation unsupported",
+            ));
+        }
+        let follow = active_names.is_none();
+        let active = active_names.unwrap_or_else(|| discovery::defaults(&tools));
+        let retired = std::mem::replace(&mut inner.tools, tools);
+        inner.select_tools(active, follow);
+        for continuation in continue_live_selections {
+            if inner.active_tool_names.contains(&continuation.name)
+                && !inner.selected_live_owners.contains_key(&continuation.name)
+            {
+                inner
+                    .pending_live_selections
+                    .insert(continuation.name.clone(), continuation.source.clone());
+            }
+        }
+        inner.system_prompt = system_prompt;
+        inner.live_prompts = live_prompts;
+        drop(inner);
+        drop(retired);
+        Ok(())
+    }
+
+    /// Commit only the controller's delta against the current registry. The
+    /// caller can validate schemas outside the lock, even during live updates.
+    pub fn update_client_tools(
+        &self,
+        previous: &[String],
+        incoming: Vec<HarnessTool>,
+        prompt_append: Option<String>,
+    ) -> HarnessResult<Vec<String>> {
+        self.update_client_tools_with_reservation(previous, incoming, prompt_append, || Ok(()))
+    }
+
+    /// Reserve controller names in the plugin registry as the last fallible
+    /// step under the Harness lock. The callback must not re-enter the Harness.
+    pub fn update_client_tools_with_reservation(
+        &self,
+        previous: &[String],
+        incoming: Vec<HarnessTool>,
+        prompt_append: Option<String>,
+        reserve: impl FnOnce() -> Result<(), String>,
+    ) -> HarnessResult<Vec<String>> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        if inner.exact_resources {
+            return Err(HarnessError::io(
+                "exact resources are restart-required; tool registry mutation unsupported",
+            ));
+        }
+        if inner.active_run.is_some() {
+            return Err(HarnessError::io(
+                "cannot configure external tools while a run is active",
+            ));
+        }
+        let mut tools = inner.tools.clone();
+        tools.retain(|t| !previous.contains(&t.tool.schema().name));
+        let mut active = inner.active_tool_names.clone();
+        active.retain(|name| !previous.contains(name));
+        for tool in &incoming {
+            let name = &tool.tool.schema().name;
+            if tools.iter().any(|t| t.tool.schema().name == *name) {
+                return Err(HarnessError::io(format!(
+                    "reserved external tool name: {name}"
+                )));
+            }
+            tools.push(tool.clone());
+            if !active.contains(name) {
+                active.push(name.clone());
+            }
+        }
+        if inner.follow_tool_registry {
+            active = discovery::defaults(&tools);
+        }
+        reserve().map_err(HarnessError::io)?;
+        // A controller update must not re-authorize a replaced live tool by name.
+        // Only a new explicit selection may change its pinned owner.
+        for tool in &incoming {
+            inner.selected_live_owners.remove(&tool.tool.schema().name);
+            inner
+                .pending_live_selections
+                .remove(&tool.tool.schema().name);
+        }
+        let retired = std::mem::replace(&mut inner.tools, tools);
+        inner.active_tool_names = active.clone();
+        inner.client_prompt_append = prompt_append;
+        drop(inner);
+        drop(retired);
+        Ok(active)
     }
 
     /// Replace the connection's tools and prompt contribution atomically. The
@@ -2810,10 +3341,10 @@ impl AgentHarness {
                 "exact resources are restart-required; tool registry mutation unsupported",
             ));
         }
-        let active = active_names
-            .unwrap_or_else(|| tools.iter().map(|t| t.tool.schema().name.clone()).collect());
+        let follow = active_names.is_none();
+        let active = active_names.unwrap_or_else(|| discovery::defaults(&tools));
         inner.tools = tools;
-        inner.active_tool_names = active;
+        inner.select_tools(active, follow);
         if let Some(append) = client_prompt {
             inner.client_prompt_append = append;
         }
@@ -2886,7 +3417,19 @@ impl AgentHarness {
     /// wiring churn. Abort and wait for any in-flight operation before switching;
     /// otherwise this rejects with `LaneBusy` and leaves the old session intact.
     pub async fn set_session(&self, session: Session) -> HarnessResult<()> {
+        let source = self.session_id();
+        let (_, binding) = self
+            .check_bound_operation(
+                "before_session_switch",
+                serde_json::json!({"targetSessionId":session.storage().metadata().id}),
+                CancellationToken::new(),
+            )
+            .await?;
         let _gate = self.message_writes.lock().await;
+        if source != self.session_id() || binding.is_some_and(|id| id != self.session.binding_id())
+        {
+            return Err(HarnessError::agent("session changed before admission"));
+        }
         {
             let inner = self.inner.lock().unwrap();
             if inner.closed {
@@ -3010,7 +3553,7 @@ impl AgentHarness {
         if inner.closed {
             return Err(HarnessError::closed());
         }
-        Ok(inner.system_prompt.clone())
+        Ok(inner.live_prompt())
     }
 
     // ---- B5d: reload mutation setters -------------------------------------
@@ -3041,6 +3584,7 @@ impl AgentHarness {
             return Err(HarnessError::io("exact resources are restart-required"));
         }
         inner.system_prompt = prompt;
+        inner.live_prompts = false;
         Ok(())
     }
 
@@ -3180,6 +3724,15 @@ impl AgentHarness {
         &self,
         kind: OperationKind,
     ) -> HarnessResult<(String, CancellationToken, Arc<tokio::sync::Notify>)> {
+        self.acquire_slot_locked(kind, false)
+    }
+
+    // Tool RPCs reserve the same lane but have no model turn to settle.
+    fn acquire_slot_locked(
+        &self,
+        kind: OperationKind,
+        direct_tool: bool,
+    ) -> HarnessResult<(String, CancellationToken, Arc<tokio::sync::Notify>)> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err(HarnessError::closed());
@@ -3218,9 +3771,10 @@ impl AgentHarness {
         let execution = inner
             .execution_observer
             .clone()
-            .filter(|_| self.lane == "main")
+            .filter(|_| !direct_tool && self.lane == "main")
             .map(|observer| crate::execution::ExecutionLease::new(observer, &self.lane));
         inner.active_run = Some(ActiveRun {
+            direct_tool,
             preserve_injected_queues: false,
             active_prompt_attempt: None,
             finishing: false,
@@ -3397,7 +3951,10 @@ impl AgentHarness {
         kind: QueueKind,
     ) -> HarnessResult<QueueResult> {
         let message = self.expand_resource_input(message, None).await;
+        let (message, checked_binding) =
+            self.check_input(message, &CancellationToken::new()).await?;
         let gate = self.message_writes.clone().lock_owned().await;
+        self.check_input_binding(checked_binding.as_deref())?;
         self.enqueue_message_locked(message, kind, gate, None).await
     }
 
@@ -3417,6 +3974,16 @@ impl AgentHarness {
                 let inner = harness.inner.lock().unwrap();
                 if inner.closed {
                     return Err(HarnessError::closed());
+                }
+                if matches!(kind, QueueKind::Steer | QueueKind::FollowUp)
+                    && inner
+                        .active_run
+                        .as_ref()
+                        .is_some_and(|run| run.direct_tool && run.lane == harness.lane)
+                {
+                    return Err(HarnessError::agent(
+                        "cannot queue a prompt for a direct tool call",
+                    ));
                 }
                 let queue = match kind {
                     QueueKind::Steer => Arc::clone(&inner.steering_queue),
@@ -3562,15 +4129,25 @@ impl AgentHarness {
             .collect())
     }
 
+    fn has_tool_policy(hooks: Option<&dyn rpi_ai::ProviderHooks>) -> bool {
+        hooks.is_some_and(|hooks| hooks.has_execution_hook("before_tool_call"))
+    }
+
     /// Startup repair must never bypass a host authorization hook or wait for
     /// an interactive UI before it exists. Unknown outcomes are safe to report;
     /// any new execution can be requested through the normal authorized loop.
     fn recovery_tools(&self) -> Vec<HarnessTool> {
-        let inner = self.inner.lock().unwrap();
-        if inner.before_tool_call.is_some() {
+        let (tools, hooks) = {
+            let inner = self.inner.lock().unwrap();
+            if inner.before_tool_call.is_some() {
+                return Vec::new();
+            }
+            (inner.tools.clone(), inner.provider_hooks.clone())
+        };
+        if Self::has_tool_policy(hooks.as_deref()) {
             Vec::new()
         } else {
-            inner.tools.clone()
+            tools
         }
     }
 
@@ -4230,20 +4807,8 @@ impl AgentHarness {
             parent_signal: inner.active_run.as_ref().map(|run| run.signal.clone()),
             model: inner.model.clone(),
             thinking_level: inner.model.clamp_thinking_level(inner.thinking_level),
-            active_tool_names: if !inner.exact_resources && inner.active_tool_names.is_empty() {
-                inner
-                    .tools
-                    .iter()
-                    .map(|t| t.tool.schema().name.clone())
-                    .collect()
-            } else {
-                inner
-                    .active_tool_names
-                    .iter()
-                    .filter(|name| inner.tools.iter().any(|t| t.tool.schema().name == **name))
-                    .cloned()
-                    .collect()
-            },
+            active_tool_names: inner.effective_tool_names(),
+            live_prompts: inner.live_prompts,
             tools: inner.tools.clone(),
             system_prompt: inner.system_prompt.clone(),
             client_prompt_append: inner.client_prompt_append.clone(),
@@ -4751,10 +5316,37 @@ impl AgentHarness {
         // decoder by dropping a pre-admission prompt. Bridge the lease through
         // preparation; the admitted loop installs its own run-ID-checked lease.
         let admission = self.acquire_run(OperationKind::Run).await?;
-        let _preparation_lease = ActiveRunLease {
+        let lease = ActiveRunLease {
             harness: self,
             run_id: admission.0.clone(),
         };
+        self.prepare_and_run(prompts, admission, lease).await
+    }
+
+    /// Reserve an idle lane before returning the ID. The returned future owns
+    /// the lease even if the caller drops it before the first poll.
+    pub async fn admit_idle_prompt(
+        &self,
+        message: AgentMessage,
+    ) -> HarnessResult<(String, BoxFuture<'_, HarnessResult<RunResult>>)> {
+        let admission = self.acquire_run(OperationKind::Run).await?;
+        let run_id = admission.0.clone();
+        let lease = ActiveRunLease {
+            harness: self,
+            run_id: run_id.clone(),
+        };
+        Ok((
+            run_id,
+            Box::pin(self.prepare_and_run(vec![message], admission, lease)),
+        ))
+    }
+
+    async fn prepare_and_run(
+        &self,
+        prompts: Vec<AgentMessage>,
+        admission: (String, CancellationToken, Arc<tokio::sync::Notify>),
+        _preparation_lease: ActiveRunLease<'_>,
+    ) -> HarnessResult<RunResult> {
         let mut normalized = Vec::with_capacity(prompts.len());
         for prompt in prompts {
             if admission.1.is_cancelled() {
@@ -4763,6 +5355,7 @@ impl AgentHarness {
                 ));
             }
             let prompt = self.expand_resource_input(prompt, Some(&admission.1)).await;
+            let (prompt, _) = self.check_input(prompt, &admission.1).await?;
             normalized.push(normalize_user_images(prompt).await?);
         }
         // Await an already-started decoder even on abort, but never persist or
@@ -4874,14 +5467,37 @@ impl AgentHarness {
         message: AgentMessage,
         queue: QueueKind,
     ) -> HarnessResult<QueueResult> {
+        self.queue_for_attempt(message, queue, None).await
+    }
+
+    /// Match the caller's run under the same write gate as the attempt ID.
+    /// The queued entry expires with that attempt and cannot wake a successor.
+    pub async fn queue_prompt_if_current(
+        &self,
+        message: AgentMessage,
+        queue: QueueKind,
+        run_id: &str,
+    ) -> HarnessResult<QueueResult> {
+        self.queue_for_attempt(message, queue, Some(run_id)).await
+    }
+
+    async fn queue_for_attempt(
+        &self,
+        message: AgentMessage,
+        queue: QueueKind,
+        expected: Option<&str>,
+    ) -> HarnessResult<QueueResult> {
         if !matches!(queue, QueueKind::Steer | QueueKind::FollowUp) {
             return Err(HarnessError::agent(
                 "Expected a steering or follow-up queue",
             ));
         }
         let message = self.expand_resource_input(message, None).await;
+        let (message, checked_binding) =
+            self.check_input(message, &CancellationToken::new()).await?;
         let message = normalize_user_images(message).await?;
         let gate = self.message_writes.clone().lock_owned().await;
+        self.check_input_binding(checked_binding.as_deref())?;
         let attempt = self
             .inner
             .lock()
@@ -4891,6 +5507,9 @@ impl AgentHarness {
             .filter(|active| {
                 active.lane == self.lane
                     && active.kind == OperationKind::Run
+                    && expected.is_none_or(|id| {
+                        id == active.run_id && !active.direct_tool && !active.finishing
+                    })
                     && !active.preserve_injected_queues
                     && !active.signal.is_cancelled()
             })
@@ -4914,8 +5533,10 @@ impl AgentHarness {
             ));
         }
         let message = self.expand_resource_input(message, Some(cancel)).await;
+        let (message, checked_binding) = self.check_input(message, cancel).await?;
         let message = normalize_user_images(message).await?;
         let gate = self.message_writes.clone().lock_owned().await;
+        self.check_input_binding(checked_binding.as_deref())?;
         let run_id = {
             let inner = self.inner.lock().unwrap();
             if cancel.is_cancelled()
@@ -4924,6 +5545,13 @@ impl AgentHarness {
                 return Err(HarnessError::agent("Operation aborted before admission"));
             }
             if let Some(active) = &inner.active_run {
+                // A direct tool holds the lane without a model loop. No turn
+                // could consume a message enqueued against this slot.
+                if active.direct_tool {
+                    return Err(HarnessError::agent(
+                        "cannot stream a prompt to a direct tool call",
+                    ));
+                }
                 if active.lane != self.lane || active.kind != OperationKind::Run {
                     return Err(HarnessError::lane_busy(
                         self.lane.clone(),
@@ -5218,12 +5846,15 @@ impl AgentHarness {
 
         let snap = self.snapshot_config()?;
         let build_opts = Self::build_opts(&snap.entry_projectors, &snap.entry_transforms);
-        let estimate_usage =
-            if build_opts.entry_transforms.is_empty() && build_opts.entry_projectors.is_empty() {
-                estimate_default_context_tokens
-            } else {
-                estimate_context_tokens
-            };
+        let estimate_usage = if snap.provider_hooks.as_ref().is_some_and(|h| {
+            h.has_execution_hook("transform_context") || h.has_execution_hook("context_source")
+        }) {
+            crate::compaction::tokens::estimate_stored_context
+        } else if build_opts.entry_transforms.is_empty() && build_opts.entry_projectors.is_empty() {
+            estimate_default_context_tokens
+        } else {
+            estimate_context_tokens
+        };
         if snap.models.is_empty() {
             let mut outcome = HarnessRunOutcome::Failed {
                 leaf_id: String::new(),
@@ -5295,7 +5926,8 @@ impl AgentHarness {
                             let _progress = crate::events::CompactionProgressGuard::new(
                                 &self.bus, &self.lane, false,
                             );
-                            compact(&prep, &llm_opts).await
+                            self.compact_prepared(&run_id, false, &prep, &llm_opts)
+                                .await
                         } {
                             Ok(result) => {
                                 let _ = self
@@ -5344,13 +5976,28 @@ impl AgentHarness {
             let path = self.branch_path_oldest_first(None).await?;
             build_session_context_owned(path, &build_opts)
         };
-        let system_prompt = Self::compose_prompt(
+        let mut system_prompt = Self::compose_prompt(
             snap.system_prompt.as_deref(),
             snap.client_prompt_append.as_deref(),
             &snap.resources,
             &snap.active_tool_names,
         );
-        let tools = Self::active_tools(&snap.tools, &snap.active_tool_names);
+        if snap.live_prompts {
+            discovery::append_prompt(
+                &mut system_prompt,
+                snap.tools.iter().filter(|t| {
+                    !discovery::deferred(t)
+                        && snap.active_tool_names.contains(&t.tool.schema().name)
+                }),
+            );
+        }
+        let mut tools = Self::active_tools(&snap.tools, &snap.active_tool_names);
+        let discovery = discovery::prepare(
+            &mut tools,
+            &snap.tools,
+            &snap.active_tool_names,
+            snap.live_prompts,
+        );
 
         let mut agent_context = AgentContext {
             system_prompt,
@@ -5489,6 +6136,9 @@ impl AgentHarness {
         }
         // Shared fail-closed exit for execution checkpoints and context writes.
         let context_write_error = Arc::new(Mutex::new(None));
+        // A policy denial is terminal. Unlike a failed journal write, it must
+        // settle already executed tools and close the run without recovery.
+        let summary_rejection = Arc::new(Mutex::new(None));
         agent_context.tools = agent_context
             .tools
             .into_iter()
@@ -5524,6 +6174,7 @@ impl AgentHarness {
                 let compaction_signal = signal.clone();
                 let compaction_run_id = run_id.clone();
                 let compaction_error = Arc::clone(&context_write_error);
+                let rejection = Arc::clone(&summary_rejection);
                 if enabled && model.context_window > 0 && provider.is_some() {
                     let cut_for_hook = Arc::clone(&post_compaction_cut);
                     Some(Arc::new(move |ctx: ShouldStopAfterTurnContext<'_>| -> BoxFuture<'static, Option<rpi_agent::AgentLoopTurnUpdate>> {
@@ -5539,6 +6190,7 @@ impl AgentHarness {
                         let stream_options = stream_options.clone();
                         let compaction_run_id = compaction_run_id.clone();
                         let compaction_error = Arc::clone(&compaction_error);
+                        let rejection=Arc::clone(&rejection);
                         let context = ctx.context.clone();
                         let new_messages_len = ctx.new_messages.len();
                         Box::pin(async move {
@@ -5555,8 +6207,21 @@ impl AgentHarness {
                                 message: message.clone(), terminate: None,
                             })).collect();
                             let prep = match prepare_compaction(&entries, settings) { Ok(Some(p)) => p, _ => return None };
-                            let opts = CompactionLlmOptions { provider, model: model.clone(), api_key: None, signal: compaction_signal, thinking_level: None, retry: None, custom_instructions: None, stream_options };
-                            let result = match { let _progress = crate::events::CompactionProgressGuard::new(&harness.bus, &harness.lane, false); compact(&prep, &opts).await } { Ok(r) => r, Err(_) => return None };
+                            let opts = CompactionLlmOptions { provider, model: model.clone(), api_key: None, signal: compaction_signal.clone(), thinking_level: None, retry: None, custom_instructions: None, stream_options };
+                            let result = {
+                                let _progress = crate::events::CompactionProgressGuard::new(&harness.bus, &harness.lane, false);
+                                match harness.extension_summary(&compaction_run_id,false,&prep,&opts).await {
+                                    Ok(Some(result)) => result,
+                                    Ok(None) => compact(&prep,&opts).await.ok()?,
+                                    Err(error) => {
+                                        if !compaction_signal.is_cancelled() {
+                                            rejection.lock().unwrap().get_or_insert(error.message);
+                                            compaction_signal.cancel();
+                                        }
+                                        return None;
+                                    }
+                                }
+                            };
                             // Mid-loop compaction fires because the turn pushed the
                             // context over the threshold.
                             if harness.persist_compaction_entry(&compaction_run_id, &result, CompactionReason::Threshold).await.is_err() { return None; }
@@ -5643,6 +6308,17 @@ impl AgentHarness {
             signal.clone(),
             Arc::clone(&context_write_error),
         ));
+        if let Some(discovery) = discovery.clone() {
+            config.after_tool_results = Some(
+                discovery.bind(
+                    &mut agent_context.tools,
+                    config
+                        .after_tool_results
+                        .take()
+                        .expect("installed context boundary"),
+                ),
+            );
+        }
         config.prepare_next_turn = Some(self.context_boundary_hook(
             None,
             Arc::clone(&settle_state),
@@ -5706,11 +6382,16 @@ impl AgentHarness {
         let result = loop {
             // An attempt owns its history. A retry reloads the durable branch
             // below, so retaining a deep copy of these messages is unnecessary.
-            let attempt_context = AgentContext {
+            let mut attempt_context = AgentContext {
                 system_prompt: agent_context.system_prompt.clone(),
                 messages: std::mem::take(&mut agent_context.messages),
                 tools: agent_context.tools.clone(),
             };
+            if retry_attempt > 0 {
+                if let Some(run) = &discovery {
+                    run.restore(&mut attempt_context);
+                }
+            }
             // Entering from an assistant runs that message's tools as its very
             // first action, which is exactly why it is never retried (see below).
             let attempt_result = if from_assistant {
@@ -5943,6 +6624,26 @@ impl AgentHarness {
             }
         };
 
+        let rejection = summary_rejection.lock().unwrap().take();
+        if let Some(message) = rejection {
+            let leaf_id = self
+                .session
+                .view(&self.lane)
+                .get_leaf_id()
+                .await
+                .map_err(session_to_harness_err)?
+                .unwrap_or_default();
+            outcome = HarnessRunOutcome::Failed {
+                leaf_id,
+                error: OperationError {
+                    code: "compaction_failed".into(),
+                    message,
+                },
+                final_entry_id: None,
+                final_message: None,
+            };
+        }
+
         // Suspended operations remain open; all terminal paths share one ACK.
         self.finish_run_result(&run_id, &mut outcome).await?;
 
@@ -5978,6 +6679,65 @@ impl AgentHarness {
         Ok(())
     }
 
+    async fn compact_prepared(
+        &self,
+        run_id: &str,
+        manual: bool,
+        prep: &crate::compaction::CompactionPreparation,
+        opts: &CompactionLlmOptions,
+    ) -> Result<crate::compaction::CompactResult, crate::compaction::CompactionError> {
+        match self.extension_summary(run_id, manual, prep, opts).await? {
+            Some(result) => Ok(result),
+            None => compact(prep, opts).await,
+        }
+    }
+
+    async fn extension_summary(
+        &self,
+        run_id: &str,
+        manual: bool,
+        prep: &crate::compaction::CompactionPreparation,
+        opts: &CompactionLlmOptions,
+    ) -> Result<Option<crate::compaction::CompactResult>, crate::compaction::CompactionError> {
+        use crate::compaction::{serialize_conversation, CompactionError};
+        if !manual {
+            let event =
+                serde_json::json!({"runId":run_id,"reason":"threshold","customInstructions":null});
+            self.check_operation("before_compact", event, opts.signal.clone())
+                .await
+                .map_err(|e| CompactionError::summarization_failed(e.to_string()))?;
+        }
+        let hooks = self.inner.lock().unwrap().provider_hooks.clone();
+        if hooks.is_some_and(|h| h.has_execution_hook("custom_compaction")) {
+            let render = |messages: &[AgentMessage]| {
+                serialize_conversation(&harness_convert_to_llm(messages.to_vec()))
+            };
+            let event = serde_json::json!({
+                "runId":run_id,"reason":if manual{"manual"}else{"threshold"},
+                "tokensBefore":prep.tokens_before,"retainedCount":prep.retained_tail.len(),
+                "reserveTokens":prep.settings.reserve_tokens,"keepRecentTokens":prep.settings.keep_recent_tokens,
+                "customInstructions":opts.custom_instructions,"previousSummary":prep.previous_summary,
+                "history":render(&prep.messages_to_summarize),"splitTurn":prep.is_split_turn,
+                "turnPrefix":render(&prep.turn_prefix_messages)
+            });
+            let decision = self
+                .check_operation("custom_compaction", event, opts.signal.clone())
+                .await
+                .map_err(|e| CompactionError::summarization_failed(e.to_string()))?;
+            if opts.signal.is_cancelled() {
+                return Err(CompactionError::aborted("compaction cancelled"));
+            }
+            if let Some(serde_json::Value::String(summary)) = decision {
+                return crate::compaction::compaction::custom_summary(prep, summary).map(Some);
+            } else if decision.is_some() {
+                return Err(CompactionError::summarization_failed(
+                    "expected a summary string",
+                ));
+            }
+        }
+        Ok(None)
+    }
+
     /// Explicit compaction. Drives `prepare_compaction` + `compact` and
     /// persists the result entry. Opted-in journal validation happens under the
     /// active-run lease, before native recovery, intent writes or provider calls.
@@ -5991,6 +6751,11 @@ impl AgentHarness {
             run_id: run_id.clone(),
         };
         self.validate_native_durable_current().await?;
+        let event = serde_json::json!({
+            "runId": run_id, "reason": "manual", "customInstructions": custom_instructions
+        });
+        self.check_operation("before_compact", event, signal.clone())
+            .await?;
         let recovery_tools = self.recovery_tools();
         self.mark_execution_recovery();
         // `true`: a run starting here retries through its own retry loop, so a
@@ -6085,7 +6850,7 @@ impl AgentHarness {
                         let _progress = crate::events::CompactionProgressGuard::new(
                             &self.bus, &self.lane, true,
                         );
-                        compact(&prep, &llm_opts).await
+                        self.compact_prepared(&run_id, true, &prep, &llm_opts).await
                     } {
                         Ok(result) => {
                             let entry = self
@@ -6163,6 +6928,7 @@ struct ConfigSnapshot {
     model: Model,
     thinking_level: ThinkingLevel,
     active_tool_names: Vec<String>,
+    live_prompts: bool,
     tools: Vec<HarnessTool>,
     system_prompt: Option<String>,
     // Child harnesses inherit the host prompt, while only this session's
@@ -6316,7 +7082,19 @@ impl AgentLane for AgentHarness {
         _custom_instructions: Option<&str>,
         _label: Option<&str>,
     ) -> HarnessResult<NavigationResult> {
+        let event = serde_json::json!({
+            "targetId":target_id, "summarize":_summarize, "label":_label,
+            "customInstructions":_custom_instructions
+        });
+        let source = self.session_id();
+        let (_, binding) = self
+            .check_bound_operation("before_session_tree", event, CancellationToken::new())
+            .await?;
         let _gate = self.message_writes.lock().await;
+        if source != self.session_id() || binding.is_some_and(|id| id != self.session.binding_id())
+        {
+            return Err(HarnessError::agent("session changed before admission"));
+        }
         let require_native_durable = {
             let inner = self.inner.lock().unwrap();
             if inner.closed {
@@ -6632,7 +7410,7 @@ impl AgentLane for AgentHarness {
                 "set_active_tools unsupported with exact resources; changes require a new session and restart",
             ));
         }
-        inner.active_tool_names = names;
+        inner.select_tools(names, false);
         Ok(())
     }
 
@@ -6996,7 +7774,7 @@ impl AgentLane for LaneHandle {
                 "set_active_tools unsupported with exact resources; changes require a new session and restart",
             ));
         }
-        inner.active_tool_names = names;
+        inner.select_tools(names, false);
         Ok(())
     }
 
@@ -7120,6 +7898,10 @@ mod binding_retirement_tests;
 #[cfg(test)]
 #[path = "agent_harness/image_normalization_tests.rs"]
 mod image_normalization_tests;
+#[cfg(test)]
+#[path = "agent_harness/tool_prompt_apply_tests.rs"]
+mod tool_prompt_apply_tests;
+
 #[cfg(test)]
 mod admission_window_tests {
     use super::*;
@@ -8369,6 +9151,109 @@ mod unsaved_isolation_tests {
         AgentHarness::create(options).await.unwrap()
     }
 
+    struct SessionPolicy {
+        pause: bool,
+    }
+
+    impl rpi_ai::ProviderHooks for SessionPolicy {
+        fn has_execution_hook(&self, kind: &str) -> bool {
+            matches!(
+                kind,
+                "before_input" | "before_session_tree" | "before_session_switch"
+            )
+        }
+
+        fn execution_hook<'a>(
+            &'a self,
+            _: &'static str,
+            event: serde_json::Value,
+            _: CancellationToken,
+        ) -> rpi_ai::provider::ProviderHookFuture<'a, Result<Option<serde_json::Value>, String>>
+        {
+            assert_eq!(event["sessionId"], "a");
+            Box::pin(async move {
+                if self.pause {
+                    tokio::task::yield_now().await;
+                }
+                Ok(None)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_policy_and_input_reject_a_round_trip_to_the_same_session() {
+        let harness = harness_on("a").await;
+        harness
+            .set_provider_hooks(Some(Arc::new(SessionPolicy { pause: true })))
+            .await
+            .unwrap();
+        let signal = CancellationToken::new();
+        let mut policy = Box::pin(harness.check_operation(
+            "before_session_tree",
+            serde_json::json!({}),
+            signal.clone(),
+        ));
+        let mut input = Box::pin(harness.check_input(
+            AgentMessage::User(rpi_ai::types::UserMessage::new("stale", 0)),
+            &signal,
+        ));
+        assert!(futures::poll!(&mut policy).is_pending());
+        assert!(futures::poll!(&mut input).is_pending());
+        let original = Session::new(harness.session.storage(), None);
+        harness.set_provider_hooks(None).await.unwrap();
+        harness.set_session(session("b")).await.unwrap();
+        harness.set_session(original).await.unwrap();
+        assert!(policy
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("session changed during policy check"));
+        assert!(input
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("session changed during input check"));
+    }
+
+    #[tokio::test]
+    async fn admission_rechecks_policy_and_input_binding_after_waiting_for_writes() {
+        let harness = harness_on("a").await;
+        harness
+            .set_provider_hooks(Some(Arc::new(SessionPolicy { pause: false })))
+            .await
+            .unwrap();
+        let gate = harness.message_writes.lock().await;
+        let mut switch = Box::pin(harness.set_session(session("c")));
+        let mut tree = Box::pin(harness.navigate_tree(None, false, None, None));
+        let mut steer = Box::pin(harness.steer(AgentMessage::User(
+            rpi_ai::types::UserMessage::new("stale", 0),
+        )));
+        assert!(futures::poll!(&mut switch).is_pending());
+        assert!(futures::poll!(&mut tree).is_pending());
+        assert!(futures::poll!(&mut steer).is_pending());
+        // Simulate switching while the gate is held, after policy returned.
+        let original = Session::new(harness.session.storage(), None);
+        harness.session.rebind_to(&session("b"));
+        harness.session.rebind_to(&original);
+        drop(gate);
+        assert!(switch
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("session changed before admission"));
+        assert!(tree
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("session changed before admission"));
+        assert!(steer
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("session changed during input check"));
+        assert!(harness.queued_messages().await.unwrap().is_empty());
+    }
+
     /// Recovery copies are scoped by session and lane. The vector is
     /// harness-wide and outlives `set_session` switches, so an unscoped reader
     /// would export session A's refused content as part of session B — the
@@ -8709,18 +9594,7 @@ mod recorded_recovery_tests {
         partial
     }
 
-    #[tokio::test]
-    async fn recovery_repairs_a_partial_tool_batch_behind_extension_entries() {
-        let session = empty_session();
-        let mut partial = partial_with(serde_json::json!({
-            "type": "toolCall", "id": "call-1", "name": "shell", "arguments": {}
-        }));
-        partial.content.push(
-            serde_json::from_value(serde_json::json!({
-                "type": "toolCall", "id": "call-2", "name": "shell", "arguments": {}
-            }))
-            .unwrap(),
-        );
+    async fn start_tool_batch(session: &Session, partial: AssistantMessage) {
         session
             .append_record(LaneRecord::OperationStarted(OperationStartedRecord {
                 base: RecordBase {
@@ -8752,6 +9626,56 @@ mod recorded_recovery_tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_respects_provider_tool_policy_at_startup_and_on_resume() {
+        struct Policy(&'static str);
+        impl rpi_ai::ProviderHooks for Policy {
+            fn has_execution_hook(&self, kind: &str) -> bool {
+                kind == self.0
+            }
+        }
+        for (kind, expected) in [("before_tool_call", 0), ("before_input", 1)] {
+            let session = empty_session();
+            let partial = partial_with(serde_json::json!({
+                "type": "toolCall", "id": "call-1", "name": "shell", "arguments": {}
+            }));
+            start_tool_batch(&session, partial).await;
+            session
+                .append_record(LaneRecord::ToolStarted(
+                    safe_record("call-1").remove("call-1").unwrap(),
+                ))
+                .await
+                .unwrap();
+            let executions = Arc::new(AtomicUsize::new(0));
+            let harness = AgentHarness::create(AgentHarnessOptions {
+                session,
+                allow_existing_session: true,
+                tools: shell_tool(&executions),
+                provider_hooks: Some(Arc::new(Policy(kind))),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            assert_eq!(executions.load(Ordering::SeqCst), expected, "{kind}");
+            assert_eq!(harness.recovery_tools().len(), expected, "{kind}");
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_repairs_a_partial_tool_batch_behind_extension_entries() {
+        let session = empty_session();
+        let mut partial = partial_with(serde_json::json!({
+            "type": "toolCall", "id": "call-1", "name": "shell", "arguments": {}
+        }));
+        partial.content.push(
+            serde_json::from_value(serde_json::json!({
+                "type": "toolCall", "id": "call-2", "name": "shell", "arguments": {}
+            }))
+            .unwrap(),
+        );
+        start_tool_batch(&session, partial).await;
         let outcome = crate::frame_progress::UnknownToolOutcome {
             tool_call_id: "call-1".into(),
             tool_name: "shell".into(),
@@ -9034,3 +9958,5 @@ mod compaction_tests {
         assert_eq!(harness.compaction_settings(), base);
     }
 }
+
+mod direct_tool;

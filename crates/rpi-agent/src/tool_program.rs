@@ -55,6 +55,16 @@ pub fn nested_parent() -> Option<NestedParent> {
 pub fn current() -> Option<Arc<ToolProgram>> {
     CURRENT.try_with(Clone::clone).ok()
 }
+/// True only inside the selected native child of a host-recognized CodeMode entry.
+/// An ordinary program calling CodeMode cannot delegate this privilege.
+pub fn is_codemode_child(name: &str) -> bool {
+    CURRENT
+        .try_with(|program| {
+            program.code_child && program.ancestors.last().is_some_and(|n| n == name)
+        })
+        .unwrap_or(false)
+}
+
 pub(crate) async fn scope<F: Future>(capability: Arc<ToolProgram>, future: F) -> F::Output {
     CURRENT.scope(capability, future).await
 }
@@ -91,15 +101,19 @@ pub struct ToolProgram {
     tree_active: Arc<Semaphore>,
     result_bytes: Arc<Semaphore>,
     ordered: bool,
+    code_entry: bool,
+    code_child: bool,
     terminated: AtomicBool,
     progress: Arc<Progress>,
     pub(crate) signal: CancellationToken,
 }
 impl ToolProgram {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn capture(
         context: &Arc<AgentContext>,
         assistant: &Arc<AssistantMessage>,
         call: &ToolCall,
+        selected: &dyn crate::AgentTool,
         config: &AgentLoopConfig,
         signal: CancellationToken,
         on_update: Arc<dyn Fn(crate::ToolResultPartial) + Send + Sync>,
@@ -151,11 +165,13 @@ impl ToolProgram {
                 .as_ref()
                 .map(|p| p.result_bytes.clone())
                 .unwrap_or_else(|| Arc::new(Semaphore::new(results::TREE_BYTES))),
+            // Only a top-level, host-recognized entry gets the code-only tools.
+            // A nested program (even another CodeMode invocation) cannot inherit them.
+            code_entry: previous.is_none() && selected.is_codemode_entry(),
+            code_child: previous.as_ref().is_some_and(|parent| parent.code_entry)
+                && selected.codemode_only(),
             ordered: config.tool_execution == ToolExecutionMode::Sequential
-                || context.tools.iter().any(|t| {
-                    t.schema().name == call.name
-                        && t.execution_mode() == ToolExecutionMode::Sequential
-                }),
+                || selected.execution_mode() == ToolExecutionMode::Sequential,
             state: Mutex::default(),
             serial: RwLock::new(()),
             active: Arc::new(Semaphore::new(8)),
@@ -173,11 +189,15 @@ impl ToolProgram {
             signal,
         })
     }
+    pub(crate) fn permits(&self, tool: &dyn crate::AgentTool) -> bool {
+        !tool.codemode_only() || (self.code_entry && tool.is_current())
+    }
     /// Effective names, including this tool, for the existing names-only action.
     pub fn active_tool_names(&self) -> Vec<String> {
         self.context
             .tools
             .iter()
+            .filter(|t| self.permits(t.as_ref()))
             .map(|t| t.schema().name.clone())
             .collect()
     }
@@ -231,7 +251,9 @@ impl ToolProgram {
                     .context
                     .tools
                     .iter()
-                    .filter(|t| !self.ancestors.contains(&t.schema().name))
+                    .filter(|t| {
+                        self.permits(t.as_ref()) && !self.ancestors.contains(&t.schema().name)
+                    })
                     .collect();
                 if tools.len() > 4096 {
                     return Err("tool catalog exceeds 4096 entries".into());
@@ -270,7 +292,7 @@ impl ToolProgram {
                     .context
                     .tools
                     .iter()
-                    .find(|t| t.schema().name == name)
+                    .find(|t| t.schema().name == name && self.permits(t.as_ref()))
                     .ok_or("tool is not in the effective active subset")?;
                 let sequential = self.config.tool_execution == ToolExecutionMode::Sequential
                     || tool.execution_mode() == ToolExecutionMode::Sequential;
@@ -430,6 +452,7 @@ impl ToolProgram {
                                         &call,
                                         &config,
                                         &emit,
+                                        Some(&this),
                                     ),
                                 ),
                             );

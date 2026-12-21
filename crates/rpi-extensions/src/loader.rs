@@ -84,6 +84,7 @@ pub struct LoadedPlugin {
     pub library: std::mem::ManuallyDrop<Library>,
     /// Where it was loaded from (for diagnostics).
     pub path: PathBuf,
+    event_path: Option<PathBuf>,
     /// ABI version (always [`RPI_PLUGIN_ABI_VERSION_UNIFIED`] for plugins
     /// loaded by this version of the loader).
     pub abi_version: u32,
@@ -108,6 +109,9 @@ impl LoadedPlugin {
     /// Reject new background work and cancel existing work without waiting.
     pub fn begin_shutdown(&self) {
         if let Some(bridge) = &self.action_bridge {
+            bridge.commands.close();
+            bridge.plugin_events.close();
+            bridge.services.close();
             bridge.retire_live_tools();
         }
         if let Some(api) = &self.host_api {
@@ -119,6 +123,9 @@ impl LoadedPlugin {
 impl Drop for LoadedPlugin {
     fn drop(&mut self) {
         if let Some(bridge) = &self.action_bridge {
+            bridge.commands.close();
+            bridge.plugin_events.close();
+            bridge.services.close();
             bridge.retire_live_tools();
         }
         // The last keepalive has gone: all FFI calls and plugin-owned string
@@ -283,6 +290,7 @@ fn load_one_owned(
     let library = open_library(path, module)?;
     register_library(
         path,
+        None,
         library,
         diagnostics,
         action_bridge,
@@ -300,6 +308,7 @@ fn open_library(path: &Path, module: &Path) -> Result<Library, PluginLoadError> 
 
 fn register_library(
     path: &Path,
+    identity: Option<&Path>,
     library: Library,
     diagnostics: Arc<dyn PluginDiagnostics>,
     action_bridge: Option<Arc<ActionBridge>>,
@@ -311,6 +320,7 @@ fn register_library(
     // failure. OS library close errors must not bypass cleanup evidence.
     let abi_version = RPI_PLUGIN_ABI_VERSION_UNIFIED;
     let mut loaded = LoadedPlugin {
+        event_path: None,
         action_bridge: None,
         library: std::mem::ManuallyDrop::new(library),
         path: path.clone(),
@@ -351,10 +361,19 @@ fn register_library(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "<unknown-plugin>".to_string());
 
+    // Host-derived provenance: the canonical library path survives reloads of
+    // the same file while distinguishing another library claiming a tool name.
+    // Never assign provenance from a lossy display name or by resolving a
+    // symlink a second time after the loader has already selected its image.
+    let source_identity = identity
+        .and_then(Path::to_str)
+        .unwrap_or_default()
+        .to_owned();
     // 3. Build a fresh registry + HostApi + vtable for this plugin.
     let host_api = match action_bridge {
-        Some(bridge) => HostApi::with_action_bridge(
+        Some(bridge) => HostApi::with_action_bridge_source(
             plugin_name.clone(),
+            source_identity,
             registry,
             Arc::clone(&diagnostics),
             bridge,
@@ -683,6 +702,83 @@ impl ExtensionSession {
         self.snapshot.as_deref()
     }
 
+    fn routable_plugins(&self) -> impl Iterator<Item = (&Path, &Arc<ActionBridge>)> {
+        self.keepalive.plugins.iter().filter_map(|plugin| {
+            Some((
+                plugin.event_path.as_deref()?,
+                plugin.action_bridge.as_ref()?,
+            ))
+        })
+    }
+
+    /// Activate explicitly granted routes only after this load commits. The
+    /// lookup uses retained registrations, never a plugin-supplied name.
+    pub fn activate_plugin_events(
+        &self,
+        routes: &[crate::PluginEventRoute],
+        context: crate::ToolCallContext,
+    ) -> Result<(), String> {
+        let Some(snapshot) = self.snapshot() else {
+            return Ok(());
+        };
+        crate::plugin_events::activate(
+            self.routable_plugins(),
+            routes,
+            &self.keepalive,
+            snapshot.active_flag(),
+            context,
+        )
+    }
+
+    /// Activate explicitly granted routes only after this load commits. The
+    /// lookup uses retained registrations, never a plugin-supplied name.
+    pub fn activate_plugin_services(
+        &self,
+        routes: &[crate::PluginServiceRoute],
+        context: crate::ToolCallContext,
+    ) -> Result<(), String> {
+        let Some(snapshot) = self.snapshot() else {
+            return Ok(());
+        };
+        crate::plugin_services::activate(
+            self.routable_plugins(),
+            routes,
+            &self.keepalive,
+            snapshot.active_flag(),
+            context,
+        )
+    }
+
+    /// Install user-approved command namespaces after resources and tools commit.
+    pub fn activate_live_commands(
+        &self,
+        grants: &[crate::LiveCommandGrant],
+        reserved: Vec<String>,
+        context: crate::ToolCallContext,
+    ) -> Result<(), String> {
+        if let Some(snapshot) = self.snapshot() {
+            crate::live_commands::activate(
+                self.routable_plugins(),
+                grants,
+                reserved,
+                &self.keepalive,
+                snapshot,
+                context,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Resolve the actual loaded artifact for one active registration, never a
+    /// plugin-supplied display name or a filename match.
+    pub fn live_owner_path(&self, owner: u64) -> Option<&Path> {
+        self.keepalive
+            .plugins
+            .iter()
+            .find(|p| p.action_bridge.as_ref().and_then(|b| b.live_tool_owner()) == Some(owner))
+            .map(|p| p.path.as_path())
+    }
+
     /// The session's runtime-mutable tool table, when a plugin bridge exists.
     pub fn live_tools(&self) -> Option<Arc<LiveToolTable>> {
         self.action_bridge
@@ -902,7 +998,8 @@ fn load_session_mixed_impl(
         .chain(files.iter().cloned());
     for path in paths {
         // Repeated configured dirs, explicit files and aliases must register once.
-        let identity = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let canonical = std::fs::canonicalize(&path).ok();
+        let identity = canonical.clone().unwrap_or_else(|| path.clone());
         if !seen.insert(identity.clone()) {
             continue;
         }
@@ -935,9 +1032,8 @@ fn load_session_mixed_impl(
                         .map(|library| (library, Some(Arc::new(dir) as Arc<dyn Send + Sync>)))
                 })
             }
-            SessionImages::Cached(_) | SessionImages::Original => {
-                open_library(&path, &path).map(|library| (library, None::<Arc<dyn Send + Sync>>))
-            }
+            SessionImages::Cached(_) | SessionImages::Original => open_library(&path, &identity)
+                .map(|library| (library, None::<Arc<dyn Send + Sync>>)),
             SessionImages::Staged(stage) => {
                 let Some(name) = path.file_name() else {
                     continue;
@@ -945,7 +1041,7 @@ fn load_session_mixed_impl(
                 let destination = stage.join(seen.len().to_string());
                 let module = destination.join(name);
                 std::fs::create_dir(&destination)
-                    .and_then(|()| std::fs::copy(&path, &module))
+                    .and_then(|()| std::fs::copy(&identity, &module))
                     .map_err(|source| PluginLoadError::Stage {
                         path: path.clone(),
                         source,
@@ -966,6 +1062,7 @@ fn load_session_mixed_impl(
             };
             register_library(
                 &path,
+                canonical.as_deref(),
                 library,
                 diagnostics.clone(),
                 action_bridge.clone(),
@@ -980,6 +1077,7 @@ fn load_session_mixed_impl(
                 if let Some(entry) = cache {
                     entry.publish(&identity, &plugin);
                 }
+                plugin.event_path = canonical;
                 session_registry.absorb(std::mem::take(&mut plugin.registry));
                 loaded_paths.push(path);
                 loaded.push(plugin);

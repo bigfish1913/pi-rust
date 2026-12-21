@@ -717,6 +717,9 @@ fn prepare_extensions_inner(
     let cwd_str = cwd.to_string_lossy().to_string();
     let tool_context = rpi_extensions::ToolCallContext::new(cwd_str.clone());
     tool_context.set_project_resources_allowed(project_trusted);
+    if let Some(path) = home.explicit_path() {
+        tool_context.set_agent_dir(path.to_string_lossy().into_owned());
+    }
     if !project_trusted && args.verbose {
         eprintln!(
             "warning: current-project settings, resources, and discovered extensions are explicitly disabled (use --approve or /trust yes to re-enable)"
@@ -760,6 +763,9 @@ fn prepare_extensions_inner(
             .with_process_identity(!shared_host)
             .with_native_durable(args.native_durable),
     );
+    action_host.set_project_startup_approved(
+        project_trusted && explicit_project_approval(home, args, cwd),
+    );
     let host_arc: Arc<dyn rpi_extensions::RuntimeActionHost> = action_host.clone();
     // `runtime` is reused below (B5c: `PluggableProvider` needs a captured
     // `Handle` to `spawn_blocking` the sync `ProviderRequestFn`), so clone here.
@@ -802,6 +808,15 @@ fn prepare_extensions_inner(
     let diagnostics = crate::host::cli_cleanup::PluginLoadDiagnostics::new(plugin_cleanup.clone());
     let extension_register = StartupSpan::start(Phase::ExtensionRegister);
     let extension_session = if let Some(selected) = &resource_selection {
+        if matches!(
+            selected.selection.tools,
+            crate::resource_selection::ToolSelection::Default {}
+        ) && !selected.extensions.is_empty()
+        {
+            action_bridge.require_live_review();
+        } else {
+            action_bridge.seal_live_tools();
+        }
         // Exact selection bypasses discovery, but must still isolate plugins
         // that have not opted into sharing one image across Host sessions.
         let session = load_extension_inputs(
@@ -1048,7 +1063,16 @@ pub async fn build_prepared(
     // apply to the merged set), and keep the loaded `Library` handles alive for
     // the harness lifetime via the returned session guard. `--no-extensions`
     // skips discovery entirely (no dirs scanned, no plugins loaded).
-    merge_extension_tools(&mut tools, &extension_session, args, &tool_context);
+    let reviewed = extension_session
+        .live_tools()
+        .is_some_and(|t| t.review_required());
+    let applied = merge_extension_tools(
+        &mut tools,
+        &extension_session,
+        args,
+        &tool_context,
+        resource_selection.is_none() || reviewed,
+    );
     let active = if let Some(selected) = &resource_selection {
         selected
             .active_tools(
@@ -1458,6 +1482,10 @@ pub async fn build_prepared(
         None => Some(crate::approval_gate::hook(approval_binding)),
     };
 
+    let command_templates = prompt_templates
+        .iter()
+        .map(|template| template.name.clone())
+        .collect();
     let options = AgentHarnessOptions {
         model: resolved.model.clone(),
         thinking_level: resolved.thinking_level,
@@ -1551,6 +1579,10 @@ pub async fn build_prepared(
         None => AgentHarness::create(options).await,
     }
     .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
+    harness.enable_live_prompts(prompt_sources.generated);
+    harness
+        .set_follow_tool_registry(resource_selection.is_none())
+        .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
     harness.set_skill_execution_env(env_dyn);
     harness.set_compaction_model_overrides(saved_settings.compaction_model_overrides());
     harness_create.finish();
@@ -1596,9 +1628,12 @@ pub async fn build_prepared(
     install_extension_settlement_bridge(harness.events(), extension_session_cell.clone());
     let resource_seal = StartupSpan::start(Phase::ResourceSeal);
     if let Some(selected) = &resource_selection {
-        harness
-            .seal_resources(active)
-            .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
+        if reviewed {
+            harness.seal_reviewed_resources(active)
+        } else {
+            harness.seal_resources(active)
+        }
+        .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
         crate::resource_selection::attach(
             &harness,
             serde_json::json!({
@@ -1606,6 +1641,7 @@ pub async fn build_prepared(
                 "hostId": uuid::Uuid::new_v4().to_string(),
                 "host": {"name": crate::APP_NAME, "version": crate::VERSION, "pid": std::process::id()},
                 "selection": selected.selection,
+                "liveToolReview": reviewed,
                 "package": selected.package,
                 "selectedSkills": selected.skills,
                 "skillDiagnostics": [],
@@ -1722,6 +1758,14 @@ pub async fn build_prepared(
     // reselects it from mutable settings or environment variables.
     let mut reload_args = args.clone();
     reload_args.session_dir = Some(session_dir);
+    let execution_env_cell = Arc::new(std::sync::Mutex::new(env));
+    let live_refresher = Arc::new(LiveToolRefresher {
+        extension_session: Arc::clone(&extension_session_cell),
+        tool_context: tool_context.clone(),
+        harness_cell: Arc::clone(&harness_cell),
+        applied: Mutex::new(applied),
+    });
+
     let reload_context = ReloadContext {
         plugin_cleanup,
         plugin_resources,
@@ -1732,7 +1776,7 @@ pub async fn build_prepared(
         action_bridge: action_bridge_cell,
         tool_context,
         file_io,
-        execution_env: Arc::new(std::sync::Mutex::new(env)),
+        execution_env: Arc::clone(&execution_env_cell),
         catalog: Arc::new(std::sync::RwLock::new(catalog)),
         providers,
         runtime: runtime.clone(),
@@ -1749,9 +1793,106 @@ pub async fn build_prepared(
         editor_text: editor_text_mailbox,
         dev_extension: None,
         startup_notices: Vec::new(),
+        live_refresher: Arc::clone(&live_refresher),
     };
 
+    if !harness.has_exact_resources() || reviewed {
+        install_live_tool_refresh(&reload_context.action_host, &reload_context.live_refresher);
+        // Catch registrations made between initial assembly and callback installation.
+        live_refresher.run().map_err(BuildError::HarnessCreate)?;
+    }
+
+    if !shared_host && !harness.has_exact_resources() {
+        for warning in activate_plugin_routes(
+            home,
+            &extension_session,
+            &reload_context.tool_context,
+            command_templates,
+        ) {
+            eprintln!("{warning}");
+        }
+    }
     Ok((harness, event_rx, reload_context))
+}
+
+/// Wire the action host's live-tool refresh to the session refresher, without
+/// retaining the harness, the session context or the restart state strongly
+/// (the host keeps only a `Weak` reference).
+fn install_live_tool_refresh(
+    host: &Arc<crate::extensions_actions::HarnessActionHost>,
+    refresher: &Arc<LiveToolRefresher>,
+) {
+    let weak = Arc::downgrade(refresher);
+    host.set_tools_refresh(Arc::new(move || {
+        let weak = weak.clone();
+        Box::pin(async move {
+            let Some(refresher) = weak.upgrade() else {
+                return;
+            };
+            if let Err(error) = refresher.run() {
+                eprintln!("warning: could not refresh live extension tools: {error}");
+            }
+        })
+    }));
+}
+
+/// Weak identities do not extend the lifetime of unloaded plugin libraries.
+struct AppliedLiveTools {
+    // Reload can change the policy independently of the initial CLI arguments.
+    args: Arc<Args>,
+    revision: u64,
+    bindings: Vec<std::sync::Weak<dyn rpi_agent::AgentTool>>,
+}
+
+impl AppliedLiveTools {
+    fn new(args: Arc<Args>, revision: u64, tools: &[HarnessTool]) -> Self {
+        Self {
+            args,
+            revision,
+            bindings: tools.iter().map(|t| Arc::downgrade(&t.tool)).collect(),
+        }
+    }
+}
+
+pub(crate) struct LiveToolRefresher {
+    extension_session: ExtensionSessionCell,
+    tool_context: rpi_extensions::ToolCallContext,
+    harness_cell: Arc<std::sync::OnceLock<rpi_harness::agent_harness::WeakAgentHarness>>,
+    // Serializes revision reads through commit. None during the reload swap,
+    // until the matching registry has been installed and can be reconciled.
+    applied: Mutex<Option<AppliedLiveTools>>,
+}
+
+impl LiveToolRefresher {
+    pub(crate) fn run(&self) -> Result<(), String> {
+        let mut applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(previous) = applied.as_ref() else {
+            return Ok(());
+        };
+        let Some(harness) = self.harness_cell.get().and_then(|cell| cell.upgrade()) else {
+            return Ok(());
+        };
+        let session = self
+            .extension_session
+            .lock()
+            .map_err(|_| "extension session lock poisoned".to_string())?
+            .clone();
+        let Some(table) = session.live_tools() else {
+            return Ok(());
+        };
+        let revision = table.revision();
+        if previous.revision == revision {
+            return Ok(());
+        }
+        let tools = live_extension_tools(&session, &previous.args, &self.tool_context);
+        let next = AppliedLiveTools::new(previous.args.clone(), revision, &tools);
+        // The harness derives live hints from this same registry snapshot.
+        harness
+            .replace_live_tools(&previous.bindings, tools)
+            .map_err(|e| e.to_string())?;
+        *applied = Some(next);
+        Ok(())
+    }
 }
 
 /// Project authoritative harness termination, not per-attempt AgentEnd, to
@@ -2020,6 +2161,8 @@ pub type ActionBridgeCell = Arc<Mutex<Option<Arc<rpi_extensions::ActionBridge>>>
 /// reload callback without borrowing the harness).
 #[derive(Clone)]
 pub struct ReloadContext {
+    /// Live-tool refresher; the action host holds only a `Weak` to this.
+    pub(crate) live_refresher: Arc<LiveToolRefresher>,
     /// Non-owning evidence includes failed candidates and every reload generation.
     pub(crate) plugin_cleanup: Arc<crate::host::cli_cleanup::PluginCleanupLedger>,
     pub(crate) plugin_resources: Arc<crate::host::cli_resources::CliPluginResources>,
@@ -2348,6 +2491,9 @@ where
         };
     let cwd_str = ctx.cwd.to_string_lossy().to_string();
     let project_trusted = resolve_project_trust_for(&ctx.home, &effective_args, &ctx.cwd);
+    ctx.action_host.set_project_startup_approved(
+        project_trusted && explicit_project_approval(&ctx.home, &effective_args, &ctx.cwd),
+    );
     if !project_trusted {
         ctx.tool_context.set_project_resources_allowed(false);
     }
@@ -2386,6 +2532,17 @@ where
         ctx.ext_status.clone(),
         ctx.editor_text.clone(),
     );
+    if let Some(names) = controller_tools {
+        if let Err(error) = fresh_bridge.set_controller_tool_names(names) {
+            return ReloadOutcome {
+                summary: format!("Reload rejected: {error}"),
+                had_warnings: true,
+                details: Vec::new(),
+                had_errors: true,
+                project_trusted: None,
+            };
+        }
+    }
     if ctx.host_plugin_images.is_some() {
         fresh_bridge.disable_stdio_claims();
     }
@@ -2518,29 +2675,29 @@ where
         &effective_args,
         ctx.durable_binding.clone(),
     );
-    merge_extension_tools(
+    let applied = merge_extension_tools(
         &mut tools,
         &extension_session,
         &effective_args,
         &ctx.tool_context,
+        true,
     );
-    let active = if let Some(controller_tools) = controller_tools {
-        match prepare_rpc_reload_tools(harness, &extension_session, &mut tools, controller_tools)
-            .await
-        {
-            Ok(active) => active,
-            Err(error) => {
-                return ReloadOutcome {
-                    summary: format!("Reload rejected: {error}"),
-                    had_warnings: true,
-                    details: Vec::new(),
-                    had_errors: true,
-                    project_trusted: None,
-                };
-            }
+    let reload_selection = match prepare_reload_tools(
+        harness,
+        &extension_session,
+        &mut tools,
+        controller_tools.unwrap_or_default(),
+    ) {
+        Ok(active) => active,
+        Err(error) => {
+            return ReloadOutcome {
+                summary: format!("Reload rejected: {error}"),
+                had_warnings: true,
+                details: Vec::new(),
+                had_errors: true,
+                project_trusted: None,
+            };
         }
-    } else {
-        active_tool_names(&tools, &effective_args)
     };
 
     // Candidate loading and provider resolution above are not yet published to
@@ -2579,6 +2736,13 @@ where
     // use. A temporary empty session would let a concurrent call bypass its gate.
     // In-flight approvals retain their old session until their callback exits;
     // its staleness flag prevents them from authorizing after this swap.
+    // Drain any old refresh and suspend publication while the session and
+    // harness point at different generations. Never wait on plugin callbacks
+    // with the refresher lock held.
+    *ctx.live_refresher
+        .applied
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = None;
     let old_session = {
         let mut session_guard = ctx.extension_session.lock().unwrap();
         let old_session = std::mem::replace(&mut *session_guard, extension_session.clone());
@@ -2714,13 +2878,12 @@ where
     }
 
     // Re-compose the system prompt against the candidate's effective tools.
-    let prompt_tools = if active.is_empty() {
-        tools
+    let prompt_tools = match &reload_selection.active {
+        Some(active) if !active.is_empty() => active.clone(),
+        _ => tools
             .iter()
             .map(|tool| tool.tool.schema().name.clone())
-            .collect()
-    } else {
-        active.clone()
+            .collect(),
     };
     let prompt_metadata = extension_tool_prompt_metadata(&extension_session);
     let prior_reasoning_replayed = rpi_ai::model::prior_reasoning_is_replayed(&ctx.resolved_model);
@@ -2765,7 +2928,6 @@ where
             Some(prompt_templates.clone())
         },
     };
-    let _ = harness.set_system_prompt(Some(system_prompt)).await;
     let _ = harness.set_resources(resources).await;
     let _ = harness.set_agent_emitter(Some(emitter)).await;
     let _ = harness
@@ -2804,9 +2966,43 @@ where
         let _ = harness.lane("main").set_model(resolved.model.clone()).await;
     }
 
-    if harness.set_tools(tools, Some(active)).await.is_ok() {
-        harness.set_skill_execution_env(env.clone());
-        *ctx.execution_env.lock().unwrap() = env;
+    if let Err(error) = harness
+        .set_tools_and_prompt_with_continuations(
+            tools,
+            reload_selection.active,
+            Some(system_prompt),
+            prompt_sources.generated,
+            &reload_selection.continue_live_selections,
+        )
+        .await
+    {
+        return ReloadOutcome {
+            summary: format!("Could not install reloaded tools: {error}"),
+            had_warnings: warnings,
+            details,
+            had_errors: true,
+            project_trusted: Some(project_trusted),
+        };
+    }
+    *ctx.live_refresher
+        .applied
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = applied;
+    if let Err(error) = ctx.live_refresher.run() {
+        eprintln!("warning: could not refresh live extension tools: {error}");
+    }
+    harness.set_skill_execution_env(env.clone());
+    *ctx.execution_env.lock().unwrap() = env;
+    if ctx.host_plugin_images.is_none() && !harness.has_exact_resources() {
+        for warning in activate_plugin_routes(
+            &ctx.home,
+            &extension_session,
+            &ctx.tool_context,
+            prompt_templates.iter().map(|t| t.name.clone()).collect(),
+        ) {
+            warnings = true;
+            details.push(warning);
+        }
     }
 
     let summary = format!(
@@ -2826,15 +3022,33 @@ where
     }
 }
 
-/// Prepare the legacy RPC selection for the candidate registry. An empty
+#[derive(Debug)]
+struct PreparedReloadSelection {
+    // None means the legacy all-tools sentinel continues to follow the registry.
+    active: Option<Vec<String>>,
+    // Explicitly selected live tools absent from the candidate re-pin only on
+    // the next registration from the same host-derived source.
+    continue_live_selections: Vec<rpi_harness::agent_harness::LiveSelectionContinuation>,
+}
+
+impl PreparedReloadSelection {
+    fn follow() -> Self {
+        Self {
+            active: None,
+            continue_live_selections: Vec::new(),
+        }
+    }
+}
+
+/// Preserve explicit selections on both ordinary and controller reloads. An empty
 /// selection is the legacy all-tools sentinel, so an explicit selection must
 /// retain at least one registered tool to keep its meaning across reloads.
-async fn prepare_rpc_reload_tools(
+fn prepare_reload_tools(
     harness: &AgentHarness,
     session: &ExtensionSession,
     tools: &mut Vec<HarnessTool>,
     controller_tools: &[String],
-) -> Result<Vec<String>, String> {
+) -> Result<PreparedReloadSelection, String> {
     let plugin_tools = session
         .snapshot()
         .into_iter()
@@ -2855,33 +3069,60 @@ async fn prepare_rpc_reload_tools(
         ));
     }
 
-    let prior_tools = harness
-        .get_tools()
-        .await
+    let prior = harness
+        .tool_registry_snapshot()
         .map_err(|error| error.to_string())?;
-    let mut active = harness
-        .lane("main")
-        .get_active_tools()
-        .await
-        .map_err(|error| error.to_string())?;
+    let prior_tools = prior.tools;
+    let mut active = prior.selected;
     tools.extend(
         prior_tools
             .iter()
             .filter(|tool| controller_tools.contains(&tool.tool.schema().name))
             .cloned(),
     );
-    if !active.is_empty() {
-        active.retain(|name| {
-            prior_tools
-                .iter()
-                .any(|tool| &tool.tool.schema().name == name)
-                && tools.iter().any(|tool| &tool.tool.schema().name == name)
-        });
-        if active.is_empty() {
-            return Err("no explicitly selected tool would remain available (an empty selection enables all tools)".into());
-        }
+    // A materialized default selection keeps following the registry.
+    if prior.follows_registry {
+        return Ok(PreparedReloadSelection::follow());
     }
-    Ok(active)
+    let mut continue_live_selections = Vec::new();
+    active.retain(|name| {
+        let Some(old) = prior_tools
+            .iter()
+            .find(|tool| &tool.tool.schema().name == name)
+        else {
+            return false;
+        };
+        if !prior.effective.contains(name) {
+            return false;
+        }
+        let old_owner = old.tool.live_registration_owner();
+        let candidate = tools.iter().find(|tool| &tool.tool.schema().name == name);
+        if old_owner.is_some() {
+            // Live selections require verified host provenance across reloads.
+            let Some(old_source) = old.tool.live_registration_source() else {
+                return false;
+            };
+            let Some(new) = candidate else {
+                continue_live_selections.push(
+                    rpi_harness::agent_harness::LiveSelectionContinuation {
+                        name: name.clone(),
+                        source: old_source.to_owned(),
+                    },
+                );
+                return true;
+            };
+            return new.tool.live_registration_owner().is_some()
+                && new.tool.live_registration_source() == Some(old_source);
+        }
+        candidate.is_some_and(|new| new.tool.live_registration_owner().is_none())
+    });
+    if active.is_empty() {
+        return Err("no explicitly selected tool would remain available (an empty selection enables all tools)".into());
+    }
+    Ok(PreparedReloadSelection {
+        active: Some(active),
+        continue_live_selections,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3128,6 +3369,14 @@ fn build_models_with_extensions(
     build_models_with_extensions_for_reload(&resolved.providers, extension_session, runtime)
 }
 
+// Ambient project discovery defaults to true. Starting a background process
+// from a project file additionally requires an affirmative trust decision.
+fn explicit_project_approval(home: &crate::config::AgentHome, args: &Args, cwd: &Path) -> bool {
+    args.trust_override
+        .or_else(|| home.project_trust_decision(cwd).ok().flatten())
+        == Some(true)
+}
+
 /// Resolve project resource loading without prompting. Explicit CLI overrides
 /// win, then a stored decision; projects with no decision load by default.
 pub(crate) fn resolve_project_trust(args: &Args, cwd: &Path) -> bool {
@@ -3371,6 +3620,65 @@ fn load_extension_inputs(
     rpi_extensions::load_session_mixed_guarded(dirs, files, diagnostics, action_bridge, host_guard)
 }
 
+/// User-only opt-in. Project settings and extension metadata cannot authorize
+/// a route. Invalid policy disables only the affected channel type.
+fn activate_plugin_routes(
+    home: &crate::config::AgentHome,
+    session: &ExtensionSession,
+    context: &rpi_extensions::ToolCallContext,
+    mut reserved: Vec<String>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !session.is_empty() {
+        let commands = load_plugin_routes(home, "plugin-commands.json").and_then(|grants| {
+            if grants.is_empty() {
+                return Ok(());
+            }
+            reserved.extend(crate::interactive_tui::builtin_reserved_names(true));
+            // Frontend-only commands using an otherwise grantable prefix.
+            reserved.extend(["resume-pending", "draft-next", "detach-images"].map(str::to_owned));
+            session.activate_live_commands(&grants, reserved, context.clone())
+        });
+        if let Err(e) = commands {
+            warnings.push(format!("warning: plugin-commands.json: {e}"));
+        }
+        let events = load_plugin_routes(home, "plugin-events.json")
+            .and_then(|routes| session.activate_plugin_events(&routes, context.clone()));
+        if let Err(e) = events {
+            warnings.push(format!("warning: plugin-events.json: {e}"));
+        }
+        let services = load_plugin_routes(home, "plugin-services.json")
+            .and_then(|routes| session.activate_plugin_services(&routes, context.clone()));
+        if let Err(e) = services {
+            warnings.push(format!("warning: plugin-services.json: {e}"));
+        }
+    }
+    warnings
+}
+
+fn load_plugin_routes<T: serde::de::DeserializeOwned>(
+    home: &crate::config::AgentHome,
+    name: &str,
+) -> Result<Vec<T>, String> {
+    use std::io::Read;
+    let path = home.root().map_err(|e| e.to_string())?.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.is_file() => return Err("expected a regular policy file".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+        Ok(_) => (),
+    }
+    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(65537)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > 65536 {
+        return Err("configuration exceeds 64 KiB".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
 /// The host permanently owns both durable public names.
 /// Refuse rather than override, fall back to, or dual-write a legacy extension
 /// implementation. Stdio ownership is independent: adapters such as ACP and
@@ -3403,21 +3711,19 @@ fn reserved_durable_name<'a>(
 #[path = "native_durable/session_tests.rs"]
 mod native_durable_session_tests;
 
-/// Merge extension tools into the built-ins. Ordinarily extensions override
-/// same-named built-ins (first extension wins); host-reserved durable names
-/// were already checked above. Both tool filters still apply to the merged set.
+/// Only static plugin definitions have the legacy built-in override privilege.
 fn merge_extension_tools(
     tools: &mut Vec<HarnessTool>,
     session: &ExtensionSession,
     args: &Args,
     tool_context: &rpi_extensions::ToolCallContext,
-) {
-    let Some(snapshot) = session.snapshot() else {
-        return;
-    };
+    allow_live: bool,
+) -> Option<AppliedLiveTools> {
+    let snapshot = session.snapshot()?;
+    let mut seen = HashSet::new();
     for et in snapshot.tools() {
         let name = &et.tool.name;
-        if !tool_name_allowed(name, args) {
+        if !seen.insert(name) || !tool_name_allowed(name, args) {
             continue;
         }
         let adapter = PluginToolAdapter::new(et.tool.clone(), et.handle(), session.keepalive())
@@ -3428,6 +3734,68 @@ fn merge_extension_tools(
             None => tools.push(harness_tool),
         }
     }
+    if !allow_live {
+        return None;
+    }
+    let revision = session.live_tools()?.revision();
+    let live = live_extension_tools(session, args, tool_context);
+    let applied = AppliedLiveTools::new(Arc::new(args.clone()), revision, &live);
+    tools.extend(live);
+    Some(applied)
+}
+
+pub(crate) fn live_tool_allowed(name: &str, args: &Args) -> bool {
+    tool_name_allowed(name, args)
+        && name != rpi_harness::agent_harness::SEARCH_NAME
+        && builtin_tools::get(name).is_none()
+        && !matches!(
+            name,
+            "durable" | "powershell" | crate::message_agent::MESSAGE_AGENT_TOOL_NAME
+        )
+}
+
+fn live_extension_tools(
+    session: &ExtensionSession,
+    args: &Args,
+    tool_context: &rpi_extensions::ToolCallContext,
+) -> Vec<HarnessTool> {
+    let mut seen: HashSet<String> = session
+        .snapshot()
+        .into_iter()
+        .flat_map(|s| s.tools().iter().map(|t| t.tool.name.clone()))
+        .collect();
+    let Some(table) = session.live_tools() else {
+        return Vec::new();
+    };
+    let mut tools: Vec<_> = table
+        .entries()
+        .into_iter()
+        .filter(|entry| {
+            live_tool_allowed(&entry.tool.tool.name, args)
+                && seen.insert(entry.tool.tool.name.clone())
+        })
+        .filter_map(|entry| {
+            let et = entry.tool;
+            let adapter = PluginToolAdapter::new(et.tool.clone(), et.handle(), session.keepalive())
+                .with_live_registration(table.clone(), entry.token)
+                .with_context(tool_context.clone());
+            rpi_agent::AgentTool::live_registration_owner(&adapter)
+                .map(|_| HarnessTool::new(Arc::new(adapter)))
+        })
+        .collect();
+    let search = rpi_harness::agent_harness::SEARCH_NAME;
+    if !args.no_builtin_tools
+        && tool_name_allowed(search, args)
+        && !seen.contains(search)
+        && tools.iter().any(|t| {
+            t.tool
+                .live_metadata()
+                .is_some_and(|m| m.exposure == rpi_agent::agent_tool::LiveToolExposure::Deferred)
+        })
+    {
+        tools.push(rpi_harness::agent_harness::search_tool());
+    }
+    tools
 }
 
 /// Build the tool list per `--tools`/`--exclude-tools`/`--no-tools`/
@@ -3986,6 +4354,14 @@ pub(crate) async fn fork_session_storage(
     use rpi_harness::session::jsonl::{JsonlSessionRepo, JsonlSessionRepoOptions};
     use rpi_tools::FileSystem;
 
+    harness
+        .check_operation(
+            "before_session_fork",
+            serde_json::json!({"cwd":cwd}),
+            Default::default(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
     let env = Arc::new(OsExecutionEnv::with_cwd(PathBuf::from(cwd)));
     let fs: Arc<dyn FileSystem> = env.clone();
     let repo = JsonlSessionRepo::with_env_cwd(JsonlSessionRepoOptions {
@@ -6311,6 +6687,60 @@ mod tests {
         assert_eq!(prompts.prompt_templates[0].name, "explicit-prompt");
     }
 
+    #[tokio::test]
+    async fn live_tools_exact_guard_seals_bridge_before_registration() {
+        let (host, _) = crate::extensions_actions::HarnessActionHost::new_empty(
+            vec![],
+            std::env::temp_dir(),
+            tokio::runtime::Handle::current(),
+            Default::default(),
+            Default::default(),
+        );
+        let bridge =
+            rpi_extensions::ActionBridge::new(tokio::runtime::Handle::current(), Arc::new(host));
+        bridge.seal_live_tools();
+        assert!(bridge.is_active());
+        let session = ExtensionSession::from_parts(
+            Arc::new(rpi_extensions::ExtensionRegistry::new().snapshot()),
+            rpi_extensions::PluginKeepalive::empty(),
+            Vec::new(),
+            Some(bridge),
+        );
+        assert!(session.live_tools().unwrap().is_sealed());
+    }
+
+    #[test]
+    fn live_tools_cannot_claim_disabled_host_names_or_bypass_filters() {
+        let args = Args {
+            no_builtin_tools: true,
+            exclude_tools: Some(vec!["excluded".into()]),
+            ..Default::default()
+        };
+        for name in builtin_tools::DEFAULT_TOOLS.iter().map(|t| t.name).chain([
+            "durable",
+            "powershell",
+            crate::message_agent::MESSAGE_AGENT_TOOL_NAME,
+            "excluded",
+        ]) {
+            assert!(!live_tool_allowed(name, &args), "{name}");
+        }
+        assert!(live_tool_allowed("live_probe", &args));
+        assert!(!live_tool_allowed(
+            "live_probe",
+            &Args {
+                tools: Some(vec!["read".into()]),
+                ..Default::default()
+            }
+        ));
+        assert!(!live_tool_allowed(
+            "live_probe",
+            &Args {
+                no_tools: true,
+                ..Default::default()
+            }
+        ));
+    }
+
     #[test]
     fn tool_policy_applies_to_rust_and_js_active_names() {
         let names = vec![
@@ -7147,6 +7577,189 @@ mod tests {
         assert!(!resolve_project_trust(&args, &untrusted));
         // A directory with no stored decision loads by default.
         assert!(resolve_project_trust(&args, &launch));
+        let home = crate::config::AgentHome::process();
+        assert!(!explicit_project_approval(&home, &args, &launch));
+        home.set_project_trust(&launch, Some(true)).unwrap();
+        assert!(explicit_project_approval(&home, &args, &launch));
+        assert!(!explicit_project_approval(&home, &args, &untrusted));
+        let denied = Args {
+            trust_override: Some(false),
+            ..Args::default()
+        };
+        assert!(!explicit_project_approval(&home, &denied, &launch));
+    }
+
+    #[tokio::test]
+    async fn rpc_reload_keeps_materialized_follow_selection() {
+        use rpi_ai::providers::faux::{FauxProvider, FauxScript};
+        let provider = FauxProvider::new(FauxScript::new().with_text("unused"));
+        let tool = rpi_harness::types::HarnessTool::new(crate::docs_tool::create_docs_tool());
+        let harness = AgentHarness::create(AgentHarnessOptions {
+            model: provider.default_model().clone(),
+            models: vec![provider],
+            tools: vec![tool],
+            active_tool_names: vec!["docs".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        harness.set_follow_tool_registry(true).unwrap();
+        let mut candidate = vec![rpi_harness::types::HarnessTool::new(
+            crate::docs_tool::create_docs_tool(),
+        )];
+        let selection = prepare_reload_tools(
+            &harness,
+            &rpi_extensions::ExtensionSession::none(),
+            &mut candidate,
+            &[],
+        )
+        .unwrap();
+        assert!(selection.active.is_none());
+    }
+
+    #[tokio::test]
+    async fn rpc_reload_rejects_explicit_selection_that_would_become_empty() {
+        use rpi_ai::providers::faux::{FauxProvider, FauxScript};
+        let provider = FauxProvider::new(FauxScript::new().with_text("unused"));
+        let tool = rpi_harness::types::HarnessTool::new(crate::docs_tool::create_docs_tool());
+        let harness = AgentHarness::create(AgentHarnessOptions {
+            model: provider.default_model().clone(),
+            models: vec![provider],
+            tools: vec![tool],
+            active_tool_names: vec!["docs".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut candidate = Vec::new();
+        let error = prepare_reload_tools(
+            &harness,
+            &rpi_extensions::ExtensionSession::none(),
+            &mut candidate,
+            &[],
+        )
+        .unwrap_err();
+        assert!(error.contains("no explicitly selected tool"), "{error}");
+    }
+
+    struct LiveProbeTool {
+        schema: rpi_ai::types::Tool,
+        owner: u64,
+        source: Option<&'static str>,
+    }
+
+    #[async_trait::async_trait]
+    impl rpi_agent::AgentTool for LiveProbeTool {
+        fn schema(&self) -> &rpi_ai::types::Tool {
+            &self.schema
+        }
+        fn live_registration_owner(&self) -> Option<u64> {
+            Some(self.owner)
+        }
+        fn live_registration_source(&self) -> Option<&str> {
+            self.source
+        }
+        fn label(&self) -> &str {
+            "live probe"
+        }
+        async fn execute(
+            &self,
+            _id: &str,
+            _params: serde_json::Value,
+            _signal: tokio_util::sync::CancellationToken,
+            _on_update: Arc<dyn Fn(rpi_agent::types::ToolResultPartial) + Send + Sync>,
+        ) -> Result<rpi_agent::types::AgentToolResult, rpi_agent::AgentError> {
+            Ok(rpi_agent::types::AgentToolResult::text("ok"))
+        }
+    }
+
+    fn live_probe(
+        name: &str,
+        owner: u64,
+        source: Option<&'static str>,
+    ) -> rpi_harness::types::HarnessTool {
+        rpi_harness::types::HarnessTool::new(Arc::new(LiveProbeTool {
+            schema: rpi_ai::types::Tool {
+                name: name.into(),
+                description: "live probe".into(),
+                parameters: rpi_ai::types::Schema::new(serde_json::json!({"type": "object"})),
+                constrained_sampling: None,
+            },
+            owner,
+            source,
+        }))
+    }
+
+    async fn live_probe_harness(
+        active: Vec<String>,
+        tools: Vec<rpi_harness::types::HarnessTool>,
+    ) -> AgentHarness {
+        use rpi_ai::providers::faux::{FauxProvider, FauxScript};
+        let provider = FauxProvider::new(FauxScript::new().with_text("unused"));
+        AgentHarness::create(AgentHarnessOptions {
+            model: provider.default_model().clone(),
+            models: vec![provider],
+            tools,
+            active_tool_names: active,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn rpc_reload_live_selection_requires_matching_source() {
+        for (new_source, keep) in [
+            (Some("plugin-a"), true),
+            (Some("plugin-b"), false),
+            (None, false),
+        ] {
+            let harness = live_probe_harness(
+                vec!["query".into()],
+                vec![live_probe("query", 1, Some("plugin-a"))],
+            )
+            .await;
+            let mut candidate = vec![live_probe("query", 2, new_source)];
+            let result = prepare_reload_tools(
+                &harness,
+                &rpi_extensions::ExtensionSession::none(),
+                &mut candidate,
+                &[],
+            );
+            if keep {
+                let selection = result.unwrap();
+                assert_eq!(selection.active, Some(vec!["query".into()]));
+                assert!(selection.continue_live_selections.is_empty());
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.contains("no explicitly selected tool"), "{error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_reload_delayed_live_selection_keeps_source_requirement() {
+        let harness = live_probe_harness(
+            vec!["query".into()],
+            vec![live_probe("query", 1, Some("plugin-a"))],
+        )
+        .await;
+        let mut candidate = Vec::new();
+        let selection = prepare_reload_tools(
+            &harness,
+            &rpi_extensions::ExtensionSession::none(),
+            &mut candidate,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(selection.active, Some(vec!["query".into()]));
+        assert_eq!(
+            selection.continue_live_selections,
+            vec![rpi_harness::agent_harness::LiveSelectionContinuation {
+                name: "query".into(),
+                source: "plugin-a".into(),
+            }]
+        );
     }
 }
 

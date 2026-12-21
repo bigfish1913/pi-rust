@@ -128,7 +128,14 @@ mod actions;
 mod cleanup;
 mod editor_text;
 mod event_log;
+mod execution_hook;
+mod plugin_events;
+mod plugin_services;
+pub use plugin_events::PluginEventRoute;
+pub use plugin_services::PluginServiceRoute;
+mod live_commands;
 mod live_tools;
+pub use live_commands::{LiveCommand, LiveCommandGrant};
 mod loader;
 mod oauth;
 mod prompt_transform;
@@ -281,11 +288,23 @@ impl HostApi {
     pub fn with_action_bridge(
         name: impl Into<String>,
         registry: ExtensionRegistry,
+        diagnostics: Arc<dyn PluginDiagnostics>,
+        action_bridge: Arc<ActionBridge>,
+    ) -> Arc<Self> {
+        let name = name.into();
+        Self::with_action_bridge_source(name.clone(), name, registry, diagnostics, action_bridge)
+    }
+
+    pub(crate) fn with_action_bridge_source(
+        name: impl Into<String>,
+        source: impl Into<String>,
+        registry: ExtensionRegistry,
         _diagnostics: Arc<dyn PluginDiagnostics>,
         action_bridge: Arc<ActionBridge>,
     ) -> Arc<Self> {
         let name = name.into();
-        let action_bridge = action_bridge.for_plugin(&name);
+        let source = source.into();
+        let action_bridge = action_bridge.for_plugin_with_source(&name, &source);
         Arc::new(Self {
             lifecycle: Mutex::new(Vec::new()),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
@@ -371,7 +390,18 @@ impl HostApi {
             register_argument_suggester: Some(trampoline_register_argument_suggester),
             register_tool_live: Some(trampoline_register_tool_live),
             unregister_tool_live: Some(trampoline_unregister_tool_live),
+            update_tool_live: Some(trampoline_update_tool_live),
+            replace_live_tools: Some(trampoline_replace_live_tools),
             register_before_provider_headers: Some(trampoline_register_before_provider_headers),
+            register_execution_hook: Some(execution_hook::register),
+            register_plugin_event: Some(plugin_events::register),
+            publish_plugin_event: Some(plugin_events::publish),
+            unregister_plugin_event: Some(plugin_events::unregister),
+            register_plugin_service: Some(plugin_services::register),
+            call_plugin_service: Some(plugin_services::call),
+            unregister_plugin_service: Some(plugin_services::unregister),
+            register_live_command_handler: Some(live_commands::register),
+            edit_live_commands: Some(live_commands::edit),
             runtime_action: runtime_action_fn,
             dispatch_event: Some(trampoline_dispatch_event),
             user_data: ud,
@@ -604,7 +634,67 @@ extern "C" fn trampoline_register_tool_live(
             plugin_free_string,
             runtime_handle: Some(host_handle as usize),
         });
-        bridge.live_tools().register(owner, tool, handle)
+        let source = bridge.live_tool_source().map(str::to_owned);
+        bridge
+            .live_tools()
+            .register_with_source(owner, source.as_deref(), tool, handle)
+    })
+}
+
+extern "C" fn trampoline_replace_live_tools(
+    batch: StbStringRef,
+    execute_fn: ToolExecuteFn,
+    poll_fn: ToolPollFn,
+    cancel_fn: ToolCancelFn,
+    destroy_fn: ToolDestroyFn,
+    plugin_free_string: FreeStringFn,
+    host_handle: *mut c_void,
+) -> i32 {
+    rpi_plugin_sdk::guard_or(rpi_plugin_sdk::REGISTER_TOOL_LIVE_INVALID_SCHEMA, || {
+        if batch.len > 1024 * 1024 || batch.ptr.is_null() {
+            return rpi_plugin_sdk::REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+        }
+        let Some(bridge) = ActionBridge::resolve_handle(host_handle as usize) else {
+            return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
+        };
+        let Some(owner) = bridge.live_tool_owner() else {
+            return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
+        };
+        let handle = PluginToolHandle::native(crate::tool::ToolFunctions {
+            execute_fn,
+            set_waker_fn: None,
+            poll_fn,
+            cancel_fn,
+            destroy_fn,
+            plugin_free_string,
+            runtime_handle: Some(host_handle as usize),
+        });
+        // SAFETY: The ABI lends a readable buffer for this synchronous call only.
+        let bytes = unsafe { std::slice::from_raw_parts(batch.ptr.cast::<u8>(), batch.len) };
+        bridge
+            .live_tools()
+            .replace_batch_from(owner, bridge.live_tool_source(), bytes, handle)
+    })
+}
+
+extern "C" fn trampoline_update_tool_live(
+    token: i32,
+    schema: *const StableToolSchema,
+    free: FreeStringFn,
+    host_handle: *mut c_void,
+) -> i32 {
+    rpi_plugin_sdk::guard_or(rpi_plugin_sdk::REGISTER_TOOL_LIVE_INVALID_SCHEMA, || {
+        let tool = match crate::live_tools::validate_live_tool(schema, free) {
+            Ok(tool) => tool,
+            Err(code) => return code,
+        };
+        let Some(bridge) = ActionBridge::resolve_handle(host_handle as usize) else {
+            return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
+        };
+        let Some(owner) = bridge.live_tool_owner() else {
+            return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
+        };
+        bridge.live_tools().update(owner, token, tool)
     })
 }
 
@@ -1063,9 +1153,8 @@ extern "C" fn trampoline_register_entry_renderer(
 }
 
 extern "C" fn trampoline_dispatch_event(_event: StablePluginEvent, _user_data: *mut c_void) -> i32 {
-    // v1: a plugin emitting an event upstream — we accept it (return 0) but do
-    // not yet forward to host subscribers (no upstream channel wired). B5 wires
-    // the reverse-direction event bus.
+    // Legacy acknowledgement only. This union carries trusted host lifecycle
+    // events. Plugins publish custom JSON via the separate plugin_events ABI.
     0
 }
 

@@ -326,15 +326,16 @@ async fn production_stop_run_fences_compaction_before_admission() {
     stop(&mut client, task).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn production_stop_run_preserves_queue_during_tool_execution() {
+async fn pending_read_harness(turns: usize) -> (AgentHarness, Arc<FauxProvider>) {
     let router = Arc::new(rpi_tools::file_io::FileIORouter::new());
     let env = Arc::new(rpi_tools::InMemoryExecutionEnv::new());
     let context =
         rpi_tools::ExecutionToolContext::new(env.clone(), Some(env)).with_file_io(router.clone());
-    let provider = FauxProvider::new(
-        FauxScript::new().with_tool_call("read", json!({"path":"/workspace/pending.txt"})),
-    );
+    let mut script = FauxScript::new();
+    for _ in 0..turns {
+        script = script.with_tool_call("read", json!({"path":"/workspace/pending.txt"}));
+    }
+    let provider = FauxProvider::new(script);
     let harness = AgentHarness::create(rpi_harness::types::AgentHarnessOptions {
         model: provider.default_model().clone(),
         models: vec![provider.clone()],
@@ -346,6 +347,12 @@ async fn production_stop_run_preserves_queue_during_tool_execution() {
     .await
     .unwrap();
     crate::session::register_file_io_router(&harness, &router);
+    (harness, provider)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_stop_run_preserves_queue_during_tool_execution() {
+    let (harness, provider) = pending_read_harness(1).await;
     let retained = harness.clone();
     let (mut client, output, task) =
         start_test_rpc(harness, rpi_extensions::UiDialogMailbox::new());
@@ -548,7 +555,7 @@ async fn production_terminal_publication_releases_admission_before_next_prompt()
                 "type":"image","mimeType":"image/png","data":"AAAA"
             }]})
         } else {
-            json!({"type":"prompt","id":id,"message":"next run"})
+            json!({"type":"prompt","id":id,"message":"next run","returnRunId":id=="terminal-second"})
         };
         send(&mut client, request).await;
         let response = output.wait_for(|m| m["id"] == id).await;
@@ -558,6 +565,11 @@ async fn production_terminal_publication_releases_admission_before_next_prompt()
                 .wait_for(|m| m["type"] == "agent_settled" && m["runId"] != previous_run)
                 .await;
             assert_eq!(settled["outcome"], "completed", "{settled}");
+            if id == "terminal-second" {
+                assert_eq!(response["data"]["runId"], settled["runId"]);
+            } else {
+                assert!(response["data"].get("runId").is_none());
+            }
             previous_run = settled["runId"].clone();
             assert!(previous_run.is_string());
         }
@@ -1150,4 +1162,133 @@ async fn production_command_panic_closes_transport_without_a_successful_settleme
         .messages()
         .iter()
         .any(|event| event["type"] == "agent_settled"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_receipt_identifies_its_run_and_stale_stop_cannot_cancel_successor() {
+    let (harness, _) = pending_read_harness(2).await;
+    let (mut client, output, task) =
+        start_test_rpc(harness.clone(), rpi_extensions::UiDialogMailbox::new());
+    let ready = output.wait_for(|m| m["type"] == "ready").await;
+    assert_eq!(ready["promptRunIdVersion"], 1);
+    assert!(ready["supportedCommands"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("stop_run_if_current")));
+    send(
+        &mut client,
+        json!({"type":"configure_file_io","id":"config","readText":true,"writeText":false}),
+    )
+    .await;
+    assert_eq!(
+        output.wait_for(|m| m["id"] == "config").await["success"],
+        true
+    );
+    for (id, invalid) in [
+        (
+            "empty",
+            json!({"type":"stop_run_if_current","id":"empty","runId":""}),
+        ),
+        (
+            "missing",
+            json!({"type":"stop_run_if_current","id":"missing"}),
+        ),
+        (
+            "queue",
+            json!({"type":"prompt","id":"queue","returnRunId":true,"streamingBehavior":"steer","message":"invalid"}),
+        ),
+    ] {
+        send(&mut client, invalid).await;
+        assert_eq!(output.wait_for(|m| m["id"] == id).await["success"], false);
+    }
+    let mut previous_read = Value::Null;
+    let mut previous = json!("stale");
+    for key in ["first", "second"] {
+        send(
+            &mut client,
+            json!({"type":"prompt","message":key,"id":key,"returnRunId":true}),
+        )
+        .await;
+        let receipt = output.wait_for(|m| m["id"] == key).await;
+        let run = &receipt["data"]["runId"];
+        assert_eq!(receipt["data"]["accepted"], true, "{receipt}");
+        assert_eq!(run, &harness.active_operation_snapshot().unwrap().run_id);
+        assert_ne!(run, &previous);
+        output
+            .wait_for(|m| m["type"] == "agent_start" && m["runId"] == *run)
+            .await;
+        let read = output
+            .wait_for(|m| m["type"] == "file_io_request" && m["requestId"] != previous_read)
+            .await;
+        previous_read = read["requestId"].clone();
+        for (target, valid) in [(&previous, false), (run, true)] {
+            let id = format!("queue-{key}-{valid}");
+            let mode = if key == "first" { "steer" } else { "followUp" };
+            send(&mut client,json!({"id":id,"type":"queue_prompt_if_current","message":"only this attempt","deliverAs":mode,"runId":target})).await;
+            let reply = output.wait_for(|m| m["id"] == id).await;
+            assert_eq!(reply["success"], valid, "{reply}");
+            if valid {
+                assert_eq!(reply["data"]["runId"], *run);
+                assert_eq!(reply["data"]["disposition"], "queued");
+                assert!(reply["data"]["entryId"].is_string());
+            }
+        }
+        if key == "second" {
+            send(
+                &mut client,
+                json!({"type":"queue_message","id":"follow","deliverAs":"followUp","message":"keep"}),
+            ).await;
+            assert_eq!(
+                output.wait_for(|m| m["id"] == "follow").await["success"],
+                true
+            );
+        }
+        let stale = format!("stale-{key}");
+        send(
+            &mut client,
+            json!({"type":"stop_run_if_current","id":stale,"runId":previous}),
+        )
+        .await;
+        assert_eq!(
+            output.wait_for(|m| m["id"] == stale).await["data"]["stopped"],
+            false
+        );
+        assert_eq!(run, &harness.active_operation_snapshot().unwrap().run_id);
+        let stop_id = format!("stop-{key}");
+        send(
+            &mut client,
+            json!({"type":"stop_run_if_current","id":stop_id,"runId":run}),
+        )
+        .await;
+        assert_eq!(
+            output.wait_for(|m| m["id"] == stop_id).await["data"],
+            json!({"runId":run,"stopped":true})
+        );
+        let end = output
+            .wait_for(|m| m["type"] == "agent_settled" && m["requestId"] == key)
+            .await;
+        assert_eq!(end["runId"], *run, "{end}");
+        assert_eq!(end["outcome"], "aborted", "{end}");
+        output
+            .wait_for(|m| m["type"] == "file_io_request_closed" && m["requestId"] == previous_read)
+            .await;
+        let pending = harness.queued_messages().await.unwrap();
+        assert!(pending.steering.is_empty());
+        assert_eq!(pending.follow_up.len(), usize::from(key == "second"));
+        previous = run.clone();
+    }
+    send(
+        &mut client,
+        json!({"type":"stop_run_if_current","id":"late","runId":previous}),
+    )
+    .await;
+    assert_eq!(
+        output.wait_for(|m| m["id"] == "late").await["data"]["stopped"],
+        false
+    );
+    assert_eq!(
+        harness.queued_messages().await.unwrap().follow_up[0].text,
+        "keep"
+    );
+    stop(&mut client, task).await;
 }

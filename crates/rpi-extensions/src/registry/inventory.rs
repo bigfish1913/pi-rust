@@ -19,6 +19,8 @@ pub struct EventRegistration {
 pub struct RegistrationInventory {
     pub tools: Vec<String>,
     pub commands: Vec<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub live_command_handlers: usize,
     pub flags: Vec<String>,
     pub shortcuts: Vec<String>,
     pub event_handlers: Vec<EventRegistration>,
@@ -26,6 +28,14 @@ pub struct RegistrationInventory {
     pub before_agent_start: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub before_provider_headers: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub execution_hooks: Vec<String>,
+    /// Each pair holds the topic and whether this registration subscribes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugin_events: Vec<(String, bool)>,
+    /// Service name, protocol version and provider flag.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<(String, u32, bool)>,
     pub tool_result: usize,
     pub autocomplete: usize,
     pub argument_suggesters: Vec<String>,
@@ -46,12 +56,16 @@ impl Default for RegistrationInventory {
         Self {
             tools: Vec::new(),
             commands: Vec::new(),
+            live_command_handlers: 0,
             flags: Vec::new(),
             shortcuts: Vec::new(),
             event_handlers: Vec::new(),
             resources_discover: 0,
             before_agent_start: 0,
             before_provider_headers: 0,
+            execution_hooks: vec![],
+            plugin_events: vec![],
+            services: vec![],
             tool_result: 0,
             autocomplete: 0,
             argument_suggesters: Vec::new(),
@@ -73,6 +87,7 @@ impl ExtensionRegistry {
                 .iter()
                 .map(|item| item.tool.name.clone())
                 .collect(),
+            live_command_handlers: self.live_command_handlers,
             commands: self.commands.iter().map(|item| item.name.clone()).collect(),
             flags: self.flags.iter().map(|item| item.name.clone()).collect(),
             shortcuts: self.shortcuts.iter().map(|item| item.key.clone()).collect(),
@@ -89,6 +104,13 @@ impl ExtensionRegistry {
             resources_discover: self.resources_discover.len(),
             before_agent_start: self.before_agent_start.len(),
             before_provider_headers: self.before_provider_headers.len(),
+            plugin_events: self.plugin_events.clone(),
+            services: self.services.clone(),
+            execution_hooks: self
+                .execution_hooks
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect(),
             tool_result: self.tool_result.len(),
             autocomplete: self.autocomplete.len(),
             argument_suggesters: self

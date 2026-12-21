@@ -876,6 +876,12 @@ pub trait RuntimeActionHost: Send + Sync {
         false
     }
 
+    /// Registration workers use this synchronous snapshot so shutdown never
+    /// waits on a task queued on the very runtime joining the worker.
+    fn live_discovery_context(&self, _anchor: &str) -> Option<serde_json::Value> {
+        None
+    }
+
     /// Called after a plugin registers or removes a tool at runtime. The
     /// default keeps older hosts source-compatible; hosts that own a live
     /// harness refresh their tool list and system prompt here.
@@ -950,6 +956,14 @@ pub trait RuntimeActionHost: Send + Sync {
         Err("child observations are not supported by this host".into())
     }
 
+    /// Aggregate context usage only. Embedders must opt in explicitly.
+    async fn get_context_usage(
+        &self,
+        _args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err("context usage lookup is not configured".into())
+    }
+
     /// `GetSessionBranch` — query custom entries on the current main branch.
     /// Required: non-empty `customTypes` string array. Optional: `afterSeq`
     /// (exclusive), `limit` (positive), `order` (`oldestFirst` default or
@@ -994,12 +1008,16 @@ pub trait RuntimeActionHost: Send + Sync {
 /// owns its invocation bridge through its last foreign callback. Failed reloads
 /// and dropped candidate sessions cannot leave dereferenceable dangling pointers.
 pub struct ActionBridge {
+    pub(crate) plugin_events: crate::plugin_events::Endpoint,
+    pub(crate) commands: crate::live_commands::Endpoint,
+    pub(crate) services: crate::plugin_services::Endpoint,
     /// Some(child) only for a live host-created tool invocation.
     invocation: Option<ToolInvocation>,
     execution_context: Option<serde_json::Value>,
     tool_program: Option<Arc<rpi_agent::tool_program::ToolProgram>>,
     stdio: crate::StdioLifecycle,
     plugin_identity: Option<(u64, String)>,
+    plugin_source: Option<String>,
     component_owners: Arc<std::sync::Mutex<Vec<u64>>>,
     /// Captured at build time from a thread running the target runtime.
     pub(crate) runtime: Handle,
@@ -1110,7 +1128,11 @@ impl ActionBridge {
             execution_context,
             tool_program,
             stdio: self.stdio.clone(),
+            plugin_events: Default::default(),
+            commands: Default::default(),
+            services: Default::default(),
             plugin_identity: self.plugin_identity.clone(),
+            plugin_source: self.plugin_source.clone(),
             component_owners: self.component_owners.clone(),
             runtime: self.runtime.clone(),
             host: self.host.clone(),
@@ -1184,7 +1206,11 @@ impl ActionBridge {
             tool_program: None,
             execution_context: None,
             stdio: crate::StdioLifecycle::default(),
+            plugin_events: Default::default(),
+            commands: Default::default(),
+            services: Default::default(),
             plugin_identity: None,
+            plugin_source: None,
             component_owners: Arc::new(std::sync::Mutex::new(Vec::new())),
             runtime,
             host,
@@ -1226,7 +1252,11 @@ impl ActionBridge {
             tool_program: None,
             execution_context: None,
             stdio: crate::StdioLifecycle::default(),
+            plugin_events: Default::default(),
+            commands: Default::default(),
+            services: Default::default(),
             plugin_identity: None,
+            plugin_source: None,
             component_owners: Arc::new(std::sync::Mutex::new(Vec::new())),
             runtime,
             host,
@@ -1254,7 +1284,11 @@ impl ActionBridge {
             tool_program: None,
             execution_context: None,
             stdio: crate::StdioLifecycle::default(),
+            plugin_events: Default::default(),
+            commands: Default::default(),
+            services: Default::default(),
             plugin_identity: None,
+            plugin_source: None,
             component_owners: Arc::new(std::sync::Mutex::new(Vec::new())),
             runtime,
             host,
@@ -1267,7 +1301,12 @@ impl ActionBridge {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn for_plugin(&self, name: &str) -> Arc<Self> {
+        self.for_plugin_with_source(name, name)
+    }
+
+    pub(crate) fn for_plugin_with_source(&self, name: &str, source: &str) -> Arc<Self> {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let owner = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         self.component_owners
@@ -1280,7 +1319,11 @@ impl ActionBridge {
             execution_context: None,
             component_owners: self.component_owners.clone(),
             stdio: self.stdio.clone(),
+            plugin_events: Default::default(),
+            commands: Default::default(),
+            services: Default::default(),
             plugin_identity: Some((owner, name.to_owned())),
+            plugin_source: (!source.is_empty()).then(|| source.to_owned()),
             runtime: self.runtime.clone(),
             host: self.host.clone(),
             reload: self.reload.clone(),
@@ -1336,6 +1379,17 @@ impl ActionBridge {
         &self.live_tools
     }
 
+    /// Require explicit per-registration grants before loading exact-default resources.
+    pub fn require_live_review(&self) {
+        self.live_tools.require_review();
+    }
+
+    /// Reserve the current RPC controller names before publishing its bindings.
+    /// A fresh reload bridge can reserve them before loading plugin code.
+    pub fn set_controller_tool_names(&self, names: &[String]) -> Result<(), String> {
+        self.live_tools.set_controller_names(names)
+    }
+
     /// Disable live tools for this session, including plugins loaded later.
     pub fn seal_live_tools(&self) {
         self.live_tools.seal();
@@ -1348,6 +1402,35 @@ impl ActionBridge {
             return None;
         }
         self.plugin_identity.as_ref().map(|(id, _)| *id)
+    }
+
+    pub(crate) fn service_owner(&self) -> Option<(u64, &str)> {
+        if CURRENT_INVOCATION.with(|slot| slot.borrow().is_some()) {
+            return None;
+        }
+        self.event_owner()
+    }
+
+    pub(crate) fn event_owner(&self) -> Option<(u64, &str)> {
+        let owner = self.live_tool_owner()?;
+        CURRENT_INVOCATION.with(|slot| {
+            if let Some(call) = slot.borrow().as_ref() {
+                if call.is_independent_invocation()
+                    || !call.is_active()
+                    || call.plugin_identity.as_ref().map(|p| p.0) != Some(owner)
+                {
+                    return None;
+                }
+            }
+            Some((owner, self.plugin_identity.as_ref()?.1.as_str()))
+        })
+    }
+
+    pub(crate) fn live_tool_source(&self) -> Option<&str> {
+        if self.invocation.is_some() || !self.is_active() {
+            return None;
+        }
+        self.plugin_source.as_deref()
     }
 
     pub(crate) fn retire_live_tools(&self) {
@@ -1697,6 +1780,7 @@ async fn dispatch(
         // tick, so this needs no harness call either.
         RuntimeActionId::GetEditorText => editor_text.handle_get(args),
         RuntimeActionId::GetSessionBranch => host.get_session_branch(args).await,
+        RuntimeActionId::GetContextUsage => host.get_context_usage(args).await,
         RuntimeActionId::GetExecutionContext => host.get_execution_context(args).await,
         RuntimeActionId::ToolProgram => Err("ToolProgram requires a live invocation bridge".into()),
         RuntimeActionId::IndependentRun => Err("IndependentRun requires a plugin bridge".into()),
@@ -1922,6 +2006,35 @@ fn run_action(
             .expect("checked")
             .active_tool_names();
         let _ = tx.send(Ok(serde_json::json!({"tools":tools})));
+    } else if action == RuntimeActionId::GetActiveTools && bridge.execution_context.is_some() {
+        // A child invocation may only observe its scoped bindings, never the
+        // parent's full catalog or schemas, including when metadata is requested.
+        let tools = bridge
+            .execution_context
+            .as_ref()
+            .and_then(|ctx| ctx["tools"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        let _ = tx.send(Ok(serde_json::json!({"tools":tools})));
+    } else if action == RuntimeActionId::GetActiveTools && args.get("liveDiscovery").is_some() {
+        let discovery = args["liveDiscovery"]
+            .as_str()
+            .filter(|_| bridge.live_tool_owner().is_some() && bridge.live_tools().is_active())
+            .and_then(|anchor| host.live_discovery_context(anchor));
+        let _ = tx.send(Ok(serde_json::json!({
+            "liveDiscovery":discovery,
+            "reviewRevision":bridge.live_tools().review_revision(),
+        })));
+    } else if action == RuntimeActionId::GetActiveTools && args.get("livePublication").is_some() {
+        let result = bridge
+            .live_tool_owner()
+            .ok_or_else(|| "registration required".to_owned())
+            .and_then(|owner| {
+                let names: Vec<String> = serde_json::from_value(args["livePublication"].clone())
+                    .map_err(|_| "invalid publication names".to_owned())?;
+                bridge.live_tools().publication_scope(owner, &names)
+            });
+        let _ = tx.send(result);
     } else if action == RuntimeActionId::SetActiveTools && bridge.execution_context.is_some() {
         let _ = tx.send(Err(
             "cannot replace active tools from a narrowed execution".into()
@@ -2152,8 +2265,13 @@ mod tests {
         );
         // UiNotify writes only to the UI mailbox.
         assert_eq!(RuntimeActionId::try_from(34), Ok(RuntimeActionId::UiNotify));
+        // GetContextUsage only returns aggregate counts for this session.
+        assert_eq!(
+            RuntimeActionId::try_from(35),
+            Ok(RuntimeActionId::GetContextUsage)
+        );
         assert!(
-            RuntimeActionId::try_from(35).is_err(),
+            RuntimeActionId::try_from(36).is_err(),
             "a new RuntimeActionId was added: re-verify that host-only child-agent control \
              (un-owner-scoped roster/stop) is still unreachable from the plugin ABI"
         );

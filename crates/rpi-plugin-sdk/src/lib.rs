@@ -74,6 +74,9 @@ pub mod dialogs;
 #[cfg(feature = "json")]
 pub mod events;
 pub mod handles;
+pub mod live_commands;
+pub mod plugin_events;
+pub mod plugin_services;
 #[cfg(feature = "process")]
 pub mod process;
 #[cfg(feature = "provider")]
@@ -396,6 +399,14 @@ pub struct StableToolSchema {
 /// `__rpiRuntimeKey` in action arguments. Never log, persist, expose to the
 /// model, or reuse these values across tool calls. Missing values mean the
 /// host cannot authenticate worker-originated run actions; fail closed.
+///
+/// For live tools with object or null arguments, the native host also sets
+/// `toolName` and `liveToolToken`. The latter is the positive token returned by
+/// [`register_tool_live`]. It is unique within the host process, including
+/// across sessions and reloads. A shared execute callback can dispatch by
+/// token and verify the name. Reject missing or unknown identities when
+/// dispatch requires them. Never persist tokens or use them as authorization.
+/// Scalar and array arguments retain their original shape without metadata.
 ///
 /// For invocation-bound tools, `independentRun` is a host-owned boolean that
 /// tells the plugin whether this call originated in an independent run. Older
@@ -1167,6 +1178,16 @@ pub enum RuntimeActionId {
     /// settles. The returned `entryId` can be reserved before its entry exists.
     AppendEntry = 2,
     SetSessionName = 3,
+    /// Pass `{"includeMetadata":true}` to also request `catalog` on supporting
+    /// hosts. `liveOnly` filters that list. `includeSchemas` includes parameters.
+    /// A registration worker may pass `{"livePublication":["name"]}` for an
+    /// owner-only preflight. On reviewed hosts this records proposed names and
+    /// returns `reviewed`, `allowed` names and `current` tokens for this owner.
+    /// It never grants access. Do not forward the response to the model.
+    /// `{"liveDiscovery":"anchor_tool"}` from a registration worker returns
+    /// `liveDiscovery` with the host tool context when the anchor is active.
+    /// Require `projectStartupApproved: true` before starting background
+    /// processes from project configuration. Missing context disables startup.
     GetActiveTools = 4,
     SetActiveTools = 5,
     SetModel = 6,
@@ -1331,6 +1352,9 @@ pub enum RuntimeActionId {
     /// `notifyType` (`info`, `warning`, or `error`). The action acknowledges
     /// queueing without waiting for the user's response.
     UiNotify = 34,
+    /// Read the current main session context estimate, window and compaction
+    /// settings. Accepts `{}`. No messages, credentials or control handles.
+    GetContextUsage = 35,
 }
 
 /// Error returned when a plugin passes a numeric runtime-action id that this
@@ -1385,6 +1409,7 @@ impl TryFrom<u32> for RuntimeActionId {
             32 => Ok(Self::GetEditorText),
             33 => Ok(Self::IndependentRun),
             34 => Ok(Self::UiNotify),
+            35 => Ok(Self::GetContextUsage),
             other => Err(UnknownRuntimeActionId(other)),
         }
     }
@@ -1432,6 +1457,7 @@ impl RuntimeActionId {
         Self::GetEditorText,
         Self::IndependentRun,
         Self::UiNotify,
+        Self::GetContextUsage,
     ];
 
     /// The highest defined action id.
@@ -2216,9 +2242,117 @@ pub struct PluginApi {
             user_data: *mut c_void,
         ) -> i32,
     >,
+    /// Atomically replace a live definition on the same registration, retaining
+    /// its name and execution callbacks. Consumes all schema strings on every
+    /// outcome. A positive new token retires the old token. Errors leave the
+    /// existing binding intact. Appended to preserve all earlier ABI offsets.
+    pub update_tool_live: Option<
+        extern "C" fn(
+            token: i32,
+            schema: *const StableToolSchema,
+            plugin_free_string: FreeStringFn,
+            host_handle: *mut c_void,
+        ) -> i32,
+    >,
+    /// Atomic delta for a single plugin instance. The borrowed JSON object has
+    /// `remove` (owned tokens) and `tools` (definitions with shared callbacks).
+    /// Returns the first of consecutive positive tokens in input order, zero
+    /// for removal only, or a negative registration error. No partial commits.
+    pub replace_live_tools: Option<
+        extern "C" fn(
+            batch: StbStringRef,
+            execute: ToolExecuteFn,
+            poll: ToolPollFn,
+            cancel: ToolCancelFn,
+            destroy: ToolDestroyFn,
+            free: FreeStringFn,
+            host_handle: *mut c_void,
+        ) -> i32,
+    >,
+    /// Optional named JSON guard or transformer. Borrowed input, producer-owned
+    /// response and thread-safe user data follow `BeforeAgentStartFn`. See
+    /// [`register_execution_hook`] for supported operations and return values.
+    pub register_execution_hook:
+        Option<extern "C" fn(StbStringRef, BeforeAgentStartFn, FreeStringFn, *mut c_void) -> i32>,
+    /// Named JSON channels are deliberately separate from the host event union.
+    /// `None` declares a publisher. A callback declares a subscription.
+    pub register_plugin_event:
+        Option<extern "C" fn(StbStringRef, Option<plugin_events::Handler>) -> i64>,
+    pub publish_plugin_event: Option<extern "C" fn(*mut c_void, i64, StbStringRef) -> i32>,
+    pub unregister_plugin_event: Option<extern "C" fn(*mut c_void, i64) -> i32>,
+    /// Optional request/reply services. See [`plugin_services`].
+    pub register_plugin_service: Option<plugin_services::Register>,
+    pub call_plugin_service: Option<plugin_services::Call>,
+    pub unregister_plugin_service: Option<extern "C" fn(*mut c_void, i64) -> i32>,
+    /// Optional registration-time callback and post-registration catalog edits.
+    pub register_live_command_handler: Option<extern "C" fn(CommandHandlerFn, FreeStringFn) -> i64>,
+    pub edit_live_commands: Option<extern "C" fn(*mut c_void, i64, StbStringRef) -> i64>,
 }
 unsafe impl Send for PluginApi {}
 unsafe impl Sync for PluginApi {}
+
+/// Register during plugin initialization. `before_input`, `before_tool_call`,
+/// `before_user_bash`, `before_session_switch`, `before_session_fork`,
+/// `before_session_tree`, `before_compact` and `before_provider_request` receive
+/// an object with `kind`, `sessionId` and operation fields. Return `{}` or
+/// `{"action":"continue"}`, `{"action":"block","reason":"..."}`, or
+/// `{"action":"replace","value":...}` for input text and tool arguments.
+/// `before_user_bash` may return `{"action":"handled","value":"output"}`
+/// to finish without launching a shell. Empty or malformed output fails closed.
+/// `transform_context` replaces a request-only patch. `custom_compaction`
+/// may handle a prepared cut with a summary string. See the host's native
+/// execution hooks documentation for the input and patch formats.
+/// Returns -1 on an old host, 2 for an unknown hook and 0 on success.
+pub fn register_execution_hook(
+    api: &PluginApi,
+    kind: &str,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    let end =
+        core::mem::offset_of!(PluginApi, register_execution_hook) + core::mem::size_of::<usize>();
+    if (api.struct_size as usize) < end {
+        return -1;
+    }
+    api.register_execution_hook.map_or(-1, |register| {
+        register(
+            StbStringRef::from_str(kind),
+            handler,
+            callbacks::free_string,
+            data,
+        )
+    })
+}
+
+/// Supply request-local system text from a named context source. The callback
+/// can continue without contributing or return `{"action":"handled","value":"..."}`.
+/// Use `GetContextUsage` to inspect the active source inventory.
+pub fn register_context_source(
+    api: &PluginApi,
+    name: &str,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, &format!("context_source:{name}"), handler, data)
+}
+
+/// Apply a request-local context patch after all sources have contributed.
+pub fn register_context_transform(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "transform_context", handler, data)
+}
+
+/// Supply a summary for a host-selected compaction cut.
+pub fn register_compaction_handler(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "custom_compaction", handler, data)
+}
 
 /// Register an OAuth provider whose action callback can observe cancellation.
 ///
@@ -2380,11 +2514,7 @@ pub fn register_tool_live(
     let Some(register) = api.register_tool_live else {
         return REGISTER_TOOL_LIVE_UNSUPPORTED;
     };
-    let owned = StableToolSchema {
-        name: StbString::from_string(schema.name.to_owned()),
-        description: StbString::from_string(schema.description.to_owned()),
-        parameters: StbString::from_string(schema.parameters.to_owned()),
-    };
+    let owned = owned_live_schema(schema);
     register(
         &owned,
         execute_fn,
@@ -2394,6 +2524,83 @@ pub fn register_tool_live(
         callbacks::free_string,
         api.user_data,
     )
+}
+
+fn owned_live_schema(schema: LiveToolSchema<'_>) -> StableToolSchema {
+    StableToolSchema {
+        name: StbString::from_string(schema.name.to_owned()),
+        description: StbString::from_string(schema.description.to_owned()),
+        parameters: StbString::from_string(schema.parameters.to_owned()),
+    }
+}
+
+/// Replace the description and parameter schema of `token` without a gap.
+/// The name must be unchanged. Store the new positive token for dispatch and
+/// withdrawal. Negative `REGISTER_TOOL_LIVE_*` results leave `token` valid
+/// if it was valid before the attempt. Older hosts return `REGISTER_TOOL_LIVE_UNSUPPORTED`.
+pub fn update_tool_live(api: &PluginApi, token: i32, schema: LiveToolSchema<'_>) -> i32 {
+    let end = core::mem::offset_of!(PluginApi, update_tool_live) + core::mem::size_of::<usize>();
+    if (api.struct_size as usize) < end {
+        return REGISTER_TOOL_LIVE_UNSUPPORTED;
+    }
+    let Some(update) = api.update_tool_live else {
+        return REGISTER_TOOL_LIVE_UNSUPPORTED;
+    };
+    update(
+        token,
+        &owned_live_schema(schema),
+        callbacks::free_string,
+        api.user_data,
+    )
+}
+
+/// Publish an atomic delta. Each definition contains `name`, `description`,
+/// `parameters` (an object), and optional `defaultActive` (true), `exposure`
+/// (`direct`, `deferred` or `codemode`), `promptSnippet` and `promptGuidelines`. All new
+/// entries share these callbacks. Only the supplied tokens are retired. Use an
+/// empty `remove` for bulk registration, or empty definitions for withdrawal.
+/// Errors preserve the original catalog. Older hosts return `REGISTER_TOOL_LIVE_UNSUPPORTED`.
+#[cfg(feature = "json")]
+pub fn replace_live_tools(
+    api: &PluginApi,
+    remove: &[i32],
+    tools: &[serde_json::Value],
+    execute: ToolExecuteFn,
+    poll: ToolPollFn,
+    cancel: ToolCancelFn,
+    destroy: ToolDestroyFn,
+) -> Result<Vec<i32>, i32> {
+    let end = core::mem::offset_of!(PluginApi, replace_live_tools) + core::mem::size_of::<usize>();
+    if (api.struct_size as usize) < end {
+        return Err(REGISTER_TOOL_LIVE_UNSUPPORTED);
+    }
+    let replace = api
+        .replace_live_tools
+        .ok_or(REGISTER_TOOL_LIVE_UNSUPPORTED)?;
+    let batch = serde_json::json!({"remove":remove, "tools":tools}).to_string();
+    let first = replace(
+        StbStringRef::from_str(&batch),
+        execute,
+        poll,
+        cancel,
+        destroy,
+        callbacks::free_string,
+        api.user_data,
+    );
+    if first < 0 {
+        return Err(first);
+    }
+    if (first == 0) != tools.is_empty() {
+        return Err(REGISTER_TOOL_LIVE_UNAVAILABLE);
+    }
+    (0..tools.len())
+        .map(|i| {
+            i32::try_from(i)
+                .ok()
+                .and_then(|i| first.checked_add(i))
+                .ok_or(REGISTER_TOOL_LIVE_UNAVAILABLE)
+        })
+        .collect()
 }
 
 /// Remove a runtime-registered tool (see [`PluginApi::unregister_tool_live`]).
@@ -2831,6 +3038,17 @@ mod tests {
             register_tool_live: None,
             unregister_tool_live: None,
             register_before_provider_headers: None,
+            update_tool_live: None,
+            replace_live_tools: None,
+            register_execution_hook: None,
+            register_plugin_event: None,
+            publish_plugin_event: None,
+            unregister_plugin_event: None,
+            register_plugin_service: None,
+            call_plugin_service: None,
+            unregister_plugin_service: None,
+            register_live_command_handler: None,
+            edit_live_commands: None,
         };
         // All optional slots are null → plugin must degrade.
         assert!(api.register_tool.is_none());
@@ -2976,7 +3194,46 @@ mod tests {
         );
         let headers = core::mem::offset_of!(PluginApi, register_before_provider_headers);
         assert_eq!(headers, unregister_tool_live + size_of::<usize>());
-        assert_eq!(size_of::<PluginApi>(), headers + size_of::<usize>());
+        let update = core::mem::offset_of!(PluginApi, update_tool_live);
+        assert_eq!(update, headers + size_of::<usize>());
+        let batch = core::mem::offset_of!(PluginApi, replace_live_tools);
+        assert_eq!(batch, update + size_of::<usize>());
+        let hook = core::mem::offset_of!(PluginApi, register_execution_hook);
+        assert_eq!(hook, batch + size_of::<usize>());
+        let slot = size_of::<usize>();
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, register_plugin_event),
+            hook + slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, publish_plugin_event),
+            hook + 2 * slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, unregister_plugin_event),
+            hook + 3 * slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, register_plugin_service),
+            hook + 4 * slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, call_plugin_service),
+            hook + 5 * slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, unregister_plugin_service),
+            hook + 6 * slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, register_live_command_handler),
+            hook + 7 * slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, edit_live_commands),
+            hook + 8 * slot
+        );
+        assert_eq!(size_of::<PluginApi>(), hook + 9 * slot);
         assert_eq!(align_of::<PluginApi>(), align_of::<*const ()>());
     }
 
@@ -3017,6 +3274,7 @@ mod tests {
             RuntimeActionId::GetEditorText,
             RuntimeActionId::IndependentRun,
             RuntimeActionId::UiNotify,
+            RuntimeActionId::GetContextUsage,
         ];
 
         // Stable wire ids must not depend on which proposal was merged first.
@@ -3045,7 +3303,8 @@ mod tests {
         assert!(RuntimeActionId::ALL.contains(&RuntimeActionId::GetEditorText));
         assert_eq!(u32::from(RuntimeActionId::IndependentRun), 33);
         assert_eq!(u32::from(RuntimeActionId::UiNotify), 34);
-        assert_eq!(RuntimeActionId::MAX, 34);
+        assert_eq!(u32::from(RuntimeActionId::GetContextUsage), 35);
+        assert_eq!(RuntimeActionId::MAX, 35);
         // One past the highest defined id is rejected (nothing is silently
         // accepted), and so is the u32 ceiling.
         let one_past_last = RuntimeActionId::MAX + 1;
@@ -3092,6 +3351,17 @@ mod tests {
             register_tool_live: None,
             unregister_tool_live: None,
             register_before_provider_headers: None,
+            update_tool_live: None,
+            replace_live_tools: None,
+            register_execution_hook: None,
+            register_plugin_event: None,
+            publish_plugin_event: None,
+            unregister_plugin_event: None,
+            register_plugin_service: None,
+            call_plugin_service: None,
+            unregister_plugin_service: None,
+            register_live_command_handler: None,
+            edit_live_commands: None,
         }
     }
 
@@ -3169,6 +3439,98 @@ mod tests {
             api.struct_size = core::mem::offset_of!(PluginApi, unregister_tool_live) as u32 - 1;
             assert_eq!(install(&api, SCHEMA), REGISTER_TOOL_LIVE_UNSUPPORTED);
             assert_eq!(host.frees, 0);
+        }
+
+        #[test]
+        fn update_checks_tail_and_transfers_strings_on_both_outcomes() {
+            extern "C" fn update(
+                token: i32,
+                schema: *const StableToolSchema,
+                free: FreeStringFn,
+                handle: *mut c_void,
+            ) -> i32 {
+                // SAFETY: test owns the synchronous host and the transferred strings.
+                let host = unsafe { &mut *handle.cast::<Host>() };
+                let s = unsafe { &*schema };
+                for field in [s.name, s.description, s.parameters] {
+                    unsafe { free(field) };
+                    host.frees += 1;
+                }
+                if token == 7 {
+                    8
+                } else {
+                    REGISTER_TOOL_LIVE_UNKNOWN_TOKEN
+                }
+            }
+            let mut api = entrypoint_test_api();
+            let mut host = Host::default();
+            api.user_data = ptr::from_mut(&mut host).cast();
+            assert_eq!(
+                update_tool_live(&api, 7, SCHEMA),
+                REGISTER_TOOL_LIVE_UNSUPPORTED
+            );
+            api.update_tool_live = Some(update);
+            api.struct_size = core::mem::offset_of!(PluginApi, replace_live_tools) as u32 - 1;
+            assert_eq!(
+                update_tool_live(&api, 7, SCHEMA),
+                REGISTER_TOOL_LIVE_UNSUPPORTED
+            );
+            api.struct_size += 1;
+            assert_eq!(update_tool_live(&api, 7, SCHEMA), 8);
+            assert_eq!(
+                update_tool_live(&api, 9, SCHEMA),
+                REGISTER_TOOL_LIVE_UNKNOWN_TOKEN
+            );
+            assert_eq!(host.frees, 6);
+        }
+
+        #[cfg(feature = "json")]
+        #[test]
+        fn batch_probes_the_appended_slot_and_maps_tokens_in_order() {
+            extern "C" fn exec(
+                _: StbStringRef,
+                _: StbString,
+                _: Option<FreeStringFn>,
+            ) -> StepHandle {
+                ptr::null_mut()
+            }
+            extern "C" fn poll(
+                _: StepHandle,
+                _: Option<ToolPartialCb>,
+                _: *mut c_void,
+            ) -> StepResult {
+                StepResult::done(StbString::empty())
+            }
+            extern "C" fn noop(_: StepHandle) {}
+            extern "C" fn replace(
+                _: StbStringRef,
+                _: ToolExecuteFn,
+                _: ToolPollFn,
+                _: ToolCancelFn,
+                _: ToolDestroyFn,
+                _: FreeStringFn,
+                _: *mut c_void,
+            ) -> i32 {
+                42
+            }
+            let submit = |api: &PluginApi| {
+                replace_live_tools(
+                    api,
+                    &[1],
+                    &[serde_json::json!({}), serde_json::json!({})],
+                    exec,
+                    poll,
+                    noop,
+                    noop,
+                )
+            };
+            let mut api = entrypoint_test_api();
+            assert_eq!(submit(&api), Err(REGISTER_TOOL_LIVE_UNSUPPORTED));
+            api.replace_live_tools = Some(replace);
+            api.struct_size = core::mem::offset_of!(PluginApi, register_execution_hook) as u32 - 1;
+            assert_eq!(submit(&api), Err(REGISTER_TOOL_LIVE_UNSUPPORTED));
+            api.struct_size += 1;
+            assert_eq!(submit(&api).unwrap(), [42, 43]);
         }
 
         #[test]

@@ -131,6 +131,111 @@ rpi_plugin_sdk::export_plugin!(|api| {
 `declare` 的 JSON 支持 `priority`（整数，越小越先）和 `platforms`（字符串数组，
 如 `["linux","windows","macos"]`）；宿主在分发事件处理器时跳过不匹配的平台。
 
+### 会话启动后注册工具
+
+工具定义在加载时已知时，直接用 `register_tool`。如果连接 MCP 服务后才获得工具列表，
+可为每个插件实例保存自己的 `PluginApi` 副本，在会话启动事件或后续回调中调用
+`rpi_plugin_sdk::register_tool_live`，传入 `LiveToolSchema` 和四个生命周期回调。
+旧宿主可能缺少可选槽位，精确资源会话默认拒绝动态注册。遇到 `REGISTER_TOOL_LIVE_UNSUPPORTED`
+或 `REGISTER_TOOL_LIVE_UNAVAILABLE` 时，可沿用已获授权的固定入口，保留原有工具选择。
+
+注册成功会返回正整数令牌。宿主异步刷新工具目录，后续运行按当前允许范围和用户选择使用新工具。
+同一次运行沿用已有快照。多个工具共用 `execute` 时，对象或空参数中的 `__rpi.liveToolToken`
+对应注册返回值，`__rpi.toolName` 是宿主提供的工具名。按令牌查找本实例的实现并核对名称，
+缺失或不匹配时拒绝调用。数组和标量参数不携带这些字段。不要将令牌持久化或用作授权凭证。
+
+使用原实例的 `unregister_tool_live(&api, token)` 撤销工具。已受理的调用继续完成清理，
+旧引用不能再发起调用。重载或关闭会话后丢弃旧令牌。重复注册同名工具会失败，可调用
+`update_tool_live(&api, token, schema)` 原子更新描述和参数，保留原名和执行回调。成功时用
+返回的新正整数令牌替换旧令牌。失败时保留原绑定。旧宿主缺少更新槽位时返回
+`REGISTER_TOOL_LIVE_UNSUPPORTED`。先注销再注册会产生空档，不能保证失败时保留原工具。
+
+### 批量发布和按需搜索
+
+使用 SDK 默认的 `json` 功能时，`replace_live_tools` 可一次撤销和发布多项定义。每批共用一组
+生命周期回调。下面的插件把一个工具设为按需搜索，把另一个工具留给用户手动启用。
+
+```rust
+let definitions = [
+    serde_json::json!({
+        "name":"lookup_order", "description":"按订单编号查询状态",
+        "parameters":{"type":"object", "properties":{"id":{"type":"string"}}, "required":["id"]},
+        "exposure":"deferred", "promptSnippet":"查询订单状态",
+        "promptGuidelines":["调用 lookup_order 前确认订单编号。"]
+    }),
+    serde_json::json!({
+        "name":"order_report", "description":"生成订单报告",
+        "parameters":{"type":"object"}, "defaultActive":false
+    }),
+];
+let tokens = rpi_plugin_sdk::replace_live_tools(
+    &api, &[], &definitions, execute, poll, cancel, destroy,
+)?;
+```
+
+第二个参数列出本次要撤销的旧令牌。空数组表示只新增，定义数组为空则只撤销。成功时按定义顺序
+返回新令牌，未列出的工具保持不变。重复名称、其他实例的令牌、无效字段或超出配额会拒绝整批。
+批量 JSON 最多 1 MiB，每会话最多 128 个动态工具，定义含提示单项最多 64 KiB，合计最多 512 KiB。
+旧宿主缺少批量接口时返回 `REGISTER_TOOL_LIVE_UNSUPPORTED`。插件应保留原调度表，避免逐条重试造成部分生效。
+
+`defaultActive` 默认开启。设为 `false` 后工具保留在目录中，可用 `/tools` 或 `SetActiveTools`
+显式启用。`exposure` 默认 `direct`。设为 `deferred` 后，模型先调用 `tool_search`，例如
+`{"query":"lookup_order","limit":1}`。搜索按名称和描述匹配，默认返回 5 项，最多 8 项。
+只有成功搜索命中的工具会从下一次模型请求起加载参数定义和提示，作用域限本次运行。提示只加入
+宿主生成的系统提示，显式指定的系统提示保持原样。工具白名单须同时允许 `tool_search` 和候选工具。
+禁用搜索不会将候选工具改成直接暴露。调用仍经过参数校验和审批。
+
+查询时在 RPC `get_available_tools` 或插件 `GetActiveTools` 参数中传 `{"includeMetadata":true}`，
+可从 `catalog` 读取工具来源、激活状态、默认选择、暴露方式和是否可搜索。`liveOnly` 限定动态工具，
+`includeSchemas` 增加参数定义。`active` 指允许参与运行，按需工具在搜索前不会向模型声明。
+动态工具的 `ownerId` 标识本次插件注册实例。受限的调用上下文只能查询自身范围内的名称。
+
+### CodeMode 专用工具
+
+批量定义中的 `"exposure":"codemode"` 让工具只在已启用的 CodeMode 顶层程序内可用。
+模型常规请求不会携带这些工具的 Schema 或提示，`tool_search` 也不会加载它们。工具仍保留在
+控制端目录。查询元数据时，`codeModeCallable` 表示该专用工具和入口当前均启用，实际调用还需审批。
+
+宿主识别由可信原生扩展静态注册的 `codemode`，要求它声明顺序执行和参数扩展字段
+`"x-rpi-codemode":1`。同名控制端工具、动态工具及嵌套程序不能获得专用目录。原生扩展具有
+宿主进程权限，请只加载可信的库。通过 `ToolProgram` 进入的每个子调用沿用参数校验、审批、
+执行记录和取消流程。若在程序运行中撤销目标，旧目录不能启动新的调用。禁用或缺失入口时不会
+回退为模型直接调用。显式白名单需同时包含 `codemode` 和允许的目标工具。
+
+`GetActiveTools` 的 `liveDiscovery` 上下文包含 `codeModeAvailable`，插件可据此决定是否启动
+仅供代码调用的服务。批量接口原有的 `defaultActive` 和精确会话授权对这类工具同样生效。
+
+### 后台工具发现
+
+原生插件的注册工作线程可调用 `GetActiveTools` 并传入 `{"liveDiscovery":"mcp_list"}`。
+这里的名称是启动后台发现所需的已激活入口。宿主确认该入口有效且当前注册表允许动态工具后，
+在 `liveDiscovery` 中返回当前工具上下文，包含 `cwd`、可选 `sessionId` 和 `projectResourcesAllowed`。
+显式设置的 Agent 主目录由 `agentDir` 提供。使用项目文件在后台启动服务还需 `projectStartupApproved`
+为真。此字段要求显式 `--approve` 或已保存的项目信任决定。旧宿主缺少上下文时，插件应保持手动发现。
+
+`reviewRevision` 变化表示应重新查询本实例获准的名称。后台发现只连接用户明确选择的服务，
+不得自行授予工具权限。退出时取消并回收发现线程，连接恢复后重新获取工具目录，不重放执行请求。
+
+### 精确资源会话的临时授权
+
+选择 `only` 或 `none` 时动态表始终封闭。`default` 模式加载原生扩展时，支持审核的宿主在
+`get_resource_state` 返回 `liveToolReview: true`。未获允许的注册返回 `REGISTER_TOOL_LIVE_UNAVAILABLE`，
+宿主只记录本实例申请的名称，不保留待执行回调。申请目录每会话最多 128 项，名称为 1 至 128 个
+ASCII 字母、数字、下划线或连字符。授权不更改资源声明、指纹或项目默认配置。
+
+插件工作线程可使用注册实例的 `PluginApi.user_data` 调用 `GetActiveTools`，传入
+`{"livePublication":["lookup_order"]}`。支持审核的会话返回 `reviewed: true`、本实例获准的
+`allowed` 名称和仍有效的 `current` 令牌。普通会话返回 `reviewed: false`。旧宿主可能忽略此字段。
+不要把令牌传给模型。获准后需重新发布，撤销后旧令牌失效，重新授权不会恢复旧令牌。
+
+可信控制端先检查 `ready.supportedCommands`。`get_live_tool_access` 和 `set_live_tool_access`
+都要求当前 `sessionId` 与 `hostId`。查询返回 `revision` 和 `requests`，每项包含 `ownerId`、
+`name`、`allowed`、`registered` 和 `extensionIndex`。通过 `get_resource_state.loadedExtensions`
+对应下标显示真实加载路径。控制端仅在用户明确确认后发送写入，额外传入
+`"change":{"ownerId":7,"expectedRevision":3,"names":["lookup_order"],"allow":true}`。
+值必须来自最新回读。撤销使用 `allow:false`。旧版本、跨宿主、未知名称或实例均会被拒绝。
+授权仅在空闲时接受，撤销立即阻止新调用。已受理的调用可以结束。关闭或重启宿主清空授权。
+
 ### 可选：共享插件映像
 
 Unix 上的 `rpi --host [area]` 在同一区域的 Host 进程内并发运行多个独立会话。

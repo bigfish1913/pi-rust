@@ -745,7 +745,12 @@ async fn stream_assistant_response(
             Some(context.system_prompt.clone())
         },
         messages: llm_messages,
-        tools: context.tools.iter().map(|t| t.schema().clone()).collect(),
+        tools: context
+            .tools
+            .iter()
+            .filter(|t| !t.codemode_only())
+            .map(|t| t.schema().clone())
+            .collect(),
     };
     if let Some(started) = context_build_started {
         diagnostics.context_build_ns = AssistantRequestDiagnostics::elapsed_ns(started);
@@ -1091,8 +1096,15 @@ async fn execute_tool_calls_sequential(
         )
         .await;
 
-        let finalized =
-            run_one_tool_call(current_context, assistant_message, tool_call, config, emit).await?;
+        let finalized = run_one_tool_call(
+            current_context,
+            assistant_message,
+            tool_call,
+            config,
+            emit,
+            None,
+        )
+        .await?;
 
         emit_tool_execution_end(emit, &finalized).await;
         let trm =
@@ -1159,7 +1171,7 @@ async fn execute_tool_calls_parallel(
                 },
             )
             .await;
-            prepare_tool_call(current_context, assistant_message, tool_call, config).await
+            prepare_tool_call(current_context, assistant_message, tool_call, config, None).await
         };
         // Preparation remains sequential, but ready peers must keep running
         // while a later authorization/preparation hook is awaiting them.
@@ -1281,6 +1293,37 @@ async fn drive_tool_calls_while<F: std::future::Future>(
     }
 }
 
+/// Execute exactly one controller-selected tool. Limit the nested tool-program
+/// context to that tool, and reuse the ordinary validator, veto and result hooks.
+pub async fn run_direct_tool(
+    tool: Arc<dyn AgentTool>,
+    call: ToolCall,
+    config: &AgentLoopConfig,
+) -> Result<(AgentToolResult, bool), AgentError> {
+    let mut message = AssistantMessage::empty(
+        config.model.api.clone(),
+        &config.model.provider,
+        &config.model.id,
+        0,
+    );
+    message.content.push(Content::ToolCall(call.clone()));
+    let mut context = AgentContext::new(Vec::new());
+    context.tools.push(tool);
+    // No provider turn or transcript is created. Discard progress, not the
+    // final transformed result. Never accumulate unbounded partial outputs.
+    let emit: Arc<dyn AgentEmitter> = Arc::new(crate::events::BroadcastEmitter::new(1).0);
+    let result = run_one_tool_call(
+        &Arc::new(context),
+        &Arc::new(message),
+        &call,
+        config,
+        &emit,
+        None,
+    )
+    .await?;
+    Ok((result.result, result.is_error))
+}
+
 /// Shared core for the sequential path: prepare → execute → finalize.
 pub(crate) async fn run_one_tool_call(
     current_context: &Arc<AgentContext>,
@@ -1288,8 +1331,17 @@ pub(crate) async fn run_one_tool_call(
     tool_call: &ToolCall,
     config: &AgentLoopConfig,
     emit: &Arc<dyn AgentEmitter>,
+    program: Option<&crate::tool_program::ToolProgram>,
 ) -> Result<FinalizedToolCall, AgentError> {
-    match prepare_tool_call(current_context, assistant_message, tool_call, config).await {
+    match prepare_tool_call(
+        current_context,
+        assistant_message,
+        tool_call,
+        config,
+        program,
+    )
+    .await
+    {
         Prepared::Immediate {
             result,
             is_error,
@@ -1365,6 +1417,7 @@ async fn prepare_tool_call(
     assistant_message: &AssistantMessage,
     tool_call: &ToolCall,
     config: &AgentLoopConfig,
+    program: Option<&crate::tool_program::ToolProgram>,
 ) -> Prepared {
     // A provider may begin a streamed tool block with empty metadata, but only
     // the terminal tool call is executable. Never let an incomplete id/name
@@ -1397,7 +1450,10 @@ async fn prepare_tool_call(
     let tool = current_context
         .tools
         .iter()
-        .find(|t| t.schema().name == tool_call.name)
+        .find(|t| {
+            t.schema().name == tool_call.name
+                && (!t.codemode_only() || program.is_some_and(|p| p.permits(t.as_ref())))
+        })
         .cloned();
     let tool = match tool {
         Some(t) => t,
@@ -1433,6 +1489,45 @@ async fn prepare_tool_call(
                 run_result_hooks: true,
             };
         }
+    };
+
+    // Native transforms run before every approval gate, including nested
+    // ToolProgram calls and the controller's single-tool execution path.
+    let validated_args = if let Some(hooks) = config
+        .provider_hooks
+        .as_ref()
+        .filter(|h| h.has_execution_hook("before_tool_call"))
+    {
+        let event = serde_json::json!({"toolName":tool_call.name,"toolCallId":tool_call.id,
+            "sessionId":config.session_id,"nested":program.is_some(),"value":validated_args});
+        let decision = hooks
+            .execution_hook("before_tool_call", event, config.signal.clone())
+            .await;
+        match decision {
+            Ok(None) => validated_args,
+            Ok(Some(value)) => {
+                prepared_tool_call.arguments = value;
+                match validate_tool_arguments(tool.schema(), &prepared_tool_call) {
+                    Ok(args) => args,
+                    Err(error) => {
+                        return Prepared::Immediate {
+                            result: create_error_tool_result(&error.to_string()),
+                            is_error: true,
+                            run_result_hooks: true,
+                        }
+                    }
+                }
+            }
+            Err(reason) => {
+                return Prepared::Immediate {
+                    result: create_error_tool_result(&reason),
+                    is_error: true,
+                    run_result_hooks: true,
+                }
+            }
+        }
+    } else {
+        validated_args
     };
 
     // before_tool_call hook (may block + set terminate, may replace args).
@@ -1658,6 +1753,7 @@ async fn execute_prepared_tool_call(
         current_context,
         assistant_message,
         tool_call,
+        tool.as_ref(),
         config,
         child_token.clone(),
         on_update.clone(),
