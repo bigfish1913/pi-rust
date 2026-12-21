@@ -23,6 +23,9 @@ impl AgentTool for ToolExecutionBarrier {
     fn schema(&self) -> &Tool {
         self.tool.schema()
     }
+    fn output_schema(&self) -> Option<&rpi_ai::schema::ToolOutputSchema> {
+        self.tool.output_schema()
+    }
     fn is_codemode_entry(&self) -> bool {
         self.tool.is_codemode_entry()
     }

@@ -85,11 +85,12 @@ impl ToolPromptMetadata {
 /// derives because [`Tool`] is `Clone` and [`PluginToolHandle`] is `Copy`.
 #[derive(Clone)]
 pub struct ExtensionTool {
-    /// The provider-facing tool definition (name/description/parameters).
+    /// The registered definition, including host-only schema keywords.
     pub tool: Tool,
     /// Optional prompt contributions owned by the same registration as the tool.
     pub prompt: ToolPromptMetadata,
     pub(crate) handle: PluginToolHandle,
+    pub(crate) output_schema: Option<rpi_ai::schema::ToolOutputSchema>,
 }
 
 impl ExtensionTool {
@@ -98,7 +99,27 @@ impl ExtensionTool {
             tool,
             prompt: ToolPromptMetadata::default(),
             handle,
+            output_schema: None,
         }
+    }
+
+    pub(crate) fn try_new(tool: Tool, handle: PluginToolHandle) -> Result<Self, rpi_ai::AiError> {
+        let output_schema = Self::compile_output_schema(&tool)?;
+        Ok(Self {
+            output_schema,
+            ..Self::new(tool, handle)
+        })
+    }
+
+    pub(crate) fn compile_output_schema(
+        tool: &Tool,
+    ) -> Result<Option<rpi_ai::schema::ToolOutputSchema>, rpi_ai::AiError> {
+        tool.parameters
+            .as_value()
+            .get(rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY)
+            .cloned()
+            .map(rpi_ai::schema::ToolOutputSchema::compile)
+            .transpose()
     }
 
     /// Pass this opaque binding and the session keepalive to the adapter.
@@ -555,10 +576,18 @@ impl ExtensionRegistry {
         &self.tools
     }
 
-    /// Register a tool. Returns `true` if a **prior** tool of the same name was
-    /// kept (first-wins: the new one is dropped). Returns `false` on insert.
+    /// Returns `false` when inserted. Duplicate names and invalid output
+    /// schemas leave the existing registry unchanged and return `true`.
     pub fn register_tool(&mut self, tool: Tool, handle: PluginToolHandle) -> bool {
-        if self.tools.iter().any(|t| t.tool.name == tool.name) {
+        ExtensionTool::try_new(tool, handle).map_or(true, |tool| self.register_definition(tool))
+    }
+
+    pub(crate) fn register_definition(&mut self, tool: ExtensionTool) -> bool {
+        if self
+            .tools
+            .iter()
+            .any(|existing| existing.tool.name == tool.tool.name)
+        {
             // First-wins: keep the prior, drop the new handle. We must destroy
             // the dropped handle's allocation? No — `handle` is just fn pointers
             // + a FreeStringFn (all Copy, no allocation). Dropping it is a no-op.
@@ -567,7 +596,7 @@ impl ExtensionRegistry {
             // registration, so nothing to free.
             return true;
         }
-        self.tools.push(ExtensionTool::new(tool, handle));
+        self.tools.push(tool);
         false
     }
 
