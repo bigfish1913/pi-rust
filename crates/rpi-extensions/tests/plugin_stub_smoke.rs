@@ -1014,3 +1014,141 @@ async fn shared_real_cdylib_tools_keep_frozen_agent_and_sessionless_contexts_sep
     .unwrap();
     assert_eq!(original["__rpi"]["sessionId"], "forged");
 }
+
+// Run in an isolated subprocess so the fixture's registration log and mode
+// cannot leak into any other SDK or provider test.
+#[tokio::test]
+async fn cached_tool_registration_is_visible_before_first_use() {
+    let Some((stub, _)) = locate_stub() else {
+        return;
+    };
+    const LOG: &str = "RPI_PLUGIN_STUB_REGISTRATION_LOG";
+    const CHILD: &str = "RPI_LAZY_SMOKE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        for mode in ["1", "mixed"] {
+            let dir = tmp.path().join(mode);
+            std::fs::create_dir(&dir).unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cached_tool_registration_is_visible_before_first_use",
+                    "--nocapture",
+                ])
+                .env(CHILD, &dir)
+                .env(LOG, dir.join("calls"))
+                .env("RPI_PLUGIN_STUB_PATH", &stub)
+                .env("RPI_PLUGIN_STUB_LAZY_TOOLS", mode)
+                .env_remove("RPI_PLUGIN_STUB_TOOL_NAME")
+                .status()
+                .unwrap();
+            assert!(child.success(), "fixture mode {mode} exited with {child}");
+        }
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os(CHILD).unwrap());
+    let log = dir.join("calls");
+    let count = || std::fs::read_to_string(&log).unwrap().lines().count();
+    let path = dir.join(cdylib_filename());
+    std::fs::copy(stub, &path).unwrap();
+    let cache = dir.join("cache");
+    let load = |paths: &[PathBuf]| {
+        rpi_extensions::load_session_cached(
+            &[],
+            paths,
+            Arc::new(RecordingDiag::default()),
+            None,
+            None,
+            &cache,
+        )
+    };
+    let one = || load(&[path.clone(), path.clone()]);
+    let cold = one();
+    assert_eq!(cold.loaded_paths().len(), 1);
+    let echo = cold.tools().pop().unwrap();
+    let receipt = cold.cleanup_receipts().pop().unwrap();
+    drop(cold);
+    assert_eq!(
+        receipt.wait().await,
+        rpi_extensions::PluginCleanupStatus::Released
+    );
+    assert_eq!(count(), 1);
+    let warm = one();
+    if std::env::var("RPI_PLUGIN_STUB_LAZY_TOOLS").unwrap() == "mixed" {
+        assert_eq!(count(), 2);
+        assert!(!cache.exists());
+        assert!(!warm
+            .snapshot()
+            .unwrap()
+            .handlers_for(EventTag::MessageEnd)
+            .is_empty());
+        return;
+    }
+    let adapter = |s: &rpi_extensions::ExtensionSession| {
+        let tool = s.tools().pop().unwrap();
+        assert_eq!(tool.prompt, echo.prompt);
+        assert_eq!(tool.tool, echo.tool);
+        PluginToolAdapter::new(tool.tool.clone(), tool.handle(), s.keepalive())
+    };
+    let tool = adapter(&warm);
+    assert_eq!(count(), 1);
+    assert!(warm.cleanup_receipts().is_empty());
+    let invoke = |tool: PluginToolAdapter| async move {
+        tool.execute(
+            "call",
+            serde_json::json!({"text":"hi"}),
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .await
+    };
+    let (first, second) = tokio::join!(invoke(tool), invoke(adapter(&warm)));
+    for result in [first, second] {
+        assert!(
+            matches!(&result.unwrap().content[0], TextContentOrImage::Text(t) if t.text == "echo: hi")
+        );
+    }
+    assert_eq!(count(), 2, "concurrent calls share a single registration");
+    let receipt = warm.cleanup_receipts().pop().unwrap();
+    drop(warm);
+    assert_eq!(
+        receipt.wait().await,
+        rpi_extensions::PluginCleanupStatus::Released
+    );
+    let closed = one();
+    closed.begin_shutdown();
+    assert!(invoke(adapter(&closed)).await.is_err());
+    assert_eq!(count(), 2, "shutdown must not activate a plugin");
+    let entry = std::fs::read_dir(&cache)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(&entry, b"truncated").unwrap();
+    let restored = one();
+    assert_eq!(
+        count(),
+        3,
+        "invalid metadata falls back to eager registration"
+    );
+    let receipt = restored.cleanup_receipts().pop().unwrap();
+    drop(restored);
+    assert_eq!(
+        receipt.wait().await,
+        rpi_extensions::PluginCleanupStatus::Released
+    );
+    let stale = one();
+    let old_tool = adapter(&stale);
+    // Replace the directory entry just like an installer. Never truncate a
+    // signed image in place, as dyld may still have its pages mapped.
+    std::fs::rename(&path, dir.join("old-image")).unwrap();
+    std::fs::write(&path, b"changed after discovery").unwrap();
+    assert!(invoke(old_tool)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("changed after discovery"));
+    assert_eq!(count(), 3);
+    assert!(one().tools().is_empty());
+}

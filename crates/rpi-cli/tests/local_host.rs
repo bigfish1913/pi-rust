@@ -302,7 +302,8 @@ async fn local_host_opens_sessions_after_the_installed_binary_is_replaced() {
     std::fs::write(&replacement, "#!/bin/sh\nexit 2\n").unwrap();
     std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    let mut daemon = Command::new(&executable)
+    let mut command = Command::new(&executable);
+    command
         .arg("__rpi_local_host")
         .current_dir(root.path())
         .env("HOME", root.path())
@@ -310,9 +311,19 @@ async fn local_host_opens_sessions_after_the_installed_binary_is_replaced() {
         .env("RPI_CODING_AGENT_SESSION_DIR", root.path().join("sessions"))
         .env("RPI_OFFLINE", "1")
         .env_remove("RPI_EXTENSIONS_DIR")
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+        .kill_on_drop(true);
+    let mut result = command.spawn();
+    // Parallel tests can briefly inherit the copy's writable descriptor
+    // across fork before exec closes it, even after std::fs::copy returns.
+    for _ in 0..5 {
+        if !matches!(&result, Err(error) if error.raw_os_error() == Some(nix::errno::Errno::ETXTBSY as i32))
+        {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+        result = command.spawn();
+    }
+    let mut daemon = result.unwrap();
     let pid = daemon.id().unwrap();
     let socket = agent.join("local-host-v1/rpc.sock");
     timeout(Duration::from_secs(20), async {
@@ -412,6 +423,17 @@ async fn host_client_reuses_daemon_on_a_102_byte_legacy_socket() {
     );
 }
 
+fn short_socket_path(directory: &Path) -> std::path::PathBuf {
+    let digest = Sha256::digest(directory.as_os_str().as_bytes());
+    let token: String = digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Path::new("/tmp")
+        .join(format!("rpi-host-{}", nix::unistd::geteuid().as_raw()))
+        .join(format!("{token}.sock"))
+}
+
 #[tokio::test]
 async fn long_agent_directory_uses_a_short_host_socket() {
     let root = tempfile::Builder::new()
@@ -433,14 +455,7 @@ async fn long_agent_directory_uses_a_short_host_socket() {
         SocketAddr::from_pathname(&local).is_err(),
         "test directory must exceed the Unix socket path limit"
     );
-    let digest = Sha256::digest(directory.as_os_str().as_bytes());
-    let token: String = digest[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let socket = Path::new("/tmp")
-        .join(format!("rpi-host-{}", nix::unistd::geteuid().as_raw()))
-        .join(format!("{token}.sock"));
+    let socket = short_socket_path(&directory);
 
     let pid = daemon.id().unwrap();
     timeout(Duration::from_secs(20), async {
@@ -1494,4 +1509,74 @@ async fn shared_host_survives_spawner_exit() {
     })
     .await
     .expect("Host daemon did not serve requests after its spawner exited");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn host_reaps_disconnected_shell_and_reopens_with_inherited_signal_mask() {
+    use nix::sys::signal::{kill, SigSet, SigmaskHow, Signal};
+    use nix::unistd::Pid;
+
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    write_fixture(&agent, provider.local_addr().unwrap());
+    // Simulate a GUI launcher that blocks these signals. Restore the current
+    // test thread's mask immediately after spawn, before yielding to Tokio.
+    let mut blocked = SigSet::empty();
+    blocked.add(Signal::SIGCHLD);
+    blocked.add(Signal::SIGTERM);
+    let prior = blocked.thread_swap_mask(SigmaskHow::SIG_BLOCK).unwrap();
+    let mut daemon = spawn_daemon(root.path(), &agent, None, &root.path().join("sessions"));
+    prior.thread_set_mask().unwrap();
+    let directory = agent.canonicalize().unwrap().join("local-host-v1");
+    let mut socket = directory.join("rpc.sock");
+    if SocketAddr::from_pathname(&socket).is_err() {
+        socket = short_socket_path(&directory);
+    }
+    let pid = Pid::from_raw(daemon.id().unwrap() as i32);
+    timeout(Duration::from_secs(20), async {
+        let (mut client, opened) = Client::open(&socket, &workspace).await;
+        client.send(json!({"type":"prompt", "id":"shell", "content":"run the shell fixture"})).await;
+        let (mut upstream, _) = provider.accept().await.unwrap();
+        let request = provider_request(&mut upstream).await;
+        assert!(request.contains("run the shell fixture"));
+        sse_reply(&mut upstream, json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+            "index":0,"id":"host-bash","type":"function",
+            "function":{"name":"bash","arguments":json!({"command":"echo $$ > shell.pid; exec sleep 60"}).to_string()}
+        }]},"finish_reason":"tool_calls"}]})).await;
+        drop(upstream);
+        let shell = loop {
+            if let Some(pid) = std::fs::read_to_string(workspace.join("shell.pid")).ok()
+                .and_then(|s| s.trim().parse::<i32>().ok()) {
+                break Pid::from_raw(pid);
+            }
+            sleep(Duration::from_millis(20)).await;
+        };
+        client.0.get_mut().shutdown().await.unwrap();
+        client.0.read_to_end(&mut Vec::new()).await.unwrap();
+        assert_eq!(kill(shell, None), Err(nix::errno::Errno::ESRCH), "shell still alive or unreaped");
+        let mut reopened = Client::connect(&socket).await;
+        reopened.send(json!({"version":1,"workspace":workspace,"rpc":{
+            "session_id":opened["session_id"],"no_session":false,"native_durable":false,
+            "snapshots":true,"permission_gate":false,"bypass":false
+        }})).await;
+        let reply = reopened.next().await;
+        assert_eq!(reply["type"], "opened", "{reply}");
+        assert_eq!(reply["host_pid"], opened["host_pid"]);
+        assert_eq!(reply["session_id"], opened["session_id"]);
+        reopened.until(|frame| frame["type"] == "ready").await;
+        assert!(reopened.history().await.contains("run the shell fixture"));
+        drop(reopened);
+    }).await.expect("Host did not settle the shell and release its writer");
+    kill(pid, Signal::SIGTERM).unwrap();
+    let status = timeout(Duration::from_secs(8), daemon.wait())
+        .await
+        .expect("Host ignored SIGTERM")
+        .unwrap();
+    assert!(status.success());
+    assert!(!socket.exists());
 }

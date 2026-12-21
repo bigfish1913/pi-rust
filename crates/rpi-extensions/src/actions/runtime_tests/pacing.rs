@@ -27,7 +27,7 @@ async fn a_nonblocking_pending_plugin_does_not_busy_spin_a_cpu_core() {
     POLLS.store(0, Ordering::Relaxed);
     let adapter = PluginToolAdapter::new(
         schema(),
-        PluginToolHandle {
+        PluginToolHandle::native(crate::tool::ToolFunctions {
             execute_fn: consume_execute,
             set_waker_fn: None,
             poll_fn: pending_poll,
@@ -35,7 +35,7 @@ async fn a_nonblocking_pending_plugin_does_not_busy_spin_a_cpu_core() {
             destroy_fn: noop,
             plugin_free_string: crate::host_free_string,
             runtime_handle: None,
-        },
+        }),
         PluginKeepalive::empty(),
     );
     adapter

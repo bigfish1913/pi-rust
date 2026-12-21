@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 /// cleanup receipts in the session ledger.
 pub(crate) struct PluginLoadDiagnostics {
     cleanup: Arc<PluginCleanupLedger>,
+    timings: bool,
     messages: Mutex<(Vec<String>, usize)>,
 }
 
@@ -14,6 +15,8 @@ impl PluginLoadDiagnostics {
     pub(crate) fn new(cleanup: Arc<PluginCleanupLedger>) -> Arc<Self> {
         Arc::new(Self {
             cleanup,
+            timings: std::env::var_os("RPI_PLUGIN_TIMINGS").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
             messages: Mutex::default(),
         })
     }
@@ -51,6 +54,25 @@ impl PluginLoadDiagnostics {
 }
 
 impl PluginDiagnostics for PluginLoadDiagnostics {
+    fn plugin_timing(
+        &self,
+        index: usize,
+        open: std::time::Duration,
+        register: std::time::Duration,
+        deferred: bool,
+    ) {
+        if self.timings {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "RPI_PLUGIN_TIMINGS index={index} open_ns={} register_ns={} deferred={}",
+                open.as_nanos(),
+                register.as_nanos(),
+                u8::from(deferred)
+            );
+        }
+    }
+
     fn warn(&self, message: &str) {
         self.push(message);
     }

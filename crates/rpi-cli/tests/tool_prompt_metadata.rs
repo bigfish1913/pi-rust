@@ -8,36 +8,60 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
     if std::env::var_os(CHILD).is_none() {
         let executable = std::env::current_exe().unwrap();
         let profile = executable.parent().unwrap().parent().unwrap();
-        let library = profile.join(if cfg!(windows) {
-            "plugin_stub.dll"
-        } else if cfg!(target_os = "macos") {
-            "libplugin_stub.dylib"
-        } else {
-            "libplugin_stub.so"
-        });
+        let library = std::env::var_os("RPI_PLUGIN_STUB_PATH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                profile.join(if cfg!(windows) {
+                    "plugin_stub.dll"
+                } else if cfg!(target_os = "macos") {
+                    "libplugin_stub.dylib"
+                } else {
+                    "libplugin_stub.so"
+                })
+            });
         if !library.is_file() {
             eprintln!("SKIP: build plugin-stub before running tool_prompt_metadata");
             return;
         }
-        let temp = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(executable)
-            .args([
-                "--exact",
-                "explicit_tool_prompts_follow_startup_reload_and_tool_filtering",
-                "--nocapture",
-            ])
-            .env(CHILD, &library)
-            .env("RPI_PLUGIN_STUB_LIVE_FIXTURE", "1")
-            .env("RPI_CODING_AGENT_DIR", temp.path())
-            .env_remove("RPI_EXTENSIONS_DIR")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        for lazy in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut command = std::process::Command::new(&executable);
+            command
+                .env_remove("RPI_PLUGIN_STUB_LAZY_TOOLS")
+                .env_remove("RPI_PLUGIN_STUB_LIVE_FIXTURE");
+            let log = temp.path().join("registrations");
+            if lazy {
+                command
+                    .env("RPI_PLUGIN_STUB_LAZY_TOOLS", "1")
+                    .env("RPI_PLUGIN_STUB_REGISTRATION_LOG", &log);
+            } else {
+                command.env("RPI_PLUGIN_STUB_LIVE_FIXTURE", "1");
+            }
+            let output = command
+                .args([
+                    "--exact",
+                    "explicit_tool_prompts_follow_startup_reload_and_tool_filtering",
+                    "--nocapture",
+                ])
+                .env(CHILD, &library)
+                .env("RPI_CODING_AGENT_DIR", temp.path())
+                .env_remove("RPI_EXTENSIONS_DIR")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if lazy {
+                assert_eq!(
+                    std::fs::read_to_string(log).unwrap().lines().count(),
+                    1,
+                    "reload and filtering use the cached tool metadata"
+                );
+            }
+        }
         return;
     }
     tokio::runtime::Builder::new_current_thread()
@@ -88,57 +112,63 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
             let echo = echo.tool.clone();
             drop(tools);
 
-            // Exercise the SDK through the real library after registration.
-            invoke(&echo, "register").await.unwrap();
-            let live = wait_for_live(&harness, true).await.unwrap();
-            assert!(harness
-                .lane("main")
-                .get_active_tools()
-                .await
-                .unwrap()
-                .contains(&"live_echo".to_string()));
-            let owner = live.live_registration_owner().expect("live tool owner");
-            harness
-                .lane("main")
-                .set_active_tools(vec!["live_echo".into()])
-                .await
-                .unwrap();
-            invoke(&live, "echo").await.unwrap();
-            assert_eq!(harness.get_system_prompt().await.unwrap().unwrap(), prompt);
-            invoke(&echo, "unregister").await.unwrap();
-            wait_for_live(&harness, false).await;
-            invoke(&echo, "register").await.unwrap();
-            let next = wait_for_live(&harness, true).await.unwrap();
-            assert!(invoke(&live, "echo")
-                .await
-                .unwrap_err()
-                .contains("no longer registered"));
-            assert_eq!(next.live_registration_owner(), Some(owner));
-            assert_eq!(
-                harness.tool_registry_snapshot().unwrap().effective,
-                ["live_echo"]
-            );
-            invoke(&next, "echo").await.unwrap();
+            if std::env::var_os("RPI_PLUGIN_STUB_LIVE_FIXTURE").is_some() {
+                // Exercise the SDK through the real library after registration.
+                invoke(&echo, "register").await.unwrap();
+                let live = wait_for_live(&harness, true).await.unwrap();
+                assert!(harness
+                    .lane("main")
+                    .get_active_tools()
+                    .await
+                    .unwrap()
+                    .contains(&"live_echo".to_string()));
+                let owner = live.live_registration_owner().expect("live tool owner");
+                harness
+                    .lane("main")
+                    .set_active_tools(vec!["live_echo".into()])
+                    .await
+                    .unwrap();
+                invoke(&live, "echo").await.unwrap();
+                assert_eq!(harness.get_system_prompt().await.unwrap().unwrap(), prompt);
+                invoke(&echo, "unregister").await.unwrap();
+                wait_for_live(&harness, false).await;
+                invoke(&echo, "register").await.unwrap();
+                let next = wait_for_live(&harness, true).await.unwrap();
+                assert!(invoke(&live, "echo")
+                    .await
+                    .unwrap_err()
+                    .contains("no longer registered"));
+                assert_eq!(next.live_registration_owner(), Some(owner));
+                assert_eq!(
+                    harness.tool_registry_snapshot().unwrap().effective,
+                    ["live_echo"]
+                );
+                invoke(&next, "echo").await.unwrap();
 
-            // Rebuild from the current extension snapshot, not cached prompt metadata.
-            let outcome = reload_extension_resources(&harness, &context).await;
-            assert!(!outcome.had_errors, "{}", outcome.summary);
-            wait_for_live(&harness, false).await;
-            assert!(invoke(&next, "echo")
-                .await
-                .unwrap_err()
-                .contains("no longer registered"));
-            let fresh = harness
-                .get_tools()
-                .await
-                .unwrap()
-                .into_iter()
-                .find(|tool| tool.tool.schema().name == "echo")
-                .unwrap();
-            invoke(&fresh.tool, "register").await.unwrap();
-            let fresh_live = wait_for_live(&harness, true).await.unwrap();
-            assert_ne!(fresh_live.live_registration_owner().unwrap(), owner);
-            invoke(&fresh_live, "echo").await.unwrap();
+                // Rebuild from the current extension snapshot, not cached prompt metadata.
+                let outcome = reload_extension_resources(&harness, &context).await;
+                assert!(!outcome.had_errors, "{}", outcome.summary);
+                wait_for_live(&harness, false).await;
+                assert!(invoke(&next, "echo")
+                    .await
+                    .unwrap_err()
+                    .contains("no longer registered"));
+                let fresh = harness
+                    .get_tools()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|tool| tool.tool.schema().name == "echo")
+                    .unwrap();
+                invoke(&fresh.tool, "register").await.unwrap();
+                let fresh_live = wait_for_live(&harness, true).await.unwrap();
+                assert_ne!(fresh_live.live_registration_owner().unwrap(), owner);
+                invoke(&fresh_live, "echo").await.unwrap();
+            } else {
+                // Lazy discovery must reload without calling or loading the cached tool.
+                let outcome = reload_extension_resources(&harness, &context).await;
+                assert!(!outcome.had_errors, "{}", outcome.summary);
+            }
             let prompt = harness.get_system_prompt().await.unwrap().unwrap();
             assert!(prompt.contains(snippet));
             assert_eq!(prompt.matches(rule).count(), 1);

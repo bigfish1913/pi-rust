@@ -269,3 +269,72 @@ fn prompt_callback_can_reenter_without_waiting_or_repeating_side_effects() {
         assert_eq!(patch.system_prompt.as_deref(), Some("patched"));
     }
 }
+
+rpi_plugin_sdk::string_handler! { fn first_headers(input, output, _data) {
+    let event: Value = serde_json::from_str(input).unwrap();
+    if event["agentId"] != "a1" || event["sessionId"] != "s1" || event["headers"]["X-Model"] != "model" || event.get("apiKey").is_some() {
+        return 1;
+    }
+    i32::from(!output.write(json!({"headers":{"X-Trace":event["sessionId"],"X-Delete":null}}).to_string()))
+} }
+rpi_plugin_sdk::string_handler! { fn bad_headers(_input, output, _data) {
+    output.write(json!({"headers":{"X-Trace":"bad","x-inject":"a\r\nb"}}).to_string());
+    0
+} }
+rpi_plugin_sdk::string_handler! { fn failed_headers(_input, output, _data) {
+    output.write(json!({"headers":{"X-Trace":"failed"}}).to_string());
+    -1
+} }
+rpi_plugin_sdk::string_handler! { fn last_headers(input, output, _data) {
+    let event: Value = serde_json::from_str(input).unwrap();
+    if event["headers"].get("x-delete").is_some() || event["headers"]["x-trace"] != "s1" { return 1; }
+    i32::from(!output.write(json!({"headers":{"X-TRACE":"last"}}).to_string()))
+} }
+
+#[test]
+fn header_only_plugins_chain_per_request_and_keep_observer_approval_separate() {
+    let mut registry = crate::registry::ExtensionRegistry::new();
+    for callback in [first_headers, bad_headers, failed_headers, last_headers] {
+        let mut plugin = crate::registry::ExtensionRegistry::new();
+        plugin.register_before_provider_headers(callback, free, std::ptr::null_mut());
+        let inventory = plugin.registration_inventory();
+        assert_eq!(inventory.before_provider_headers, 1);
+        assert!(inventory.event_handlers.is_empty());
+        registry.absorb(plugin);
+    }
+    let session = ExtensionSession::from_parts(
+        Arc::new(registry.snapshot()),
+        PluginKeepalive::empty(),
+        vec![],
+        None,
+    );
+    let hooks = ExtensionProviderHooks::from_session(&session)
+        .unwrap()
+        .with_context(ExtensionProviderContext {
+            agent_id: Some("a1".into()),
+            session_id: Some("s1".into()),
+        });
+    let mut model = model();
+    model.headers = Some([("X-Model".into(), "model".into())].into());
+    let opts = SimpleStreamOptions {
+        headers: Some(
+            [
+                ("X-Trace".into(), "old".into()),
+                ("x-delete".into(), "gone".into()),
+            ]
+            .into(),
+        ),
+        session_id: Some("other".into()),
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        let patch = hooks.before_request(&model, &prompt(), &opts).unwrap();
+        let mut request = opts.clone();
+        patch.apply(&mut request);
+        assert_eq!(
+            request.headers,
+            Some([("x-trace".into(), "last".into())].into())
+        );
+    }
+    assert_eq!(opts.headers.unwrap()["X-Trace"], "old");
+}

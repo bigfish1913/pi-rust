@@ -75,6 +75,10 @@ rpi-plugin-sdk = { workspace = true, features = ["process"] }
 win32job = "2"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Shell reaping also runs on embedded Tokio runtimes with I/O only.
+futures-timer = "3"
+
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", features = ["process", "signal"] }
 
