@@ -890,6 +890,7 @@ where
             .map(|ctx| ctx.action_bridge.clone());
         let parent_id = harness.session().storage().metadata().id.clone();
         let extension_ui = extension_ui.clone();
+        let command_session = extension_session.clone();
         let mailbox = ui_dialog.clone();
         let out = stdout.clone();
         let ready = events_ready.clone();
@@ -902,6 +903,7 @@ where
             }
             let mut shown = std::collections::HashSet::new();
             let mut status_revision = None;
+            let mut commands = crate::rpc::ui_bridge::CommandChanges::default();
             let mut side_revision = None;
             loop {
                 // A stop signalled during this drain must trigger a final drain.
@@ -939,6 +941,13 @@ where
                     shown.insert(request.request_id);
                 }
                 if let Some(ui) = &extension_ui {
+                    if commands.changed(ui, command_session.as_ref()) {
+                        write_line(
+                            &out,
+                            &serde_json::json!({"type":"extension_commands_changed"}),
+                        )
+                        .await;
+                    }
                     for event in ui.events(&mut status_revision) {
                         write_line(&out, &event).await;
                     }
@@ -1538,13 +1547,28 @@ where
                     continue;
                 }
                 command_tasks.retain(|task| !task.is_finished());
-                let snapshot = oauth_snapshot.clone();
+                // Pin the session image across the blocking callback and resolve
+                // a live name before queueing, so a replacement cannot steal it.
+                let session = extension_session
+                    .as_ref()
+                    .and_then(|cell| cell.lock().ok().map(|s| s.clone()));
+                let snapshot = session
+                    .as_ref()
+                    .and_then(|s| s.snapshot_arc())
+                    .or_else(|| oauth_snapshot.clone());
+                let live = snapshot
+                    .as_ref()
+                    .and_then(|s| s.live_command(msg["command"].as_str()?));
                 let request = msg.clone();
                 let out = stdout.clone();
                 command_tasks.push(RetainedRpcTask::new(
                     tokio::spawn(async move {
                         let result = tokio::task::spawn_blocking(move || {
-                            rpc_execute_command(snapshot.as_deref(), &request)
+                            let _session = session;
+                            if let Some(command) = live {
+                                return invoke_live_command(&command, &request);
+                            }
+                            rpc_execute_static_command(snapshot.as_deref(), &request)
                         })
                         .await
                         .unwrap_or_else(|_| Err("command task failed".into()));
@@ -2378,6 +2402,11 @@ where
             "get_commands" => {
                 let current = extension_session.as_ref().and_then(|cell| cell.lock().ok()?.snapshot_arc());
                 let mut data = rpc_get_commands(current.as_deref().or(oauth_snapshot.as_deref()));
+                // A local frontend must not forward a withdrawn slash command
+                // to the model even if it never saw the original catalog.
+                if let (Some(context),Some(name))=(reload.as_ref(),msg["checkCommand"].as_str()) {
+                    data["wasLiveCommand"]=serde_json::json!(context.tool_context.was_live_command(name));
+                }
                 if msg["includeBuiltins"] == true {
                     data["builtins"] = serde_json::json!(crate::interactive_tui::build_builtin_commands_for_abi(native_durable)
                         .into_iter().map(|(name, description)| serde_json::json!({"name":name,"description":description})).collect::<Vec<_>>());
@@ -2694,20 +2723,55 @@ pub(crate) async fn rpc_get_available_skills(
 pub(crate) fn rpc_get_commands(
     snapshot: Option<&rpi_extensions::RegistrySnapshot>,
 ) -> serde_json::Value {
-    let commands: Vec<_> = snapshot
+    let mut commands: Vec<_> = snapshot
         .into_iter()
         .flat_map(|s| s.commands())
-        .map(
-            |command| serde_json::json!({"name": command.name, "description": command.description}),
-        )
+        .map(|command| serde_json::json!({"name":command.name,"description":command.description}))
         .collect();
-    serde_json::json!({"commands": commands})
+    if let Some(snapshot) = snapshot {
+        commands.extend(snapshot.live_commands().into_iter().map(|c|serde_json::json!({
+            "name":c.name(),"description":c.description(),"liveCommandId":c.id(),"arguments":c.arguments()
+        })));
+    }
+    serde_json::json!({"commands":commands})
 }
 
+fn invoke_live_command(
+    command: &rpi_extensions::LiveCommand,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    if request
+        .get("liveCommandId")
+        .is_some_and(|expected| expected != &command.id())
+    {
+        return Err("live command expired".into());
+    }
+    let args = match request.get("args") {
+        None => "",
+        Some(value) => value.as_str().ok_or("args must be a string")?,
+    };
+    command.invoke(args)
+}
+
+// Only Unix Host areas resolve commands through this synchronous entry.
+#[cfg(unix)]
 pub(crate) fn rpc_execute_command(
     snapshot: Option<&rpi_extensions::RegistrySnapshot>,
     request: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    if let Some(command) = snapshot.and_then(|s| s.live_command(request["command"].as_str()?)) {
+        return invoke_live_command(&command, request);
+    }
+    rpc_execute_static_command(snapshot, request)
+}
+
+fn rpc_execute_static_command(
+    snapshot: Option<&rpi_extensions::RegistrySnapshot>,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    if request.get("liveCommandId").is_some() {
+        return Err("live command expired".into());
+    }
     let name = request
         .get("command")
         .and_then(|v| v.as_str())
@@ -3642,36 +3706,49 @@ pub(crate) async fn rpc_navigate(
 /// The estimate uses the active compaction boundary and adjusts provider usage
 /// for tools whose result bodies expire before the next request.
 async fn rpc_context_usage(lane: &Arc<dyn AgentLane>, harness: &AgentHarness) -> serde_json::Value {
-    use rpi_harness::compaction::{build_session_context, estimate_context_tokens};
-    use rpi_harness::session::types::{BranchBounds, EntryOrder, EntryQuery};
-
-    let estimate = match harness.context_usage().await {
-        Ok(Some(estimate)) => estimate,
-        Ok(None) => {
-            // Legacy/custom backends keep the original default projection.
-            let entries = harness
-                .find_entries_on_branch(
-                    &EntryQuery {
-                        order: Some(EntryOrder::OldestFirst),
-                        ..Default::default()
-                    },
-                    &BranchBounds::default(),
-                )
-                .await
-                .unwrap_or_default();
-            estimate_context_tokens(&build_session_context(&entries).messages)
-        }
-        // State polling has always been best effort: a read failure yielded
-        // an empty estimate. Do not retry a supported backend by reading all
-        // bodies again, or turn its failure into an "unsupported" capability.
-        Err(_) => estimate_context_tokens(&[]),
-    };
+    // Preserve best-effort polling even when an indexed record cannot be read.
+    let estimate = context_estimate(harness)
+        .await
+        .unwrap_or_else(|_| rpi_harness::compaction::estimate_context_tokens(&[]));
     let window = lane
         .get_model()
         .await
         .ok()
         .map(|model| model.context_window)
         .unwrap_or(0);
+    context_usage_json(harness, estimate, window)
+}
+
+/// A plugin making a budget decision must distinguish an unavailable estimate
+/// from an empty session. Only legacy stores fall back to a full projection.
+pub(crate) async fn context_estimate(
+    harness: &AgentHarness,
+) -> Result<rpi_harness::compaction::ContextUsageEstimate, String> {
+    use rpi_harness::compaction::{build_session_context, estimate_context_tokens};
+    use rpi_harness::session::types::{BranchBounds, EntryOrder, EntryQuery};
+    if let Some(estimate) = harness.context_usage().await.map_err(|e| e.to_string())? {
+        return Ok(estimate);
+    }
+    let entries = harness
+        .find_entries_on_branch(
+            &EntryQuery {
+                order: Some(EntryOrder::OldestFirst),
+                ..Default::default()
+            },
+            &BranchBounds::default(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(estimate_context_tokens(
+        &build_session_context(&entries).messages,
+    ))
+}
+
+pub(crate) fn context_usage_json(
+    harness: &AgentHarness,
+    estimate: rpi_harness::compaction::ContextUsageEstimate,
+    window: u64,
+) -> serde_json::Value {
     let settings = harness.compaction_settings();
     let window = window as i64;
     let threshold = window - settings.reserve_tokens;

@@ -7,6 +7,18 @@ use serde_json::{json, Value};
 use std::{ffi::c_void, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+fn source_name(kind: &str) -> Option<&str> {
+    kind.strip_prefix("context_source:").filter(|s| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+    })
+}
+
+fn matches_kind(name: &str, kind: &str) -> bool {
+    name == kind || (kind == "context_source" && source_name(name).is_some())
+}
+
 pub(crate) extern "C" fn register(
     kind: StbStringRef,
     handler: BeforeAgentStartFn,
@@ -29,7 +41,10 @@ pub(crate) extern "C" fn register(
                 | "before_session_tree"
                 | "before_compact"
                 | "before_provider_request"
-        ) {
+                | "transform_context"
+                | "custom_compaction"
+        ) && source_name(kind).is_none()
+        {
             return 2;
         }
         super::with_current_api(|api| {
@@ -50,8 +65,26 @@ pub(crate) extern "C" fn register(
 }
 
 impl RegistrySnapshot {
+    /// Registration order is significant. Inventory never invokes foreign code.
+    pub fn context_inventory(&self) -> Value {
+        let sources = self
+            .execution_hooks
+            .iter()
+            .filter_map(|(name, _)| source_name(name))
+            .collect::<Vec<_>>();
+        let count = |kind: &str| {
+            self.execution_hooks
+                .iter()
+                .filter(|(name, _)| name == kind)
+                .count()
+        };
+        json!({"sources":sources,"transformers":count("transform_context"),"compactionHandlers":count("custom_compaction")})
+    }
+
     pub fn has_execution_hook(&self, kind: &str) -> bool {
-        self.execution_hooks.iter().any(|(name, _)| name == kind)
+        self.execution_hooks
+            .iter()
+            .any(|(name, _)| matches_kind(name, kind))
     }
 }
 
@@ -115,13 +148,18 @@ pub(crate) async fn apply(
         let _slot = slot;
         let _keepalive = keepalive;
         let mut changed = false;
-        for (_, handler) in snapshot
+        let mut contributions = Vec::new();
+        let mut total = 0usize;
+        for (name, handler) in snapshot
             .execution_hooks
             .iter()
-            .filter(|(name, _)| name == kind)
+            .filter(|(name, _)| matches_kind(name, kind))
         {
             if worker_cancel.is_cancelled() || !snapshot.is_active() {
                 return Err("execution hook retired".into());
+            }
+            if let Some(source) = source_name(name) {
+                event["source"] = json!(source);
             }
             let input = event.to_string();
             if input.len() > 4 * 1024 * 1024 {
@@ -137,7 +175,18 @@ pub(crate) async fn apply(
                     })
                 }
                 Decision::Handled { value } => {
-                    if kind != "before_user_bash" {
+                    if kind == "context_source" {
+                        total = total.saturating_add(value.len());
+                        if total > 256 * 1024
+                            || value.trim().is_empty()
+                            || contributions.len() >= 128
+                        {
+                            return Err("invalid or oversized context contribution".into());
+                        }
+                        contributions.push(Value::String(value));
+                        continue;
+                    }
+                    if !matches!(kind, "before_user_bash" | "custom_compaction") {
                         return Err(format!("unsupported handled response for {kind}"));
                     }
                     event["value"] = Value::String(value);
@@ -147,7 +196,8 @@ pub(crate) async fn apply(
                 Decision::Replace { value } => {
                     if !matches!(
                         (kind, &value),
-                        ("before_input", Value::String(_)) | ("before_tool_call", Value::Object(_))
+                        ("before_input", Value::String(_))
+                            | ("before_tool_call" | "transform_context", Value::Object(_))
                     ) {
                         return Err(format!("unsupported replacement for {kind}"));
                     }
@@ -158,6 +208,9 @@ pub(crate) async fn apply(
         }
         if !snapshot.is_active() || worker_cancel.is_cancelled() {
             return Err("execution hook retired".into());
+        }
+        if !contributions.is_empty() {
+            return Ok(Some(Value::Array(contributions)));
         }
         Ok(changed.then(|| event["value"].take()))
     });

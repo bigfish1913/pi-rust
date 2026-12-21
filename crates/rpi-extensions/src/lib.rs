@@ -129,7 +129,13 @@ mod cleanup;
 mod editor_text;
 mod event_log;
 mod execution_hook;
+mod plugin_events;
+mod plugin_services;
+pub use plugin_events::PluginEventRoute;
+pub use plugin_services::PluginServiceRoute;
+mod live_commands;
 mod live_tools;
+pub use live_commands::{LiveCommand, LiveCommandGrant};
 mod loader;
 mod oauth;
 mod prompt_transform;
@@ -388,6 +394,14 @@ impl HostApi {
             replace_live_tools: Some(trampoline_replace_live_tools),
             register_before_provider_headers: Some(trampoline_register_before_provider_headers),
             register_execution_hook: Some(execution_hook::register),
+            register_plugin_event: Some(plugin_events::register),
+            publish_plugin_event: Some(plugin_events::publish),
+            unregister_plugin_event: Some(plugin_events::unregister),
+            register_plugin_service: Some(plugin_services::register),
+            call_plugin_service: Some(plugin_services::call),
+            unregister_plugin_service: Some(plugin_services::unregister),
+            register_live_command_handler: Some(live_commands::register),
+            edit_live_commands: Some(live_commands::edit),
             runtime_action: runtime_action_fn,
             dispatch_event: Some(trampoline_dispatch_event),
             user_data: ud,
@@ -1139,9 +1153,8 @@ extern "C" fn trampoline_register_entry_renderer(
 }
 
 extern "C" fn trampoline_dispatch_event(_event: StablePluginEvent, _user_data: *mut c_void) -> i32 {
-    // v1: a plugin emitting an event upstream — we accept it (return 0) but do
-    // not yet forward to host subscribers (no upstream channel wired). B5 wires
-    // the reverse-direction event bus.
+    // Legacy acknowledgement only. This union carries trusted host lifecycle
+    // events. Plugins publish custom JSON via the separate plugin_events ABI.
     0
 }
 

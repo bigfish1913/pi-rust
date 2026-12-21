@@ -74,6 +74,9 @@ pub mod dialogs;
 #[cfg(feature = "json")]
 pub mod events;
 pub mod handles;
+pub mod live_commands;
+pub mod plugin_events;
+pub mod plugin_services;
 #[cfg(feature = "process")]
 pub mod process;
 #[cfg(feature = "provider")]
@@ -1349,6 +1352,9 @@ pub enum RuntimeActionId {
     /// `notifyType` (`info`, `warning`, or `error`). The action acknowledges
     /// queueing without waiting for the user's response.
     UiNotify = 34,
+    /// Read the current main session context estimate, window and compaction
+    /// settings. Accepts `{}`. No messages, credentials or control handles.
+    GetContextUsage = 35,
 }
 
 /// Error returned when a plugin passes a numeric runtime-action id that this
@@ -1403,6 +1409,7 @@ impl TryFrom<u32> for RuntimeActionId {
             32 => Ok(Self::GetEditorText),
             33 => Ok(Self::IndependentRun),
             34 => Ok(Self::UiNotify),
+            35 => Ok(Self::GetContextUsage),
             other => Err(UnknownRuntimeActionId(other)),
         }
     }
@@ -1450,6 +1457,7 @@ impl RuntimeActionId {
         Self::GetEditorText,
         Self::IndependentRun,
         Self::UiNotify,
+        Self::GetContextUsage,
     ];
 
     /// The highest defined action id.
@@ -2266,6 +2274,19 @@ pub struct PluginApi {
     /// [`register_execution_hook`] for supported operations and return values.
     pub register_execution_hook:
         Option<extern "C" fn(StbStringRef, BeforeAgentStartFn, FreeStringFn, *mut c_void) -> i32>,
+    /// Named JSON channels are deliberately separate from the host event union.
+    /// `None` declares a publisher. A callback declares a subscription.
+    pub register_plugin_event:
+        Option<extern "C" fn(StbStringRef, Option<plugin_events::Handler>) -> i64>,
+    pub publish_plugin_event: Option<extern "C" fn(*mut c_void, i64, StbStringRef) -> i32>,
+    pub unregister_plugin_event: Option<extern "C" fn(*mut c_void, i64) -> i32>,
+    /// Optional request/reply services. See [`plugin_services`].
+    pub register_plugin_service: Option<plugin_services::Register>,
+    pub call_plugin_service: Option<plugin_services::Call>,
+    pub unregister_plugin_service: Option<extern "C" fn(*mut c_void, i64) -> i32>,
+    /// Optional registration-time callback and post-registration catalog edits.
+    pub register_live_command_handler: Option<extern "C" fn(CommandHandlerFn, FreeStringFn) -> i64>,
+    pub edit_live_commands: Option<extern "C" fn(*mut c_void, i64, StbStringRef) -> i64>,
 }
 unsafe impl Send for PluginApi {}
 unsafe impl Sync for PluginApi {}
@@ -2278,6 +2299,9 @@ unsafe impl Sync for PluginApi {}
 /// `{"action":"replace","value":...}` for input text and tool arguments.
 /// `before_user_bash` may return `{"action":"handled","value":"output"}`
 /// to finish without launching a shell. Empty or malformed output fails closed.
+/// `transform_context` replaces a request-only patch. `custom_compaction`
+/// may handle a prepared cut with a summary string. See the host's native
+/// execution hooks documentation for the input and patch formats.
 /// Returns -1 on an old host, 2 for an unknown hook and 0 on success.
 pub fn register_execution_hook(
     api: &PluginApi,
@@ -2298,6 +2322,36 @@ pub fn register_execution_hook(
             data,
         )
     })
+}
+
+/// Supply request-local system text from a named context source. The callback
+/// can continue without contributing or return `{"action":"handled","value":"..."}`.
+/// Use `GetContextUsage` to inspect the active source inventory.
+pub fn register_context_source(
+    api: &PluginApi,
+    name: &str,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, &format!("context_source:{name}"), handler, data)
+}
+
+/// Apply a request-local context patch after all sources have contributed.
+pub fn register_context_transform(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "transform_context", handler, data)
+}
+
+/// Supply a summary for a host-selected compaction cut.
+pub fn register_compaction_handler(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "custom_compaction", handler, data)
 }
 
 /// Register an OAuth provider whose action callback can observe cancellation.
@@ -2987,6 +3041,14 @@ mod tests {
             update_tool_live: None,
             replace_live_tools: None,
             register_execution_hook: None,
+            register_plugin_event: None,
+            publish_plugin_event: None,
+            unregister_plugin_event: None,
+            register_plugin_service: None,
+            call_plugin_service: None,
+            unregister_plugin_service: None,
+            register_live_command_handler: None,
+            edit_live_commands: None,
         };
         // All optional slots are null → plugin must degrade.
         assert!(api.register_tool.is_none());
@@ -3138,7 +3200,40 @@ mod tests {
         assert_eq!(batch, update + size_of::<usize>());
         let hook = core::mem::offset_of!(PluginApi, register_execution_hook);
         assert_eq!(hook, batch + size_of::<usize>());
-        assert_eq!(size_of::<PluginApi>(), hook + size_of::<usize>());
+        let slot = size_of::<usize>();
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, register_plugin_event),
+            hook + slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, publish_plugin_event),
+            hook + 2 * slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, unregister_plugin_event),
+            hook + 3 * slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, register_plugin_service),
+            hook + 4 * slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, call_plugin_service),
+            hook + 5 * slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, unregister_plugin_service),
+            hook + 6 * slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, register_live_command_handler),
+            hook + 7 * slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, edit_live_commands),
+            hook + 8 * slot
+        );
+        assert_eq!(size_of::<PluginApi>(), hook + 9 * slot);
         assert_eq!(align_of::<PluginApi>(), align_of::<*const ()>());
     }
 
@@ -3179,6 +3274,7 @@ mod tests {
             RuntimeActionId::GetEditorText,
             RuntimeActionId::IndependentRun,
             RuntimeActionId::UiNotify,
+            RuntimeActionId::GetContextUsage,
         ];
 
         // Stable wire ids must not depend on which proposal was merged first.
@@ -3207,7 +3303,8 @@ mod tests {
         assert!(RuntimeActionId::ALL.contains(&RuntimeActionId::GetEditorText));
         assert_eq!(u32::from(RuntimeActionId::IndependentRun), 33);
         assert_eq!(u32::from(RuntimeActionId::UiNotify), 34);
-        assert_eq!(RuntimeActionId::MAX, 34);
+        assert_eq!(u32::from(RuntimeActionId::GetContextUsage), 35);
+        assert_eq!(RuntimeActionId::MAX, 35);
         // One past the highest defined id is rejected (nothing is silently
         // accepted), and so is the u32 ceiling.
         let one_past_last = RuntimeActionId::MAX + 1;
@@ -3257,6 +3354,14 @@ mod tests {
             update_tool_live: None,
             replace_live_tools: None,
             register_execution_hook: None,
+            register_plugin_event: None,
+            publish_plugin_event: None,
+            unregister_plugin_event: None,
+            register_plugin_service: None,
+            call_plugin_service: None,
+            unregister_plugin_service: None,
+            register_live_command_handler: None,
+            edit_live_commands: None,
         }
     }
 

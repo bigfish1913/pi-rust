@@ -34,6 +34,7 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
             let temp = tempfile::tempdir().unwrap();
             let mut command = std::process::Command::new(&executable);
             command
+                .env_remove("RPI_PLUGIN_STUB_CONTEXT")
                 .env_remove("RPI_PLUGIN_STUB_POLICY")
                 .env_remove("RPI_PLUGIN_STUB_LAZY_TOOLS")
                 .env_remove("RPI_PLUGIN_STUB_LIVE_FIXTURE")
@@ -42,7 +43,9 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 command.env("RPI_PLUGIN_STUB_POLICY", "1");
             }
             if live {
-                command.env("RPI_PLUGIN_STUB_LIVE_FIXTURE", "1");
+                command
+                    .env("RPI_PLUGIN_STUB_LIVE_FIXTURE", "1")
+                    .env("RPI_PLUGIN_STUB_CONTEXT", "1");
             }
             let log = temp.path().join("registrations");
             if lazy {
@@ -179,6 +182,24 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
             }
             let previous = if live_fixture {
                 let echo = echo.tool.clone();
+                let budget = echo
+                    .execute(
+                        "usage",
+                        serde_json::json!({"text":"usage","liveFixture":"context_usage"}),
+                        Default::default(),
+                        std::sync::Arc::new(|_| {}),
+                    )
+                    .await
+                    .unwrap();
+                let usage = &budget.details["context"];
+                assert_eq!(usage["sessionId"], harness.session_id(), "{usage}");
+                assert_eq!(usage["inventory"],serde_json::json!({"sources":["fixture.memory"],"transformers":1,"compactionHandlers":1}));
+                assert_eq!(usage["tokens"], 0);
+                assert!(usage["window"].as_u64().unwrap() > 0);
+                assert_eq!(
+                    usage["threshold"].as_i64().unwrap(),
+                    usage["window"].as_i64().unwrap() - usage["reserveTokens"].as_i64().unwrap()
+                );
                 invoke(&echo, "batch").await.unwrap();
                 let registered = wait_for_live(&harness, "live_echo", true).await.unwrap();
                 assert!(
