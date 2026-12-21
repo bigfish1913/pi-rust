@@ -62,6 +62,7 @@ struct LiveToolState {
     sealed: bool,
     owners: HashSet<u64>,
     statics: HashSet<String>,
+    controller: HashSet<String>,
     entries: Vec<LiveToolEntry>,
     bytes: usize,
 }
@@ -108,6 +109,7 @@ impl LiveToolTable {
                 sealed: false,
                 owners: HashSet::new(),
                 statics: HashSet::new(),
+                controller: HashSet::new(),
                 entries: Vec::new(),
                 bytes: 0,
             }),
@@ -135,6 +137,28 @@ impl LiveToolTable {
             .collect();
         inner.owners = owners.into_iter().collect();
         inner.active = Some(Arc::clone(snapshot.active_flag()));
+    }
+
+    // Serialized with plugin publication, including registrations that have
+    // not reached the asynchronous Harness refresh yet. Never call back into
+    // the Harness under this lock.
+    pub(crate) fn set_controller_names(&self, names: &[String]) -> Result<(), String> {
+        let mut state = self
+            .inner
+            .lock()
+            .map_err(|_| "live tool table unavailable")?;
+        if let Some(entry) = state
+            .entries
+            .iter()
+            .find(|entry| names.contains(&entry.tool.tool.name))
+        {
+            return Err(format!(
+                "reserved external tool name: {}",
+                entry.tool.tool.name
+            ));
+        }
+        state.controller = names.iter().cloned().collect();
+        Ok(())
     }
 
     /// Retire callbacks synchronously before the loader starts plugin shutdown.
@@ -388,11 +412,15 @@ impl LiveToolState {
     }
 
     fn tool_names(&self) -> impl Iterator<Item = &str> {
-        self.statics.iter().map(String::as_str).chain(
-            self.entries
-                .iter()
-                .map(|entry| entry.tool.tool.name.as_str()),
-        )
+        self.statics
+            .iter()
+            .chain(&self.controller)
+            .map(String::as_str)
+            .chain(
+                self.entries
+                    .iter()
+                    .map(|entry| entry.tool.tool.name.as_str()),
+            )
     }
 }
 
@@ -755,6 +783,33 @@ pub(crate) mod tests {
             replace(7, &[], json!([def("x")])),
             REGISTER_TOOL_LIVE_UNAVAILABLE
         );
+    }
+
+    #[test]
+    fn controller_reservations_fence_live_registration_before_and_after_install() {
+        let table = LiveToolTable::new();
+        // Reload installs the previous controller names before loading plugins.
+        table.set_controller_names(&["remote".into()]).unwrap();
+        let snapshot = snapshot_with(tool("static_tool"));
+        table.install(&snapshot, [7]);
+        assert_eq!(
+            table.register(7, tool("remote"), handle()),
+            REGISTER_TOOL_LIVE_DUPLICATE_NAME
+        );
+        assert_eq!(table.revision(), 0);
+        let token = table.register(7, tool("peer"), handle());
+        assert!(token > 0);
+        // Even before Harness refresh, an accepted plugin tool already owns its name.
+        assert!(table.set_controller_names(&["peer".into()]).is_err());
+        assert_eq!(
+            table.register(7, tool("remote"), handle()),
+            REGISTER_TOOL_LIVE_DUPLICATE_NAME
+        );
+        table.set_controller_names(&[]).unwrap();
+        assert!(table.register(7, tool("other"), handle()) > 0);
+        assert!(table.entries().iter().all(|e| e.tool.tool.name != "remote"));
+        assert!(table.register(7, tool("remote"), handle()) > 0);
+        assert!(table.admits(token));
     }
 
     #[test]

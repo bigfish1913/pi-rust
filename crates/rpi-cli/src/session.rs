@@ -2515,6 +2515,17 @@ where
         ctx.ext_status.clone(),
         ctx.editor_text.clone(),
     );
+    if let Some(names) = controller_tools {
+        if let Err(error) = fresh_bridge.set_controller_tool_names(names) {
+            return ReloadOutcome {
+                summary: format!("Reload rejected: {error}"),
+                had_warnings: true,
+                details: Vec::new(),
+                had_errors: true,
+                project_trusted: None,
+            };
+        }
+    }
     if ctx.host_plugin_images.is_some() {
         fresh_bridge.disable_stdio_claims();
     }
