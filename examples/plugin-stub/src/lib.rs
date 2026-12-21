@@ -105,6 +105,20 @@ rpi_plugin_sdk::execute_handler! {
                             tokens[usize::from(op == "register_peer")] = registered;
                         }
                     }
+                    "update" | "reject_update" => {
+                        let schema = rpi_plugin_sdk::LiveToolSchema {
+                            name: "live_echo", description: "Updated echo",
+                            parameters: if op == "update" {
+                                r#"{"type":"object","properties":{"text":{"type":"string","maxLength":32}}}"#
+                            } else { "[]" },
+                        };
+                        let next = rpi_plugin_sdk::update_tool_live(api, tokens[0], schema);
+                        if next > 0 {
+                            tokens[0] = next;
+                        } else if op != "reject_update" || next != rpi_plugin_sdk::REGISTER_TOOL_LIVE_INVALID_SCHEMA {
+                            return std::ptr::null_mut();
+                        }
+                    }
                     "unregister" => {
                         rpi_plugin_sdk::unregister_tool_live(api, tokens[0]);
                     }

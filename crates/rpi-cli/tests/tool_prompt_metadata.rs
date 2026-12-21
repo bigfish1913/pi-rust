@@ -135,6 +135,33 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 assert_ne!(original, other);
                 assert_eq!(probe_identity(&echo).await, None);
                 assert_eq!(harness.get_system_prompt().await.unwrap().unwrap(), prompt);
+                invoke(&echo, "reject_update").await.unwrap();
+                assert_eq!(probe_identity(&live).await, original);
+                invoke(&echo, "update").await.unwrap();
+                assert!(invoke(&live, "echo")
+                    .await
+                    .unwrap_err()
+                    .contains("no longer registered"));
+                let updated = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        let current = wait_for_live(&harness, "live_echo", true).await.unwrap();
+                        if current.schema().description == "Updated echo" {
+                            break current;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    updated.schema().parameters.as_value()["properties"]["text"]["maxLength"],
+                    32
+                );
+                assert_ne!(probe_identity(&updated).await, original);
+                assert_eq!(
+                    harness.tool_registry_snapshot().unwrap().effective,
+                    ["live_echo"]
+                );
                 invoke(&echo, "unregister").await.unwrap();
                 wait_for_live(&harness, "live_echo", false).await;
                 invoke(&echo, "register").await.unwrap();

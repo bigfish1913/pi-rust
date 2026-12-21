@@ -2224,6 +2224,18 @@ pub struct PluginApi {
             user_data: *mut c_void,
         ) -> i32,
     >,
+    /// Atomically replace a live definition on the same registration, retaining
+    /// its name and execution callbacks. Consumes all schema strings on every
+    /// outcome. A positive new token retires the old token. Errors leave the
+    /// existing binding intact. Appended to preserve all earlier ABI offsets.
+    pub update_tool_live: Option<
+        extern "C" fn(
+            token: i32,
+            schema: *const StableToolSchema,
+            plugin_free_string: FreeStringFn,
+            host_handle: *mut c_void,
+        ) -> i32,
+    >,
 }
 unsafe impl Send for PluginApi {}
 unsafe impl Sync for PluginApi {}
@@ -2388,17 +2400,41 @@ pub fn register_tool_live(
     let Some(register) = api.register_tool_live else {
         return REGISTER_TOOL_LIVE_UNSUPPORTED;
     };
-    let owned = StableToolSchema {
-        name: StbString::from_string(schema.name.to_owned()),
-        description: StbString::from_string(schema.description.to_owned()),
-        parameters: StbString::from_string(schema.parameters.to_owned()),
-    };
+    let owned = owned_live_schema(schema);
     register(
         &owned,
         execute_fn,
         poll_fn,
         cancel_fn,
         destroy_fn,
+        callbacks::free_string,
+        api.user_data,
+    )
+}
+
+fn owned_live_schema(schema: LiveToolSchema<'_>) -> StableToolSchema {
+    StableToolSchema {
+        name: StbString::from_string(schema.name.to_owned()),
+        description: StbString::from_string(schema.description.to_owned()),
+        parameters: StbString::from_string(schema.parameters.to_owned()),
+    }
+}
+
+/// Replace the description and parameter schema of `token` without a gap.
+/// The name must be unchanged. Store the new positive token for dispatch and
+/// withdrawal. Negative `REGISTER_TOOL_LIVE_*` results leave `token` valid
+/// if it was valid before the attempt. Older hosts return `REGISTER_TOOL_LIVE_UNSUPPORTED`.
+pub fn update_tool_live(api: &PluginApi, token: i32, schema: LiveToolSchema<'_>) -> i32 {
+    let end = core::mem::offset_of!(PluginApi, update_tool_live) + core::mem::size_of::<usize>();
+    if (api.struct_size as usize) < end {
+        return REGISTER_TOOL_LIVE_UNSUPPORTED;
+    }
+    let Some(update) = api.update_tool_live else {
+        return REGISTER_TOOL_LIVE_UNSUPPORTED;
+    };
+    update(
+        token,
+        &owned_live_schema(schema),
         callbacks::free_string,
         api.user_data,
     )
@@ -2839,6 +2875,7 @@ mod tests {
             register_tool_live: None,
             unregister_tool_live: None,
             register_before_provider_headers: None,
+            update_tool_live: None,
         };
         // All optional slots are null → plugin must degrade.
         assert!(api.register_tool.is_none());
@@ -2984,7 +3021,9 @@ mod tests {
         );
         let headers = core::mem::offset_of!(PluginApi, register_before_provider_headers);
         assert_eq!(headers, unregister_tool_live + size_of::<usize>());
-        assert_eq!(size_of::<PluginApi>(), headers + size_of::<usize>());
+        let update = core::mem::offset_of!(PluginApi, update_tool_live);
+        assert_eq!(update, headers + size_of::<usize>());
+        assert_eq!(size_of::<PluginApi>(), update + size_of::<usize>());
         assert_eq!(align_of::<PluginApi>(), align_of::<*const ()>());
     }
 
@@ -3100,6 +3139,7 @@ mod tests {
             register_tool_live: None,
             unregister_tool_live: None,
             register_before_provider_headers: None,
+            update_tool_live: None,
         }
     }
 
@@ -3177,6 +3217,49 @@ mod tests {
             api.struct_size = core::mem::offset_of!(PluginApi, unregister_tool_live) as u32 - 1;
             assert_eq!(install(&api, SCHEMA), REGISTER_TOOL_LIVE_UNSUPPORTED);
             assert_eq!(host.frees, 0);
+        }
+
+        #[test]
+        fn update_checks_tail_and_transfers_strings_on_both_outcomes() {
+            extern "C" fn update(
+                token: i32,
+                schema: *const StableToolSchema,
+                free: FreeStringFn,
+                handle: *mut c_void,
+            ) -> i32 {
+                // SAFETY: test owns the synchronous host and the transferred strings.
+                let host = unsafe { &mut *handle.cast::<Host>() };
+                let s = unsafe { &*schema };
+                for field in [s.name, s.description, s.parameters] {
+                    unsafe { free(field) };
+                    host.frees += 1;
+                }
+                if token == 7 {
+                    8
+                } else {
+                    REGISTER_TOOL_LIVE_UNKNOWN_TOKEN
+                }
+            }
+            let mut api = entrypoint_test_api();
+            let mut host = Host::default();
+            api.user_data = ptr::from_mut(&mut host).cast();
+            assert_eq!(
+                update_tool_live(&api, 7, SCHEMA),
+                REGISTER_TOOL_LIVE_UNSUPPORTED
+            );
+            api.update_tool_live = Some(update);
+            api.struct_size -= 1;
+            assert_eq!(
+                update_tool_live(&api, 7, SCHEMA),
+                REGISTER_TOOL_LIVE_UNSUPPORTED
+            );
+            api.struct_size += 1;
+            assert_eq!(update_tool_live(&api, 7, SCHEMA), 8);
+            assert_eq!(
+                update_tool_live(&api, 9, SCHEMA),
+                REGISTER_TOOL_LIVE_UNKNOWN_TOKEN
+            );
+            assert_eq!(host.frees, 6);
         }
 
         #[test]

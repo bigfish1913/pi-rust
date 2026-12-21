@@ -257,6 +257,47 @@ impl LiveToolTable {
         token
     }
 
+    /// A successful replacement has one publication and a fresh admission fence.
+    pub(crate) fn update(&self, owner: u64, token: i32, tool: Tool) -> i32 {
+        let bytes = schema_bytes(&tool);
+        if bytes > MAX_LIVE_TOOL_SCHEMA_BYTES || !tool.parameters.as_value().is_object() {
+            return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+        }
+        let next = {
+            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if !inner.is_active() || !inner.owners.contains(&owner) {
+                return REGISTER_TOOL_LIVE_UNAVAILABLE;
+            }
+            let Some(index) = inner
+                .entries
+                .iter()
+                .position(|e| e.token == token && e.owner == owner)
+            else {
+                return REGISTER_TOOL_LIVE_UNKNOWN_TOKEN;
+            };
+            let old = &inner.entries[index];
+            if old.tool.tool.name != tool.name {
+                return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+            }
+            let total = inner.bytes - old.bytes + bytes;
+            if total > MAX_LIVE_TOOLS_TOTAL_BYTES {
+                return REGISTER_TOOL_LIVE_CAPACITY;
+            }
+            let Some(next) = allocate_token(&LAST_TOKEN) else {
+                return REGISTER_TOOL_LIVE_CAPACITY;
+            };
+            let entry = &mut inner.entries[index];
+            entry.tool.tool = tool;
+            entry.bytes = bytes;
+            entry.token = next;
+            inner.bytes = total;
+            self.revision.fetch_add(1, Ordering::AcqRel);
+            next
+        };
+        self.notify();
+        next
+    }
+
     /// Remove the tool registered under `token` by `owner`. Returns `0` on
     /// success or a negative `REGISTER_TOOL_LIVE_*` code.
     pub(crate) fn unregister(&self, owner: u64, token: i32) -> i32 {
@@ -571,6 +612,50 @@ pub(crate) mod tests {
         assert_eq!(changes.load(Ordering::SeqCst), 2);
         assert!(table.entries().is_empty());
         assert_eq!(table.unregister(7, token), REGISTER_TOOL_LIVE_UNKNOWN_TOKEN);
+    }
+
+    #[test]
+    fn update_is_atomic_preserves_order_and_rejects_stale_or_foreign_tokens() {
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("static")), [7, 8]);
+        let first = table.register(7, tool("first"), handle());
+        for i in 1..MAX_LIVE_TOOLS {
+            assert!(table.register(7, tool(&format!("other_{i}")), handle()) > 0);
+        }
+        let revision = table.revision();
+        assert_eq!(
+            table.update(8, first, tool("first")),
+            REGISTER_TOOL_LIVE_UNKNOWN_TOKEN
+        );
+        assert_eq!(
+            table.update(7, first, tool("rename")),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        let mut new = tool("first");
+        new.description = "x".repeat(MAX_LIVE_TOOL_SCHEMA_BYTES);
+        assert_eq!(
+            table.update(7, first, new.clone()),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        assert_eq!(table.revision(), revision);
+        assert!(table.admits(first));
+        new.description = "updated".into();
+        let second = table.update(7, first, new);
+        assert!(second > 0 && table.admits(second));
+        assert!(!table.admits(first));
+        assert_eq!(table.revision(), revision + 1);
+        assert_eq!(
+            table.update(7, first, tool("first")),
+            REGISTER_TOOL_LIVE_UNKNOWN_TOKEN
+        );
+        assert_eq!(table.unregister(7, first), REGISTER_TOOL_LIVE_UNKNOWN_TOKEN);
+        assert_eq!(table.entries()[0].tool.tool.description, "updated");
+        assert_eq!(table.entries().len(), MAX_LIVE_TOOLS);
+        table.seal();
+        assert_eq!(
+            table.update(7, second, tool("first")),
+            REGISTER_TOOL_LIVE_UNAVAILABLE
+        );
     }
 
     #[test]

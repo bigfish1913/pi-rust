@@ -177,6 +177,7 @@ fn api() -> sdk::PluginApi {
         register_tool_live: None,
         unregister_tool_live: None,
         register_before_provider_headers: None,
+        update_tool_live: None,
     }
 }
 

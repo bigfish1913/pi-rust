@@ -371,6 +371,7 @@ impl HostApi {
             register_argument_suggester: Some(trampoline_register_argument_suggester),
             register_tool_live: Some(trampoline_register_tool_live),
             unregister_tool_live: Some(trampoline_unregister_tool_live),
+            update_tool_live: Some(trampoline_update_tool_live),
             register_before_provider_headers: Some(trampoline_register_before_provider_headers),
             runtime_action: runtime_action_fn,
             dispatch_event: Some(trampoline_dispatch_event),
@@ -605,6 +606,27 @@ extern "C" fn trampoline_register_tool_live(
             runtime_handle: Some(host_handle as usize),
         });
         bridge.live_tools().register(owner, tool, handle)
+    })
+}
+
+extern "C" fn trampoline_update_tool_live(
+    token: i32,
+    schema: *const StableToolSchema,
+    free: FreeStringFn,
+    host_handle: *mut c_void,
+) -> i32 {
+    rpi_plugin_sdk::guard_or(rpi_plugin_sdk::REGISTER_TOOL_LIVE_INVALID_SCHEMA, || {
+        let tool = match crate::live_tools::validate_live_tool(schema, free) {
+            Ok(tool) => tool,
+            Err(code) => return code,
+        };
+        let Some(bridge) = ActionBridge::resolve_handle(host_handle as usize) else {
+            return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
+        };
+        let Some(owner) = bridge.live_tool_owner() else {
+            return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
+        };
+        bridge.live_tools().update(owner, token, tool)
     })
 }
 
