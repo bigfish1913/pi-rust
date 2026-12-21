@@ -62,6 +62,31 @@ async fn session_tool_call_validates_arguments_and_cancels_only_the_matching_id(
         output.wait_for(|v| v["id"] == 8).await["data"]["state"],
         "pending"
     );
+    // Failed switches leave the current binding and pending receipt valid.
+    assert!(harness
+        .set_session(crate::session::ephemeral_session())
+        .await
+        .is_err());
+    send(
+        &mut client,
+        json!({"type":"get_session_tool_call","id":11,"callId":call_id}),
+    )
+    .await;
+    assert_eq!(
+        output.wait_for(|v| v["id"] == 11).await["data"]["state"],
+        "pending"
+    );
+    for (id, behavior) in [(12, "steer"), (13, "followUp")] {
+        send(&mut client, json!({"type":"prompt","id":id,"message":"must not leak", "streamingBehavior":behavior})).await;
+        let reply = output.wait_for(|v| v["id"] == id).await;
+        assert_eq!(reply["success"], false, "{reply}");
+    }
+    send(
+        &mut client,
+        json!({"type":"get_queue","id":14,"includeCompleted":true}),
+    )
+    .await;
+    assert_eq!(output.wait_for(|v| v["id"] == 14).await["data"]["count"], 0);
     let tool_run = harness.active_operation_snapshot().unwrap().run_id;
     send(
         &mut client,
@@ -111,5 +136,72 @@ async fn session_tool_call_validates_arguments_and_cancels_only_the_matching_id(
         .iter()
         .any(|v| v["type"] == "agent_settled"));
     send(&mut client, json!({"type":"stop"})).await;
+    assert_eq!(task.await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn session_tool_receipts_and_schema_ids_expire_on_rebind_but_call_ids_stay_consumed() {
+    use serde_json::{json, Value};
+    use tokio::io::AsyncWriteExt;
+    let (harness, _) = rpc_test_harness("unused", 0.0).await;
+    let (mut client, output, task) =
+        start_test_rpc(harness.clone(), rpi_extensions::UiDialogMailbox::new());
+    async fn request(
+        client: &mut tokio::io::DuplexStream,
+        output: &RpcOutput,
+        mut msg: Value,
+    ) -> Value {
+        let id = uuid::Uuid::new_v4().to_string();
+        msg["id"] = json!(id);
+        client
+            .write_all(format!("{msg}\n").as_bytes())
+            .await
+            .unwrap();
+        output.wait_for(|v| v["id"] == id).await
+    }
+    let configured = request(
+        &mut client,
+        &output,
+        json!({"type":"configure_external_tools","tools":[external_definition("lookup")]}),
+    )
+    .await;
+    assert_eq!(configured["success"], true);
+    let list = json!({"type":"list_session_tools","names":["lookup"]});
+    let schema =
+        request(&mut client, &output, list.clone()).await["data"]["tools"][0]["schemaId"].clone();
+    let id = uuid::Uuid::new_v4().to_string();
+    // Use a validation result so the receipt settles without a remote worker.
+    let call = json!({"type":"call_session_tool","name":"lookup","schemaId":schema,"callId":id,"arguments":{}});
+    let old = request(&mut client, &output, call.clone()).await;
+    assert_eq!(old["data"]["isError"], true, "{old}");
+    let query = json!({"type":"get_session_tool_call","callId":id});
+    assert_eq!(
+        request(&mut client, &output, query.clone()).await["data"]["state"],
+        "settled"
+    );
+    let original = rpi_harness::session::Session::new(harness.session().storage(), None);
+    harness
+        .set_session(crate::session::ephemeral_session())
+        .await
+        .unwrap();
+    harness.set_session(original).await.unwrap();
+    // No RPC frame between the two switches: comparing durable IDs would miss this.
+    assert_eq!(
+        request(&mut client, &output, query).await["data"],
+        json!({"state":"notFound"})
+    );
+    let mut stale = call.clone();
+    stale["callId"] = json!(uuid::Uuid::new_v4().to_string());
+    assert_eq!(request(&mut client, &output, stale).await["success"], false);
+    let fresh = request(&mut client, &output, list).await["data"]["tools"][0]["schemaId"].clone();
+    assert!(fresh.is_string() && fresh != schema);
+    let mut duplicate = call;
+    duplicate["schemaId"] = fresh;
+    let reply = request(&mut client, &output, duplicate).await;
+    assert!(
+        reply["error"].as_str().unwrap().contains("already used"),
+        "{reply}"
+    );
+    request(&mut client, &output, json!({"type":"stop"})).await;
     assert_eq!(task.await.unwrap(), 0);
 }

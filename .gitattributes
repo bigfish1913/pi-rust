@@ -1,2 +1,5 @@
 # Git Bash needs Unix line endings in the reproducible TUI demo launcher.
 /demo/*.sh text eol=lf
+# POSIX shell scripts are piped to sh; keep LF in every checkout.
+/scripts/*.sh text eol=lf
+/scripts/tests/*.sh text eol=lf

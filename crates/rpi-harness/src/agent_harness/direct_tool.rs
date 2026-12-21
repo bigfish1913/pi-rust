@@ -25,8 +25,8 @@ impl AgentHarness {
             .collect())
     }
 
-    fn direct_current(&self, expected: &Arc<dyn AgentTool>, session: &str) -> bool {
-        self.session_id() == session
+    fn direct_current(&self, expected: &Arc<dyn AgentTool>, binding: &str) -> bool {
+        self.session.binding_id() == binding
             && self
                 .session_tools(std::slice::from_ref(&expected.schema().name))
                 .is_ok_and(|items| items.len() == 1 && Arc::ptr_eq(&items[0], expected))
@@ -41,7 +41,27 @@ impl AgentHarness {
         session: String,
         cancel: CancellationToken,
     ) -> HarnessResult<(AgentToolResult, bool)> {
+        let binding = self.session.binding_id();
+        if self.session_id() != session {
+            return Err(HarnessError::agent("tool session changed"));
+        }
+        self.call_bound_session_tool(call, expected, binding, cancel)
+            .await
+    }
+
+    /// Invoke only in the exact live binding observed by the controller.
+    /// A session can switch away and back while a task awaits admission.
+    pub async fn call_bound_session_tool(
+        &self,
+        call: ToolCall,
+        expected: Arc<dyn AgentTool>,
+        binding: String,
+        cancel: CancellationToken,
+    ) -> HarnessResult<(AgentToolResult, bool)> {
         let gate = self.message_writes.lock().await;
+        if self.session.binding_id() != binding {
+            return Err(HarnessError::agent("tool session changed"));
+        }
         if self.pending_resume().is_some() || cancel.is_cancelled() || call.recorded.is_some() {
             return Err(HarnessError::agent("tool call is not admissible"));
         }
@@ -52,13 +72,13 @@ impl AgentHarness {
         };
         self.validate_native_durable_current_locked(&gate).await?;
         let snap = self.snapshot_config()?;
-        if call.name != expected.schema().name || !self.direct_current(&expected, &session) {
+        if call.name != expected.schema().name || !self.direct_current(&expected, &binding) {
             return Err(HarnessError::agent("tool is unavailable or changed"));
         }
         let tool = crate::image_tool::wrap(Arc::new(DirectBinding {
             inner: expected,
             harness: self.clone(),
-            session,
+            binding,
         }));
         drop(gate);
         let config = AgentLoopConfig {
@@ -105,7 +125,7 @@ impl AgentHarness {
 struct DirectBinding {
     inner: Arc<dyn AgentTool>,
     harness: AgentHarness,
-    session: String,
+    binding: String,
 }
 #[async_trait::async_trait]
 impl AgentTool for DirectBinding {
@@ -125,7 +145,7 @@ impl AgentTool for DirectBinding {
         signal: CancellationToken,
         update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
     ) -> Result<AgentToolResult, AgentError> {
-        if !self.harness.direct_current(&self.inner, &self.session) {
+        if !self.harness.direct_current(&self.inner, &self.binding) {
             return Err(AgentError::tool("tool access changed during approval"));
         }
         self.inner.execute(id, args, signal, update).await
