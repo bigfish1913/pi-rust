@@ -3774,6 +3774,16 @@ impl AgentHarness {
                 if inner.closed {
                     return Err(HarnessError::closed());
                 }
+                if matches!(kind, QueueKind::Steer | QueueKind::FollowUp)
+                    && inner
+                        .active_run
+                        .as_ref()
+                        .is_some_and(|run| run.direct_tool && run.lane == harness.lane)
+                {
+                    return Err(HarnessError::agent(
+                        "cannot queue a prompt for a direct tool call",
+                    ));
+                }
                 let queue = match kind {
                     QueueKind::Steer => Arc::clone(&inner.steering_queue),
                     QueueKind::FollowUp => Arc::clone(&inner.follow_up_queue),
@@ -5318,6 +5328,13 @@ impl AgentHarness {
                 return Err(HarnessError::agent("Operation aborted before admission"));
             }
             if let Some(active) = &inner.active_run {
+                // A direct tool holds the lane without a model loop. No turn
+                // could consume a message enqueued against this slot.
+                if active.direct_tool {
+                    return Err(HarnessError::agent(
+                        "cannot stream a prompt to a direct tool call",
+                    ));
+                }
                 if active.lane != self.lane || active.kind != OperationKind::Run {
                     return Err(HarnessError::lane_busy(
                         self.lane.clone(),

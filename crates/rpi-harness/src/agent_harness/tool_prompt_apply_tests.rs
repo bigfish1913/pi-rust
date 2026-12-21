@@ -689,3 +689,49 @@ async fn controller_catalog_excludes_search_and_non_direct_bindings_and_rechecks
         .is_err());
     assert!(harness.active_operation_snapshot().is_none());
 }
+
+#[tokio::test]
+async fn direct_slot_never_accepts_streaming_or_lane_steering_messages() {
+    let harness = harness().await;
+    let (id, _, _) = {
+        let _gate = harness.message_writes.lock().await;
+        harness
+            .acquire_slot_locked(OperationKind::Run, true)
+            .unwrap()
+    };
+    let lane = harness.lane("main");
+    let message = || AgentMessage::User(rpi_ai::types::UserMessage::new("not for the next run", 0));
+    for kind in [QueueKind::Steer, QueueKind::FollowUp] {
+        assert!(harness
+            .admit_streaming_prompt(message(), kind, &CancellationToken::new())
+            .await
+            .is_err());
+    }
+    assert!(lane.steer(message()).await.is_err());
+    assert!(lane.follow_up(message()).await.is_err());
+    harness.release_run(&id);
+    assert!(lane.queued_messages().await.unwrap().is_empty());
+    // Explicit queue operations on a genuinely idle lane still work.
+    lane.steer(message()).await.unwrap();
+    assert_eq!(lane.queued_messages().await.unwrap().steering.len(), 1);
+}
+
+#[tokio::test]
+async fn direct_admission_rejects_an_old_binding_even_with_the_same_storage_and_tool() {
+    let harness = harness().await;
+    let tool = probe_tool("lookup");
+    harness.set_tools(vec![tool.clone()], None).await.unwrap();
+    let old = harness.session().binding_id();
+    let same = Session::new(harness.session().storage(), None);
+    harness.set_session(same).await.unwrap();
+    let Content::ToolCall(call) = Content::tool_call("probe", "lookup", serde_json::json!({}))
+    else {
+        unreachable!()
+    };
+    let error = harness
+        .call_bound_session_tool(call, tool.tool, old, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("session changed"));
+    assert!(harness.active_operation_snapshot().is_none());
+}
