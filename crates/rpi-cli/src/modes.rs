@@ -1538,13 +1538,28 @@ where
                     continue;
                 }
                 command_tasks.retain(|task| !task.is_finished());
-                let snapshot = oauth_snapshot.clone();
+                // Pin the session image across the blocking callback and resolve
+                // a live name before queueing, so a replacement cannot steal it.
+                let session = extension_session
+                    .as_ref()
+                    .and_then(|cell| cell.lock().ok().map(|s| s.clone()));
+                let snapshot = session
+                    .as_ref()
+                    .and_then(|s| s.snapshot_arc())
+                    .or_else(|| oauth_snapshot.clone());
+                let live = snapshot
+                    .as_ref()
+                    .and_then(|s| s.live_command(msg["command"].as_str()?));
                 let request = msg.clone();
                 let out = stdout.clone();
                 command_tasks.push(RetainedRpcTask::new(
                     tokio::spawn(async move {
                         let result = tokio::task::spawn_blocking(move || {
-                            rpc_execute_command(snapshot.as_deref(), &request)
+                            let _session = session;
+                            if let Some(command) = live {
+                                return invoke_live_command(&command, &request);
+                            }
+                            rpc_execute_static_command(snapshot.as_deref(), &request)
                         })
                         .await
                         .unwrap_or_else(|_| Err("command task failed".into()));
@@ -2680,20 +2695,53 @@ pub(crate) async fn rpc_get_available_skills(
 pub(crate) fn rpc_get_commands(
     snapshot: Option<&rpi_extensions::RegistrySnapshot>,
 ) -> serde_json::Value {
-    let commands: Vec<_> = snapshot
+    let mut commands: Vec<_> = snapshot
         .into_iter()
         .flat_map(|s| s.commands())
-        .map(
-            |command| serde_json::json!({"name": command.name, "description": command.description}),
-        )
+        .map(|command| serde_json::json!({"name":command.name,"description":command.description}))
         .collect();
-    serde_json::json!({"commands": commands})
+    if let Some(snapshot) = snapshot {
+        commands.extend(snapshot.live_commands().into_iter().map(|c|serde_json::json!({
+            "name":c.name(),"description":c.description(),"liveCommandId":c.id(),"arguments":c.arguments()
+        })));
+    }
+    serde_json::json!({"commands":commands})
+}
+
+fn invoke_live_command(
+    command: &rpi_extensions::LiveCommand,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    if request
+        .get("liveCommandId")
+        .is_some_and(|expected| expected != &command.id())
+    {
+        return Err("live command expired".into());
+    }
+    let args = match request.get("args") {
+        None => "",
+        Some(value) => value.as_str().ok_or("args must be a string")?,
+    };
+    command.invoke(args)
 }
 
 pub(crate) fn rpc_execute_command(
     snapshot: Option<&rpi_extensions::RegistrySnapshot>,
     request: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    if let Some(command) = snapshot.and_then(|s| s.live_command(request["command"].as_str()?)) {
+        return invoke_live_command(&command, request);
+    }
+    rpc_execute_static_command(snapshot, request)
+}
+
+fn rpc_execute_static_command(
+    snapshot: Option<&rpi_extensions::RegistrySnapshot>,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    if request.get("liveCommandId").is_some() {
+        return Err("live command expired".into());
+    }
     let name = request
         .get("command")
         .and_then(|v| v.as_str())

@@ -109,6 +109,7 @@ impl LoadedPlugin {
     /// Reject new background work and cancel existing work without waiting.
     pub fn begin_shutdown(&self) {
         if let Some(bridge) = &self.action_bridge {
+            bridge.commands.close();
             bridge.plugin_events.close();
             bridge.services.close();
             bridge.retire_live_tools();
@@ -122,6 +123,7 @@ impl LoadedPlugin {
 impl Drop for LoadedPlugin {
     fn drop(&mut self) {
         if let Some(bridge) = &self.action_bridge {
+            bridge.commands.close();
             bridge.plugin_events.close();
             bridge.services.close();
             bridge.retire_live_tools();
@@ -734,6 +736,26 @@ impl ExtensionSession {
             snapshot.active_flag(),
             context,
         )
+    }
+
+    /// Install user-approved command namespaces after resources and tools commit.
+    pub fn activate_live_commands(
+        &self,
+        grants: &[crate::LiveCommandGrant],
+        reserved: Vec<String>,
+        context: crate::ToolCallContext,
+    ) -> Result<(), String> {
+        if let Some(snapshot) = self.snapshot() {
+            crate::live_commands::activate(
+                self.routable_plugins(),
+                grants,
+                reserved,
+                &self.keepalive,
+                snapshot,
+                context,
+            )?;
+        }
+        Ok(())
     }
 
     /// Resolve the actual loaded artifact for one active registration, never a

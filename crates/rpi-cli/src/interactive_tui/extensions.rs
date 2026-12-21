@@ -27,7 +27,56 @@ impl SlashCommand for ExtensionCommand {
 
     fn execute(&self, ctx: &CommandContext, args: &str) {
         let result = invoke_extension_command(&self.session, &self.name, args);
-        handle_extension_ui_result(result, ctx, self.session.clone(), self.name.clone());
+        handle_extension_ui_result(
+            result,
+            ctx,
+            self.session.clone(),
+            CommandTarget::Static(self.name.clone()),
+        );
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum CommandTarget {
+    Static(String),
+    Live(rpi_extensions::LiveCommand),
+}
+impl From<&str> for CommandTarget {
+    fn from(name: &str) -> Self {
+        Self::Static(name.into())
+    }
+}
+impl CommandTarget {
+    fn invoke(
+        &self,
+        session: &crate::session::ExtensionSessionCell,
+        args: &str,
+    ) -> Option<serde_json::Value> {
+        match self {
+            Self::Static(name) => invoke_extension_command(session, name, args),
+            Self::Live(command) => command.invoke(args).ok(),
+        }
+    }
+}
+
+pub(super) struct LiveSlashCommand {
+    pub(super) name: String,
+    pub(super) binding: rpi_extensions::LiveCommand,
+}
+impl SlashCommand for LiveSlashCommand {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn description_owned(&self) -> String {
+        self.binding.description().to_owned()
+    }
+    fn preserve_args_whitespace(&self) -> bool {
+        true
+    }
+    fn execute(&self, ctx: &CommandContext, args: &str) {
+        let session = ctx.state.extension_session.clone();
+        let target = CommandTarget::Live(self.binding.clone());
+        handle_extension_ui_result(target.invoke(&session, args), ctx, session, target);
     }
 }
 
@@ -36,16 +85,12 @@ pub(super) fn invoke_extension_command(
     name: &str,
     args: &str,
 ) -> Option<serde_json::Value> {
+    let session = session.lock().ok()?.clone();
     let command = session
-        .lock()
-        .ok()
-        .and_then(|s| s.snapshot_arc())
-        .and_then(|snap| {
-            snap.commands()
-                .iter()
-                .find(|c| c.name.trim_start_matches('/') == name.trim_start_matches('/'))
-                .cloned()
-        })?;
+        .snapshot()?
+        .commands()
+        .iter()
+        .find(|c| c.name.trim_start_matches('/') == name.trim_start_matches('/'))?;
     let input = serde_json::json!({ "args": args, "command": name });
     let input = serde_json::to_string(&input).ok()?;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -78,7 +123,7 @@ pub(super) fn handle_extension_ui_result(
     result: Option<serde_json::Value>,
     ctx: &CommandContext,
     session: crate::session::ExtensionSessionCell,
-    command_name: String,
+    command_name: CommandTarget,
 ) {
     let Some(value) = result else {
         add_error_message(&ctx.state.notice_container(), "Extension command failed.");
@@ -185,7 +230,7 @@ pub(super) fn run_extension_cancel(state: &Arc<TuiState>) -> bool {
 pub(super) fn open_extension_input(
     ctx: &CommandContext,
     session: crate::session::ExtensionSessionCell,
-    command_name: String,
+    command_name: CommandTarget,
     value: serde_json::Value,
 ) {
     let title = value
@@ -235,9 +280,8 @@ pub(super) fn open_extension_input(
     let ctx_submit = ctx.clone();
     input.on_submit(Arc::new(move |text| {
         let args = serde_json::json!({ "action": "input", "value": text, "text": text });
-        let result = invoke_extension_command(
+        let result = command_submit.invoke(
             &session_submit,
-            &command_submit,
             &serde_json::to_string(&args).unwrap_or_default(),
         );
         close_extension_editor(&state, &ec, &original, &tui);
@@ -258,9 +302,8 @@ pub(super) fn open_extension_input(
     let ctx_cancel = ctx.clone();
     *ctx.state.active_extension_cancel.lock().unwrap() = Some(Arc::new(move || {
         let args = serde_json::json!({ "action": "cancel" });
-        let result = invoke_extension_command(
+        let result = command_cancel.invoke(
             &session_cancel,
-            &command_cancel,
             &serde_json::to_string(&args).unwrap_or_default(),
         );
         close_extension_editor(&state_cancel, &ec_cancel, &original_cancel, &tui_cancel);
@@ -279,7 +322,7 @@ pub(super) fn open_extension_input(
 pub(super) fn open_extension_selector(
     ctx: &CommandContext,
     session: crate::session::ExtensionSessionCell,
-    command_name: String,
+    command_name: CommandTarget,
     value: serde_json::Value,
 ) {
     let items = value
@@ -342,9 +385,8 @@ pub(super) fn open_extension_selector(
     let ctx_select = ctx.clone();
     list.on_select(Arc::new(move |item| {
         let args = serde_json::json!({ "action": "select", "value": item.value });
-        let result = invoke_extension_command(
+        let result = command_select.invoke(
             &session_select,
-            &command_select,
             &serde_json::to_string(&args).unwrap_or_default(),
         );
         close_selector(&state, &ec, &editor, &tui);
@@ -373,9 +415,8 @@ pub(super) fn open_extension_selector(
     let ctx_cancel = ctx.clone();
     *ctx.state.active_extension_cancel.lock().unwrap() = Some(Arc::new(move || {
         let args = serde_json::json!({ "action": "cancel" });
-        let result = invoke_extension_command(
+        let result = command_cancel.invoke(
             &session_cancel,
-            &command_cancel,
             &serde_json::to_string(&args).unwrap_or_default(),
         );
         close_selector(&state_cancel, &ec_cancel, &editor_cancel, &tui_cancel);
@@ -402,7 +443,7 @@ pub(super) fn open_extension_selector(
 pub(super) fn open_extension_editor(
     ctx: &CommandContext,
     session: crate::session::ExtensionSessionCell,
-    command_name: String,
+    command_name: CommandTarget,
     value: serde_json::Value,
 ) {
     let initial = value
@@ -462,9 +503,8 @@ pub(super) fn open_extension_editor(
     let ctx_submit = ctx.clone();
     editor.on_submit(Arc::new(move |text| {
         let args = serde_json::json!({ "action": "edit", "text": text });
-        let result = invoke_extension_command(
+        let result = command_submit.invoke(
             &session_submit,
-            &command_submit,
             &serde_json::to_string(&args).unwrap_or_default(),
         );
         close_extension_editor(&state, &ec, &original, &tui);
@@ -485,9 +525,8 @@ pub(super) fn open_extension_editor(
     let ctx_cancel = ctx.clone();
     *ctx.state.active_extension_cancel.lock().unwrap() = Some(Arc::new(move || {
         let args = serde_json::json!({ "action": "cancel" });
-        let result = invoke_extension_command(
+        let result = command_cancel.invoke(
             &session_cancel,
-            &command_cancel,
             &serde_json::to_string(&args).unwrap_or_default(),
         );
         close_extension_editor(&state_cancel, &ec_cancel, &original_cancel, &tui_cancel);

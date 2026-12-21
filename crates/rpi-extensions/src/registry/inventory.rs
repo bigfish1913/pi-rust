@@ -19,6 +19,8 @@ pub struct EventRegistration {
 pub struct RegistrationInventory {
     pub tools: Vec<String>,
     pub commands: Vec<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub live_command_handlers: usize,
     pub flags: Vec<String>,
     pub shortcuts: Vec<String>,
     pub event_handlers: Vec<EventRegistration>,
@@ -54,6 +56,7 @@ impl Default for RegistrationInventory {
         Self {
             tools: Vec::new(),
             commands: Vec::new(),
+            live_command_handlers: 0,
             flags: Vec::new(),
             shortcuts: Vec::new(),
             event_handlers: Vec::new(),
@@ -84,6 +87,7 @@ impl ExtensionRegistry {
                 .iter()
                 .map(|item| item.tool.name.clone())
                 .collect(),
+            live_command_handlers: self.live_command_handlers,
             commands: self.commands.iter().map(|item| item.name.clone()).collect(),
             flags: self.flags.iter().map(|item| item.name.clone()).collect(),
             shortcuts: self.shortcuts.iter().map(|item| item.key.clone()).collect(),

@@ -984,12 +984,10 @@ pub(super) fn register_extension_commands(
     registry: &mut CommandRegistry,
     session: crate::session::ExtensionSessionCell,
 ) {
-    let commands = session
-        .lock()
-        .ok()
-        .and_then(|s| s.snapshot_arc())
-        .map(|snap| snap.commands().to_vec())
-        .unwrap_or_default();
+    let Some(snapshot) = session.lock().ok().and_then(|s| s.snapshot_arc()) else {
+        return;
+    };
+    let commands = snapshot.commands().to_vec();
     for command in commands {
         let name = if command.name.starts_with('/') {
             command.name.clone()
@@ -1004,5 +1002,11 @@ pub(super) fn register_extension_commands(
             description: command.description,
             session: session.clone(),
         }));
+    }
+    for binding in snapshot.live_commands() {
+        let name = format!("/{}", binding.name());
+        if registry.find(&name).is_none() {
+            registry.register(Arc::new(LiveSlashCommand { name, binding }));
+        }
     }
 }
