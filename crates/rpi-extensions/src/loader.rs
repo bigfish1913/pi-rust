@@ -110,6 +110,7 @@ impl LoadedPlugin {
     pub fn begin_shutdown(&self) {
         if let Some(bridge) = &self.action_bridge {
             bridge.plugin_events.close();
+            bridge.services.close();
             bridge.retire_live_tools();
         }
         if let Some(api) = &self.host_api {
@@ -122,6 +123,7 @@ impl Drop for LoadedPlugin {
     fn drop(&mut self) {
         if let Some(bridge) = &self.action_bridge {
             bridge.plugin_events.close();
+            bridge.services.close();
             bridge.retire_live_tools();
         }
         // The last keepalive has gone: all FFI calls and plugin-owned string
@@ -687,6 +689,15 @@ impl ExtensionSession {
         self.snapshot.as_deref()
     }
 
+    fn routable_plugins(&self) -> impl Iterator<Item = (&Path, &Arc<ActionBridge>)> {
+        self.keepalive.plugins.iter().filter_map(|plugin| {
+            Some((
+                plugin.event_path.as_deref()?,
+                plugin.action_bridge.as_ref()?,
+            ))
+        })
+    }
+
     /// Activate explicitly granted routes only after this load commits. The
     /// lookup uses retained registrations, never a plugin-supplied name.
     pub fn activate_plugin_events(
@@ -697,13 +708,27 @@ impl ExtensionSession {
         let Some(snapshot) = self.snapshot() else {
             return Ok(());
         };
-        let plugins = self
-            .keepalive
-            .plugins
-            .iter()
-            .filter_map(|p| Some((p.event_path.as_deref()?, p.action_bridge.as_ref()?)));
         crate::plugin_events::activate(
-            plugins,
+            self.routable_plugins(),
+            routes,
+            &self.keepalive,
+            snapshot.active_flag(),
+            context,
+        )
+    }
+
+    /// Activate explicitly granted routes only after this load commits. The
+    /// lookup uses retained registrations, never a plugin-supplied name.
+    pub fn activate_plugin_services(
+        &self,
+        routes: &[crate::PluginServiceRoute],
+        context: crate::ToolCallContext,
+    ) -> Result<(), String> {
+        let Some(snapshot) = self.snapshot() else {
+            return Ok(());
+        };
+        crate::plugin_services::activate(
+            self.routable_plugins(),
             routes,
             &self.keepalive,
             snapshot.active_flag(),

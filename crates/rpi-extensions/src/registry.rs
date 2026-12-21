@@ -444,6 +444,7 @@ pub fn platform_allows(platforms: &[String]) -> bool {
 /// overwrite). Event handlers accumulate (multiple per tag — fan-out).
 pub struct ExtensionRegistry {
     pub(crate) plugin_events: Vec<(String, bool)>,
+    pub(crate) services: Vec<(String, u32, bool)>,
     pub(crate) lazy_tools: bool,
     /// Set by the loader only. A late registration cannot renegotiate stdio.
     pub(crate) deferred_registration: bool,
@@ -521,6 +522,7 @@ impl ExtensionRegistry {
             std::array::from_fn(|_| Vec::new());
         Self {
             plugin_events: Vec::new(),
+            services: Vec::new(),
             lazy_tools: false,
             deferred_registration: false,
             tools: Vec::new(),
@@ -1108,6 +1110,7 @@ impl ExtensionRegistry {
             .append(&mut other.before_provider_headers);
         self.execution_hooks.append(&mut other.execution_hooks);
         self.plugin_events.append(&mut other.plugin_events);
+        self.services.append(&mut other.services);
         self.tool_result.append(&mut other.tool_result);
         self.autocomplete.append(&mut other.autocomplete);
         for suggester in other.argument_suggesters.drain(..) {

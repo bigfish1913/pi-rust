@@ -477,6 +477,7 @@ struct AgentToolCallContext {
 #[derive(Debug, Default)]
 struct ToolCallContextState {
     session_generation: u64,
+    service_ids: Arc<crate::plugin_services::CallIds>,
     cwd: Option<String>,
     session_id: Option<String>,
     project_resources_allowed: Option<bool>,
@@ -501,6 +502,7 @@ impl ToolCallContext {
                 cwd: (!cwd.is_empty()).then_some(cwd),
                 session_id: None,
                 session_generation: 0,
+                service_ids: Default::default(),
                 project_resources_allowed: None,
                 agent_dir: None,
             }))),
@@ -568,6 +570,14 @@ impl ToolCallContext {
         match &self.binding {
             ToolCallContextBinding::Agent(context) => Some(context.cwd.clone()),
             ToolCallContextBinding::Late(inner) => inner.read().ok().and_then(|s| s.cwd.clone()),
+        }
+    }
+
+    /// Keep accepted IDs across resource reloads on the same CLI binding.
+    pub(crate) fn service_ids(&self) -> Option<Arc<crate::plugin_services::CallIds>> {
+        match &self.binding {
+            ToolCallContextBinding::Late(inner) => Some(inner.read().ok()?.service_ids.clone()),
+            ToolCallContextBinding::Agent(_) => None,
         }
     }
 

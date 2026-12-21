@@ -100,6 +100,9 @@ fn api() -> sdk::PluginApi {
         register_plugin_event: None,
         publish_plugin_event: None,
         unregister_plugin_event: None,
+        register_plugin_service: None,
+        call_plugin_service: None,
+        unregister_plugin_service: None,
     }
 }
 
