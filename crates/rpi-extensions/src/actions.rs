@@ -1009,6 +1009,7 @@ pub trait RuntimeActionHost: Send + Sync {
 /// and dropped candidate sessions cannot leave dereferenceable dangling pointers.
 pub struct ActionBridge {
     pub(crate) plugin_events: crate::plugin_events::Endpoint,
+    pub(crate) commands: crate::live_commands::Endpoint,
     pub(crate) services: crate::plugin_services::Endpoint,
     /// Some(child) only for a live host-created tool invocation.
     invocation: Option<ToolInvocation>,
@@ -1128,6 +1129,7 @@ impl ActionBridge {
             tool_program,
             stdio: self.stdio.clone(),
             plugin_events: Default::default(),
+            commands: Default::default(),
             services: Default::default(),
             plugin_identity: self.plugin_identity.clone(),
             plugin_source: self.plugin_source.clone(),
@@ -1205,6 +1207,7 @@ impl ActionBridge {
             execution_context: None,
             stdio: crate::StdioLifecycle::default(),
             plugin_events: Default::default(),
+            commands: Default::default(),
             services: Default::default(),
             plugin_identity: None,
             plugin_source: None,
@@ -1250,6 +1253,7 @@ impl ActionBridge {
             execution_context: None,
             stdio: crate::StdioLifecycle::default(),
             plugin_events: Default::default(),
+            commands: Default::default(),
             services: Default::default(),
             plugin_identity: None,
             plugin_source: None,
@@ -1281,6 +1285,7 @@ impl ActionBridge {
             execution_context: None,
             stdio: crate::StdioLifecycle::default(),
             plugin_events: Default::default(),
+            commands: Default::default(),
             services: Default::default(),
             plugin_identity: None,
             plugin_source: None,
@@ -1315,6 +1320,7 @@ impl ActionBridge {
             component_owners: self.component_owners.clone(),
             stdio: self.stdio.clone(),
             plugin_events: Default::default(),
+            commands: Default::default(),
             services: Default::default(),
             plugin_identity: Some((owner, name.to_owned())),
             plugin_source: (!source.is_empty()).then(|| source.to_owned()),

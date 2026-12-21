@@ -11,6 +11,23 @@ pub(super) fn suggest(
     text: &str,
     cursor: usize,
 ) -> Value {
+    // Live arguments are registration metadata. Resolve them independently
+    // of the legacy terminal's static completion provider.
+    if let Some(prefix) = text.get(..cursor).and_then(|s| s.strip_prefix('/')) {
+        if let Some((name, rest)) = prefix.split_once(char::is_whitespace) {
+            let current = session.lock().ok().and_then(|s| s.snapshot_arc());
+            if let Some(command) = current.and_then(|s| s.live_command(name)) {
+                let arg = rest.trim_start();
+                let items = command
+                    .arguments()
+                    .iter()
+                    .filter(|s| s.starts_with(arg) && s.as_str() != arg)
+                    .map(|s| json!({"text":s,"space":true}))
+                    .collect::<Vec<_>>();
+                return json!({"start":cursor-arg.len(),"end":cursor,"items":items,"liveArguments":true,"liveCommandId":command.id()});
+            }
+        }
+    }
     let arguments = ExtensionArgumentProvider::new(session.clone());
     let slash_name =
         text[..cursor].starts_with('/') && !text[..cursor].contains(char::is_whitespace);

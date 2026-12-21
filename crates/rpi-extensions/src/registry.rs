@@ -443,6 +443,7 @@ pub fn platform_allows(platforms: &[String]) -> bool {
 /// collision (a later registration for an existing name is dropped, not an
 /// overwrite). Event handlers accumulate (multiple per tag — fan-out).
 pub struct ExtensionRegistry {
+    pub(crate) live_command_handlers: usize,
     pub(crate) plugin_events: Vec<(String, bool)>,
     pub(crate) services: Vec<(String, u32, bool)>,
     pub(crate) lazy_tools: bool,
@@ -522,6 +523,7 @@ impl ExtensionRegistry {
             std::array::from_fn(|_| Vec::new());
         Self {
             plugin_events: Vec::new(),
+            live_command_handlers: 0,
             services: Vec::new(),
             lazy_tools: false,
             deferred_registration: false,
@@ -1009,6 +1011,7 @@ impl ExtensionRegistry {
             tag_handlers.sort_by_key(|h| h.priority);
         }
         RegistrySnapshot {
+            live_commands: Default::default(),
             tools: self.tools.clone(),
             commands: self.commands.clone(),
             flags: self.flags.clone(),
@@ -1110,6 +1113,7 @@ impl ExtensionRegistry {
             .append(&mut other.before_provider_headers);
         self.execution_hooks.append(&mut other.execution_hooks);
         self.plugin_events.append(&mut other.plugin_events);
+        self.live_command_handlers += other.live_command_handlers;
         self.services.append(&mut other.services);
         self.tool_result.append(&mut other.tool_result);
         self.autocomplete.append(&mut other.autocomplete);
@@ -1193,6 +1197,7 @@ impl ExtensionRegistry {
 /// The `active` flag is shared with the source registry, so invalidating the
 /// registry (on session swap) invalidates this snapshot too.
 pub struct RegistrySnapshot {
+    pub(crate) live_commands: Arc<crate::live_commands::Table>,
     tools: Vec<ExtensionTool>,
     commands: Vec<RegisteredCommand>,
     flags: Vec<RegisteredFlag>,
@@ -1218,6 +1223,10 @@ pub struct RegistrySnapshot {
 }
 
 impl RegistrySnapshot {
+    pub(crate) fn suggester_names(&self) -> impl Iterator<Item = &String> {
+        self.argument_suggesters.iter().map(|s| &s.command)
+    }
+
     /// The extension tools (schema + handle), insertion order.
     pub fn tools(&self) -> &[ExtensionTool] {
         &self.tools

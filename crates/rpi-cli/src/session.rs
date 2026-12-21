@@ -1482,6 +1482,10 @@ pub async fn build_prepared(
         None => Some(crate::approval_gate::hook(approval_binding)),
     };
 
+    let command_templates = prompt_templates
+        .iter()
+        .map(|template| template.name.clone())
+        .collect();
     let options = AgentHarnessOptions {
         model: resolved.model.clone(),
         thinking_level: resolved.thinking_level,
@@ -1799,9 +1803,12 @@ pub async fn build_prepared(
     }
 
     if !shared_host && !harness.has_exact_resources() {
-        for warning in
-            activate_plugin_routes(home, &extension_session, &reload_context.tool_context)
-        {
+        for warning in activate_plugin_routes(
+            home,
+            &extension_session,
+            &reload_context.tool_context,
+            command_templates,
+        ) {
             eprintln!("{warning}");
         }
     }
@@ -2987,7 +2994,12 @@ where
     harness.set_skill_execution_env(env.clone());
     *ctx.execution_env.lock().unwrap() = env;
     if ctx.host_plugin_images.is_none() && !harness.has_exact_resources() {
-        for warning in activate_plugin_routes(&ctx.home, &extension_session, &ctx.tool_context) {
+        for warning in activate_plugin_routes(
+            &ctx.home,
+            &extension_session,
+            &ctx.tool_context,
+            prompt_templates.iter().map(|t| t.name.clone()).collect(),
+        ) {
             warnings = true;
             details.push(warning);
         }
@@ -3614,9 +3626,22 @@ fn activate_plugin_routes(
     home: &crate::config::AgentHome,
     session: &ExtensionSession,
     context: &rpi_extensions::ToolCallContext,
+    mut reserved: Vec<String>,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     if !session.is_empty() {
+        let commands = load_plugin_routes(home, "plugin-commands.json").and_then(|grants| {
+            if grants.is_empty() {
+                return Ok(());
+            }
+            reserved.extend(crate::interactive_tui::builtin_reserved_names(true));
+            // Frontend-only commands using an otherwise grantable prefix.
+            reserved.extend(["resume-pending", "draft-next", "detach-images"].map(str::to_owned));
+            session.activate_live_commands(&grants, reserved, context.clone())
+        });
+        if let Err(e) = commands {
+            warnings.push(format!("warning: plugin-commands.json: {e}"));
+        }
         let events = load_plugin_routes(home, "plugin-events.json")
             .and_then(|routes| session.activate_plugin_events(&routes, context.clone()));
         if let Err(e) = events {
