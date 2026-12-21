@@ -2739,6 +2739,8 @@ fn invoke_live_command(
     command.invoke(args)
 }
 
+// Only Unix Host areas resolve commands through this synchronous entry.
+#[cfg(unix)]
 pub(crate) fn rpc_execute_command(
     snapshot: Option<&rpi_extensions::RegistrySnapshot>,
     request: &serde_json::Value,
