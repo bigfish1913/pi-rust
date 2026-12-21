@@ -745,7 +745,12 @@ async fn stream_assistant_response(
             Some(context.system_prompt.clone())
         },
         messages: llm_messages,
-        tools: context.tools.iter().map(|t| t.schema().clone()).collect(),
+        tools: context
+            .tools
+            .iter()
+            .filter(|t| !t.codemode_only())
+            .map(|t| t.schema().clone())
+            .collect(),
     };
     if let Some(started) = context_build_started {
         diagnostics.context_build_ns = AssistantRequestDiagnostics::elapsed_ns(started);
@@ -1091,8 +1096,15 @@ async fn execute_tool_calls_sequential(
         )
         .await;
 
-        let finalized =
-            run_one_tool_call(current_context, assistant_message, tool_call, config, emit).await?;
+        let finalized = run_one_tool_call(
+            current_context,
+            assistant_message,
+            tool_call,
+            config,
+            emit,
+            None,
+        )
+        .await?;
 
         emit_tool_execution_end(emit, &finalized).await;
         let trm =
@@ -1159,7 +1171,7 @@ async fn execute_tool_calls_parallel(
                 },
             )
             .await;
-            prepare_tool_call(current_context, assistant_message, tool_call, config).await
+            prepare_tool_call(current_context, assistant_message, tool_call, config, None).await
         };
         // Preparation remains sequential, but ready peers must keep running
         // while a later authorization/preparation hook is awaiting them.
@@ -1288,8 +1300,17 @@ pub(crate) async fn run_one_tool_call(
     tool_call: &ToolCall,
     config: &AgentLoopConfig,
     emit: &Arc<dyn AgentEmitter>,
+    program: Option<&crate::tool_program::ToolProgram>,
 ) -> Result<FinalizedToolCall, AgentError> {
-    match prepare_tool_call(current_context, assistant_message, tool_call, config).await {
+    match prepare_tool_call(
+        current_context,
+        assistant_message,
+        tool_call,
+        config,
+        program,
+    )
+    .await
+    {
         Prepared::Immediate {
             result,
             is_error,
@@ -1365,6 +1386,7 @@ async fn prepare_tool_call(
     assistant_message: &AssistantMessage,
     tool_call: &ToolCall,
     config: &AgentLoopConfig,
+    program: Option<&crate::tool_program::ToolProgram>,
 ) -> Prepared {
     // A provider may begin a streamed tool block with empty metadata, but only
     // the terminal tool call is executable. Never let an incomplete id/name
@@ -1397,7 +1419,10 @@ async fn prepare_tool_call(
     let tool = current_context
         .tools
         .iter()
-        .find(|t| t.schema().name == tool_call.name)
+        .find(|t| {
+            t.schema().name == tool_call.name
+                && (!t.codemode_only() || program.is_some_and(|p| p.permits(t.as_ref())))
+        })
         .cloned();
     let tool = match tool {
         Some(t) => t,
@@ -1658,6 +1683,7 @@ async fn execute_prepared_tool_call(
         current_context,
         assistant_message,
         tool_call,
+        tool.as_ref(),
         config,
         child_token.clone(),
         on_update.clone(),

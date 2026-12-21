@@ -2467,7 +2467,7 @@ pub fn update_tool_live(api: &PluginApi, token: i32, schema: LiveToolSchema<'_>)
 
 /// Publish an atomic delta. Each definition contains `name`, `description`,
 /// `parameters` (an object), and optional `defaultActive` (true), `exposure`
-/// (`direct` or `deferred`), `promptSnippet` and `promptGuidelines`. All new
+/// (`direct`, `deferred` or `codemode`), `promptSnippet` and `promptGuidelines`. All new
 /// entries share these callbacks. Only the supplied tokens are retired. Use an
 /// empty `remove` for bulk registration, or empty definitions for withdrawal.
 /// Errors preserve the original catalog. Older hosts return `REGISTER_TOOL_LIVE_UNSUPPORTED`.

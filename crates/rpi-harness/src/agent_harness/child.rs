@@ -31,6 +31,9 @@ impl rpi_agent::AgentTool for ChildTool {
     fn tool_source(&self) -> &'static str {
         self.tool.tool_source()
     }
+    fn is_codemode_entry(&self) -> bool {
+        self.tool.is_codemode_entry()
+    }
     fn label(&self) -> &str {
         self.tool.label()
     }

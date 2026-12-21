@@ -814,6 +814,12 @@ impl AgentTool for PluginToolAdapter {
     fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
         self.metadata.as_ref()
     }
+    fn is_codemode_entry(&self) -> bool {
+        self.live_registration.is_none()
+            && self.schema.name == "codemode"
+            && self.schema.parameters.as_value()["x-rpi-codemode"] == 1
+            && self.execution_mode() == ToolExecutionMode::Sequential
+    }
     fn is_current(&self) -> bool {
         self.live_registration
             .as_ref()
@@ -846,6 +852,11 @@ impl AgentTool for PluginToolAdapter {
         signal: CancellationToken,
         on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
     ) -> Result<AgentToolResult, AgentError> {
+        if self.codemode_only() && !rpi_agent::tool_program::is_codemode_child(&self.schema.name) {
+            return Err(AgentError::State(
+                "tool requires a CodeMode invocation".into(),
+            ));
+        }
         // In-flight calls keep their adapter and library until cleanup. A run
         // snapshot taken before unregister must not start another invocation.
         if self

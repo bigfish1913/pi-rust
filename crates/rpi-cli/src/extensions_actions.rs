@@ -622,6 +622,9 @@ impl RuntimeActionHost for HarnessActionHost {
             return None;
         }
         let mut context = self.tool_context.to_json()?;
+        context["codeModeAvailable"] =
+            serde_json::json!(snapshot.tools.iter().any(|t| t.tool.is_codemode_entry()
+                && snapshot.effective.contains(&t.tool.schema().name)));
         context["projectStartupApproved"] = serde_json::json!(
             context["projectResourcesAllowed"] == true
                 && self

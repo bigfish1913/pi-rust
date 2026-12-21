@@ -3634,9 +3634,11 @@ fn live_extension_tools(
     if !args.no_builtin_tools
         && tool_name_allowed(search, args)
         && !seen.contains(search)
-        && tools
-            .iter()
-            .any(|t| t.tool.live_metadata().is_some_and(|m| m.deferred))
+        && tools.iter().any(|t| {
+            t.tool
+                .live_metadata()
+                .is_some_and(|m| m.exposure == rpi_agent::agent_tool::LiveToolExposure::Deferred)
+        })
     {
         tools.push(rpi_harness::agent_harness::search_tool());
     }

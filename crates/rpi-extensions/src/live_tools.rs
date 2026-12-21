@@ -703,7 +703,11 @@ pub(crate) mod tests {
         let entries = table.entries();
         assert_eq!(entries[1].token, first + 1);
         let meta = &entries[0].metadata;
-        assert!(meta.deferred && !meta.default_active);
+        assert_eq!(
+            meta.exposure,
+            rpi_agent::agent_tool::LiveToolExposure::Deferred
+        );
+        assert!(!meta.default_active);
         assert_eq!(meta.prompt_snippet.as_deref(), Some("test prompt"));
         assert_eq!(meta.prompt_guidelines, ["rule"]);
         assert_eq!(

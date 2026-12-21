@@ -23,6 +23,18 @@ impl AgentTool for ToolExecutionBarrier {
     fn schema(&self) -> &Tool {
         self.tool.schema()
     }
+    fn is_codemode_entry(&self) -> bool {
+        self.tool.is_codemode_entry()
+    }
+    fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
+        self.tool.live_metadata()
+    }
+    fn is_current(&self) -> bool {
+        self.tool.is_current()
+    }
+    fn live_registration_owner(&self) -> Option<u64> {
+        self.tool.live_registration_owner()
+    }
     fn label(&self) -> &str {
         self.tool.label()
     }
@@ -100,10 +112,16 @@ impl AgentTool for ToolExecutionBarrier {
         if signal.is_cancelled() || self.signal.is_cancelled() {
             return Err(AgentError::Abort);
         }
-        let result = self
-            .tool
-            .execute(tool_call_id, params, signal, on_update)
-            .await;
+        // A user can disable either binding while an approval or checkpoint is pending.
+        // Recheck both right before the native effect without widening the run snapshot.
+        let result =
+            if self.tool.codemode_only() && !self.harness.codemode_admits(self.tool.as_ref()) {
+                Err(AgentError::tool("CodeMode access was withdrawn"))
+            } else {
+                self.tool
+                    .execute(tool_call_id, params, signal, on_update)
+                    .await
+            };
         if let Some(parent) = parent {
             if let Err(error) = self.harness.append_custom_entry("rpi.tool_program.finished.v1", Some(serde_json::json!({"rootToolCallId":parent.root_id,"parentToolCallId":parent.parent_id,"requestId":tool_call_id,"isError":result.is_err()}))).await {
                 self.signal.cancel();

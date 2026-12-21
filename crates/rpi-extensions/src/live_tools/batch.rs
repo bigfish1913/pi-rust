@@ -7,13 +7,6 @@ struct Batch {
     remove: Vec<i32>,
     tools: Vec<Definition>,
 }
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Exposure {
-    #[default]
-    Direct,
-    Deferred,
-}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Definition {
@@ -23,7 +16,7 @@ struct Definition {
     #[serde(default = "enabled")]
     default_active: bool,
     #[serde(default)]
-    exposure: Exposure,
+    exposure: rpi_agent::agent_tool::LiveToolExposure,
     #[serde(default)]
     prompt_snippet: Option<String>,
     #[serde(default)]
@@ -67,7 +60,7 @@ impl LiveToolTable {
             .normalized();
             let metadata = LiveToolMetadata {
                 default_active: def.default_active,
-                deferred: matches!(def.exposure, Exposure::Deferred),
+                exposure: def.exposure,
                 prompt_snippet: prompt.prompt_snippet.clone(),
                 prompt_guidelines: prompt.prompt_guidelines.clone(),
             };

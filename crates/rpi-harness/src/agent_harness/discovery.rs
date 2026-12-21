@@ -1,6 +1,7 @@
 //! Run-scoped discovery. Only an executed, successful host search can add tools.
 //! The selected adapters already carry the standard persistence and image wrappers.
 use super::*;
+use rpi_agent::agent_tool::LiveToolExposure;
 use rpi_agent::{AgentError, AgentToolResult, ToolResultPartial};
 use rpi_ai::types::{Schema, Tool};
 use serde_json::{json, Value};
@@ -12,7 +13,9 @@ pub fn search_tool() -> HarnessTool {
 }
 
 pub(super) fn deferred(t: &HarnessTool) -> bool {
-    t.tool.live_metadata().is_some_and(|m| m.deferred)
+    t.tool
+        .live_metadata()
+        .is_some_and(|m| m.exposure == LiveToolExposure::Deferred)
 }
 
 pub(super) fn defaults(tools: &[HarnessTool]) -> Vec<String> {
@@ -31,7 +34,7 @@ pub(super) fn append_prompt<'a>(base: &mut String, tools: impl Iterator<Item = &
         let Some(meta) = t.tool.live_metadata() else {
             continue;
         };
-        if !t.tool.is_current() {
+        if t.tool.codemode_only() || !t.tool.is_current() {
             continue;
         }
         let snippet = meta
@@ -56,9 +59,31 @@ pub(super) fn append_prompt<'a>(base: &mut String, tools: impl Iterator<Item = &
     }
 }
 
+impl AgentHarness {
+    pub(crate) fn codemode_admits(&self, child: &dyn AgentTool) -> bool {
+        let Ok(snapshot) = self.tool_registry_snapshot() else {
+            return false;
+        };
+        child.is_current()
+            && snapshot.effective.contains(&child.schema().name)
+            && snapshot.tools.iter().any(|t| {
+                t.tool.is_codemode_entry() && snapshot.effective.contains(&t.tool.schema().name)
+            })
+            && snapshot.tools.iter().any(|t| {
+                t.tool.codemode_only()
+                    && t.tool.schema().name == child.schema().name
+                    && t.tool.live_registration_owner() == child.live_registration_owner()
+            })
+    }
+}
+
 impl ToolRegistrySnapshot {
     /// Optional metadata for trusted controllers. Keep schemas out of routine picker responses.
     pub fn catalog(&self, live_only: bool, schemas: bool) -> Value {
+        let code_enabled = self
+            .tools
+            .iter()
+            .any(|t| t.tool.is_codemode_entry() && self.effective.contains(&t.tool.schema().name));
         let search_enabled = self.tools.iter().any(|t| {
             t.tool.tool_source() == "search" && self.effective.contains(&t.tool.schema().name)
         });
@@ -76,7 +101,8 @@ impl ToolRegistrySnapshot {
                         "source": t.tool.tool_source(),
                         "active": active,
                         "defaultActive": meta.is_none_or(|m| m.default_active),
-                        "exposure": if deferred(t) {"deferred"} else {"direct"},
+                        "exposure": meta.map(|m|m.exposure).unwrap_or_default(),
+                        "codeModeCallable": active && t.tool.codemode_only() && code_enabled && t.tool.is_current(),
                         "searchable": active && deferred(t) && search_enabled,
                     });
                     if let Some(meta) = meta {

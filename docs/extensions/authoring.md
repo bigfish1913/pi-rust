@@ -190,6 +190,21 @@ let tokens = rpi_plugin_sdk::replace_live_tools(
 `includeSchemas` 增加参数定义。`active` 指允许参与运行，按需工具在搜索前不会向模型声明。
 动态工具的 `ownerId` 标识本次插件注册实例。受限的调用上下文只能查询自身范围内的名称。
 
+### CodeMode 专用工具
+
+批量定义中的 `"exposure":"codemode"` 让工具只在已启用的 CodeMode 顶层程序内可用。
+模型常规请求不会携带这些工具的 Schema 或提示，`tool_search` 也不会加载它们。工具仍保留在
+控制端目录。查询元数据时，`codeModeCallable` 表示该专用工具和入口当前均启用，实际调用还需审批。
+
+宿主识别由可信原生扩展静态注册的 `codemode`，要求它声明顺序执行和参数扩展字段
+`"x-rpi-codemode":1`。同名控制端工具、动态工具及嵌套程序不能获得专用目录。原生扩展具有
+宿主进程权限，请只加载可信的库。通过 `ToolProgram` 进入的每个子调用沿用参数校验、审批、
+执行记录和取消流程。若在程序运行中撤销目标，旧目录不能启动新的调用。禁用或缺失入口时不会
+回退为模型直接调用。显式白名单需同时包含 `codemode` 和允许的目标工具。
+
+`GetActiveTools` 的 `liveDiscovery` 上下文包含 `codeModeAvailable`，插件可据此决定是否启动
+仅供代码调用的服务。批量接口原有的 `defaultActive` 和精确会话授权对这类工具同样生效。
+
 ### 后台工具发现
 
 原生插件的注册工作线程可调用 `GetActiveTools` 并传入 `{"liveDiscovery":"mcp_list"}`。

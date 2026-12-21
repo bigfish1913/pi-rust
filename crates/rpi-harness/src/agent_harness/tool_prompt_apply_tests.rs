@@ -23,6 +23,9 @@ impl AgentTool for ProbeTool {
     fn live_registration_owner(&self) -> Option<u64> {
         self.owner
     }
+    fn is_codemode_entry(&self) -> bool {
+        self.schema.name == "codemode" && self.owner.is_none()
+    }
     fn label(&self) -> &str {
         "probe"
     }
@@ -448,7 +451,7 @@ async fn deferred_discovery_requires_an_executed_search_and_active_candidate_in_
     let deferred = |name: &str, enabled| {
         HarnessTool::new(Arc::new(ProbeTool {
             metadata: Some(rpi_agent::agent_tool::LiveToolMetadata {
-                deferred: true,
+                exposure: rpi_agent::agent_tool::LiveToolExposure::Deferred,
                 default_active: enabled,
                 prompt_snippet: Some(format!("hint for {name}")),
                 prompt_guidelines: vec!["One search rule".into()],
@@ -531,4 +534,52 @@ async fn deferred_discovery_requires_an_executed_search_and_active_candidate_in_
     let mut tools = AgentHarness::active_tools(&registry, &only);
     assert!(discovery::prepare(&mut tools, &registry, &only, true).is_none());
     assert!(tools.is_empty());
+}
+
+#[tokio::test]
+async fn program_only_hints_stay_out_of_search_and_current_access_requires_both_bindings() {
+    use rpi_agent::agent_tool::{LiveToolExposure, LiveToolMetadata};
+    let harness = harness().await;
+    let tool = HarnessTool::new(Arc::new(ProbeTool {
+        metadata: Some(LiveToolMetadata {
+            exposure: LiveToolExposure::CodeMode,
+            prompt_snippet: Some("private code snippet".into()),
+            prompt_guidelines: vec!["private code rule".into()],
+            ..Default::default()
+        }),
+        owner: Some(5),
+        schema: probe_tool("lookup").tool.schema().clone(),
+    }));
+    let registry = vec![search_tool(), probe_tool("codemode"), tool.clone()];
+    harness
+        .set_tools_and_prompt_policy(registry.clone(), None, Some("base".into()), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        harness.get_system_prompt().await.unwrap().as_deref(),
+        Some("base")
+    );
+    let snapshot = harness.tool_registry_snapshot().unwrap();
+    let item = &snapshot.catalog(true, false)[0];
+    assert_eq!(item["exposure"], "codemode");
+    assert_eq!(item["searchable"], false);
+    assert_eq!(item["codeModeCallable"], true);
+    assert!(harness.codemode_admits(tool.tool.as_ref()));
+    let mut tools = AgentHarness::active_tools(&registry, &snapshot.effective);
+    assert!(discovery::prepare(&mut tools, &registry, &snapshot.effective, true).is_none());
+    for name in ["lookup", "codemode"] {
+        harness
+            .lane("main")
+            .set_active_tools(vec![name.into()])
+            .await
+            .unwrap();
+        assert!(!harness.codemode_admits(tool.tool.as_ref()));
+        assert_eq!(
+            harness
+                .tool_registry_snapshot()
+                .unwrap()
+                .catalog(true, false)[0]["codeModeCallable"],
+            false
+        );
+    }
 }
