@@ -131,6 +131,23 @@ rpi_plugin_sdk::export_plugin!(|api| {
 `declare` 的 JSON 支持 `priority`（整数，越小越先）和 `platforms`（字符串数组，
 如 `["linux","windows","macos"]`）；宿主在分发事件处理器时跳过不匹配的平台。
 
+### 会话启动后注册工具
+
+工具定义在加载时已知时，直接用 `register_tool`。如果连接 MCP 服务后才获得工具列表，
+可为每个插件实例保存自己的 `PluginApi` 副本，在会话启动事件或后续回调中调用
+`rpi_plugin_sdk::register_tool_live`，传入 `LiveToolSchema` 和四个生命周期回调。
+旧宿主可能缺少可选槽位，精确资源会话会拒绝动态注册。遇到 `REGISTER_TOOL_LIVE_UNSUPPORTED`
+或 `REGISTER_TOOL_LIVE_UNAVAILABLE` 时，可沿用已获授权的固定入口，保留原有工具选择。
+
+注册成功会返回正整数令牌。宿主异步刷新工具目录，后续运行按当前允许范围和用户选择使用新工具。
+同一次运行沿用已有快照。多个工具共用 `execute` 时，对象或空参数中的 `__rpi.liveToolToken`
+对应注册返回值，`__rpi.toolName` 是宿主提供的工具名。按令牌查找本实例的实现并核对名称，
+缺失或不匹配时拒绝调用。数组和标量参数不携带这些字段。不要将令牌持久化或用作授权凭证。
+
+使用原实例的 `unregister_tool_live(&api, token)` 撤销工具。已受理的调用继续完成清理，
+旧引用不能再发起调用。重载或关闭会话后丢弃旧令牌。重复注册同名工具会失败，更新定义需要
+先撤销再注册。两步之间存在空档，新注册失败时旧定义不会自动恢复。
+
 ### 可选：共享插件映像
 
 Unix 上的 `rpi --host [area]` 在同一区域的 Host 进程内并发运行多个独立会话。

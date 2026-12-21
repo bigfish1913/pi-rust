@@ -69,7 +69,7 @@ struct EchoDrive {
 static ECHO_DRIVES: ToolHandles<EchoDrive> = ToolHandles::new();
 
 // Only the isolated live-tool test opts into this single-registration fixture.
-static LIVE_FIXTURE: std::sync::Mutex<Option<(rpi_plugin_sdk::PluginApi, i32)>> =
+static LIVE_FIXTURE: std::sync::Mutex<Option<(rpi_plugin_sdk::PluginApi, [i32; 2])>> =
     std::sync::Mutex::new(None);
 
 // ---------------------------------------------------------------------------
@@ -90,18 +90,33 @@ rpi_plugin_sdk::execute_handler! {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let mut identity = None;
         if let Some(op) = parsed.get("liveFixture").and_then(|v| v.as_str()) {
-            if let Some((api, token)) = LIVE_FIXTURE.lock().unwrap().as_mut() {
+            if let Some((api, tokens)) = LIVE_FIXTURE.lock().unwrap().as_mut() {
                 match op {
-                    "register" => {
-                        *token = rpi_plugin_sdk::register_tool_live(api,
+                    "register" | "register_peer" => {
+                        let name = if op == "register" { "live_echo" } else { "live_peer" };
+                        let registered = rpi_plugin_sdk::register_tool_live(api,
                             rpi_plugin_sdk::LiveToolSchema {
-                                name: "live_echo", description: "Dynamic echo",
+                                name, description: "Dynamic echo",
                                 parameters: r#"{"type":"object"}"#,
                             }, echo_execute, echo_poll, echo_cancel, echo_destroy);
+                        if registered > 0 {
+                            tokens[usize::from(op == "register_peer")] = registered;
+                        }
                     }
                     "unregister" => {
-                        rpi_plugin_sdk::unregister_tool_live(api, *token);
+                        rpi_plugin_sdk::unregister_tool_live(api, tokens[0]);
+                    }
+                    "probe" => {
+                        // Dispatch by the SDK receipt, never by the model's arguments.
+                        let context = &parsed[rpi_plugin_sdk::HOST_CONTEXT_KEY];
+                        let token = context["liveToolToken"].as_i64();
+                        let name = tokens.iter().position(|&t| t > 0 && Some(i64::from(t)) == token)
+                            .map(|index| ["live_echo", "live_peer"][index]);
+                        identity = Some(serde_json::json!({
+                            "toolName": context["toolName"], "liveToolToken": token, "route": name
+                        }));
                     }
                     _ => {}
                 }
@@ -109,9 +124,9 @@ rpi_plugin_sdk::execute_handler! {
         }
         ECHO_DRIVES.insert(EchoDrive {
             text: value,
-            context: (parsed.get("probeContext").and_then(|v| v.as_bool()) == Some(true))
+            context: identity.or_else(|| (parsed.get("probeContext").and_then(|v| v.as_bool()) == Some(true))
                 .then(|| parsed.get(rpi_plugin_sdk::HOST_CONTEXT_KEY).cloned())
-                .flatten(),
+                .flatten()),
             polls: 0,
         })
     }
@@ -634,7 +649,7 @@ rpi_plugin_sdk::string_handler! {
 // success; nonzero means the host logs and skips this plugin.
 rpi_plugin_sdk::export_plugin!(|api| {
     if std::env::var_os("RPI_PLUGIN_STUB_LIVE_FIXTURE").is_some() {
-        *LIVE_FIXTURE.lock().unwrap() = Some((*api, 0));
+        *LIVE_FIXTURE.lock().unwrap() = Some((*api, [0; 2]));
     }
     // Exercise plugins that keep their registration state in library globals.
     static REGISTERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();

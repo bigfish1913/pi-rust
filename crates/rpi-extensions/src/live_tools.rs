@@ -9,7 +9,7 @@
 //! the snapshot's `active` flag.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rpi_ai::types::Tool;
@@ -59,7 +59,17 @@ struct LiveToolState {
     statics: HashSet<String>,
     entries: Vec<LiveToolEntry>,
     bytes: usize,
-    next_token: Option<i32>,
+}
+
+// A shared native callback can serve several sessions, including sessionless
+// agents and overlapping generations during reload. Never recycle its key.
+static LAST_TOKEN: AtomicI32 = AtomicI32::new(0);
+
+fn allocate_token(last: &AtomicI32) -> Option<i32> {
+    #[allow(deprecated)] // Keep the workspace Rust 1.88 MSRV.
+    last.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .ok()
+        .map(|n| n + 1)
 }
 
 /// Shared table for tools registered after `rpi_plugin_register`.
@@ -85,7 +95,6 @@ impl LiveToolTable {
                 statics: HashSet::new(),
                 entries: Vec::new(),
                 bytes: 0,
-                next_token: Some(1),
             }),
             revision: AtomicU64::new(0),
             on_change: Mutex::new(None),
@@ -231,10 +240,9 @@ impl LiveToolTable {
             {
                 return REGISTER_TOOL_LIVE_CAPACITY;
             }
-            let Some(token) = inner.next_token else {
+            let Some(token) = allocate_token(&LAST_TOKEN) else {
                 return REGISTER_TOOL_LIVE_CAPACITY;
             };
-            inner.next_token = token.checked_add(1);
             inner.bytes = inner.bytes.saturating_add(bytes);
             inner.entries.push(LiveToolEntry {
                 token,
@@ -482,17 +490,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn token_exhaustion_never_reuses_a_removed_token() {
-        let table = LiveToolTable::new();
-        table.install(&snapshot_with(tool("static")), [7]);
-        table.inner.lock().unwrap().next_token = Some(i32::MAX);
-        assert_eq!(table.register(7, tool("last"), handle()), i32::MAX);
-        assert_eq!(table.unregister(7, i32::MAX), 0);
-        assert_eq!(
-            table.register(7, tool("next"), handle()),
-            REGISTER_TOOL_LIVE_CAPACITY
-        );
-        assert_eq!(table.revision(), 2);
+    fn exhausted_token_counter_never_wraps() {
+        let last = AtomicI32::new(i32::MAX - 1);
+        assert_eq!(allocate_token(&last), Some(i32::MAX));
+        assert_eq!(allocate_token(&last), None);
+        assert_eq!(allocate_token(&last), None);
+    }
+
+    #[test]
+    fn shared_callback_tokens_distinguish_sessions_and_reload_generations() {
+        let first = LiveToolTable::new();
+        let second = LiveToolTable::new();
+        first.install(&snapshot_with(tool("static")), [7]);
+        second.install(&snapshot_with(tool("static")), [8]);
+        let a = first.register(7, tool("shared"), handle());
+        let b = second.register(8, tool("shared"), handle());
+        assert!(a > 0 && b > 0 && a != b);
+        assert_eq!(second.unregister(8, a), REGISTER_TOOL_LIVE_UNKNOWN_TOKEN);
+        first.seal();
+        assert!(!first.admits(a));
+        assert!(second.admits(b));
     }
 
     #[tokio::test]

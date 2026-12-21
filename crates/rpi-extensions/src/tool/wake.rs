@@ -206,21 +206,7 @@ impl PluginToolAdapter {
                     Some(tool_call_id.to_owned()),
                 )
             });
-        let mut params = inject_tool_context(params, &self.context);
-        if invocation.is_some() && params.is_null() {
-            params = serde_json::json!({});
-        }
-        if let (Some(invocation), Some(object)) = (&invocation, params.as_object_mut()) {
-            let context = object
-                .entry(rpi_plugin_sdk::HOST_CONTEXT_KEY)
-                .or_insert_with(|| serde_json::json!({}));
-            if !context.is_object() {
-                *context = serde_json::json!({});
-            }
-            context["runtimeHandle"] = serde_json::json!(invocation.user_data() as usize);
-            context["runtimeKey"] = serde_json::json!(invocation.invocation_key());
-            context["independentRun"] = serde_json::json!(invocation.is_independent_invocation());
-        }
+        let params = self.invocation_params(params, invocation.as_ref());
         let public_binding = PublicBindingGuard::capture(&params, invocation.as_deref());
         let params = params.to_string();
         let id = tool_call_id.to_owned();

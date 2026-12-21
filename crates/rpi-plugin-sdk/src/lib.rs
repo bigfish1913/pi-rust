@@ -397,6 +397,14 @@ pub struct StableToolSchema {
 /// model, or reuse these values across tool calls. Missing values mean the
 /// host cannot authenticate worker-originated run actions; fail closed.
 ///
+/// For live tools with object or null arguments, the native host also sets
+/// `toolName` and `liveToolToken`. The latter is the positive token returned by
+/// [`register_tool_live`]. It is unique within the host process, including
+/// across sessions and reloads. A shared execute callback can dispatch by
+/// token and verify the name. Reject missing or unknown identities when
+/// dispatch requires them. Never persist tokens or use them as authorization.
+/// Scalar and array arguments retain their original shape without metadata.
+///
 /// For invocation-bound tools, `independentRun` is a host-owned boolean that
 /// tells the plugin whether this call originated in an independent run. Older
 /// hosts may omit it.

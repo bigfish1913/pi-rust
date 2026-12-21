@@ -85,7 +85,7 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 no_skills: true,
                 no_prompt_templates: true,
                 dev_local_only: true,
-                tools: Some(vec!["echo".into(), "live_echo".into()]),
+                tools: Some(vec!["echo".into(), "live_echo".into(), "live_peer".into()]),
                 extension: vec![std::env::var_os(CHILD).unwrap().into()],
                 ..Default::default()
             };
@@ -115,7 +115,7 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
             if std::env::var_os("RPI_PLUGIN_STUB_LIVE_FIXTURE").is_some() {
                 // Exercise the SDK through the real library after registration.
                 invoke(&echo, "register").await.unwrap();
-                let live = wait_for_live(&harness, true).await.unwrap();
+                let live = wait_for_live(&harness, "live_echo", true).await.unwrap();
                 assert!(harness
                     .lane("main")
                     .get_active_tools()
@@ -128,12 +128,17 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                     .set_active_tools(vec!["live_echo".into()])
                     .await
                     .unwrap();
-                invoke(&live, "echo").await.unwrap();
+                // Two tools share one Rust callback and receive identical arguments.
+                invoke(&echo, "register_peer").await.unwrap();
+                let peer = wait_for_live(&harness, "live_peer", true).await.unwrap();
+                let (original, other) = tokio::join!(probe_identity(&live), probe_identity(&peer));
+                assert_ne!(original, other);
+                assert_eq!(probe_identity(&echo).await, None);
                 assert_eq!(harness.get_system_prompt().await.unwrap().unwrap(), prompt);
                 invoke(&echo, "unregister").await.unwrap();
-                wait_for_live(&harness, false).await;
+                wait_for_live(&harness, "live_echo", false).await;
                 invoke(&echo, "register").await.unwrap();
-                let next = wait_for_live(&harness, true).await.unwrap();
+                let next = wait_for_live(&harness, "live_echo", true).await.unwrap();
                 assert!(invoke(&live, "echo")
                     .await
                     .unwrap_err()
@@ -143,12 +148,14 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                     harness.tool_registry_snapshot().unwrap().effective,
                     ["live_echo"]
                 );
-                invoke(&next, "echo").await.unwrap();
+                let replacement = probe_identity(&next).await;
+                assert_ne!(replacement, original);
+                assert_eq!(probe_identity(&peer).await, other);
 
                 // Rebuild from the current extension snapshot, not cached prompt metadata.
                 let outcome = reload_extension_resources(&harness, &context).await;
                 assert!(!outcome.had_errors, "{}", outcome.summary);
-                wait_for_live(&harness, false).await;
+                wait_for_live(&harness, "live_echo", false).await;
                 assert!(invoke(&next, "echo")
                     .await
                     .unwrap_err()
@@ -161,9 +168,9 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                     .find(|tool| tool.tool.schema().name == "echo")
                     .unwrap();
                 invoke(&fresh.tool, "register").await.unwrap();
-                let fresh_live = wait_for_live(&harness, true).await.unwrap();
+                let fresh_live = wait_for_live(&harness, "live_echo", true).await.unwrap();
                 assert_ne!(fresh_live.live_registration_owner().unwrap(), owner);
-                invoke(&fresh_live, "echo").await.unwrap();
+                assert_ne!(probe_identity(&fresh_live).await, replacement);
             } else {
                 // Lazy discovery must reload without calling or loading the cached tool.
                 let outcome = reload_extension_resources(&harness, &context).await;
@@ -221,6 +228,29 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
         });
 }
 
+async fn probe_identity(tool: &std::sync::Arc<dyn rpi_agent::AgentTool>) -> Option<i64> {
+    let result = tool
+        .execute(
+            "same-call-id",
+            serde_json::json!({"text":"hi", "liveFixture":"probe",
+            "__rpi":{"toolName":"forged", "liveToolToken":-1}}),
+            Default::default(),
+            std::sync::Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+    let ctx = &result.details["context"];
+    if tool.live_registration_owner().is_none() {
+        assert!(ctx["toolName"].is_null() && ctx["liveToolToken"].is_null());
+        return None;
+    }
+    assert_eq!(ctx["toolName"], tool.schema().name);
+    assert_eq!(ctx["route"], tool.schema().name);
+    let token = ctx["liveToolToken"].as_i64().unwrap();
+    assert!(token > 0);
+    Some(token)
+}
+
 async fn invoke(tool: &std::sync::Arc<dyn rpi_agent::AgentTool>, op: &str) -> Result<(), String> {
     tool.execute(
         op,
@@ -235,6 +265,7 @@ async fn invoke(tool: &std::sync::Arc<dyn rpi_agent::AgentTool>, op: &str) -> Re
 
 async fn wait_for_live(
     harness: &rpi_harness::agent_harness::AgentHarness,
+    name: &str,
     present: bool,
 ) -> Option<std::sync::Arc<dyn rpi_agent::AgentTool>> {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -244,7 +275,7 @@ async fn wait_for_live(
                 .await
                 .unwrap()
                 .into_iter()
-                .find(|tool| tool.tool.schema().name == "live_echo");
+                .find(|tool| tool.tool.schema().name == name);
             if live.is_some() == present {
                 return live.map(|tool| tool.tool);
             }
