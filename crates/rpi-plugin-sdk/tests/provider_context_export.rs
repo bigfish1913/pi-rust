@@ -100,6 +100,11 @@ fn api() -> sdk::PluginApi {
         register_plugin_event: None,
         publish_plugin_event: None,
         unregister_plugin_event: None,
+        register_plugin_service: None,
+        call_plugin_service: None,
+        unregister_plugin_service: None,
+        register_live_command_handler: None,
+        edit_live_commands: None,
     }
 }
 

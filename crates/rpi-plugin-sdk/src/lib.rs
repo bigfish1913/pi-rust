@@ -74,7 +74,9 @@ pub mod dialogs;
 #[cfg(feature = "json")]
 pub mod events;
 pub mod handles;
+pub mod live_commands;
 pub mod plugin_events;
+pub mod plugin_services;
 #[cfg(feature = "process")]
 pub mod process;
 #[cfg(feature = "provider")]
@@ -2278,6 +2280,13 @@ pub struct PluginApi {
         Option<extern "C" fn(StbStringRef, Option<plugin_events::Handler>) -> i64>,
     pub publish_plugin_event: Option<extern "C" fn(*mut c_void, i64, StbStringRef) -> i32>,
     pub unregister_plugin_event: Option<extern "C" fn(*mut c_void, i64) -> i32>,
+    /// Optional request/reply services. See [`plugin_services`].
+    pub register_plugin_service: Option<plugin_services::Register>,
+    pub call_plugin_service: Option<plugin_services::Call>,
+    pub unregister_plugin_service: Option<extern "C" fn(*mut c_void, i64) -> i32>,
+    /// Optional registration-time callback and post-registration catalog edits.
+    pub register_live_command_handler: Option<extern "C" fn(CommandHandlerFn, FreeStringFn) -> i64>,
+    pub edit_live_commands: Option<extern "C" fn(*mut c_void, i64, StbStringRef) -> i64>,
 }
 unsafe impl Send for PluginApi {}
 unsafe impl Sync for PluginApi {}
@@ -3035,6 +3044,11 @@ mod tests {
             register_plugin_event: None,
             publish_plugin_event: None,
             unregister_plugin_event: None,
+            register_plugin_service: None,
+            call_plugin_service: None,
+            unregister_plugin_service: None,
+            register_live_command_handler: None,
+            edit_live_commands: None,
         };
         // All optional slots are null → plugin must degrade.
         assert!(api.register_tool.is_none());
@@ -3199,7 +3213,27 @@ mod tests {
             core::mem::offset_of!(PluginApi, unregister_plugin_event),
             hook + 3 * slot
         );
-        assert_eq!(size_of::<PluginApi>(), hook + 4 * slot);
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, register_plugin_service),
+            hook + 4 * slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, call_plugin_service),
+            hook + 5 * slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, unregister_plugin_service),
+            hook + 6 * slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, register_live_command_handler),
+            hook + 7 * slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, edit_live_commands),
+            hook + 8 * slot
+        );
+        assert_eq!(size_of::<PluginApi>(), hook + 9 * slot);
         assert_eq!(align_of::<PluginApi>(), align_of::<*const ()>());
     }
 
@@ -3323,6 +3357,11 @@ mod tests {
             register_plugin_event: None,
             publish_plugin_event: None,
             unregister_plugin_event: None,
+            register_plugin_service: None,
+            call_plugin_service: None,
+            unregister_plugin_service: None,
+            register_live_command_handler: None,
+            edit_live_commands: None,
         }
     }
 

@@ -60,7 +60,7 @@ thread_local! {
     static IN_DELIVERY: Cell<bool> = const { Cell::new(false) };
 }
 
-fn topic_valid(topic: &str) -> bool {
+pub(crate) fn topic_valid(topic: &str) -> bool {
     (1..=96).contains(&topic.len())
         && topic.split('.').all(|part| {
             !part.is_empty()

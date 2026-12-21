@@ -1009,6 +1009,8 @@ pub trait RuntimeActionHost: Send + Sync {
 /// and dropped candidate sessions cannot leave dereferenceable dangling pointers.
 pub struct ActionBridge {
     pub(crate) plugin_events: crate::plugin_events::Endpoint,
+    pub(crate) commands: crate::live_commands::Endpoint,
+    pub(crate) services: crate::plugin_services::Endpoint,
     /// Some(child) only for a live host-created tool invocation.
     invocation: Option<ToolInvocation>,
     execution_context: Option<serde_json::Value>,
@@ -1127,6 +1129,8 @@ impl ActionBridge {
             tool_program,
             stdio: self.stdio.clone(),
             plugin_events: Default::default(),
+            commands: Default::default(),
+            services: Default::default(),
             plugin_identity: self.plugin_identity.clone(),
             plugin_source: self.plugin_source.clone(),
             component_owners: self.component_owners.clone(),
@@ -1203,6 +1207,8 @@ impl ActionBridge {
             execution_context: None,
             stdio: crate::StdioLifecycle::default(),
             plugin_events: Default::default(),
+            commands: Default::default(),
+            services: Default::default(),
             plugin_identity: None,
             plugin_source: None,
             component_owners: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1247,6 +1253,8 @@ impl ActionBridge {
             execution_context: None,
             stdio: crate::StdioLifecycle::default(),
             plugin_events: Default::default(),
+            commands: Default::default(),
+            services: Default::default(),
             plugin_identity: None,
             plugin_source: None,
             component_owners: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1277,6 +1285,8 @@ impl ActionBridge {
             execution_context: None,
             stdio: crate::StdioLifecycle::default(),
             plugin_events: Default::default(),
+            commands: Default::default(),
+            services: Default::default(),
             plugin_identity: None,
             plugin_source: None,
             component_owners: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1310,6 +1320,8 @@ impl ActionBridge {
             component_owners: self.component_owners.clone(),
             stdio: self.stdio.clone(),
             plugin_events: Default::default(),
+            commands: Default::default(),
+            services: Default::default(),
             plugin_identity: Some((owner, name.to_owned())),
             plugin_source: (!source.is_empty()).then(|| source.to_owned()),
             runtime: self.runtime.clone(),
@@ -1390,6 +1402,13 @@ impl ActionBridge {
             return None;
         }
         self.plugin_identity.as_ref().map(|(id, _)| *id)
+    }
+
+    pub(crate) fn service_owner(&self) -> Option<(u64, &str)> {
+        if CURRENT_INVOCATION.with(|slot| slot.borrow().is_some()) {
+            return None;
+        }
+        self.event_owner()
     }
 
     pub(crate) fn event_owner(&self) -> Option<(u64, &str)> {

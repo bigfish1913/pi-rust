@@ -130,8 +130,12 @@ mod editor_text;
 mod event_log;
 mod execution_hook;
 mod plugin_events;
+mod plugin_services;
 pub use plugin_events::PluginEventRoute;
+pub use plugin_services::PluginServiceRoute;
+mod live_commands;
 mod live_tools;
+pub use live_commands::{LiveCommand, LiveCommandGrant};
 mod loader;
 mod oauth;
 mod prompt_transform;
@@ -393,6 +397,11 @@ impl HostApi {
             register_plugin_event: Some(plugin_events::register),
             publish_plugin_event: Some(plugin_events::publish),
             unregister_plugin_event: Some(plugin_events::unregister),
+            register_plugin_service: Some(plugin_services::register),
+            call_plugin_service: Some(plugin_services::call),
+            unregister_plugin_service: Some(plugin_services::unregister),
+            register_live_command_handler: Some(live_commands::register),
+            edit_live_commands: Some(live_commands::edit),
             runtime_action: runtime_action_fn,
             dispatch_event: Some(trampoline_dispatch_event),
             user_data: ud,
