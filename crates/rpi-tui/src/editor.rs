@@ -1449,7 +1449,7 @@ impl Editor {
         self.notify_change();
     }
 
-    /// Jump to the previous word boundary (Alt+Left).
+    /// Jump to the previous word boundary (Alt+Left, Ctrl+Left, Alt+B).
     fn cursor_word_left(&self) {
         if let Ok(mut state) = self.state.lock() {
             let row = state.cursor_row;
@@ -1463,7 +1463,7 @@ impl Editor {
         }
     }
 
-    /// Jump to the next word boundary (Alt+Right).
+    /// Jump to the next word boundary (Alt+Right, Ctrl+Right, Alt+F).
     fn cursor_word_right(&self) {
         if let Ok(mut state) = self.state.lock() {
             let row = state.cursor_row;
@@ -1737,9 +1737,14 @@ impl Editor {
             (KeyModifiers::ALT, KeyCode::Char('d')) | (KeyModifiers::ALT, KeyCode::Delete) => {
                 self.kill_word_forward();
             }
-            // Word navigation (Alt+Left / Alt+Right — pi's word-jump bindings).
-            (KeyModifiers::ALT, KeyCode::Left) => self.cursor_word_left(),
-            (KeyModifiers::ALT, KeyCode::Right) => self.cursor_word_right(),
+            // Word navigation (matches `tui.editor.cursorWordLeft` /
+            // `tui.editor.cursorWordRight` defaults).
+            (KeyModifiers::ALT, KeyCode::Left)
+            | (KeyModifiers::CONTROL, KeyCode::Left)
+            | (KeyModifiers::ALT, KeyCode::Char('b')) => self.cursor_word_left(),
+            (KeyModifiers::ALT, KeyCode::Right)
+            | (KeyModifiers::CONTROL, KeyCode::Right)
+            | (KeyModifiers::ALT, KeyCode::Char('f')) => self.cursor_word_right(),
             // Ctrl+J inserts a newline (pi tui.input.newLine alongside
             // Shift+Enter). Ctrl+D deletes the char forward (deleteCharForward).
             (KeyModifiers::CONTROL, KeyCode::Char('j')) => self.insert_no_undo(
@@ -2606,6 +2611,64 @@ l12",
         );
         assert_eq!(&text[col..], "done");
         editor.handle_key(mk(KeyModifiers::ALT, KeyCode::Right));
+        assert_eq!(editor.cursor_position(), (0, text.len()));
+    }
+
+    #[test]
+    fn word_navigation_matches_all_declared_bindings() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mk = |m, c| crossterm::event::KeyEvent::new(c, m);
+        let kb = Keybindings::new();
+        let left_keys = kb.get_keys(crate::keybindings::keys::CURSOR_WORD_LEFT);
+        let right_keys = kb.get_keys(crate::keybindings::keys::CURSOR_WORD_RIGHT);
+        assert_eq!(left_keys.len(), 3);
+        assert_eq!(right_keys.len(), 3);
+
+        for (lk, rk) in left_keys.into_iter().zip(right_keys) {
+            let editor = Editor::simple();
+            editor.insert("alpha beta gamma");
+            let text = editor.get_text();
+
+            assert!(
+                editor.handle_key(mk(lk.modifiers, lk.code)),
+                "expected cursorWordLeft binding {lk:?} to be handled"
+            );
+            assert_eq!(editor.cursor_position(), (0, "alpha beta ".len()));
+
+            assert!(
+                editor.handle_key(mk(lk.modifiers, lk.code)),
+                "expected cursorWordLeft binding {lk:?} to move left again"
+            );
+            assert_eq!(editor.cursor_position(), (0, "alpha ".len()));
+
+            assert!(
+                editor.handle_key(mk(rk.modifiers, rk.code)),
+                "expected cursorWordRight binding {rk:?} to be handled"
+            );
+            assert_eq!(editor.cursor_position(), (0, "alpha beta ".len()));
+
+            assert!(
+                editor.handle_key(mk(rk.modifiers, rk.code)),
+                "expected cursorWordRight binding {rk:?} to move right again"
+            );
+            assert_eq!(editor.cursor_position(), (0, text.len()));
+        }
+
+        // Multibyte boundary check for the newly wired keys as well.
+        let editor = Editor::simple();
+        editor.insert("读 代码 editor ✓ done");
+        let text = editor.get_text();
+        assert!(editor.handle_key(mk(KeyModifiers::CONTROL, KeyCode::Left)));
+        let (_, col) = editor.cursor_position();
+        assert!(text.is_char_boundary(col));
+        assert_eq!(&text[col..], "done");
+        assert!(editor.handle_key(mk(KeyModifiers::ALT, KeyCode::Char('f'))));
+        assert_eq!(editor.cursor_position(), (0, text.len()));
+        assert!(editor.handle_key(mk(KeyModifiers::ALT, KeyCode::Char('b'))));
+        let (_, col) = editor.cursor_position();
+        assert!(text.is_char_boundary(col));
+        assert_eq!(&text[col..], "done");
+        assert!(editor.handle_key(mk(KeyModifiers::CONTROL, KeyCode::Right)));
         assert_eq!(editor.cursor_position(), (0, text.len()));
     }
 
