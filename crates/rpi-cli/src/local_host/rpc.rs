@@ -109,6 +109,8 @@ pub(super) async fn run_client(home: &AgentHome, area: &str, args: Args) -> Resu
     if !args.messages.is_empty() || !args.file_args.is_empty() {
         return Err("send Host RPC prompts over stdin".into());
     }
+    let controller_gone = crate::modes::watch_rpc_parent()
+        .map_err(|error| format!("could not watch the RPC controller: {error}"))?;
     let workspace = std::env::current_dir().map_err(|error| error.to_string())?;
     let directory = host_directory(home, area)?;
     let (input, mut output) = connect(area, &directory).await?.into_split();
@@ -169,9 +171,24 @@ pub(super) async fn run_client(home: &AgentHome, area: &str, args: Args) -> Resu
             let _ = runtime.block_on(output.shutdown());
         })
         .map_err(|error| error.to_string())?;
-    tokio::io::copy(&mut input, &mut stdout)
-        .await
-        .map_err(|error| error.to_string())?;
+    tokio::select! {
+        biased;
+        _ = controller_gone.cancelled() => {
+            // The stdin thread may be stuck in read with the write half. Signal
+            // EOF on this connection and drain until the Host releases its lease.
+            use std::os::fd::AsFd;
+            let fd = input.get_ref().as_ref().as_fd().try_clone_to_owned()
+                .map_err(|error| error.to_string())?;
+            let socket = std::os::unix::net::UnixStream::from(fd);
+            let _ = socket.shutdown(std::net::Shutdown::Write);
+            tokio::io::copy(&mut input, &mut tokio::io::sink()).await
+                .map_err(|error| error.to_string())?;
+            return Ok(0);
+        }
+        result = tokio::io::copy(&mut input, &mut stdout) => {
+            result.map_err(|error| error.to_string())?;
+        }
+    }
     stdout.flush().await.map_err(|error| error.to_string())?;
     Ok(0)
 }

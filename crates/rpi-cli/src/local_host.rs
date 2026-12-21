@@ -538,15 +538,20 @@ async fn run_daemon(
             });
         } else if let Ok(permit) = Arc::clone(&rejections).try_acquire_owned() {
             let message = format!("Host area {area:?} is full (maxAgents: {max_agents})");
+            let shutdown = shutdown.clone();
             connections.spawn(async move {
                 let _permit = permit;
                 let (input, mut output) = stream.into_split();
                 let mut input = BufReader::new(input);
-                if matches!(
-                    timeout(WRITE_TIMEOUT, read_json::<OpenSession>(&mut input)).await,
-                    Ok(Ok(Some(_)))
-                ) {
-                    let _ = write_json(&mut output, &OpenReply::Error { message }).await;
+                // This peer owns no session. Shutdown need not wait for it to
+                // finish a partial handshake or drain an error response.
+                tokio::select! {
+                    _ = shutdown.cancelled() => {}
+                    _ = async {
+                        if matches!(timeout(WRITE_TIMEOUT, read_json::<OpenSession>(&mut input)).await, Ok(Ok(Some(_)))) {
+                            let _ = write_json(&mut output, &OpenReply::Error { message }).await;
+                        }
+                    } => {}
                 }
             });
         }
