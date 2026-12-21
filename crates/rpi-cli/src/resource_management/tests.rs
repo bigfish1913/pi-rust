@@ -114,6 +114,24 @@ fn published_package_update_requires_an_owned_release_and_a_newer_version() {
 }
 
 #[test]
+fn install_distinguishes_active_publication_from_an_abandoned_journal() {
+    let (_dir, root, source) = fixture();
+    let install = options("install", Kind::Skill, "demo", Some(source));
+    let publisher = publication_lease(&root, true, true).unwrap().unwrap();
+    put(root.join(JOURNAL), b"{}");
+    let busy = mutate(&root, &install, None).unwrap_err();
+    assert!(busy.contains("in use"), "{busy}");
+    drop(publisher);
+    let abandoned = mutate(&root, &install, None).unwrap_err();
+    assert!(
+        abandoned.contains("incomplete resource transaction"),
+        "{abandoned}"
+    );
+    assert_eq!(fs::read(root.join(JOURNAL)).unwrap(), b"{}");
+    assert!(!root.join("skills/demo").exists());
+}
+
+#[test]
 fn first_install_publishes_alongside_live_hosts_but_replacement_waits() {
     let (_dir, root, source) = fixture();
     let host = shared_lease(&root).unwrap();
