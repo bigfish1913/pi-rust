@@ -26,6 +26,7 @@
 | PTY 压力控制器、资源上限、有限输出与 owned cleanup | `python -B scripts/test_resource_tui.py` | `resources`；**fake PTY 单测**，无 pywinpty 依赖，不代表 Windows ConPTY 实测。 |
 | SDK/插件 ABI、provider bridge、真实 plugin-stub | `rpi-plugin-sdk` provider tests、`plugin_stub_smoke` 等 | `test` 显式构建仓库 plugin-stub；`windows-plugin-lifecycle` 检查 Windows ABI/DLL，不能替代独立业务扩展。 |
 | Windows 安装器 | `scripts/tests/install.Tests.ps1` | `windows-installer`，分别用 Windows PowerShell / PowerShell Core 离线执行。 |
+| POSIX 安装器 | `sh scripts/tests/install.Tests.sh` | `test`，Ubuntu 离线执行；桩掉 `curl`/`uname`/`ldd`，覆盖参数校验、平台选择、dry-run、安装与校验和失败路径。 |
 | 发布授权、Release PR、渠道、预构建清单 | `test_release_automation.py`、`test_release_pr_readiness.py`、`test_release_channels.py`、`test_prebuilt_release.py` | `test`；mock/临时仓库测试，不执行真实发布。 |
 | 官网 HTTP 校验器的状态码、缓存、内容与重定向断言 | `python -B scripts/test_website.py VerifierTests` | `test`；mock 响应单测，不访问线上站点，不代表真实 Caddy HTTP 集成。 |
 
