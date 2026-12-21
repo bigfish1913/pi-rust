@@ -13,6 +13,8 @@ struct Definition {
     name: String,
     description: String,
     parameters: serde_json::Value,
+    #[serde(default, deserialize_with = "read_output_schema")]
+    output_schema: Option<serde_json::Value>,
     #[serde(default = "enabled")]
     default_active: bool,
     #[serde(default)]
@@ -22,6 +24,12 @@ struct Definition {
     #[serde(default)]
     prompt_guidelines: Vec<String>,
 }
+fn read_output_schema<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
+}
+
 fn enabled() -> bool {
     true
 }
@@ -55,7 +63,7 @@ impl LiveToolTable {
         }
         let mut incoming = Vec::with_capacity(batch.tools.len());
         let mut bytes = 0;
-        for def in batch.tools {
+        for mut def in batch.tools {
             if def.name.trim().is_empty()
                 || def.name.len() > 128
                 || !def.parameters.is_object()
@@ -74,6 +82,18 @@ impl LiveToolTable {
                 prompt_snippet: prompt.prompt_snippet.clone(),
                 prompt_guidelines: prompt.prompt_guidelines.clone(),
             };
+            if let Some(output) = def.output_schema {
+                let parameters = def
+                    .parameters
+                    .as_object_mut()
+                    .expect("validated parameters object");
+                if parameters
+                    .insert(rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY.into(), output)
+                    .is_some()
+                {
+                    return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+                }
+            }
             let tool = Tool {
                 name: def.name,
                 description: def.description,
@@ -85,7 +105,9 @@ impl LiveToolTable {
                 return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
             }
             bytes += size;
-            let mut tool = ExtensionTool::new(tool, handle);
+            let Ok(mut tool) = ExtensionTool::try_new(tool, handle) else {
+                return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+            };
             tool.prompt = prompt;
             incoming.push(LiveToolEntry {
                 token: 0,

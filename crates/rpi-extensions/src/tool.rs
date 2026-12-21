@@ -738,6 +738,8 @@ fn with_host_context(params: Value, context_json: Value) -> Value {
 /// last drop — which can only happen once the harness's tool vec drops — unloads.
 pub struct PluginToolAdapter {
     schema: Tool,
+    deferred_schema: Option<Tool>,
+    output_schema: Option<rpi_ai::schema::ToolOutputSchema>,
     live_registration: Option<(Arc<crate::LiveToolTable>, i32)>,
     live_owner: Option<u64>,
     metadata: Option<rpi_agent::agent_tool::LiveToolMetadata>,
@@ -766,6 +768,8 @@ impl PluginToolAdapter {
         let label = schema.name.clone();
         Self {
             schema,
+            deferred_schema: None,
+            output_schema: None,
             label,
             handle,
             live_registration: None,
@@ -775,6 +779,27 @@ impl PluginToolAdapter {
             context: ToolCallContext::default(),
             keepalive,
         }
+    }
+
+    /// Build from a registration checked by the host, hiding its output schema
+    /// from provider input schemas while retaining the deferred lookup identity.
+    pub fn from_registration(
+        tool: &crate::registry::ExtensionTool,
+        keepalive: Arc<PluginKeepalive>,
+    ) -> Self {
+        let mut adapter = Self::new(tool.tool.clone(), tool.handle(), keepalive);
+        if let Some(output) = &tool.output_schema {
+            if matches!(tool.handle().0, ToolSource::Deferred(_)) {
+                adapter.deferred_schema = Some(tool.tool.clone());
+            }
+            let mut parameters = std::mem::take(&mut adapter.schema.parameters).into_value();
+            if let Some(parameters) = parameters.as_object_mut() {
+                parameters.remove(rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY);
+            }
+            adapter.schema.parameters = rpi_ai::types::Schema::new(parameters);
+            adapter.output_schema = Some(output.clone());
+        }
+        adapter
     }
 
     /// Bind a live adapter to its registration for admission of future calls.
@@ -872,6 +897,9 @@ impl AgentTool for PluginToolAdapter {
     fn schema(&self) -> &Tool {
         &self.schema
     }
+    fn output_schema(&self) -> Option<&rpi_ai::schema::ToolOutputSchema> {
+        self.output_schema.as_ref()
+    }
 
     fn label(&self) -> &str {
         &self.label
@@ -951,7 +979,8 @@ impl AgentTool for PluginToolAdapter {
         let functions = match self.handle.0 {
             ToolSource::Native(functions) => functions,
             ToolSource::Deferred(index) => {
-                let loading = self.keepalive.resolve_tool(index, &self.schema);
+                let schema = self.deferred_schema.as_ref().unwrap_or(&self.schema);
+                let loading = self.keepalive.resolve_tool(index, schema);
                 tokio::select! {
                     biased;
                     _ = signal.cancelled() => return Err(AgentError::Abort),

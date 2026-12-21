@@ -290,6 +290,10 @@ impl LiveToolTable {
         if bytes > MAX_LIVE_TOOL_SCHEMA_BYTES {
             return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
         }
+        let Ok(definition) = ExtensionTool::try_new(tool, handle) else {
+            return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+        };
+        let tool = &definition.tool;
         let token = {
             let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             if !inner.is_active() || !inner.owners.contains(&owner) {
@@ -314,7 +318,7 @@ impl LiveToolTable {
                 token,
                 owner,
                 source: source.map(str::to_owned),
-                tool: ExtensionTool::new(tool, handle),
+                tool: definition,
                 metadata: LiveToolMetadata::default(),
                 bytes,
             });
@@ -331,6 +335,9 @@ impl LiveToolTable {
         if bytes > MAX_LIVE_TOOL_SCHEMA_BYTES || !tool.parameters.as_value().is_object() {
             return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
         }
+        let Ok(output_schema) = ExtensionTool::compile_output_schema(&tool) else {
+            return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+        };
         let next = {
             let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             if !inner.is_active() || !inner.owners.contains(&owner) {
@@ -360,6 +367,7 @@ impl LiveToolTable {
             };
             let entry = &mut inner.entries[index];
             entry.tool.tool = tool;
+            entry.tool.output_schema = output_schema;
             entry.bytes = bytes;
             entry.token = next;
             inner.bytes = total;
@@ -711,6 +719,52 @@ pub(crate) mod tests {
         table.retire_owner(7);
         assert!(!table.admits(next));
         assert!(table.review_names(6, 7, &names, false).is_err());
+    }
+
+    #[test]
+    fn output_schema_is_part_of_the_atomic_live_definition_and_is_hidden_from_inputs() {
+        use rpi_agent::AgentTool;
+        use serde_json::json;
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("static")), [7]);
+        let publish = |remove: &[i32], output: serde_json::Value| {
+            table.replace_batch(7, json!({"remove":remove,"tools":[{
+                "name":"structured","description":"demo","parameters":{"type":"object"},"outputSchema":output
+            }]}).to_string().as_bytes(), handle())
+        };
+        let first = publish(&[], json!({"type":"integer"}));
+        assert!(first > 0);
+        let revision = table.revision();
+        assert_eq!(
+            publish(&[first], json!(null)),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        assert_eq!(table.revision(), revision);
+        assert!(table.admits(first));
+        let adapter = crate::PluginToolAdapter::from_registration(
+            &table.entries()[0].tool,
+            crate::PluginKeepalive::empty(),
+        );
+        assert_eq!(
+            adapter.schema().parameters.as_value(),
+            &json!({"type":"object"})
+        );
+        assert!(adapter.output_schema().unwrap().is_valid(&json!(7)));
+        assert!(!adapter.output_schema().unwrap().is_valid(&json!("7")));
+        let mut replacement = tool("structured");
+        replacement.parameters = rpi_ai::types::Schema::new(
+            json!({"type":"object","x-rpi-output-schema":{"type":"string"}}),
+        );
+        let next = table.update(7, first, replacement);
+        assert!(next > 0 && !table.admits(first));
+        let adapter = crate::PluginToolAdapter::from_registration(
+            &table.entries()[0].tool,
+            crate::PluginKeepalive::empty(),
+        );
+        assert_eq!(
+            adapter.output_schema().unwrap().definition(),
+            &json!({"type":"string"})
+        );
     }
 
     #[test]

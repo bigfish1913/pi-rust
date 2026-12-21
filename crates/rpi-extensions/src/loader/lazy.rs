@@ -195,6 +195,7 @@ impl CacheEntry {
         for item in &manifest.tools {
             if item.tool.name.trim().is_empty()
                 || !item.tool.parameters.as_value().is_object()
+                || crate::registry::ExtensionTool::compile_output_schema(&item.tool).is_err()
                 || !names.insert(&item.tool.name)
             {
                 return None;
@@ -266,10 +267,13 @@ pub(super) struct DeferredPlugin {
 impl DeferredPlugin {
     pub(super) fn publish_tools(&self, registry: &mut ExtensionRegistry, index: usize) {
         for item in &self.manifest.tools {
-            if !registry.register_tool(
+            let Ok(tool) = crate::registry::ExtensionTool::try_new(
                 item.tool.clone(),
                 PluginToolHandle(ToolSource::Deferred(index)),
-            ) {
+            ) else {
+                continue;
+            };
+            if !registry.register_definition(tool) {
                 registry.register_tool_prompt(&item.tool.name, item.prompt.clone());
             }
         }

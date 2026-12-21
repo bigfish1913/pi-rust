@@ -60,6 +60,11 @@ pub trait AgentTool: Send + Sync {
     /// The provider-facing tool definition (name, description, parameters schema).
     fn schema(&self) -> &Tool;
 
+    /// Optional schema of the machine-readable result in successful calls.
+    fn output_schema(&self) -> Option<&rpi_ai::schema::ToolOutputSchema> {
+        None
+    }
+
     /// Human-readable label for UI display.
     fn label(&self) -> &str;
 

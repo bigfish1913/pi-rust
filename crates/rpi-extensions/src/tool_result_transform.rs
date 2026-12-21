@@ -203,6 +203,9 @@ impl AgentTool for TransformedTool {
     fn schema(&self) -> &Tool {
         self.tool.schema()
     }
+    fn output_schema(&self) -> Option<&rpi_ai::schema::ToolOutputSchema> {
+        self.tool.output_schema()
+    }
     fn label(&self) -> &str {
         self.tool.label()
     }
