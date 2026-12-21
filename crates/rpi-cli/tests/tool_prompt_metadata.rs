@@ -23,19 +23,23 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
             eprintln!("SKIP: build plugin-stub before running tool_prompt_metadata");
             return;
         }
-        for lazy in [false, true] {
+        // Lazy discovery is an opt-in contract for static tools. Keep the
+        // live registration fixture in its own eagerly loaded process.
+        for (lazy, live) in [(false, false), (true, false), (false, true)] {
             let temp = tempfile::tempdir().unwrap();
             let mut command = std::process::Command::new(&executable);
             command
                 .env_remove("RPI_PLUGIN_STUB_LAZY_TOOLS")
-                .env_remove("RPI_PLUGIN_STUB_LIVE_FIXTURE");
+                .env_remove("RPI_PLUGIN_STUB_LIVE_FIXTURE")
+                .env_remove("RPI_PLUGIN_STUB_REGISTRATION_LOG");
+            if live {
+                command.env("RPI_PLUGIN_STUB_LIVE_FIXTURE", "1");
+            }
             let log = temp.path().join("registrations");
             if lazy {
                 command
                     .env("RPI_PLUGIN_STUB_LAZY_TOOLS", "1")
                     .env("RPI_PLUGIN_STUB_REGISTRATION_LOG", &log);
-            } else {
-                command.env("RPI_PLUGIN_STUB_LIVE_FIXTURE", "1");
             }
             let output = command
                 .args([
@@ -79,13 +83,18 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 None,
             )
             .unwrap();
+            let live_fixture = std::env::var_os("RPI_PLUGIN_STUB_LIVE_FIXTURE").is_some();
+            let mut selected = vec!["echo".into()];
+            if live_fixture {
+                selected.extend(["live_echo".into(), "live_peer".into()]);
+            }
             let args = Args {
                 no_session: true,
                 no_context_files: true,
                 no_skills: true,
                 no_prompt_templates: true,
                 dev_local_only: true,
-                tools: Some(vec!["echo".into(), "live_echo".into(), "live_peer".into()]),
+                tools: Some(selected),
                 extension: vec![std::env::var_os(CHILD).unwrap().into()],
                 ..Default::default()
             };
@@ -109,10 +118,8 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 .find(|tool| tool.tool.schema().name == "echo")
                 .unwrap();
             assert!(echo.tool.schema().description.contains("Echoes back"));
-            let echo = echo.tool.clone();
-            drop(tools);
-
-            if std::env::var_os("RPI_PLUGIN_STUB_LIVE_FIXTURE").is_some() {
+            let previous = if live_fixture {
+                let echo = echo.tool.clone();
                 invoke(&echo, "batch").await.unwrap();
                 let registered = wait_for_live(&harness, "live_echo", true).await.unwrap();
                 let snapshot = harness.tool_registry_snapshot().unwrap();
@@ -227,8 +234,16 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                     .set_active_tools(vec!["echo".into(), "live_echo".into()])
                     .await
                     .unwrap();
-                let outcome = reload_extension_resources(&harness, &context).await;
-                assert!(!outcome.had_errors, "{}", outcome.summary);
+                Some((next, owner, replacement))
+            } else {
+                None
+            };
+            drop(tools);
+
+            // Rebuild from the current extension snapshot, not cached prompt metadata.
+            let outcome = reload_extension_resources(&harness, &context).await;
+            assert!(!outcome.had_errors, "{}", outcome.summary);
+            if let Some((next, owner, replacement)) = previous {
                 wait_for_live(&harness, "live_echo", false).await;
                 assert!(invoke(&next, "echo")
                     .await
@@ -250,10 +265,6 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                     ["echo"]
                 );
                 harness.lane("main").set_active_tools(vec![]).await.unwrap();
-            } else {
-                // Lazy discovery must reload without calling or loading the cached tool.
-                let outcome = reload_extension_resources(&harness, &context).await;
-                assert!(!outcome.had_errors, "{}", outcome.summary);
             }
             let prompt = harness.get_system_prompt().await.unwrap().unwrap();
             assert!(prompt.contains(snippet));
@@ -293,7 +304,7 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
             context.args.tools = Some(vec!["echo".into(), "live_echo".into()]);
             context.args.system_prompt = Some("CUSTOM PROMPT".into());
             reload_extension_resources(&harness, &context).await;
-            if std::env::var_os("RPI_PLUGIN_STUB_LIVE_FIXTURE").is_some() {
+            if live_fixture {
                 let echo = wait_for_live(&harness, "echo", true).await.unwrap();
                 invoke(&echo, "batch").await.unwrap();
                 wait_for_live(&harness, "live_echo", true).await.unwrap();

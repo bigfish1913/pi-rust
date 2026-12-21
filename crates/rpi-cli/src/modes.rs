@@ -428,11 +428,9 @@ pub async fn rpc_with_durable_home(
 ) -> i32 {
     let controller = RPC_CONTROLLER.get();
     #[cfg(unix)]
-    if let Some(controller) = controller.filter(|controller| controller.owned) {
-        if let Err(error) = controller.watch_parent() {
-            eprintln!("[rpi] could not watch the RPC controller: {error}");
-            return 1;
-        }
+    if let Err(error) = watch_rpc_parent() {
+        eprintln!("[rpi] could not watch the RPC controller: {error}");
+        return 1;
     }
     rpc_with_native_durable_io(
         harness,
@@ -660,6 +658,17 @@ pub fn capture_rpc_controller(
         .get_or_init(|| RpcController::new(value))
         .gone
         .clone()
+}
+
+// Used only by the stdio RPC endpoint and its --host bridge. Never start
+// this process-exit watchdog in the daemon that serves other clients.
+#[cfg(unix)]
+pub(crate) fn watch_rpc_parent() -> std::io::Result<tokio_util::sync::CancellationToken> {
+    if let Some(controller) = RPC_CONTROLLER.get().filter(|c| c.owned) {
+        controller.watch_parent()?;
+        return Ok(controller.gone.clone());
+    }
+    Ok(tokio_util::sync::CancellationToken::new())
 }
 
 impl RpcController {
