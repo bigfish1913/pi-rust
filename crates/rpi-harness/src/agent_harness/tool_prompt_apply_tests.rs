@@ -583,3 +583,54 @@ async fn program_only_hints_stay_out_of_search_and_current_access_requires_both_
         );
     }
 }
+
+#[tokio::test]
+async fn controller_catalog_excludes_search_and_non_direct_bindings_and_rechecks_identity() {
+    use rpi_agent::agent_tool::{LiveToolExposure, LiveToolMetadata};
+    let harness = harness().await;
+    let live = |name: &str, exposure| {
+        HarnessTool::new(Arc::new(ProbeTool {
+            metadata: Some(LiveToolMetadata {
+                exposure,
+                ..Default::default()
+            }),
+            owner: Some(1),
+            schema: probe_tool(name).tool.schema().clone(),
+        }))
+    };
+    let direct = live("direct", LiveToolExposure::Direct);
+    harness
+        .set_tools(
+            vec![
+                direct.clone(),
+                search_tool(),
+                probe_tool("codemode"),
+                live("hidden", LiveToolExposure::CodeMode),
+                live("later", LiveToolExposure::Deferred),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let names = ["direct", "tool_search", "codemode", "hidden", "later"].map(str::to_owned);
+    let listed = harness.session_tools(&names).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(Arc::ptr_eq(&listed[0], &direct.tool));
+    harness
+        .set_tools(vec![live("direct", LiveToolExposure::Direct)], None)
+        .await
+        .unwrap();
+    let Content::ToolCall(call) = Content::tool_call("id", "direct", serde_json::json!({})) else {
+        unreachable!()
+    };
+    assert!(harness
+        .call_session_tool(
+            call,
+            listed[0].clone(),
+            harness.session_id(),
+            CancellationToken::new()
+        )
+        .await
+        .is_err());
+    assert!(harness.active_operation_snapshot().is_none());
+}

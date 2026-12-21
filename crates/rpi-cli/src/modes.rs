@@ -1072,6 +1072,12 @@ where
                     && command != "get_http_idle_timeout"
             });
     }
+    let mut session_tools = crate::rpc::session_tools::Calls::default();
+    ready["sessionToolsVersion"] = serde_json::json!(1);
+    ready["supportedCommands"]
+        .as_array_mut()
+        .expect("ready lists commands")
+        .extend(crate::rpc::session_tools::COMMANDS.map(serde_json::Value::from));
     if child_observation_host(extension_session.as_ref()).is_some() {
         use crate::extensions_actions::{
             child_observation_capabilities, CHILD_OBSERVATION_COMMANDS,
@@ -1300,6 +1306,31 @@ where
             .unwrap_or("")
             .to_string();
 
+        if crate::rpc::session_tools::COMMANDS.contains(&kind.as_str()) {
+            use crate::rpc::session_tools::Job;
+            let busy = run_active.load(std::sync::atomic::Ordering::Acquire);
+            match session_tools.dispatch(harness, msg, &stdout, busy) {
+                Ok(Job::Pending(task, signal)) => {
+                    command_tasks.retain(|task| !task.is_finished());
+                    command_tasks.push(RetainedRpcTask::new(task, signal));
+                }
+                Ok(Job::Immediate(value)) => {
+                    write_line(
+                        &stdout,
+                        &rpc_protocol::response(Some(id), &kind, Ok(Some(value))),
+                    )
+                    .await
+                }
+                Err(error) => {
+                    write_line(
+                        &stdout,
+                        &rpc_protocol::response(Some(id), &kind, Err(error)),
+                    )
+                    .await
+                }
+            }
+            continue;
+        }
         if crate::extensions_actions::CHILD_OBSERVATION_COMMANDS.contains(&kind.as_str()) {
             let result = crate::native_durable::parse_json(raw_line)
                 .map_err(|error| error.to_string())
@@ -1374,6 +1405,46 @@ where
                     command: rpc_protocol::Command::GetMessages(request),
                     ..
                 }) => Some(crate::rpc::message_queries::messages(&lane, harness, request).await),
+                Ok(rpc_protocol::Request {
+                    command: rpc_protocol::Command::StopRunIfCurrent { run_id },
+                    ..
+                }) => {
+                    // Reader-wide cancellation could affect a successor that is
+                    // still waiting for admission. Only signal the matching lease.
+                    Some(if run_id.is_empty() {
+                        Err("runId is required".into())
+                    } else {
+                        harness
+                            .stop_run_if_current(&run_id)
+                            .map(|stopped| serde_json::json!({"runId":run_id,"stopped":stopped}))
+                            .map_err(|error| error.to_string())
+                    })
+                }
+                Ok(rpc_protocol::Request {
+                    command:
+                        rpc_protocol::Command::QueuePromptIfCurrent {
+                            message,
+                            run_id,
+                            deliver_as,
+                        },
+                    ..
+                }) => Some(
+                    if message.trim().is_empty() || message.len() > 32768 || run_id.is_empty() {
+                        Err("expected a non-empty runId and message up to 32 KiB".into())
+                    } else {
+                        let user = UserMessage::new(message, rpc_now_ms()).into();
+                        let queue = deliver_as.queue();
+                        harness
+                            .queue_prompt_if_current(user, queue, &run_id)
+                            .await
+                            .map(|queued| {
+                                let mut data = queued_prompt_receipt(&queued.entry_id, queue);
+                                data["runId"] = run_id.into();
+                                data
+                            })
+                            .map_err(|error| error.to_string())
+                    },
+                ),
                 // The remaining handlers below still consume the original frame.
                 Ok(_) => None,
                 Err(_) => Some(Err("invalid command payload".to_string())),
@@ -1621,6 +1692,19 @@ where
                         continue;
                     }
                 };
+                let return_run_id = kind == "prompt" && msg["returnRunId"] == true;
+                if return_run_id && (behavior.is_some() || msg["requireActive"] == true) {
+                    write_line(
+                        &stdout,
+                        &rpc_protocol::response(
+                            Some(id),
+                            &kind,
+                            Err("returnRunId requires an idle prompt".into()),
+                        ),
+                    )
+                    .await;
+                    continue;
+                }
                 let require_active = kind == "prompt"
                     && msg.get("requireActive").and_then(|v| v.as_bool()) == Some(true);
                 #[cfg(test)]
@@ -1736,9 +1820,19 @@ where
                         let mut execution_request =
                             rpi_harness::execution::ExecutionRequest::new(id.clone())
                                 .with_admission_cancellation(stop_task.clone());
+                        let mut receipt = serde_json::json!({"accepted": true});
                         let prepared = async {
                             let content = content?;
-                            let admission = if let Some(behavior) = behavior {
+                            let admission = if return_run_id {
+                                let (run_id, run) = execution_request
+                                    .scope(
+                                        harness_task.admit_idle_prompt(rpc_prompt_message(content)),
+                                    )
+                                    .await
+                                    .map_err(|error| error.to_string())?;
+                                receipt["runId"] = run_id.into();
+                                Some(StreamingPromptAdmission::Started(run))
+                            } else if let Some(behavior) = behavior {
                                 Some(
                                     execution_request
                                         .scope(harness_task.admit_streaming_prompt(
@@ -1772,7 +1866,6 @@ where
                             }
                         };
                         let mut submitted = submitted_task.lock().await;
-                        let mut receipt = serde_json::json!({"accepted": true});
                         let (native_run, streaming_run) = match admission {
                             Some(StreamingPromptAdmission::Queued { entry_id, run_id }) => {
                                 let queue =
@@ -2373,6 +2466,7 @@ where
     // Plain stdio drains an accepted prompt after EOF. Controller-owned
     // stdio and a disconnected Host session instead cancel that run.
     // Release approvals and await settlement before tearing down the session.
+    drop(session_tools);
     ui_dialog.detach();
     drop(reload_mailbox);
     if let Some(shell) = user_shell.take() {
@@ -4966,6 +5060,7 @@ mod tests {
     }
 
     include!("rpc/external_tools_configuration_tests.rs");
+    include!("rpc/session_tools_tests.rs");
     include!("rpc/external_tools_lifecycle_tests.rs");
     include!("rpc/external_tools_abort_outcome_tests.rs");
 

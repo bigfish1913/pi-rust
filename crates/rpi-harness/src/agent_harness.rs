@@ -609,6 +609,7 @@ pub trait AgentLane: Send + Sync {
 /// loop on `main`. The `signal` is a child of the harness root token; cancel it
 /// to abort. `idle` fires when the guard is released.
 struct ActiveRun {
+    direct_tool: bool,
     preserve_injected_queues: bool,
     /// Set only while the current agent-loop attempt can receive prompts.
     active_prompt_attempt: Option<String>,
@@ -1143,6 +1144,16 @@ impl AgentHarness {
     /// steering and follow-up messages until a later run. Return whether there
     /// was an operation to signal, independently of its eventual settlement.
     pub fn stop_preserving_queue(&self) -> HarnessResult<bool> {
+        self.stop_matching(None)
+    }
+
+    /// Compare and signal under the same lock that publishes the active run.
+    /// Direct tool invocations have their own cancellation authority.
+    pub fn stop_run_if_current(&self, run_id: &str) -> HarnessResult<bool> {
+        self.stop_matching(Some(run_id))
+    }
+
+    fn stop_matching(&self, expected: Option<&str>) -> HarnessResult<bool> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err(HarnessError::closed());
@@ -1154,6 +1165,15 @@ impl AgentHarness {
         else {
             return Ok(false);
         };
+        if expected.is_some_and(|id| {
+            active.run_id != id
+                || active.direct_tool
+                || active.kind != OperationKind::Run
+                || active.finishing
+                || active.signal.is_cancelled()
+        }) {
+            return Ok(false);
+        }
         active.preserve_injected_queues = true;
         active.signal.cancel();
         Ok(true)
@@ -3476,6 +3496,15 @@ impl AgentHarness {
         &self,
         kind: OperationKind,
     ) -> HarnessResult<(String, CancellationToken, Arc<tokio::sync::Notify>)> {
+        self.acquire_slot_locked(kind, false)
+    }
+
+    // Tool RPCs reserve the same lane but have no model turn to settle.
+    fn acquire_slot_locked(
+        &self,
+        kind: OperationKind,
+        direct_tool: bool,
+    ) -> HarnessResult<(String, CancellationToken, Arc<tokio::sync::Notify>)> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err(HarnessError::closed());
@@ -3514,9 +3543,10 @@ impl AgentHarness {
         let execution = inner
             .execution_observer
             .clone()
-            .filter(|_| self.lane == "main")
+            .filter(|_| !direct_tool && self.lane == "main")
             .map(|observer| crate::execution::ExecutionLease::new(observer, &self.lane));
         inner.active_run = Some(ActiveRun {
+            direct_tool,
             preserve_injected_queues: false,
             active_prompt_attempt: None,
             finishing: false,
@@ -5035,10 +5065,37 @@ impl AgentHarness {
         // decoder by dropping a pre-admission prompt. Bridge the lease through
         // preparation; the admitted loop installs its own run-ID-checked lease.
         let admission = self.acquire_run(OperationKind::Run).await?;
-        let _preparation_lease = ActiveRunLease {
+        let lease = ActiveRunLease {
             harness: self,
             run_id: admission.0.clone(),
         };
+        self.prepare_and_run(prompts, admission, lease).await
+    }
+
+    /// Reserve an idle lane before returning the ID. The returned future owns
+    /// the lease even if the caller drops it before the first poll.
+    pub async fn admit_idle_prompt(
+        &self,
+        message: AgentMessage,
+    ) -> HarnessResult<(String, BoxFuture<'_, HarnessResult<RunResult>>)> {
+        let admission = self.acquire_run(OperationKind::Run).await?;
+        let run_id = admission.0.clone();
+        let lease = ActiveRunLease {
+            harness: self,
+            run_id: run_id.clone(),
+        };
+        Ok((
+            run_id,
+            Box::pin(self.prepare_and_run(vec![message], admission, lease)),
+        ))
+    }
+
+    async fn prepare_and_run(
+        &self,
+        prompts: Vec<AgentMessage>,
+        admission: (String, CancellationToken, Arc<tokio::sync::Notify>),
+        _preparation_lease: ActiveRunLease<'_>,
+    ) -> HarnessResult<RunResult> {
         let mut normalized = Vec::with_capacity(prompts.len());
         for prompt in prompts {
             if admission.1.is_cancelled() {
@@ -5158,6 +5215,26 @@ impl AgentHarness {
         message: AgentMessage,
         queue: QueueKind,
     ) -> HarnessResult<QueueResult> {
+        self.queue_for_attempt(message, queue, None).await
+    }
+
+    /// Match the caller's run under the same write gate as the attempt ID.
+    /// The queued entry expires with that attempt and cannot wake a successor.
+    pub async fn queue_prompt_if_current(
+        &self,
+        message: AgentMessage,
+        queue: QueueKind,
+        run_id: &str,
+    ) -> HarnessResult<QueueResult> {
+        self.queue_for_attempt(message, queue, Some(run_id)).await
+    }
+
+    async fn queue_for_attempt(
+        &self,
+        message: AgentMessage,
+        queue: QueueKind,
+        expected: Option<&str>,
+    ) -> HarnessResult<QueueResult> {
         if !matches!(queue, QueueKind::Steer | QueueKind::FollowUp) {
             return Err(HarnessError::agent(
                 "Expected a steering or follow-up queue",
@@ -5175,6 +5252,9 @@ impl AgentHarness {
             .filter(|active| {
                 active.lane == self.lane
                     && active.kind == OperationKind::Run
+                    && expected.is_none_or(|id| {
+                        id == active.run_id && !active.direct_tool && !active.finishing
+                    })
                     && !active.preserve_injected_queues
                     && !active.signal.is_cancelled()
             })
@@ -9349,3 +9429,5 @@ mod compaction_tests {
         assert_eq!(harness.compaction_settings(), base);
     }
 }
+
+mod direct_tool;
