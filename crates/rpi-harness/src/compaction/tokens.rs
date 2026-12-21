@@ -433,6 +433,12 @@ pub(crate) fn estimate_default_context_tokens(messages: &[AgentMessage]) -> Cont
     estimate_context_tokens_from(messages, usage_start)
 }
 
+/// A request-only transform may have removed history or added source text.
+/// Its provider usage measures a different projection from the durable one.
+pub(crate) fn estimate_stored_context(messages: &[AgentMessage]) -> ContextUsageEstimate {
+    estimate_context_tokens_from(messages, messages.len())
+}
+
 fn estimate_context_tokens_from(
     messages: &[AgentMessage],
     usage_start: usize,
@@ -563,6 +569,15 @@ mod tests {
         assistant.stop_reason = rpi_ai::types::StopReason::Stop;
         assistant.usage.input = input;
         AgentMessage::Assistant(Box::new(assistant))
+    }
+
+    #[test]
+    fn transformed_usage_is_not_an_anchor_for_stored_history() {
+        let messages = [user("retained"), assistant_usage(20000), user("next")];
+        let estimate = estimate_stored_context(&messages);
+        assert_eq!(estimate.tokens, 3);
+        assert_eq!(estimate.last_usage_index, None);
+        assert_eq!(estimate_default_context_tokens(&messages).tokens, 20001);
     }
 
     #[test]

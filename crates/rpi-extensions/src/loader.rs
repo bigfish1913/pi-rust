@@ -288,6 +288,7 @@ fn load_one_owned(
     let library = open_library(path, module)?;
     register_library(
         path,
+        None,
         library,
         diagnostics,
         action_bridge,
@@ -305,6 +306,7 @@ fn open_library(path: &Path, module: &Path) -> Result<Library, PluginLoadError> 
 
 fn register_library(
     path: &Path,
+    identity: Option<&Path>,
     library: Library,
     diagnostics: Arc<dyn PluginDiagnostics>,
     action_bridge: Option<Arc<ActionBridge>>,
@@ -357,10 +359,19 @@ fn register_library(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "<unknown-plugin>".to_string());
 
+    // Host-derived provenance: the canonical library path survives reloads of
+    // the same file while distinguishing another library claiming a tool name.
+    // Never assign provenance from a lossy display name or by resolving a
+    // symlink a second time after the loader has already selected its image.
+    let source_identity = identity
+        .and_then(Path::to_str)
+        .unwrap_or_default()
+        .to_owned();
     // 3. Build a fresh registry + HostApi + vtable for this plugin.
     let host_api = match action_bridge {
-        Some(bridge) => HostApi::with_action_bridge(
+        Some(bridge) => HostApi::with_action_bridge_source(
             plugin_name.clone(),
+            source_identity,
             registry,
             Arc::clone(&diagnostics),
             bridge,
@@ -965,8 +976,8 @@ fn load_session_mixed_impl(
         .chain(files.iter().cloned());
     for path in paths {
         // Repeated configured dirs, explicit files and aliases must register once.
-        let event_path = std::fs::canonicalize(&path).ok();
-        let identity = event_path.clone().unwrap_or_else(|| path.clone());
+        let canonical = std::fs::canonicalize(&path).ok();
+        let identity = canonical.clone().unwrap_or_else(|| path.clone());
         if !seen.insert(identity.clone()) {
             continue;
         }
@@ -999,9 +1010,8 @@ fn load_session_mixed_impl(
                         .map(|library| (library, Some(Arc::new(dir) as Arc<dyn Send + Sync>)))
                 })
             }
-            SessionImages::Cached(_) | SessionImages::Original => {
-                open_library(&path, &path).map(|library| (library, None::<Arc<dyn Send + Sync>>))
-            }
+            SessionImages::Cached(_) | SessionImages::Original => open_library(&path, &identity)
+                .map(|library| (library, None::<Arc<dyn Send + Sync>>)),
             SessionImages::Staged(stage) => {
                 let Some(name) = path.file_name() else {
                     continue;
@@ -1009,7 +1019,7 @@ fn load_session_mixed_impl(
                 let destination = stage.join(seen.len().to_string());
                 let module = destination.join(name);
                 std::fs::create_dir(&destination)
-                    .and_then(|()| std::fs::copy(&path, &module))
+                    .and_then(|()| std::fs::copy(&identity, &module))
                     .map_err(|source| PluginLoadError::Stage {
                         path: path.clone(),
                         source,
@@ -1030,6 +1040,7 @@ fn load_session_mixed_impl(
             };
             register_library(
                 &path,
+                canonical.as_deref(),
                 library,
                 diagnostics.clone(),
                 action_bridge.clone(),
@@ -1044,7 +1055,7 @@ fn load_session_mixed_impl(
                 if let Some(entry) = cache {
                     entry.publish(&identity, &plugin);
                 }
-                plugin.event_path = event_path;
+                plugin.event_path = canonical;
                 session_registry.absorb(std::mem::take(&mut plugin.registry));
                 loaded_paths.push(path);
                 loaded.push(plugin);

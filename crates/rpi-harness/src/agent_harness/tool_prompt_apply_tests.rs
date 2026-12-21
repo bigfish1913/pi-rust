@@ -9,6 +9,7 @@ use rpi_ai::types::{Schema, Tool};
 struct ProbeTool {
     metadata: Option<rpi_agent::agent_tool::LiveToolMetadata>,
     owner: Option<u64>,
+    source: Option<String>,
     schema: Tool,
 }
 
@@ -25,6 +26,9 @@ impl AgentTool for ProbeTool {
     }
     fn is_codemode_entry(&self) -> bool {
         self.schema.name == "codemode" && self.owner.is_none()
+    }
+    fn live_registration_source(&self) -> Option<&str> {
+        self.source.as_deref()
     }
     fn label(&self) -> &str {
         "probe"
@@ -45,9 +49,14 @@ fn probe_tool(name: &str) -> HarnessTool {
 }
 
 fn owned_probe(name: &str, owner: Option<u64>) -> HarnessTool {
+    owned_probe_from(name, owner, None)
+}
+
+fn owned_probe_from(name: &str, owner: Option<u64>, source: Option<&str>) -> HarnessTool {
     HarnessTool::new(Arc::new(ProbeTool {
         metadata: None,
         owner,
+        source: source.map(str::to_owned),
         schema: Tool {
             name: name.to_string(),
             description: "probe".to_string(),
@@ -484,6 +493,7 @@ async fn deferred_discovery_requires_an_executed_search_and_active_candidate_in_
                 prompt_guidelines: vec!["One search rule".into()],
             }),
             owner: Some(1),
+            source: None,
             schema: probe_tool(name).tool.schema().clone(),
         }))
     };
@@ -505,7 +515,9 @@ async fn deferred_discovery_requires_an_executed_search_and_active_candidate_in_
     assert_eq!(snapshot.effective, [SEARCH_NAME, "lookup"]);
     let mut tools = AgentHarness::active_tools(&registry, &snapshot.effective);
     let search = discovery::prepare(&mut tools, &registry, &snapshot.effective, true).unwrap();
-    let hook = search.bind(&mut tools, Arc::new(|_| Box::pin(async { None })));
+    let hook = search
+        .clone()
+        .bind(&mut tools, Arc::new(|_| Box::pin(async { None })));
     assert_eq!(tools.len(), 1);
     let context = AgentContext {
         tools,
@@ -556,6 +568,11 @@ async fn deferred_discovery_requires_an_executed_search_and_active_candidate_in_
     assert!(!next.system_prompt.contains("lookup_extra"));
     assert_eq!(next.system_prompt.matches("One search rule").count(), 1);
     assert_eq!(context.tools.len(), 1);
+    let mut retry = context.clone();
+    search.restore(&mut retry);
+    assert_eq!(retry.tools.len(), 2);
+    assert!(retry.system_prompt.contains("hint for lookup"));
+    assert!(!retry.system_prompt.contains("lookup_extra"));
     // An explicitly disabled search tool must never cause direct fallback.
     let only = vec!["lookup".to_string()];
     let mut tools = AgentHarness::active_tools(&registry, &only);
@@ -575,6 +592,7 @@ async fn program_only_hints_stay_out_of_search_and_current_access_requires_both_
             ..Default::default()
         }),
         owner: Some(5),
+        source: None,
         schema: probe_tool("lookup").tool.schema().clone(),
     }));
     let registry = vec![search_tool(), probe_tool("codemode"), tool.clone()];
@@ -650,6 +668,7 @@ async fn controller_catalog_excludes_search_and_non_direct_bindings_and_rechecks
                 ..Default::default()
             }),
             owner: Some(1),
+            source: None,
             schema: probe_tool(name).tool.schema().clone(),
         }))
     };
@@ -688,6 +707,23 @@ async fn controller_catalog_excludes_search_and_non_direct_bindings_and_rechecks
         .await
         .is_err());
     assert!(harness.active_operation_snapshot().is_none());
+}
+
+#[tokio::test]
+async fn direct_slot_ignores_both_run_stops_but_allows_abort() {
+    let harness = harness().await;
+    let (id, signal, _) = {
+        let _gate = harness.message_writes.lock().await;
+        harness
+            .acquire_slot_locked(OperationKind::Run, true)
+            .unwrap()
+    };
+    assert!(!harness.stop_run_if_current(&id).unwrap());
+    assert!(!harness.stop_preserving_queue().unwrap());
+    assert!(!signal.is_cancelled());
+    assert_eq!(harness.abort().await.unwrap().run_id, id);
+    assert!(signal.is_cancelled());
+    harness.release_run(&id);
 }
 
 #[tokio::test]
@@ -788,6 +824,132 @@ async fn execution_hook_rewrites_before_approval_and_cannot_bypass_denial() {
                 .unwrap()
                 .contains("denied after edit")
     );
+}
+
+#[tokio::test]
+async fn explicit_full_selection_at_creation_stays_frozen() {
+    let provider = FauxProvider::new(FauxScript::new().with_text("unused"));
+    let harness = AgentHarness::create(AgentHarnessOptions {
+        model: provider.default_model().clone(),
+        models: vec![provider],
+        tools: vec![probe_tool("read")],
+        active_tool_names: vec!["read".into()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(!harness.tool_registry_snapshot().unwrap().follows_registry);
+    harness
+        .replace_live_tools(&[], vec![owned_probe("live", Some(1))])
+        .unwrap();
+    assert_eq!(effective(&harness), serde_json::json!(["read"]));
+}
+
+#[tokio::test]
+async fn explicit_follow_flag_tracks_live_and_controller_tools() {
+    let provider = FauxProvider::new(FauxScript::new().with_text("unused"));
+    let harness = AgentHarness::create(AgentHarnessOptions {
+        model: provider.default_model().clone(),
+        models: vec![provider],
+        tools: vec![probe_tool("read")],
+        active_tool_names: vec!["read".into()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    harness.set_follow_tool_registry(true).unwrap();
+    assert!(harness.tool_registry_snapshot().unwrap().follows_registry);
+    harness
+        .replace_live_tools(&[], vec![owned_probe("live", Some(1))])
+        .unwrap();
+    assert_eq!(effective(&harness), serde_json::json!(["read", "live"]));
+    harness
+        .update_client_tools(&[], vec![probe_tool("remote")], None)
+        .unwrap();
+    assert_eq!(
+        effective(&harness),
+        serde_json::json!(["read", "live", "remote"])
+    );
+}
+
+#[tokio::test]
+async fn reload_live_selection_re_pins_same_source_only() {
+    let harness = harness().await;
+    harness
+        .set_tools_and_prompt_with_continuations(
+            vec![],
+            Some(vec!["query".into()]),
+            None,
+            false,
+            &[LiveSelectionContinuation {
+                name: "query".into(),
+                source: "/plugins/a.dll".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(effective(&harness), serde_json::json!([]));
+    harness
+        .replace_live_tools(
+            &[],
+            vec![owned_probe_from("query", Some(9), Some("/plugins/a.dll"))],
+        )
+        .unwrap();
+    assert_eq!(effective(&harness), serde_json::json!(["query"]));
+    let current = harness
+        .get_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|tool| tool.tool.schema().name == "query")
+        .unwrap();
+    harness
+        .replace_live_tools(
+            &[Arc::downgrade(&current.tool)],
+            vec![owned_probe_from("query", Some(10), Some("/plugins/a.dll"))],
+        )
+        .unwrap();
+    assert_eq!(effective(&harness), serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn reload_live_selection_ignores_a_different_or_missing_source() {
+    for source in [Some("/plugins/b.dll"), None] {
+        let harness = harness().await;
+        harness
+            .set_tools_and_prompt_with_continuations(
+                vec![],
+                Some(vec!["query".into()]),
+                None,
+                false,
+                &[LiveSelectionContinuation {
+                    name: "query".into(),
+                    source: "/plugins/a.dll".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        harness
+            .replace_live_tools(&[], vec![owned_probe_from("query", Some(9), source)])
+            .unwrap();
+        assert_eq!(effective(&harness), serde_json::json!([]));
+        // The mismatched source consumed the continuation; a later matching
+        // registration still requires a fresh explicit selection.
+        let current = harness
+            .get_tools()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|tool| tool.tool.schema().name == "query")
+            .unwrap();
+        harness
+            .replace_live_tools(
+                &[Arc::downgrade(&current.tool)],
+                vec![owned_probe_from("query", Some(10), Some("/plugins/a.dll"))],
+            )
+            .unwrap();
+        assert_eq!(effective(&harness), serde_json::json!([]));
+    }
 }
 
 #[tokio::test]
