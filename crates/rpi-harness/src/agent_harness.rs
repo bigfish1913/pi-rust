@@ -807,6 +807,7 @@ struct HarnessInner {
     // Retain the original owner while an explicitly selected name is absent.
     selected_live_owners: BTreeMap<String, u64>,
     exact_resources: bool,
+    reviewed_live: bool,
     require_native_durable: bool,
     experimental_durable: Option<crate::durable::ExperimentalDurablePolicy>,
     /// Harness-wide durable admission seal. It is volatile lifecycle state;
@@ -1338,6 +1339,7 @@ impl AgentHarness {
                 options.active_tool_names
             },
             exact_resources: false,
+            reviewed_live: false,
             require_native_durable: options.require_native_durable,
             experimental_durable,
             durable_sealed: false,
@@ -2867,6 +2869,14 @@ impl AgentHarness {
     /// Seal the host's exact startup selection. Empty means no tools. Resource
     /// mutations require a restart; the legacy defaults are unchanged until sealed.
     pub fn seal_resources(&self, active: Vec<String>) -> HarnessResult<()> {
+        self.seal_resource_policy(active, false)
+    }
+
+    /// Only the exact default profile can opt into a separately reviewed live table.
+    pub fn seal_reviewed_resources(&self, active: Vec<String>) -> HarnessResult<()> {
+        self.seal_resource_policy(active, true)
+    }
+    fn seal_resource_policy(&self, active: Vec<String>, reviewed: bool) -> HarnessResult<()> {
         let mut inner = self.inner.lock().unwrap();
         if inner.exact_resources {
             return Err(HarnessError::io("exact resources already sealed"));
@@ -2878,6 +2888,7 @@ impl AgentHarness {
         }
         inner.select_tools(active, false);
         inner.exact_resources = true;
+        inner.reviewed_live = reviewed;
         Ok(())
     }
 
@@ -2910,16 +2921,21 @@ impl AgentHarness {
         if inner.closed {
             return Err(HarnessError::closed());
         }
-        if inner.exact_resources {
+        let eligible = |t: &HarnessTool| {
+            (t.tool.live_registration_owner().is_some() && t.tool.live_metadata().is_some())
+                || (t.tool.tool_source() == "search" && t.tool.schema().name == SEARCH_NAME)
+        };
+        if inner.exact_resources && (!inner.reviewed_live || live.iter().any(|t| !eligible(t))) {
             return Err(HarnessError::io(
                 "exact resources are restart-required; tool registry mutation unsupported",
             ));
         }
         let mut tools = inner.tools.clone();
         tools.retain(|t| {
-            !previous
-                .iter()
-                .any(|old| old.ptr_eq(&Arc::downgrade(&t.tool)))
+            (inner.exact_resources && !eligible(t))
+                || !previous
+                    .iter()
+                    .any(|old| old.ptr_eq(&Arc::downgrade(&t.tool)))
         });
         for candidate in live {
             if !tools
@@ -2928,6 +2944,27 @@ impl AgentHarness {
             {
                 tools.push(candidate);
             }
+        }
+        if inner.reviewed_live {
+            // Preserve the sealed static set. Only default-active reviewed live
+            // bindings and the scoped search helper can join it.
+            let mut active: Vec<_> = inner
+                .tools
+                .iter()
+                .filter(|t| !eligible(t) && inner.active_tool_names.contains(&t.tool.schema().name))
+                .map(|t| t.tool.schema().name.clone())
+                .collect();
+            active.extend(
+                tools
+                    .iter()
+                    .filter(|t| {
+                        eligible(t) && t.tool.live_metadata().is_none_or(|m| m.default_active)
+                    })
+                    .map(|t| t.tool.schema().name.clone()),
+            );
+            inner.selected_live_owners = HarnessInner::live_owners(&tools, &active);
+            inner.active_tool_names = active;
+            inner.follow_tool_registry = false;
         }
         // Leave explicit lists intact, including temporarily absent names.
         // snapshot_config intersects them with the registry. Pruning the last

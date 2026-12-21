@@ -1177,6 +1177,10 @@ pub enum RuntimeActionId {
     SetSessionName = 3,
     /// Pass `{"includeMetadata":true}` to also request `catalog` on supporting
     /// hosts. `liveOnly` filters that list. `includeSchemas` includes parameters.
+    /// A registration worker may pass `{"livePublication":["name"]}` for an
+    /// owner-only preflight. On reviewed hosts this records proposed names and
+    /// returns `reviewed`, `allowed` names and `current` tokens for this owner.
+    /// It never grants access. Do not forward the response to the model.
     GetActiveTools = 4,
     SetActiveTools = 5,
     SetModel = 6,

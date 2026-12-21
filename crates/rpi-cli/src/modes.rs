@@ -1113,6 +1113,20 @@ where
             ready["resourceState"]["enabled"] = serde_json::json!(false);
         }
     }
+    let live_review = harness.has_exact_resources()
+        && ready["resourceState"]["enabled"] == true
+        && reload
+            .as_ref()
+            .is_some_and(crate::rpc::live_access::supported);
+    if live_review {
+        ready["supportedCommands"]
+            .as_array_mut()
+            .expect("ready lists commands")
+            .extend([
+                serde_json::json!("get_live_tool_access"),
+                serde_json::json!("set_live_tool_access"),
+            ]);
+    }
     // Exact resource profiles are restart-only. Other RPC sessions service
     // the same plugin mailbox as the TUI, without blocking the calling plugin.
     let plugin_reload = reload.as_ref().filter(|_| !harness.has_exact_resources());
@@ -2099,6 +2113,14 @@ where
                 }
                 Ok(serde_json::json!({"accepted": owner.file_io.as_ref()
                     .is_some_and(|client| client.resolve_response(&reply))}))
+            }
+            "get_live_tool_access" | "set_live_tool_access" if live_review => {
+                crate::rpc::live_access::command(
+                    reload.as_ref(),
+                    &ready["resourceState"],
+                    &msg,
+                    run_active.load(std::sync::atomic::Ordering::Acquire),
+                )
             }
             "get_resource_state" => {
                 if msg.as_object().is_none_or(|o| {

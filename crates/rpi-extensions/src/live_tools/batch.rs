@@ -124,6 +124,9 @@ impl LiveToolTable {
             {
                 return REGISTER_TOOL_LIVE_CAPACITY;
             }
+            if !state.permitted(owner, incoming.iter().map(|e| e.tool.tool.name.as_str())) {
+                return REGISTER_TOOL_LIVE_UNAVAILABLE;
+            }
             let Some(first) = allocate_range(&LAST_TOKEN, incoming.len() as i32) else {
                 return REGISTER_TOOL_LIVE_CAPACITY;
             };

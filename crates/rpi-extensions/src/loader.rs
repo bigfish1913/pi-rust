@@ -683,6 +683,16 @@ impl ExtensionSession {
         self.snapshot.as_deref()
     }
 
+    /// Resolve the actual loaded artifact for one active registration, never a
+    /// plugin-supplied display name or a filename match.
+    pub fn live_owner_path(&self, owner: u64) -> Option<&Path> {
+        self.keepalive
+            .plugins
+            .iter()
+            .find(|p| p.action_bridge.as_ref().and_then(|b| b.live_tool_owner()) == Some(owner))
+            .map(|p| p.path.as_path())
+    }
+
     /// The session's runtime-mutable tool table, when a plugin bridge exists.
     pub fn live_tools(&self) -> Option<Arc<LiveToolTable>> {
         self.action_bridge

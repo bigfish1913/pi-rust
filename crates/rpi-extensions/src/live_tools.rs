@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use rpi_agent::agent_tool::LiveToolMetadata;
 use rpi_ai::types::Tool;
 mod batch;
+mod review;
 use rpi_plugin_sdk::{
     REGISTER_TOOL_LIVE_CAPACITY, REGISTER_TOOL_LIVE_DUPLICATE_NAME,
     REGISTER_TOOL_LIVE_INVALID_SCHEMA, REGISTER_TOOL_LIVE_UNAVAILABLE,
@@ -56,6 +57,7 @@ pub struct LiveToolEntry {
 }
 
 struct LiveToolState {
+    review: Option<review::Review>,
     active: Option<Arc<AtomicBool>>,
     sealed: bool,
     owners: HashSet<u64>,
@@ -101,6 +103,7 @@ impl LiveToolTable {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(LiveToolState {
+                review: None,
                 active: None,
                 sealed: false,
                 owners: HashSet::new(),
@@ -258,6 +261,9 @@ impl LiveToolTable {
             }
             if inner.tool_names().any(|name| name == tool.name.as_str()) {
                 return REGISTER_TOOL_LIVE_DUPLICATE_NAME;
+            }
+            if !inner.permitted(owner, std::iter::once(tool.name.as_str())) {
+                return REGISTER_TOOL_LIVE_UNAVAILABLE;
             }
             if inner.entries.len() >= MAX_LIVE_TOOLS
                 || inner.bytes.saturating_add(bytes) > MAX_LIVE_TOOLS_TOTAL_BYTES
@@ -607,6 +613,63 @@ pub(crate) mod tests {
             );
             assert!(table.entries().is_empty());
         }
+    }
+
+    #[test]
+    fn exact_review_rejects_cross_owner_and_retires_every_old_reference() {
+        use serde_json::json;
+        let table = LiveToolTable::new();
+        table.require_review();
+        table.install(&snapshot_with(tool("static")), [7, 8]);
+        assert_eq!(
+            table.register(7, tool("report"), handle()),
+            REGISTER_TOOL_LIVE_UNAVAILABLE
+        );
+        assert!(table.entries().is_empty());
+        let names = vec!["report".to_owned()];
+        assert!(table.review_names(1, 8, &names, true).is_err());
+        assert!(table.review_names(0, 7, &names, true).is_err());
+        assert!(table.review_names(1, 7, &["unseen".into()], true).is_err());
+        table.review_names(1, 7, &names, true).unwrap();
+        let first = table.register(7, tool("report"), handle());
+        assert!(first > 0);
+        assert_eq!(
+            table.publication_scope(7, &[]).unwrap()["current"],
+            json!([first])
+        );
+        assert_eq!(
+            table.publication_scope(8, &[]).unwrap()["current"],
+            json!([])
+        );
+        let batch =
+            json!({"remove":[first],"tools":[{"name":"extra","parameters":{},"description":""}]})
+                .to_string();
+        assert_eq!(
+            table.replace_batch(7, batch.as_bytes(), handle()),
+            REGISTER_TOOL_LIVE_UNAVAILABLE
+        );
+        assert!(table.admits(first));
+        assert_eq!(table.review_state().unwrap()["revision"], 3);
+        table.review_names(3, 7, &names, false).unwrap();
+        assert!(!table.admits(first));
+        assert_eq!(
+            table.update(7, first, tool("report")),
+            REGISTER_TOOL_LIVE_UNKNOWN_TOKEN
+        );
+        assert_eq!(
+            table.register(7, tool("report"), handle()),
+            REGISTER_TOOL_LIVE_UNAVAILABLE
+        );
+        assert_eq!(
+            table.register(8, tool("report"), handle()),
+            REGISTER_TOOL_LIVE_UNAVAILABLE
+        );
+        table.review_names(5, 7, &names, true).unwrap();
+        let next = table.register(7, tool("report"), handle());
+        assert!(next > 0 && next != first && !table.admits(first));
+        table.retire_owner(7);
+        assert!(!table.admits(next));
+        assert!(table.review_names(6, 7, &names, false).is_err());
     }
 
     #[test]

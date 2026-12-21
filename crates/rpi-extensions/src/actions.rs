@@ -1336,6 +1336,11 @@ impl ActionBridge {
         &self.live_tools
     }
 
+    /// Require explicit per-registration grants before loading exact-default resources.
+    pub fn require_live_review(&self) {
+        self.live_tools.require_review();
+    }
+
     /// Disable live tools for this session, including plugins loaded later.
     pub fn seal_live_tools(&self) {
         self.live_tools.seal();
@@ -1932,6 +1937,16 @@ fn run_action(
             .cloned()
             .unwrap_or_default();
         let _ = tx.send(Ok(serde_json::json!({"tools":tools})));
+    } else if action == RuntimeActionId::GetActiveTools && args.get("livePublication").is_some() {
+        let result = bridge
+            .live_tool_owner()
+            .ok_or_else(|| "registration required".to_owned())
+            .and_then(|owner| {
+                let names: Vec<String> = serde_json::from_value(args["livePublication"].clone())
+                    .map_err(|_| "invalid publication names".to_owned())?;
+                bridge.live_tools().publication_scope(owner, &names)
+            });
+        let _ = tx.send(result);
     } else if action == RuntimeActionId::SetActiveTools && bridge.execution_context.is_some() {
         let _ = tx.send(Err(
             "cannot replace active tools from a narrowed execution".into()

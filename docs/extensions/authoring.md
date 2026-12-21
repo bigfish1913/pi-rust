@@ -136,7 +136,7 @@ rpi_plugin_sdk::export_plugin!(|api| {
 工具定义在加载时已知时，直接用 `register_tool`。如果连接 MCP 服务后才获得工具列表，
 可为每个插件实例保存自己的 `PluginApi` 副本，在会话启动事件或后续回调中调用
 `rpi_plugin_sdk::register_tool_live`，传入 `LiveToolSchema` 和四个生命周期回调。
-旧宿主可能缺少可选槽位，精确资源会话会拒绝动态注册。遇到 `REGISTER_TOOL_LIVE_UNSUPPORTED`
+旧宿主可能缺少可选槽位，精确资源会话默认拒绝动态注册。遇到 `REGISTER_TOOL_LIVE_UNSUPPORTED`
 或 `REGISTER_TOOL_LIVE_UNAVAILABLE` 时，可沿用已获授权的固定入口，保留原有工具选择。
 
 注册成功会返回正整数令牌。宿主异步刷新工具目录，后续运行按当前允许范围和用户选择使用新工具。
@@ -189,6 +189,26 @@ let tokens = rpi_plugin_sdk::replace_live_tools(
 可从 `catalog` 读取工具来源、激活状态、默认选择、暴露方式和是否可搜索。`liveOnly` 限定动态工具，
 `includeSchemas` 增加参数定义。`active` 指允许参与运行，按需工具在搜索前不会向模型声明。
 动态工具的 `ownerId` 标识本次插件注册实例。受限的调用上下文只能查询自身范围内的名称。
+
+### 精确资源会话的临时授权
+
+选择 `only` 或 `none` 时动态表始终封闭。`default` 模式加载原生扩展时，支持审核的宿主在
+`get_resource_state` 返回 `liveToolReview: true`。未获允许的注册返回 `REGISTER_TOOL_LIVE_UNAVAILABLE`，
+宿主只记录本实例申请的名称，不保留待执行回调。申请目录每会话最多 128 项，名称为 1 至 128 个
+ASCII 字母、数字、下划线或连字符。授权不更改资源声明、指纹或项目默认配置。
+
+插件工作线程可使用注册实例的 `PluginApi.user_data` 调用 `GetActiveTools`，传入
+`{"livePublication":["lookup_order"]}`。支持审核的会话返回 `reviewed: true`、本实例获准的
+`allowed` 名称和仍有效的 `current` 令牌。普通会话返回 `reviewed: false`。旧宿主可能忽略此字段。
+不要把令牌传给模型。获准后需重新发布，撤销后旧令牌失效，重新授权不会恢复旧令牌。
+
+可信控制端先检查 `ready.supportedCommands`。`get_live_tool_access` 和 `set_live_tool_access`
+都要求当前 `sessionId` 与 `hostId`。查询返回 `revision` 和 `requests`，每项包含 `ownerId`、
+`name`、`allowed`、`registered` 和 `extensionIndex`。通过 `get_resource_state.loadedExtensions`
+对应下标显示真实加载路径。控制端仅在用户明确确认后发送写入，额外传入
+`"change":{"ownerId":7,"expectedRevision":3,"names":["lookup_order"],"allow":true}`。
+值必须来自最新回读。撤销使用 `allow:false`。旧版本、跨宿主、未知名称或实例均会被拒绝。
+授权仅在空闲时接受，撤销立即阻止新调用。已受理的调用可以结束。关闭或重启宿主清空授权。
 
 ### 可选：共享插件映像
 

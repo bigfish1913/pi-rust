@@ -802,7 +802,15 @@ fn prepare_extensions_inner(
     let diagnostics = crate::host::cli_cleanup::PluginLoadDiagnostics::new(plugin_cleanup.clone());
     let extension_register = StartupSpan::start(Phase::ExtensionRegister);
     let extension_session = if let Some(selected) = &resource_selection {
-        action_bridge.seal_live_tools();
+        if matches!(
+            selected.selection.tools,
+            crate::resource_selection::ToolSelection::Default {}
+        ) && !selected.extensions.is_empty()
+        {
+            action_bridge.require_live_review();
+        } else {
+            action_bridge.seal_live_tools();
+        }
         // Exact selection bypasses discovery, but must still isolate plugins
         // that have not opted into sharing one image across Host sessions.
         let session = load_extension_inputs(
@@ -1049,12 +1057,15 @@ pub async fn build_prepared(
     // apply to the merged set), and keep the loaded `Library` handles alive for
     // the harness lifetime via the returned session guard. `--no-extensions`
     // skips discovery entirely (no dirs scanned, no plugins loaded).
+    let reviewed = extension_session
+        .live_tools()
+        .is_some_and(|t| t.review_required());
     let applied = merge_extension_tools(
         &mut tools,
         &extension_session,
         args,
         &tool_context,
-        resource_selection.is_none(),
+        resource_selection.is_none() || reviewed,
     );
     let active = if let Some(selected) = &resource_selection {
         selected
@@ -1604,9 +1615,12 @@ pub async fn build_prepared(
     install_extension_settlement_bridge(harness.events(), extension_session_cell.clone());
     let resource_seal = StartupSpan::start(Phase::ResourceSeal);
     if let Some(selected) = &resource_selection {
-        harness
-            .seal_resources(active)
-            .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
+        if reviewed {
+            harness.seal_reviewed_resources(active)
+        } else {
+            harness.seal_resources(active)
+        }
+        .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
         crate::resource_selection::attach(
             &harness,
             serde_json::json!({
@@ -1614,6 +1628,7 @@ pub async fn build_prepared(
                 "hostId": uuid::Uuid::new_v4().to_string(),
                 "host": {"name": crate::APP_NAME, "version": crate::VERSION, "pid": std::process::id()},
                 "selection": selected.selection,
+                "liveToolReview": reviewed,
                 "package": selected.package,
                 "selectedSkills": selected.skills,
                 "skillDiagnostics": [],
@@ -1768,7 +1783,7 @@ pub async fn build_prepared(
         live_refresher: Arc::clone(&live_refresher),
     };
 
-    if !harness.has_exact_resources() {
+    if !harness.has_exact_resources() || reviewed {
         install_live_tool_refresh(&reload_context.action_host, &reload_context.live_refresher);
         // Catch registrations made between initial assembly and callback installation.
         live_refresher.run().map_err(BuildError::HarnessCreate)?;
@@ -1816,7 +1831,7 @@ impl AppliedLiveTools {
     }
 }
 
-struct LiveToolRefresher {
+pub(crate) struct LiveToolRefresher {
     extension_session: ExtensionSessionCell,
     tool_context: rpi_extensions::ToolCallContext,
     harness_cell: Arc<std::sync::OnceLock<rpi_harness::agent_harness::WeakAgentHarness>>,
@@ -1826,7 +1841,7 @@ struct LiveToolRefresher {
 }
 
 impl LiveToolRefresher {
-    fn run(&self) -> Result<(), String> {
+    pub(crate) fn run(&self) -> Result<(), String> {
         let mut applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
         let Some(previous) = applied.as_ref() else {
             return Ok(());
@@ -2124,7 +2139,7 @@ pub type ActionBridgeCell = Arc<Mutex<Option<Arc<rpi_extensions::ActionBridge>>>
 #[derive(Clone)]
 pub struct ReloadContext {
     /// Live-tool refresher; the action host holds only a `Weak` to this.
-    live_refresher: Arc<LiveToolRefresher>,
+    pub(crate) live_refresher: Arc<LiveToolRefresher>,
     /// Non-owning evidence includes failed candidates and every reload generation.
     pub(crate) plugin_cleanup: Arc<crate::host::cli_cleanup::PluginCleanupLedger>,
     pub(crate) plugin_resources: Arc<crate::host::cli_resources::CliPluginResources>,
@@ -3559,7 +3574,7 @@ fn merge_extension_tools(
     Some(applied)
 }
 
-fn live_tool_allowed(name: &str, args: &Args) -> bool {
+pub(crate) fn live_tool_allowed(name: &str, args: &Args) -> bool {
     tool_name_allowed(name, args)
         && name != rpi_harness::agent_harness::SEARCH_NAME
         && builtin_tools::get(name).is_none()
