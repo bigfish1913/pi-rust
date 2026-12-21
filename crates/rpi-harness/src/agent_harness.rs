@@ -2960,6 +2960,18 @@ impl AgentHarness {
         incoming: Vec<HarnessTool>,
         prompt_append: Option<String>,
     ) -> HarnessResult<Vec<String>> {
+        self.update_client_tools_with_reservation(previous, incoming, prompt_append, || Ok(()))
+    }
+
+    /// Reserve controller names in the plugin registry as the last fallible
+    /// step under the Harness lock. The callback must not re-enter the Harness.
+    pub fn update_client_tools_with_reservation(
+        &self,
+        previous: &[String],
+        incoming: Vec<HarnessTool>,
+        prompt_append: Option<String>,
+        reserve: impl FnOnce() -> Result<(), String>,
+    ) -> HarnessResult<Vec<String>> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err(HarnessError::closed());
@@ -2993,6 +3005,7 @@ impl AgentHarness {
         if inner.follow_tool_registry {
             active = tools.iter().map(|t| t.tool.schema().name.clone()).collect();
         }
+        reserve().map_err(HarnessError::io)?;
         // A controller update must not re-authorize a replaced live tool by name.
         // Only a new explicit selection may change its pinned owner.
         for tool in &incoming {

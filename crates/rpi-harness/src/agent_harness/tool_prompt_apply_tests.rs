@@ -238,6 +238,33 @@ async fn controller_delta_keeps_registrations_and_removals_during_validation() {
 }
 
 #[tokio::test]
+async fn rejected_controller_reservation_preserves_the_installed_batch() {
+    let harness = harness().await;
+    harness
+        .update_client_tools(&[], vec![probe_tool("prior")], Some("prior prompt".into()))
+        .unwrap();
+    let result = harness.update_client_tools_with_reservation(
+        &["prior".into()],
+        vec![probe_tool("new")],
+        None,
+        || Err("registration pending".into()),
+    );
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("registration pending"));
+    assert_eq!(effective(&harness), serde_json::json!(["prior"]));
+    assert_eq!(
+        harness
+            .snapshot_config()
+            .unwrap()
+            .client_prompt_append
+            .as_deref(),
+        Some("prior prompt")
+    );
+}
+
+#[tokio::test]
 async fn controller_delta_rechecks_collisions_before_mutating_tools_or_prompt() {
     let harness = harness().await;
     harness
