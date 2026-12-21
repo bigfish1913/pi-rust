@@ -20,6 +20,26 @@ use crate::error::AgentError;
 use crate::types::{AgentToolResult, ToolExecutionMode, ToolResultPartial};
 use std::sync::Arc;
 
+/// Host-owned registration metadata, kept outside provider parameter schemas.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveToolMetadata {
+    pub default_active: bool,
+    pub deferred: bool,
+    pub prompt_snippet: Option<String>,
+    pub prompt_guidelines: Vec<String>,
+}
+
+impl Default for LiveToolMetadata {
+    fn default() -> Self {
+        Self {
+            default_active: true,
+            deferred: false,
+            prompt_snippet: None,
+            prompt_guidelines: Vec::new(),
+        }
+    }
+}
+
 /// A tool the agent can call. Mirrors TS `AgentTool<TParameters, TDetails>`.
 ///
 /// Implementations are `Send + Sync` and conventionally held as
@@ -37,6 +57,16 @@ pub trait AgentTool: Send + Sync {
     /// from the same owner may retain an explicit selection across refreshes.
     fn live_registration_owner(&self) -> Option<u64> {
         None
+    }
+
+    fn live_metadata(&self) -> Option<&LiveToolMetadata> {
+        None
+    }
+    fn is_current(&self) -> bool {
+        true
+    }
+    fn tool_source(&self) -> &'static str {
+        "host"
     }
 
     /// Per-tool execution-mode override. `Sequential` forces one-at-a-time for

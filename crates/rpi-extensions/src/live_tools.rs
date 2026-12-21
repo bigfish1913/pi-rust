@@ -12,7 +12,9 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rpi_agent::agent_tool::LiveToolMetadata;
 use rpi_ai::types::Tool;
+mod batch;
 use rpi_plugin_sdk::{
     REGISTER_TOOL_LIVE_CAPACITY, REGISTER_TOOL_LIVE_DUPLICATE_NAME,
     REGISTER_TOOL_LIVE_INVALID_SCHEMA, REGISTER_TOOL_LIVE_UNAVAILABLE,
@@ -49,6 +51,7 @@ pub struct LiveToolEntry {
     pub token: i32,
     pub owner: u64,
     pub tool: ExtensionTool,
+    pub metadata: LiveToolMetadata,
     bytes: usize,
 }
 
@@ -66,10 +69,19 @@ struct LiveToolState {
 static LAST_TOKEN: AtomicI32 = AtomicI32::new(0);
 
 fn allocate_token(last: &AtomicI32) -> Option<i32> {
+    allocate_range(last, 1)
+}
+
+fn allocate_range(last: &AtomicI32, count: i32) -> Option<i32> {
+    if count == 0 {
+        return Some(0);
+    }
     #[allow(deprecated)] // Keep the workspace Rust 1.88 MSRV.
-    last.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .ok()
-        .map(|n| n + 1)
+    last.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        n.checked_add(count)
+    })
+    .ok()
+    .map(|n| n + 1)
 }
 
 /// Shared table for tools registered after `rpi_plugin_register`.
@@ -200,6 +212,18 @@ impl LiveToolTable {
             .map(|entry| entry.owner)
     }
 
+    pub(crate) fn identity(&self, token: i32) -> Option<(u64, LiveToolMetadata)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.is_active() {
+            return None;
+        }
+        inner
+            .entries
+            .iter()
+            .find(|e| e.token == token)
+            .map(|e| (e.owner, e.metadata.clone()))
+    }
+
     /// Live entries in registration order.
     pub fn entries(&self) -> Vec<LiveToolEntry> {
         let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
@@ -248,6 +272,7 @@ impl LiveToolTable {
                 token,
                 owner,
                 tool: ExtensionTool::new(tool, handle),
+                metadata: LiveToolMetadata::default(),
                 bytes,
             });
             self.revision.fetch_add(1, Ordering::AcqRel);
@@ -277,6 +302,10 @@ impl LiveToolTable {
             };
             let old = &inner.entries[index];
             if old.tool.tool.name != tool.name {
+                return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+            }
+            let bytes = bytes + batch::metadata_size(&old.metadata);
+            if bytes > MAX_LIVE_TOOL_SCHEMA_BYTES {
                 return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
             }
             let total = inner.bytes - old.bytes + bytes;
@@ -578,6 +607,87 @@ pub(crate) mod tests {
             );
             assert!(table.entries().is_empty());
         }
+    }
+
+    #[test]
+    fn atomic_batch_is_owner_scoped_and_rejects_invalid_deltas_without_publication() {
+        use serde_json::json;
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("static")), [7, 8]);
+        let changes = Arc::new(AtomicU64::new(0));
+        let count = changes.clone();
+        table.set_on_change(Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        }));
+        let replace = |owner, remove: &[i32], tools: serde_json::Value| {
+            table.replace_batch(
+                owner,
+                json!({"remove":remove,"tools":tools})
+                    .to_string()
+                    .as_bytes(),
+                handle(),
+            )
+        };
+        let def =
+            |name: &str| json!({"name":name,"description":"demo","parameters":{"type":"object"}});
+        let mut a = def("one");
+        a["defaultActive"] = json!(false);
+        a["exposure"] = json!("deferred");
+        a["promptSnippet"] = json!("  test   prompt ");
+        a["promptGuidelines"] = json!([" rule ", "rule"]);
+        let first = replace(7, &[], json!([a, def("two")]));
+        assert!(first > 0);
+        let entries = table.entries();
+        assert_eq!(entries[1].token, first + 1);
+        let meta = &entries[0].metadata;
+        assert!(meta.deferred && !meta.default_active);
+        assert_eq!(meta.prompt_snippet.as_deref(), Some("test prompt"));
+        assert_eq!(meta.prompt_guidelines, ["rule"]);
+        assert_eq!(
+            replace(8, &[first], json!([def("x")])),
+            REGISTER_TOOL_LIVE_UNKNOWN_TOKEN
+        );
+        assert_eq!(
+            replace(7, &[first, first], json!([])),
+            REGISTER_TOOL_LIVE_UNKNOWN_TOKEN
+        );
+        for name in ["static", "two", "x"] {
+            assert_eq!(
+                replace(7, &[first], json!([def("x"), def(name)])),
+                REGISTER_TOOL_LIVE_DUPLICATE_NAME
+            );
+        }
+        let mut bad = def("bad");
+        bad["exposure"] = json!("unknown");
+        assert_eq!(
+            replace(7, &[first], json!([def("ok"), bad])),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        let mut huge = def("big");
+        huge["promptSnippet"] = json!("a".repeat(MAX_LIVE_TOOL_SCHEMA_BYTES));
+        assert_eq!(
+            replace(7, &[first], json!([huge])),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        let too_many: Vec<_> = (0..MAX_LIVE_TOOLS).map(|i| def(&format!("t{i}"))).collect();
+        assert_eq!(
+            replace(7, &[first], json!(too_many)),
+            REGISTER_TOOL_LIVE_CAPACITY
+        );
+        assert!(table.admits(first) && table.admits(first + 1));
+        assert_eq!((table.revision(), changes.load(Ordering::Relaxed)), (1, 1));
+        let next = replace(7, &[first], json!([def("one"), def("three")]));
+        assert!(next > 0 && !table.admits(first) && table.admits(first + 1));
+        assert_eq!((table.revision(), changes.load(Ordering::Relaxed)), (2, 2));
+        assert_eq!(replace(7, &[first + 1, next, next + 1], json!([])), 0);
+        assert!(table.entries().is_empty());
+        assert_eq!(table.inner.lock().unwrap().bytes, 0);
+        assert_eq!((table.revision(), changes.load(Ordering::Relaxed)), (3, 3));
+        table.seal();
+        assert_eq!(
+            replace(7, &[], json!([def("x")])),
+            REGISTER_TOOL_LIVE_UNAVAILABLE
+        );
     }
 
     #[test]

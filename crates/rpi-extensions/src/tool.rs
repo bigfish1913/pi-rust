@@ -663,6 +663,7 @@ pub struct PluginToolAdapter {
     schema: Tool,
     live_registration: Option<(Arc<crate::LiveToolTable>, i32)>,
     live_owner: Option<u64>,
+    metadata: Option<rpi_agent::agent_tool::LiveToolMetadata>,
     label: String,
     handle: PluginToolHandle,
     /// Injected into every call's arguments under
@@ -691,6 +692,7 @@ impl PluginToolAdapter {
             handle,
             live_registration: None,
             live_owner: None,
+            metadata: None,
             context: ToolCallContext::default(),
             keepalive,
         }
@@ -700,7 +702,10 @@ impl PluginToolAdapter {
     pub fn with_live_registration(mut self, table: Arc<crate::LiveToolTable>, token: i32) -> Self {
         // Keep the identity available after unregister, without taking the
         // registration lock when the harness snapshots its tool selection.
-        self.live_owner = table.registration_owner(token);
+        if let Some((owner, metadata)) = table.identity(token) {
+            self.live_owner = Some(owner);
+            self.metadata = Some(metadata);
+        }
         self.live_registration = Some((table, token));
         self
     }
@@ -792,6 +797,21 @@ impl AgentTool for PluginToolAdapter {
         &self.label
     }
 
+    fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
+        self.metadata.as_ref()
+    }
+    fn is_current(&self) -> bool {
+        self.live_registration
+            .as_ref()
+            .is_none_or(|(table, token)| table.admits(*token))
+    }
+    fn tool_source(&self) -> &'static str {
+        if self.live_registration.is_some() {
+            "live"
+        } else {
+            "extension"
+        }
+    }
     fn live_registration_owner(&self) -> Option<u64> {
         self.live_owner
     }

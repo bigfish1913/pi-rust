@@ -94,6 +94,17 @@ rpi_plugin_sdk::execute_handler! {
         if let Some(op) = parsed.get("liveFixture").and_then(|v| v.as_str()) {
             if let Some((api, tokens)) = LIVE_FIXTURE.lock().unwrap().as_mut() {
                 match op {
+                    "batch" | "clear_batch" => {
+                        let definitions = if op == "batch" {
+                            vec![serde_json::json!({"name":"live_echo","description":"Dynamic echo","parameters":{"type":"object"},"promptSnippet":"Echo a live value","promptGuidelines":["Use live echo carefully","Use live echo carefully"]}),
+                                 serde_json::json!({"name":"live_peer","description":"Dynamic peer","parameters":{"type":"object"},"defaultActive":false,"promptSnippet":"Opt-in peer"})]
+                        } else { Vec::new() };
+                        let remove=if op=="clear_batch" {tokens.as_slice()} else {&[]};
+                        match rpi_plugin_sdk::replace_live_tools(api,remove,&definitions,echo_execute,echo_poll,echo_cancel,echo_destroy) {
+                            Ok(next) => *tokens = next.try_into().unwrap_or_default(),
+                            Err(_) => return std::ptr::null_mut(),
+                        }
+                    }
                     "register" | "register_peer" => {
                         let name = if op == "register" { "live_echo" } else { "live_peer" };
                         let registered = rpi_plugin_sdk::register_tool_live(api,

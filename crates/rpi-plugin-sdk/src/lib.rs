@@ -1175,6 +1175,8 @@ pub enum RuntimeActionId {
     /// settles. The returned `entryId` can be reserved before its entry exists.
     AppendEntry = 2,
     SetSessionName = 3,
+    /// Pass `{"includeMetadata":true}` to also request `catalog` on supporting
+    /// hosts. `liveOnly` filters that list. `includeSchemas` includes parameters.
     GetActiveTools = 4,
     SetActiveTools = 5,
     SetModel = 6,
@@ -2236,6 +2238,21 @@ pub struct PluginApi {
             host_handle: *mut c_void,
         ) -> i32,
     >,
+    /// Atomic delta for a single plugin instance. The borrowed JSON object has
+    /// `remove` (owned tokens) and `tools` (definitions with shared callbacks).
+    /// Returns the first of consecutive positive tokens in input order, zero
+    /// for removal only, or a negative registration error. No partial commits.
+    pub replace_live_tools: Option<
+        extern "C" fn(
+            batch: StbStringRef,
+            execute: ToolExecuteFn,
+            poll: ToolPollFn,
+            cancel: ToolCancelFn,
+            destroy: ToolDestroyFn,
+            free: FreeStringFn,
+            host_handle: *mut c_void,
+        ) -> i32,
+    >,
 }
 unsafe impl Send for PluginApi {}
 unsafe impl Sync for PluginApi {}
@@ -2438,6 +2455,55 @@ pub fn update_tool_live(api: &PluginApi, token: i32, schema: LiveToolSchema<'_>)
         callbacks::free_string,
         api.user_data,
     )
+}
+
+/// Publish an atomic delta. Each definition contains `name`, `description`,
+/// `parameters` (an object), and optional `defaultActive` (true), `exposure`
+/// (`direct` or `deferred`), `promptSnippet` and `promptGuidelines`. All new
+/// entries share these callbacks. Only the supplied tokens are retired. Use an
+/// empty `remove` for bulk registration, or empty definitions for withdrawal.
+/// Errors preserve the original catalog. Older hosts return `REGISTER_TOOL_LIVE_UNSUPPORTED`.
+#[cfg(feature = "json")]
+pub fn replace_live_tools(
+    api: &PluginApi,
+    remove: &[i32],
+    tools: &[serde_json::Value],
+    execute: ToolExecuteFn,
+    poll: ToolPollFn,
+    cancel: ToolCancelFn,
+    destroy: ToolDestroyFn,
+) -> Result<Vec<i32>, i32> {
+    let end = core::mem::offset_of!(PluginApi, replace_live_tools) + core::mem::size_of::<usize>();
+    if (api.struct_size as usize) < end {
+        return Err(REGISTER_TOOL_LIVE_UNSUPPORTED);
+    }
+    let replace = api
+        .replace_live_tools
+        .ok_or(REGISTER_TOOL_LIVE_UNSUPPORTED)?;
+    let batch = serde_json::json!({"remove":remove, "tools":tools}).to_string();
+    let first = replace(
+        StbStringRef::from_str(&batch),
+        execute,
+        poll,
+        cancel,
+        destroy,
+        callbacks::free_string,
+        api.user_data,
+    );
+    if first < 0 {
+        return Err(first);
+    }
+    if (first == 0) != tools.is_empty() {
+        return Err(REGISTER_TOOL_LIVE_UNAVAILABLE);
+    }
+    (0..tools.len())
+        .map(|i| {
+            i32::try_from(i)
+                .ok()
+                .and_then(|i| first.checked_add(i))
+                .ok_or(REGISTER_TOOL_LIVE_UNAVAILABLE)
+        })
+        .collect()
 }
 
 /// Remove a runtime-registered tool (see [`PluginApi::unregister_tool_live`]).
@@ -2876,6 +2942,7 @@ mod tests {
             unregister_tool_live: None,
             register_before_provider_headers: None,
             update_tool_live: None,
+            replace_live_tools: None,
         };
         // All optional slots are null → plugin must degrade.
         assert!(api.register_tool.is_none());
@@ -3023,7 +3090,9 @@ mod tests {
         assert_eq!(headers, unregister_tool_live + size_of::<usize>());
         let update = core::mem::offset_of!(PluginApi, update_tool_live);
         assert_eq!(update, headers + size_of::<usize>());
-        assert_eq!(size_of::<PluginApi>(), update + size_of::<usize>());
+        let batch = core::mem::offset_of!(PluginApi, replace_live_tools);
+        assert_eq!(batch, update + size_of::<usize>());
+        assert_eq!(size_of::<PluginApi>(), batch + size_of::<usize>());
         assert_eq!(align_of::<PluginApi>(), align_of::<*const ()>());
     }
 
@@ -3140,6 +3209,7 @@ mod tests {
             unregister_tool_live: None,
             register_before_provider_headers: None,
             update_tool_live: None,
+            replace_live_tools: None,
         }
     }
 
@@ -3248,7 +3318,7 @@ mod tests {
                 REGISTER_TOOL_LIVE_UNSUPPORTED
             );
             api.update_tool_live = Some(update);
-            api.struct_size -= 1;
+            api.struct_size = core::mem::offset_of!(PluginApi, replace_live_tools) as u32 - 1;
             assert_eq!(
                 update_tool_live(&api, 7, SCHEMA),
                 REGISTER_TOOL_LIVE_UNSUPPORTED
@@ -3260,6 +3330,55 @@ mod tests {
                 REGISTER_TOOL_LIVE_UNKNOWN_TOKEN
             );
             assert_eq!(host.frees, 6);
+        }
+
+        #[cfg(feature = "json")]
+        #[test]
+        fn batch_probes_the_appended_slot_and_maps_tokens_in_order() {
+            extern "C" fn exec(
+                _: StbStringRef,
+                _: StbString,
+                _: Option<FreeStringFn>,
+            ) -> StepHandle {
+                ptr::null_mut()
+            }
+            extern "C" fn poll(
+                _: StepHandle,
+                _: Option<ToolPartialCb>,
+                _: *mut c_void,
+            ) -> StepResult {
+                StepResult::done(StbString::empty())
+            }
+            extern "C" fn noop(_: StepHandle) {}
+            extern "C" fn replace(
+                _: StbStringRef,
+                _: ToolExecuteFn,
+                _: ToolPollFn,
+                _: ToolCancelFn,
+                _: ToolDestroyFn,
+                _: FreeStringFn,
+                _: *mut c_void,
+            ) -> i32 {
+                42
+            }
+            let submit = |api: &PluginApi| {
+                replace_live_tools(
+                    api,
+                    &[1],
+                    &[serde_json::json!({}), serde_json::json!({})],
+                    exec,
+                    poll,
+                    noop,
+                    noop,
+                )
+            };
+            let mut api = entrypoint_test_api();
+            assert_eq!(submit(&api), Err(REGISTER_TOOL_LIVE_UNSUPPORTED));
+            api.replace_live_tools = Some(replace);
+            api.struct_size -= 1;
+            assert_eq!(submit(&api), Err(REGISTER_TOOL_LIVE_UNSUPPORTED));
+            api.struct_size += 1;
+            assert_eq!(submit(&api).unwrap(), [42, 43]);
         }
 
         #[test]

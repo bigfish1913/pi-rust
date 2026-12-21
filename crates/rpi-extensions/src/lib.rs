@@ -372,6 +372,7 @@ impl HostApi {
             register_tool_live: Some(trampoline_register_tool_live),
             unregister_tool_live: Some(trampoline_unregister_tool_live),
             update_tool_live: Some(trampoline_update_tool_live),
+            replace_live_tools: Some(trampoline_replace_live_tools),
             register_before_provider_headers: Some(trampoline_register_before_provider_headers),
             runtime_action: runtime_action_fn,
             dispatch_event: Some(trampoline_dispatch_event),
@@ -606,6 +607,40 @@ extern "C" fn trampoline_register_tool_live(
             runtime_handle: Some(host_handle as usize),
         });
         bridge.live_tools().register(owner, tool, handle)
+    })
+}
+
+extern "C" fn trampoline_replace_live_tools(
+    batch: StbStringRef,
+    execute_fn: ToolExecuteFn,
+    poll_fn: ToolPollFn,
+    cancel_fn: ToolCancelFn,
+    destroy_fn: ToolDestroyFn,
+    plugin_free_string: FreeStringFn,
+    host_handle: *mut c_void,
+) -> i32 {
+    rpi_plugin_sdk::guard_or(rpi_plugin_sdk::REGISTER_TOOL_LIVE_INVALID_SCHEMA, || {
+        if batch.len > 1024 * 1024 || batch.ptr.is_null() {
+            return rpi_plugin_sdk::REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+        }
+        let Some(bridge) = ActionBridge::resolve_handle(host_handle as usize) else {
+            return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
+        };
+        let Some(owner) = bridge.live_tool_owner() else {
+            return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
+        };
+        let handle = PluginToolHandle::native(crate::tool::ToolFunctions {
+            execute_fn,
+            set_waker_fn: None,
+            poll_fn,
+            cancel_fn,
+            destroy_fn,
+            plugin_free_string,
+            runtime_handle: Some(host_handle as usize),
+        });
+        // SAFETY: The ABI lends a readable buffer for this synchronous call only.
+        let bytes = unsafe { std::slice::from_raw_parts(batch.ptr.cast::<u8>(), batch.len) };
+        bridge.live_tools().replace_batch(owner, bytes, handle)
     })
 }
 

@@ -1922,6 +1922,16 @@ fn run_action(
             .expect("checked")
             .active_tool_names();
         let _ = tx.send(Ok(serde_json::json!({"tools":tools})));
+    } else if action == RuntimeActionId::GetActiveTools && bridge.execution_context.is_some() {
+        // A child invocation may only observe its scoped bindings, never the
+        // parent's full catalog or schemas, including when metadata is requested.
+        let tools = bridge
+            .execution_context
+            .as_ref()
+            .and_then(|ctx| ctx["tools"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        let _ = tx.send(Ok(serde_json::json!({"tools":tools})));
     } else if action == RuntimeActionId::SetActiveTools && bridge.execution_context.is_some() {
         let _ = tx.send(Err(
             "cannot replace active tools from a narrowed execution".into()
