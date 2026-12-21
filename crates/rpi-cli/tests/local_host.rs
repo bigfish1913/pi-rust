@@ -423,6 +423,16 @@ async fn host_client_reuses_daemon_on_a_102_byte_legacy_socket() {
     );
 }
 
+fn default_host_socket(agent: &Path) -> std::path::PathBuf {
+    let directory = agent.canonicalize().unwrap().join("local-host-v1");
+    let socket = directory.join("rpc.sock");
+    if SocketAddr::from_pathname(&socket).is_ok() {
+        socket
+    } else {
+        short_socket_path(&directory)
+    }
+}
+
 fn short_socket_path(directory: &Path) -> std::path::PathBuf {
     let digest = Sha256::digest(directory.as_os_str().as_bytes());
     let token: String = digest[..16]
@@ -1403,6 +1413,15 @@ fn spawn_with_controller_env(
     agent: &Path,
     args: &[&str],
 ) -> (tokio::process::Child, SpawnerGroup) {
+    spawn_with_rpc_parent(root, agent, args, "1")
+}
+
+fn spawn_with_rpc_parent(
+    root: &Path,
+    agent: &Path,
+    args: &[&str],
+    cancel_on_eof: &str,
+) -> (tokio::process::Child, SpawnerGroup) {
     let child = Command::new("/bin/sh")
         .process_group(0)
         // Non-interactive shells redirect an asynchronous command's stdin
@@ -1420,7 +1439,7 @@ fn spawn_with_controller_env(
         .env("RPI_EXTENSIONS_DIR", agent.join("extensions"))
         .env("RPI_OFFLINE", "1")
         .env("RPI_CODING_AGENT_SESSION_DIR", root.join("sessions"))
-        .env("RPI_RPC_CANCEL_ON_EOF", "1")
+        .env("RPI_RPC_CANCEL_ON_EOF", cancel_on_eof)
         .env("RPI_RPC_LOCAL_USER_SHELL", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1511,6 +1530,26 @@ async fn shared_host_survives_spawner_exit() {
     .expect("Host daemon did not serve requests after its spawner exited");
 }
 
+async fn start_shell_fixture(provider: &TcpListener, workspace: &Path) -> nix::unistd::Pid {
+    let (mut upstream, _) = provider.accept().await.unwrap();
+    let request = provider_request(&mut upstream).await;
+    assert!(request.contains("run the shell fixture"));
+    sse_reply(&mut upstream, json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+            "index":0,"id":"host-bash","type":"function",
+            "function":{"name":"bash","arguments":json!({"command":"echo $$ > shell.pid; exec sleep 60"}).to_string()}
+        }]},"finish_reason":"tool_calls"}]})).await;
+    drop(upstream);
+    loop {
+        if let Some(pid) = std::fs::read_to_string(workspace.join("shell.pid"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        {
+            return nix::unistd::Pid::from_raw(pid);
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn host_reaps_disconnected_shell_and_reopens_with_inherited_signal_mask() {
@@ -1532,38 +1571,28 @@ async fn host_reaps_disconnected_shell_and_reopens_with_inherited_signal_mask() 
     let prior = blocked.thread_swap_mask(SigmaskHow::SIG_BLOCK).unwrap();
     let mut daemon = spawn_daemon(root.path(), &agent, None, &root.path().join("sessions"));
     prior.thread_set_mask().unwrap();
-    let directory = agent.canonicalize().unwrap().join("local-host-v1");
-    let mut socket = directory.join("rpc.sock");
-    if SocketAddr::from_pathname(&socket).is_err() {
-        socket = short_socket_path(&directory);
-    }
+    let socket = default_host_socket(&agent);
     let pid = Pid::from_raw(daemon.id().unwrap() as i32);
     timeout(Duration::from_secs(20), async {
         let (mut client, opened) = Client::open(&socket, &workspace).await;
-        client.send(json!({"type":"prompt", "id":"shell", "content":"run the shell fixture"})).await;
-        let (mut upstream, _) = provider.accept().await.unwrap();
-        let request = provider_request(&mut upstream).await;
-        assert!(request.contains("run the shell fixture"));
-        sse_reply(&mut upstream, json!({"choices":[{"index":0,"delta":{"tool_calls":[{
-            "index":0,"id":"host-bash","type":"function",
-            "function":{"name":"bash","arguments":json!({"command":"echo $$ > shell.pid; exec sleep 60"}).to_string()}
-        }]},"finish_reason":"tool_calls"}]})).await;
-        drop(upstream);
-        let shell = loop {
-            if let Some(pid) = std::fs::read_to_string(workspace.join("shell.pid")).ok()
-                .and_then(|s| s.trim().parse::<i32>().ok()) {
-                break Pid::from_raw(pid);
-            }
-            sleep(Duration::from_millis(20)).await;
-        };
+        client
+            .send(json!({"type":"prompt", "id":"shell", "content":"run the shell fixture"}))
+            .await;
+        let shell = start_shell_fixture(&provider, &workspace).await;
         client.0.get_mut().shutdown().await.unwrap();
         client.0.read_to_end(&mut Vec::new()).await.unwrap();
-        assert_eq!(kill(shell, None), Err(nix::errno::Errno::ESRCH), "shell still alive or unreaped");
+        assert_eq!(
+            kill(shell, None),
+            Err(nix::errno::Errno::ESRCH),
+            "shell still alive or unreaped"
+        );
         let mut reopened = Client::connect(&socket).await;
-        reopened.send(json!({"version":1,"workspace":workspace,"rpc":{
-            "session_id":opened["session_id"],"no_session":false,"native_durable":false,
-            "snapshots":true,"permission_gate":false,"bypass":false
-        }})).await;
+        reopened
+            .send(json!({"version":1,"workspace":workspace,"rpc":{
+                "session_id":opened["session_id"],"no_session":false,"native_durable":false,
+                "snapshots":true,"permission_gate":false,"bypass":false
+            }}))
+            .await;
         let reply = reopened.next().await;
         assert_eq!(reply["type"], "opened", "{reply}");
         assert_eq!(reply["host_pid"], opened["host_pid"]);
@@ -1571,7 +1600,9 @@ async fn host_reaps_disconnected_shell_and_reopens_with_inherited_signal_mask() 
         reopened.until(|frame| frame["type"] == "ready").await;
         assert!(reopened.history().await.contains("run the shell fixture"));
         drop(reopened);
-    }).await.expect("Host did not settle the shell and release its writer");
+    })
+    .await
+    .expect("Host did not settle the shell and release its writer");
     kill(pid, Signal::SIGTERM).unwrap();
     let status = timeout(Duration::from_secs(8), daemon.wait())
         .await
@@ -1579,4 +1610,218 @@ async fn host_reaps_disconnected_shell_and_reopens_with_inherited_signal_mask() 
         .unwrap();
     assert!(status.success());
     assert!(!socket.exists());
+}
+
+#[tokio::test]
+async fn host_rpc_bridge_disconnects_if_controller_dies_during_handshake() {
+    use std::os::unix::fs::DirBuilderExt;
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("a");
+    let directory = agent.join("local-host-v1");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    let socket = default_host_socket(&agent);
+    if let Some(parent) = socket.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .unwrap();
+    }
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (mut spawner, _group) = spawn_with_controller_env(
+        root.path(),
+        &agent,
+        &["--host", "--mode", "rpc", "--no-native-durable"],
+    );
+    timeout(Duration::from_secs(10), async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut bridge = BufReader::new(stream);
+        let mut line = String::new();
+        bridge.read_line(&mut line).await.unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert!(request["rpc"].is_object());
+        // Never acknowledge OpenSession. EOF should beat the startup timeout
+        // and the parent's ten-second hard-exit guard.
+        let stdin = spawner.stdin.take().unwrap();
+        spawner.kill().await.unwrap();
+        timeout(Duration::from_secs(4), bridge.read_to_end(&mut Vec::new()))
+            .await
+            .expect("bridge waited for Host startup after controller exit")
+            .unwrap();
+        drop(stdin);
+    })
+    .await
+    .expect("bridge did not open the fixture socket");
+    std::fs::remove_file(socket).unwrap();
+}
+
+#[tokio::test]
+async fn host_rpc_bridge_without_opt_in_forwards_final_replies_after_parent_exit() {
+    timeout(Duration::from_secs(15), async {
+        let root = tempfile::tempdir().unwrap();
+        let agent = root.path().join("agent");
+        std::fs::create_dir(&agent).unwrap();
+        write_fixture(&agent, "127.0.0.1:1".parse().unwrap());
+        let mut daemon = spawn_daemon(root.path(), &agent, None, &root.path().join("sessions"));
+        drop(Client::connect(&default_host_socket(&agent)).await);
+        let (mut spawner, _group) = spawn_with_rpc_parent(
+            root.path(),
+            &agent,
+            &["--host", "--mode", "rpc", "--no-native-durable"],
+            "0",
+        );
+        let mut stdin = spawner.stdin.take().unwrap();
+        let mut frames = BufReader::new(spawner.stdout.take().unwrap()).lines();
+        loop {
+            let line = frames.next_line().await.unwrap().unwrap();
+            if serde_json::from_str::<Value>(&line).unwrap()["type"] == "ready" {
+                break;
+            }
+        }
+        spawner.kill().await.unwrap();
+        // Allow two watchdog intervals, then send a frame spanning several
+        // input chunks. The final response must survive ordinary stdin EOF.
+        sleep(Duration::from_millis(1100)).await;
+        let ping = json!({"id":"last", "type":"ping", "padding":"x".repeat(32768)});
+        stdin
+            .write_all(format!("{ping}\n").as_bytes())
+            .await
+            .unwrap();
+        drop(stdin);
+        let mut replies = 0;
+        while let Some(line) = frames.next_line().await.unwrap() {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["id"] == "last" {
+                assert_eq!(frame["success"], true, "{frame}");
+                replies += 1;
+            }
+        }
+        assert_eq!(replies, 1);
+        daemon.kill().await.unwrap();
+    })
+    .await
+    .expect("unowned Host bridge did not forward the final reply");
+}
+
+#[tokio::test]
+async fn host_rpc_bridge_releases_writer_when_controller_dies_with_stdin_open() {
+    bridge_parent_exit(false).await;
+}
+
+#[tokio::test]
+async fn host_rpc_bridge_reaps_active_shell_before_reopening() {
+    bridge_parent_exit(true).await;
+}
+
+async fn bridge_parent_exit(with_shell: bool) {
+    timeout(Duration::from_secs(18), async {
+        let root = tempfile::tempdir().unwrap();
+        let agent = root.path().join("agent");
+        std::fs::create_dir(&agent).unwrap();
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        write_fixture(&agent, provider.local_addr().unwrap());
+        let mut daemon = spawn_daemon(root.path(), &agent, None, &root.path().join("sessions"));
+        let socket = default_host_socket(&agent);
+        let (mut peer, opened) = Client::open(&socket, root.path()).await;
+        let (mut spawner, _group) = spawn_with_controller_env(
+            root.path(),
+            &agent,
+            &["--host", "--mode", "rpc", "--no-native-durable"],
+        );
+        let mut stdin = spawner.stdin.take().unwrap();
+        let mut frames = BufReader::new(spawner.stdout.take().unwrap()).lines();
+        stdin
+            .write_all(b"{\"id\":1,\"type\":\"get_state\"}\n")
+            .await
+            .unwrap();
+        let id = loop {
+            let line = frames.next_line().await.unwrap().unwrap();
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["id"] == 1 {
+                break frame["data"]["sessionId"].as_str().unwrap().to_owned();
+            }
+        };
+        let shell = if with_shell {
+            stdin
+                .write_all(
+                    b"{\"id\":2,\"type\":\"prompt\",\"content\":\"run the shell fixture\"}\n",
+                )
+                .await
+                .unwrap();
+            Some(start_shell_fixture(&provider, root.path()).await)
+        } else {
+            None
+        };
+        spawner.kill().await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            while frames.next_line().await.unwrap().is_some() {}
+        })
+        .await
+        .expect("Host RPC bridge retained the session after controller exit");
+        if let Some(shell) = shell {
+            assert_eq!(
+                nix::sys::signal::kill(shell, None),
+                Err(nix::errno::Errno::ESRCH)
+            );
+        }
+        let mut reopened = Client::connect(&socket).await;
+        reopened
+            .send(json!({"version":1,"workspace":root.path(),"rpc":{
+                "session_id":id,"no_session":false,"native_durable":false,
+                "snapshots":true,"permission_gate":false,"bypass":false
+            }}))
+            .await;
+        let reply = reopened.next().await;
+        assert_eq!(reply["type"], "opened", "{reply}");
+        assert_eq!(reply["session_id"], id);
+        assert_eq!(reply["host_pid"], opened["host_pid"]);
+        peer.send(json!({"id":"still-open", "type":"ping"})).await;
+        assert_eq!(
+            peer.until(|frame| frame["id"] == "still-open").await["success"],
+            true
+        );
+        drop(stdin);
+        daemon.kill().await.unwrap();
+    })
+    .await
+    .expect("Host RPC bridge lifecycle timed out");
+}
+
+#[tokio::test]
+async fn full_host_shutdown_skips_partial_rejected_handshakes() {
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    std::fs::create_dir(&agent).unwrap();
+    write_fixture(&agent, "127.0.0.1:1".parse().unwrap());
+    std::fs::write(
+        agent.join("host.json"),
+        r#"{"areas":{"default":{"maxAgents":1}}}"#,
+    )
+    .unwrap();
+    let mut daemon = spawn_daemon(root.path(), &agent, None, &root.path().join("sessions"));
+    let socket = default_host_socket(&agent);
+    let (session, pending) = timeout(Duration::from_secs(15), async {
+        let (session, _) = Client::open(&socket, root.path()).await;
+        let mut pending = Client::connect(&socket).await;
+        pending.0.get_mut().write_all(b"{").await.unwrap();
+        // A later connection being rejected proves the pending one was accepted.
+        let (_, reply) = Client::handshake(&socket, root.path()).await;
+        assert!(reply["message"].as_str().unwrap().contains("maxAgents: 1"));
+        (session, pending)
+    })
+    .await
+    .unwrap();
+    kill(Pid::from_raw(daemon.id().unwrap() as i32), Signal::SIGTERM).unwrap();
+    let status = timeout(Duration::from_secs(3), daemon.wait())
+        .await
+        .expect("shutdown waited for a rejected handshake")
+        .unwrap();
+    assert!(status.success());
+    drop((session, pending));
 }
