@@ -25,6 +25,12 @@ SHOW_TUI_HINTS=1
 log() { printf '%s\n' "$*" >&2; }
 die() { log "error: $*"; exit 1; }
 
+require_option_value() {
+  case "$1" in
+    ''|-?*) die "$2" ;;
+  esac
+}
+
 usage() {
   cat <<'EOF'
 Install the prebuilt `rpi` binary from GitHub Releases.
@@ -44,12 +50,22 @@ EOF
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --version) VERSION="${2:-}"; shift 2 ;;
-    --version=*) VERSION="${1#*=}"; shift ;;
-    --dir) INSTALL_DIR="${2:-}"; shift 2 ;;
-    --dir=*) INSTALL_DIR="${1#*=}"; shift ;;
+    --version)
+      require_option_value "${2:-}" "--version requires a value"
+      VERSION="$2"; shift 2 ;;
+    --version=*)
+      VERSION="${1#*=}"
+      [ -n "${VERSION}" ] || die "--version requires a value"
+      shift ;;
+    --dir)
+      require_option_value "${2:-}" "--dir requires a path"
+      INSTALL_DIR="$2"; shift 2 ;;
+    --dir=*)
+      INSTALL_DIR="${1#*=}"
+      [ -n "${INSTALL_DIR}" ] || die "--dir requires a path"
+      shift ;;
     --cdn)
-      [ -n "${2:-}" ] || die "--cdn requires a URL"
+      require_option_value "${2:-}" "--cdn requires a URL"
       CDN="$2"; shift 2 ;;
     --cdn=*) CDN="${1#*=}"; [ -n "${CDN}" ] || die "--cdn requires a URL"; shift ;;
     --without-tui) SHOW_TUI_HINTS=0; shift ;;
@@ -195,6 +211,13 @@ if [ -z "${VERSION}" ]; then
   [ -n "${VERSION}" ] || die "could not determine the latest release version from ${latest_url}; pass --version"
 fi
 VERSION="${VERSION#v}"
+# grep matches one line at a time; reject characters outside release tags first.
+case "${VERSION}" in
+  *[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.+-]*)
+    die "--version requires a release version such as 0.3.0 (got '${VERSION}')" ;;
+esac
+printf '%s' "${VERSION}" | LC_ALL=C grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$' \
+  || die "--version requires a release version such as 0.3.0 (got '${VERSION}')"
 
 if [ "${os_part}" = "pc-windows-msvc" ]; then
   asset="${BIN}-v${VERSION}-${target}.zip"
@@ -260,6 +283,10 @@ if [ -z "${INSTALL_DIR}" ]; then
     INSTALL_DIR="${HOME}/.local/bin"
   fi
 fi
+# A literal --dir=-name is a relative path, even for utilities that parse options.
+case "${INSTALL_DIR}" in
+  -*) INSTALL_DIR="./${INSTALL_DIR}" ;;
+esac
 mkdir -p "${INSTALL_DIR}"
 
 dest="${INSTALL_DIR}/${BIN}"
