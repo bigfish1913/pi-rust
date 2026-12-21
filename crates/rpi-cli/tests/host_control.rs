@@ -525,8 +525,8 @@ async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
 #[tokio::test]
 async fn actual_binary_loads_startup_profile_and_executes_ipc_submit_end_to_end() {
     use rpi_cli::host::{
-        client::{ConnectionConfig, HostClient},
-        protocol::{AgentId as ProtocolAgentId, AuthToken, Command, HostId, RequestId},
+        client::{ClientError, ConnectionConfig, HostClient},
+        protocol::{AgentId as ProtocolAgentId, AuthToken, Command, ErrorCode, HostId, RequestId},
     };
     let mut fixture = Fixture::new();
     let workspace = fixture.root.path().join("workspace");
@@ -614,21 +614,26 @@ async fn actual_binary_loads_startup_profile_and_executes_ipc_submit_end_to_end(
         .unwrap();
     assert_eq!(submitted["durable"], true);
     assert_eq!(submitted["receipt"]["entrySeq"], 1);
-    let deadline = tokio::time::Instant::now() + DEADLINE;
-    loop {
-        let status = ipc
-            .call(Command::Receipt {
-                agent_id,
-                request_id,
-            })
-            .await
-            .unwrap();
-        if status["execution"]["finished"] == true {
-            break;
+    // A receipt query can race the durable execution commit. Retry only the
+    // read for this request, never the submission itself.
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            match ipc
+                .call(Command::Receipt {
+                    agent_id,
+                    request_id,
+                })
+                .await
+            {
+                Ok(status) if status["execution"]["finished"] == true => break,
+                Ok(_) | Err(ClientError::Rejected(ErrorCode::Busy)) => {}
+                Err(error) => panic!("receipt query failed: {error}"),
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(tokio::time::Instant::now() < deadline, "{status}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    })
+    .await
+    .expect("execution receipt did not settle before the deadline");
     tokio::time::timeout(DEADLINE, provider)
         .await
         .unwrap()
