@@ -99,6 +99,7 @@ pub(crate) struct ToolContract {
     pub annotations: Option<rpi_agent::agent_tool::ToolAnnotations>,
     pub sampling: Option<rpi_ai::types::ConstrainedSamplingConfig>,
     pub exposure: rpi_agent::agent_tool::LiveToolExposure,
+    pub namespace: Option<rpi_agent::agent_tool::ToolNamespace>,
 }
 
 impl ToolContract {
@@ -126,6 +127,16 @@ impl ToolContract {
                 serde_json::from_value(v.clone()).map_err(|_| invalid())
             })
             .transpose()?;
+        let namespace = parameters
+            .get("x-rpi-namespace")
+            .cloned()
+            .map(|value| {
+                let namespace: rpi_agent::agent_tool::ToolNamespace =
+                    serde_json::from_value(value).map_err(|_| invalid())?;
+                namespace.validate().map_err(|_| invalid())?;
+                Ok(namespace)
+            })
+            .transpose()?;
         let exposure = parameters
             .get("x-rpi-exposure")
             .cloned()
@@ -151,6 +162,7 @@ impl ToolContract {
             annotations,
             sampling,
             exposure,
+            namespace,
         })
     }
 }

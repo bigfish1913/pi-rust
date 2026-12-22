@@ -138,6 +138,9 @@ impl AgentTool for DirectBinding {
     fn annotations(&self) -> Option<&rpi_agent::agent_tool::ToolAnnotations> {
         self.inner.annotations()
     }
+    fn namespace(&self) -> Option<&rpi_agent::agent_tool::ToolNamespace> {
+        self.inner.namespace()
+    }
     fn preparation_owner(&self) -> Option<u64> {
         self.inner.preparation_owner()
     }

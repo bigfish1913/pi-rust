@@ -794,6 +794,8 @@ pub struct ToolRegistrySnapshot {
     pub exact: bool,
     /// Follows the default registry, including a materialized list of all tools.
     pub follows_registry: bool,
+    /// Unified registered/callable/declared projection for controllers and clients.
+    pub loadout: rpi_agent::ToolLoadout,
 }
 
 /// Shared mutable state. Cloned out (field-by-field) at the start of each
@@ -2998,19 +3000,26 @@ impl AgentHarness {
             return Err(HarnessError::closed());
         }
         let names = inner.effective_tool_names();
-        let effective = inner
+        let effective: Vec<String> = inner
             .tools
             .iter()
             .map(|t| &t.tool.schema().name)
             .filter(|name| names.contains(name))
             .cloned()
             .collect();
+        let registered: Vec<_> = inner
+            .tools
+            .iter()
+            .map(|tool| Arc::clone(&tool.tool))
+            .collect();
+        let loadout = rpi_agent::ToolLoadout::from_tools(registered, &effective);
         Ok(ToolRegistrySnapshot {
             tools: inner.tools.clone(),
             selected: inner.active_tool_names.clone(),
             effective,
             exact: inner.exact_resources,
             follows_registry: !inner.exact_resources && inner.follow_tool_registry,
+            loadout,
         })
     }
 

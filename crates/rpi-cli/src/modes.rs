@@ -4243,11 +4243,17 @@ fn rpc_get_available_tools(
         .iter()
         .map(|tool| tool.tool.schema().name.clone())
         .collect::<Vec<_>>();
+    let loadout = serde_json::json!({
+        "registered": registry.loadout.registered.iter().map(|tool| tool.schema().name.clone()).collect::<Vec<_>>(),
+        "callable": registry.loadout.callable.iter().map(|tool| tool.schema().name.clone()).collect::<Vec<_>>(),
+        "declared": registry.loadout.declared.iter().map(|tool| tool.schema().name.clone()).collect::<Vec<_>>(),
+    });
     let mut response = serde_json::json!({
         "tools": tools,
         "activeTools": active,
         "effectiveActiveTools": effective,
-        "toolsEditable": editable
+        "toolsEditable": editable,
+        "loadout": loadout
     });
     if let Some(catalog) = catalog {
         response["catalog"] = catalog;

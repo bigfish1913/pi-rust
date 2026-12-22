@@ -15,6 +15,8 @@ struct Definition {
     parameters: serde_json::Value,
     #[serde(default, deserialize_with = "read_field")]
     output_schema: Option<serde_json::Value>,
+    #[serde(default)]
+    namespace: Option<rpi_agent::agent_tool::ToolNamespace>,
     #[serde(default, deserialize_with = "read_field")]
     annotations: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "read_field")]
@@ -92,6 +94,12 @@ impl LiveToolTable {
                 .expect("validated parameters object");
             for (key, value) in [
                 (rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY, def.output_schema),
+                (
+                    "x-rpi-namespace",
+                    def.namespace.map(|namespace| {
+                        serde_json::to_value(namespace).expect("namespace serializes")
+                    }),
+                ),
                 (rpi_plugin_sdk::TOOL_ANNOTATIONS_KEY, def.annotations),
                 (rpi_plugin_sdk::TOOL_SAMPLING_KEY, def.constrained_sampling),
             ] {

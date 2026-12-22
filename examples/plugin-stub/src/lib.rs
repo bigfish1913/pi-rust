@@ -817,7 +817,8 @@ rpi_plugin_sdk::export_plugin!(|api| {
             serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],
                 "x-rpi-output-schema":{"type":"object","properties":{"echo":{"type":"string"}},"required":["echo"]},
                 "x-rpi-annotations":{"readOnlyHint":true,"openWorldHint":false},
-                "x-rpi-constrained-sampling":{"type":"json_schema","strict":"prefer"}}).to_string()
+                "x-rpi-constrained-sampling":{"type":"json_schema","strict":"prefer"},
+                "x-rpi-namespace":{"name":"mcp__fixture","aliases":["fixture"],"description":"Fixture tools"}}).to_string()
         } else {
             r#"{"type":"object","properties":{"text":{"type":"string","description":"The text to echo back."}},"required":["text"]}"#.to_string()
         }),
