@@ -19,9 +19,11 @@ def exercise(runtime, plugin, root):
     provider = {'api': 'openai-completions', 'baseUrl': 'http://127.0.0.1:1/v1',
                 'apiKey': 'offline-fixture', 'models': [{'id': 'local', 'name': 'local'}]}
     (agent / 'models.json').write_text(json.dumps({'providers': {'fixture': provider}}), encoding='utf-8')
+    pending_log = root / 'pending-namespaces.log'
     env = dict(PATH=os.environ['PATH'], HOME=str(root), TMPDIR=str(root),
                RPI_CODING_AGENT_DIR=str(agent), RPI_PLUGIN_STUB_TOOL_CONTRACT='1',
-               RPI_PLUGIN_STUB_LAZY_TOOLS='0')
+               RPI_PLUGIN_STUB_LAZY_TOOLS='0', RPI_PLUGIN_STUB_PENDING_NAMESPACE='1',
+               RPI_PLUGIN_STUB_PENDING_LOG=str(pending_log))
     command = [str(runtime), '--mode', 'rpc', '--no-session', '--no-context-files', '--no-approve',
                '--local-only', '--no-skills', '--no-prompt-templates', '--extension', str(plugin),
                '--tools', 'echo', '--provider', 'fixture', '--model', 'local']
@@ -29,6 +31,7 @@ def exercise(runtime, plugin, root):
     host = resource.Host(command, root, env, timeout=20)
     try:
         host.wait(lambda msg: msg['type'] == 'ready')
+        assert 'mcp__pending' in pending_log.read_text()
 
         def probe(expected_error):
             entry, = host.call('list_session_tools', names=['echo'])['tools']

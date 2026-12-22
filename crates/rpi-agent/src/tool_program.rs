@@ -106,6 +106,7 @@ pub struct ToolProgram {
     reachability: Option<crate::agent_tool::ToolReachability>,
     terminated: AtomicBool,
     progress: Arc<Progress>,
+    pending_namespaces: Arc<Mutex<Option<Arc<dyn Fn() -> serde_json::Value + Send + Sync>>>>,
     pub(crate) signal: CancellationToken,
 }
 impl ToolProgram {
@@ -192,9 +193,23 @@ impl ToolProgram {
                         budget: Mutex::default(),
                     })
                 }),
+            pending_namespaces: previous
+                .as_ref()
+                .map(|p| p.pending_namespaces.clone())
+                .unwrap_or_else(|| Arc::new(Mutex::new(None))),
             signal,
         })
     }
+    pub fn set_pending_namespace_provider(
+        &self,
+        provider: Arc<dyn Fn() -> serde_json::Value + Send + Sync>,
+    ) {
+        *self
+            .pending_namespaces
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(provider);
+    }
+
     pub(crate) fn permits(&self, tool: &dyn crate::AgentTool) -> bool {
         if tool.hidden() || tool.model_only() {
             return false;
@@ -280,9 +295,19 @@ impl ToolProgram {
                 bounded(&json!(all))?;
                 let end = offset.saturating_add(limit).min(all.len());
                 let page = all.get(offset..end).unwrap_or(&[]);
-                Ok(
-                    json!({"protocolVersion":1,"capabilities":{"resultEnvelope":1,"hostAccounting":1,"parentProgress":1,"losslessValues":1,"resultReferences":1,"contentAttachments":1},"tools":page,"nextOffset":if end<all.len(){Some(end)}else{None}}),
-                )
+                let mut response = json!({"protocolVersion":1,"capabilities":{"resultEnvelope":1,"hostAccounting":1,"parentProgress":1,"losslessValues":1,"resultReferences":1,"contentAttachments":1},"tools":page,"nextOffset":if end<all.len(){Some(end)}else{None}});
+                if let Some(provider) = self
+                    .pending_namespaces
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_ref()
+                {
+                    let pending = provider();
+                    if pending.as_array().is_some_and(|items| !items.is_empty()) {
+                        response["pendingNamespaces"] = pending;
+                    }
+                }
+                Ok(response)
             }
             "read_result" => self.read_result(&args),
             "measure_result_content" => self.measure_result_content(&args),

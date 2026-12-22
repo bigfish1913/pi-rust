@@ -64,6 +64,30 @@ fn clear_pending_namespaces(owner: u64) {
         .unwrap_or_else(|error| error.into_inner())
         .remove(&owner);
 }
+
+pub(crate) fn pending_namespaces_for_owner(owner: u64) -> serde_json::Value {
+    let all = pending_namespaces()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(owned) = all.get(&owner) else {
+        return serde_json::json!([]);
+    };
+    let mut list: Vec<_> = owned
+        .values()
+        .filter(|state| state.status == "connecting")
+        .cloned()
+        .collect();
+    list.sort_by(|left, right| {
+        left.namespace["name"]
+            .as_str()
+            .cmp(&right.namespace["name"].as_str())
+    });
+    serde_json::Value::Array(
+        list.into_iter()
+            .filter_map(|state| serde_json::to_value(state).ok())
+            .collect(),
+    )
+}
 thread_local! {
     static CURRENT_INVOCATION: std::cell::RefCell<Option<Arc<ActionBridge>>> = const { std::cell::RefCell::new(None) };
 }
@@ -1124,6 +1148,11 @@ impl ActionBridge {
         let tool_program = rpi_agent::tool_program::current();
         if let Some(program) = &tool_program {
             program.bind_signal(signal.clone());
+            if let Some(owner) = self.plugin_identity.as_ref().map(|(id, _)| *id) {
+                program.set_pending_namespace_provider(Arc::new(move || {
+                    pending_namespaces_for_owner(owner)
+                }));
+            }
         }
         let mut execution_context = rpi_agent::tool_execution_scope::public_execution_context();
         // Released Goal plugins use this field to reject mutations of the

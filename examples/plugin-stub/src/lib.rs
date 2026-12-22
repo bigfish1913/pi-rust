@@ -739,6 +739,29 @@ rpi_plugin_sdk::string_handler! {
 }
 
 rpi_plugin_sdk::export_plugin!(|api| {
+    if std::env::var_os("RPI_PLUGIN_STUB_PENDING_NAMESPACE").is_some() {
+        let namespace = serde_json::json!({"name":"mcp__pending","aliases":["pending"],"description":"Pending fixture"});
+        let result = rpi_plugin_sdk::register_pending_namespace(api, &namespace);
+        if let Some(path) = std::env::var_os("RPI_PLUGIN_STUB_PENDING_LOG") {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap();
+            use std::io::Write;
+            writeln!(
+                file,
+                "{}",
+                result
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|code| format!("error:{code}"))
+            )
+            .unwrap();
+        }
+        if std::env::var_os("RPI_PLUGIN_STUB_PENDING_SETTLE").is_some() {
+            let _ = rpi_plugin_sdk::settle_pending_namespace(api, "mcp__pending", "ready", None);
+        }
+    }
     let contract = std::env::var_os("RPI_PLUGIN_STUB_TOOL_CONTRACT").is_some();
     if contract
         && (rpi_plugin_sdk::register_prepare_arguments(api, prepare_echo, std::ptr::null_mut())
