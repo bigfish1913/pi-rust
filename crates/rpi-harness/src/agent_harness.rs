@@ -3657,6 +3657,37 @@ impl AgentHarness {
         Ok(())
     }
 
+    /// Apply a message_end replacement before the settle barrier persists or
+    /// forwards the message. The replacement must preserve the message role.
+    pub(crate) async fn transform_message_end(
+        &self,
+        message: AgentMessage,
+    ) -> Result<AgentMessage, String> {
+        let hooks = self
+            .inner
+            .lock()
+            .map_err(|_| "harness unavailable")?
+            .provider_hooks
+            .clone();
+        let Some(hooks) = hooks.filter(|hooks| hooks.has_execution_hook("message_end")) else {
+            return Ok(message);
+        };
+        let original_role = message.role();
+        let event = serde_json::json!({"message": serde_json::to_value(&message).map_err(|error| error.to_string())?});
+        let Some(replacement) = hooks
+            .execution_hook("message_end", event, CancellationToken::new())
+            .await?
+        else {
+            return Ok(message);
+        };
+        let replacement: AgentMessage = serde_json::from_value(replacement)
+            .map_err(|_| "message_end returned an invalid message".to_string())?;
+        if replacement.role() != original_role {
+            return Err("message_end cannot change the message role".into());
+        }
+        Ok(replacement)
+    }
+
     /// Install an optional loss-detecting execution observer before exposing a
     /// transport. It is independent of reloadable UI/plugin emitters.
     pub fn set_execution_observer(&self, observer: Option<crate::execution::ExecutionObserver>) {

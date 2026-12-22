@@ -56,6 +56,7 @@ pub(crate) extern "C" fn register(
                 | "before_compact"
                 | "before_provider_request"
                 | "transform_context"
+                | "message_end"
                 | "custom_compaction"
         ) && source_name(kind).is_none()
         {
@@ -223,7 +224,10 @@ pub(crate) async fn apply(
                     if !matches!(
                         (kind, &value),
                         ("before_input", Value::String(_))
-                            | ("before_tool_call" | "transform_context", Value::Object(_))
+                            | (
+                                "before_tool_call" | "transform_context" | "message_end",
+                                Value::Object(_)
+                            )
                     ) {
                         return Err(format!("unsupported replacement for {kind}"));
                     }

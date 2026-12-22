@@ -255,3 +255,14 @@ output tokens and one-hour cache writes cannot exceed total cache writes. Costs
 must be finite and nonnegative. Notes and labels are bounded. The active
 session and lane own the record, so a stale plugin bridge cannot append after
 reload. Older hosts return an unsupported runtime action result.
+
+## message_end replacement
+
+A trusted plugin may register the `message_end` execution hook. The callback
+receives `{kind:"message_end", message:<AgentMessage>}` after the message has
+settled and before the host persists it through the settle barrier. Return
+`{}` to keep the message or `{"action":"replace","value":<AgentMessage>}` to
+replace it. The replacement must keep the same message role. Invalid JSON,
+role changes, stale registrations and cancellation fail closed and leave the
+run's identity barrier incomplete. The hook never changes tool approval,
+`isError`, output Schema validation, or message ordering.
