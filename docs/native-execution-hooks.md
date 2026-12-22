@@ -123,3 +123,73 @@ library suffix in the second argument.
 cargo build --locked -p rpi-cli -p plugin-stub
 python3 -B scripts/native-context-smoke.py target/debug/rpi target/debug/libplugin_stub.dylib
 ```
+
+## Tool declarations and argument preparation
+
+`replace_live_tools` accepts optional `annotations` and `constrainedSampling`
+beside `parameters`. Static tools and single live registrations can use
+`x-rpi-annotations` and `x-rpi-constrained-sampling` at the root of the parameter
+schema. Supply each field only once. Invalid definitions leave a live batch
+unchanged. The host removes these private keywords from provider parameters.
+
+```json
+{
+  "name": "lookup",
+  "description": "Look up an item by key",
+  "parameters": {"type":"object","properties":{"key":{"type":"string"}},"required":["key"]},
+  "annotations": {"readOnlyHint":true,"openWorldHint":false},
+  "constrainedSampling": {"type":"json_schema","strict":"prefer"}
+}
+```
+
+`readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint` are
+optional booleans from the author. Catalogs preserve explicit `false`. They have
+no effect on approval, search, availability or execution. Sampling accepts
+`false`, a JSON schema request (`prefer` or `require`) or a grammar request with
+nonempty `openai_lark` or `openai_regex` variants. The selected provider controls
+which requests it supports. The host still validates input locally.
+
+Register `rpi_plugin_sdk::register_prepare_arguments` once during initialization.
+This callback receives `kind`, `toolName`, `toolCallId` and `value` only for tools
+owned by its registration. Use `toolName` to select the relevant tool. Return
+`{}` to keep the input, `{"action":"replace","value":{"key":"example"}}` to
+supply an object, or a block decision to reject the call. Keep the callback free
+of side effects. Input validation, `before_tool_call` and approval run afterwards.
+The host skips recorded calls. Registering callbacks keeps the library eager.
+
+## Optional outcome changes
+
+`register_tool_outcome` is separate from the existing content redactors. It
+uses the execution hook ABI, just like argument preparation. Hosts predating
+these hooks return `-1` or `2`. Registration alone leaves the callback inactive.
+To allow a trusted plugin to adjust outcomes, put a regular file named
+`plugin-tool-outcomes.json` in the user agent directory and reload resources.
+
+```json
+[
+  {"plugin":"/opt/rpi/plugins/libmeter.so","tool":"lookup","usage":true},
+  {"plugin":"/opt/rpi/plugins/libclassifier.so","tool":"lookup","isError":true}
+]
+```
+
+Each grant matches the transformer library's canonical absolute installation
+path and an exact target tool name. It applies across projects and subsequent
+replacements at that path or tool name. Protect the directory. `isError` can
+change whether a workflow proceeds. `usage` can change recorded accounting.
+Grant each field independently. A malformed or duplicate policy disables this
+channel in the replacement generation. The limits are 128 grants and 64 KiB.
+Shared Host and exact resource sessions do not enable this policy.
+
+The callback receives `kind`, `toolName`, `toolCallId` and only the granted
+fields under `value`. A missing original usage is represented as `null`. Return
+`{}` to continue or `{"action":"replace","value":{"isError":true}}` to patch.
+Usage requires a complete `Usage` object with nonnegative counters up to
+4,294,967,295 and finite nonnegative costs. A malformed or unauthorized patch
+leaves the original outcome unchanged. Callbacks run in registration order.
+The host adds nested costs after these changes. A successful result must still
+pass output schema validation. Failed validation, rejected approvals, replay,
+cancellation and infrastructure failures cannot be reclassified here.
+
+Run `python3 scripts/native-tool-contract-smoke.py <rpi> <plugin-stub>` with
+local builds to exercise preparation, validation, grant activation and revocation
+in a temporary agent directory.

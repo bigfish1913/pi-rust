@@ -50,6 +50,33 @@ impl Default for LiveToolMetadata {
     }
 }
 
+/// Advisory hints supplied by the tool author, never an authorization decision.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolAnnotations {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destructive_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotent_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_world_hint: Option<bool>,
+}
+
+/// Shared public projection for bounded catalogs. Never copy registration handles.
+pub fn catalog_entry(tool: &dyn AgentTool) -> serde_json::Value {
+    let schema = tool.schema();
+    let mut entry = serde_json::json!({"name":schema.name,"description":schema.description,"parameters":schema.parameters});
+    if let Some(output) = tool.output_schema() {
+        entry["outputSchema"] = output.definition().clone();
+    }
+    if let Some(hints) = tool.annotations() {
+        entry["annotations"] = serde_json::json!(hints);
+    }
+    entry
+}
+
 /// A tool the agent can call. Mirrors TS `AgentTool<TParameters, TDetails>`.
 ///
 /// Implementations are `Send + Sync` and conventionally held as
@@ -65,8 +92,18 @@ pub trait AgentTool: Send + Sync {
         None
     }
 
+    fn annotations(&self) -> Option<&ToolAnnotations> {
+        None
+    }
+
     /// Human-readable label for UI display.
     fn label(&self) -> &str;
+
+    /// Host-owned plugin registration used to scope argument preparation.
+    /// Distinct from a live selection's identity and never sent to providers.
+    fn preparation_owner(&self) -> Option<u64> {
+        None
+    }
 
     /// Session-local owner of a dynamically registered tool. A replacement
     /// from the same owner may retain an explicit selection across refreshes.

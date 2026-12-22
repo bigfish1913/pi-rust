@@ -1487,6 +1487,43 @@ async fn prepare_tool_call(
             };
         }
     };
+    let prepared_args = if let Some(hooks) = config
+        .provider_hooks
+        .as_ref()
+        .filter(|h| h.has_execution_hook("prepare_arguments"))
+    {
+        if let Some(owner) = tool.preparation_owner() {
+            let event = serde_json::json!({"owner":owner, "toolName":tool_call.name,
+                "toolCallId":tool_call.id,"value":prepared_args});
+            let prepared = if tool.is_current() && !config.signal.is_cancelled() {
+                hooks
+                    .execution_hook("prepare_arguments", event, config.signal.clone())
+                    .await
+            } else {
+                Err("tool registration retired".into())
+            };
+            match prepared {
+                Ok(value) if tool.is_current() && !config.signal.is_cancelled() => {
+                    value.unwrap_or(prepared_args)
+                }
+                _ => {
+                    return Prepared::Immediate {
+                        result: create_error_tool_result(
+                            &prepared
+                                .err()
+                                .unwrap_or_else(|| "tool registration retired".into()),
+                        ),
+                        is_error: true,
+                        run_result_hooks: true,
+                    }
+                }
+            }
+        } else {
+            prepared_args
+        }
+    } else {
+        prepared_args
+    };
     let mut prepared_tool_call = tool_call.clone();
     prepared_tool_call.arguments = prepared_args;
 
@@ -1783,6 +1820,9 @@ async fn execute_prepared_tool_call(
     .catch_unwind()
     .await;
     accepting_updates.store(false, Ordering::SeqCst);
+    // Only real tool returns can be reclassified. Infrastructure failures,
+    // rejected preparations, cancellation and recorded calls stay authoritative.
+    let returned = matches!(&executed, Ok(Ok(_) | Err(AgentError::StructuredTool(_))));
     let mut outcome = match executed {
         Ok(Ok(result)) => ExecutedToolCallOutcome {
             result,
@@ -1814,6 +1854,50 @@ async fn execute_prepared_tool_call(
         );
     }
     capability.finish().await;
+    let was_error = outcome.is_error;
+    if let Some(schema) = tool.output_schema() {
+        check_tool_output(schema, &mut outcome.result, &mut outcome.is_error, false);
+    }
+    if returned && was_error == outcome.is_error && !config.signal.is_cancelled() {
+        if let Some(hooks) = config
+            .provider_hooks
+            .as_ref()
+            .filter(|h| h.has_execution_hook("tool_outcome"))
+        {
+            let event = serde_json::json!({"toolName":tool_call.name,"toolCallId":tool_call.id,
+                "value":{"isError":outcome.is_error,"usage":outcome.result.usage}});
+            // Ignore a failed optional transformation. Child costs are added
+            // afterwards and cannot be overwritten by a parent callback.
+            match hooks
+                .execution_hook("tool_outcome", event, config.signal.clone())
+                .await
+            {
+                Ok(Some(patch)) if !config.signal.is_cancelled() => {
+                    if let Some(status) = patch["isError"].as_bool() {
+                        outcome.is_error = status;
+                        if was_error && !status {
+                            if let Some(schema) = tool.output_schema() {
+                                check_tool_output(
+                                    schema,
+                                    &mut outcome.result,
+                                    &mut outcome.is_error,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(usage) = patch
+                        .get("usage")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    {
+                        outcome.result.usage = Some(usage);
+                    }
+                }
+                Err(_) => tracing::warn!("discarded unsuccessful tool outcome transform"),
+                _ => (),
+            }
+        }
+    }
     if let Err(error) = capability.merge_accounting(&mut outcome.result) {
         outcome.is_error = true;
         outcome.result.content.push(TextContentOrImage::text(error));
@@ -1827,13 +1911,10 @@ async fn finalize_executed_tool_call(
     assistant_message: &AssistantMessage,
     tool_call: &ToolCall,
     args: &serde_json::Value,
-    mut executed: ExecutedToolCallOutcome,
+    executed: ExecutedToolCallOutcome,
     config: &AgentLoopConfig,
     output_schema: Option<&rpi_ai::schema::ToolOutputSchema>,
 ) -> FinalizedToolCall {
-    if let Some(schema) = output_schema {
-        check_tool_output(schema, &mut executed.result, &mut executed.is_error, false);
-    }
     let can_omit_after_transform = !executed.is_error;
     let mut finalized = finalize_tool_call(
         current_context,

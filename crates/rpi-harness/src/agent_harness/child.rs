@@ -22,6 +22,12 @@ impl rpi_agent::AgentTool for ChildTool {
     fn output_schema(&self) -> Option<&rpi_ai::schema::ToolOutputSchema> {
         self.tool.output_schema()
     }
+    fn annotations(&self) -> Option<&rpi_agent::agent_tool::ToolAnnotations> {
+        self.tool.annotations()
+    }
+    fn preparation_owner(&self) -> Option<u64> {
+        self.tool.preparation_owner()
+    }
     fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
         self.tool.live_metadata()
     }

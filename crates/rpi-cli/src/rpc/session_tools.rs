@@ -148,10 +148,8 @@ impl Calls {
                     if !binding.matches(&tool) {
                         *binding = Binding::new(&tool);
                     }
-                    let mut item = json!({"name":schema.name,"schemaId":binding.id,"parameters":schema.parameters,"description":schema.description});
-                    if let Some(output) = tool.output_schema() {
-                        item["outputSchema"] = output.definition().clone();
-                    }
+                    let mut item = rpi_agent::agent_tool::catalog_entry(tool.as_ref());
+                    item["schemaId"] = json!(binding.id);
                     let bytes = item.to_string().len() + 1;
                     if size + bytes > 56 * 1024 {
                         truncated = true;

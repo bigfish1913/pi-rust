@@ -99,6 +99,7 @@ impl ExtensionProviderHooks {
             && !transforms_prompt
             && snapshot.before_provider_headers().is_empty()
             && snapshot.execution_hooks.is_empty()
+            && snapshot.tool_hooks.is_empty()
         {
             return None;
         }
