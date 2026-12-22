@@ -50,10 +50,17 @@ mod tests {
         assert_eq!(identity(path), path);
         let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
         let dir = exe.parent().unwrap();
-        let alias = dir
-            .join("..")
-            .join(dir.file_name().unwrap())
-            .join(exe.file_name().unwrap());
+        // PathBuf::push normalizes parent components on verbatim Windows paths.
+        // Construct the exact spelling an untrusted JSON caller would provide.
+        let mut raw = dir.as_os_str().to_owned();
+        raw.push(std::path::MAIN_SEPARATOR_STR);
+        raw.push("..");
+        raw.push(std::path::MAIN_SEPARATOR_STR);
+        raw.push(dir.file_name().unwrap());
+        raw.push(std::path::MAIN_SEPARATOR_STR);
+        raw.push(exe.file_name().unwrap());
+        let alias = PathBuf::from(raw);
+        assert_ne!(alias.as_os_str(), exe.as_os_str());
         assert_ne!(identity(&alias), exe);
         assert_eq!(identity(&exe), exe);
     }
