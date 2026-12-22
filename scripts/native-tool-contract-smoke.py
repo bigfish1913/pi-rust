@@ -24,7 +24,8 @@ def exercise(runtime, plugin, root):
                RPI_CODING_AGENT_DIR=str(agent), RPI_PLUGIN_STUB_TOOL_CONTRACT='1',
                RPI_PLUGIN_STUB_LAZY_TOOLS='0', RPI_PLUGIN_STUB_PENDING_NAMESPACE='1',
                RPI_PLUGIN_STUB_PENDING_LOG=str(pending_log))
-    command = [str(runtime), '--mode', 'rpc', '--no-session', '--no-context-files', '--no-approve',
+    sessions = root / 'sessions'
+    command = [str(runtime), '--mode', 'rpc', '--session-dir', str(sessions), '--no-context-files', '--no-approve',
                '--local-only', '--no-skills', '--no-prompt-templates', '--extension', str(plugin),
                '--tools', 'echo', '--provider', 'fixture', '--model', 'local']
     policy = agent / 'plugin-tool-outcomes.json'
@@ -62,6 +63,9 @@ def exercise(runtime, plugin, root):
         host.exit_ok()
     finally:
         host.close()
+    usage_records = [line for path in sessions.rglob('*.jsonl') for line in path.read_text().splitlines()
+                     if '"type":"usage"' in line and '"kind":"plugin"' in line]
+    assert usage_records, 'plugin usage record was not persisted'
 
 
 if __name__ == '__main__':
