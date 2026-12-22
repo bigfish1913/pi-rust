@@ -292,8 +292,10 @@ granting access. Every handler sees the original descriptions.
 
 A description may contain up to 8192 bytes. Invalid targets or fields discard
 the whole patch. Later descriptions override earlier ones and hidden names
-accumulate. Only the outgoing tool list changes. Schemas, system prompt text,
-active selection, ToolProgram access, transcript and approvals are unchanged.
+accumulate. The host regenerates its own default tool hints, guidelines and
+read-dependent skill listing from the final declarations for each request.
+Explicit system prompts and appended user or project instructions are preserved.
+Schemas, active selection, ToolProgram access, transcript and approvals are unchanged.
 `scripts/native-loadout-smoke.py` verifies provider requests and registry state
 with a real native library.
 

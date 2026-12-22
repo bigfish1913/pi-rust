@@ -753,6 +753,9 @@ async fn stream_assistant_response(
             .collect(),
     };
     crate::loadout::prepare(context, config, emit, &mut llm_context).await;
+    if let Some(prompt) = emit.project_tool_prompt(&llm_context.tools) {
+        llm_context.system_prompt = Some(prompt);
+    }
     if let Some(started) = context_build_started {
         diagnostics.context_build_ns = AssistantRequestDiagnostics::elapsed_ns(started);
     }

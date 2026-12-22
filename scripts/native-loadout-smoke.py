@@ -18,6 +18,7 @@ class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
         self.connection.settimeout(5)
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        self.server.prompts.append(resource.text(request["messages"][0]["content"]))
         self.server.requests.append({t['function']['name']: t['function'] for t in request['tools']})
         frame = {'id': 'fixture', 'object': 'chat.completion.chunk', 'model': 'local',
                  'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'done'}, 'finish_reason': 'stop'}]}
@@ -29,7 +30,8 @@ class Provider(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def exercise(args, root, server, invalid):
+def exercise(args, root, server, invalid, explicit=False):
+    server.prompts = []
     server.requests = []
     (root / 'workspace').mkdir()
     agent = root / 'agent'
@@ -46,6 +48,9 @@ def exercise(args, root, server, invalid):
     command = [str(args.runtime.resolve(strict=True)), '--mode', 'rpc', '--no-session', '--no-approve',
                '--no-context-files', '--no-skills', '--no-prompt-templates', '--local-only', '--extension', plugin,
                '--tools', 'echo,read', '--provider', 'fixture', '--model', 'local']
+    command += ['--append-system-prompt', 'Preserve this user appendix.']
+    if explicit:
+        command += ['--system-prompt', 'Custom prompt with read and echo.']
     host = resource.Host(command, root, env, timeout=20)
     try:
         host.wait(lambda msg: msg['type'] == 'ready')
@@ -59,12 +64,26 @@ def exercise(args, root, server, invalid):
             host.call('prompt', message='check declarations')
             host.settlement()
             projected = server.requests[-1]
+            prompt = server.prompts[-1]
+            assert prompt.count('Preserve this user appendix.') == 1, prompt
+            if explicit:
+                assert 'Custom prompt with read and echo.' in prompt and 'Available tools:' not in prompt, prompt
+            else:
+                assert prompt.count('Use echo only when an echo is requested') == 1, prompt
+                assert ('- read ' in prompt) == ('read' in projected), prompt
             active = grant == 'echo' and not invalid
             assert ('read' not in projected) == active, projected
             assert (projected['echo']['description'] == 'runtime echo declaration') == active
             assert projected['echo']['parameters'] == server.requests[0]['echo']['parameters']
             loadout = host.call('get_available_tools')['loadout']
             assert {'read', 'echo'} <= set(loadout['declared']) & set(loadout['callable']), loadout
+        host.call('set_active_tools', tools=['read'])
+        host.call('prompt', message='narrow the selection')
+        host.settlement()
+        assert 'echo' not in server.requests[-1]
+        assert 'Echo the supplied text' not in server.prompts[-1]
+        assert 'Use echo only when an echo is requested' not in server.prompts[-1]
+        assert 'Preserve this user appendix.' in server.prompts[-1]
         host.call('stop')
         host.exit_ok()
     finally:
@@ -80,9 +99,9 @@ if __name__ == '__main__':
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            for invalid in (False, True):
+            for invalid, explicit in [(False, False), (True, False), (False, True)]:
                 with tempfile.TemporaryDirectory() as tmp:
-                    exercise(args, Path(tmp).resolve(), server, invalid)
+                    exercise(args, Path(tmp).resolve(), server, invalid, explicit)
         finally:
             server.shutdown()
             thread.join(timeout=5)

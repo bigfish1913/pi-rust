@@ -181,6 +181,7 @@ enum FinalAssistantBarrier {
 /// What a settle observer needs to know about the run it is watching. Shared
 /// with the run loop, which owns the retry counter.
 pub struct SettleState {
+    pub(crate) tool_prompt: std::sync::OnceLock<crate::agent_harness::ToolPromptGenerator>,
     /// Index of the next loop message, in `new_messages` order. Advanced by
     /// `MessageStart` so a commit can name the index it persisted.
     seen: AtomicUsize,
@@ -242,6 +243,7 @@ impl SettleState {
         tool_replays: BTreeMap<String, ToolReplay>,
     ) -> Self {
         Self {
+            tool_prompt: Default::default(),
             seen: AtomicUsize::new(0),
             attempt: AtomicU32::new(0),
             retry_enabled,
@@ -1237,6 +1239,11 @@ impl SettlingEmitter {
 }
 
 impl AgentEmitter for SettlingEmitter {
+    fn project_tool_prompt(&self, tools: &[rpi_ai::types::Tool]) -> Option<String> {
+        let generate = self.state.tool_prompt.get()?;
+        let names = tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+        Some(generate(&names))
+    }
     fn loadout_registry(&self) -> Option<(Vec<Arc<dyn rpi_agent::AgentTool>>, bool)> {
         let snapshot = self.harness.tool_registry_snapshot().ok()?;
         Some((snapshot.loadout.registered, snapshot.follows_registry))

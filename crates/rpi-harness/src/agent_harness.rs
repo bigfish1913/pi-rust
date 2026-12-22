@@ -801,10 +801,15 @@ pub struct ToolRegistrySnapshot {
     pub loadout: rpi_agent::ToolLoadout,
 }
 
+/// Installed only for a host-generated scaffold. It receives model-visible
+/// names and never sees credentials or plugin-provided executable code.
+pub type ToolPromptGenerator = Arc<dyn Fn(&[String]) -> String + Send + Sync>;
+
 /// Shared mutable state. Cloned out (field-by-field) at the start of each
 /// operation so the loop sees a consistent snapshot; setters replace fields
 /// in place.
 struct HarnessInner {
+    tool_prompt_generator: Option<ToolPromptGenerator>,
     // The final harness owner cancels children even if weak runtime bindings
     // still retain the public session/event facades.
     child_scope: Arc<Mutex<CancellationToken>>,
@@ -1352,6 +1357,7 @@ impl AgentHarness {
 
         let child_scope = Arc::new(Mutex::new(CancellationToken::new()));
         let inner = HarnessInner {
+            tool_prompt_generator: None,
             child_scope: child_scope.clone(),
             execution_observer: None,
             execution_scope: None,
@@ -3363,6 +3369,10 @@ impl AgentHarness {
         Ok(())
     }
 
+    pub fn set_tool_prompt_generator(&self, generator: Option<ToolPromptGenerator>) {
+        self.inner.lock().unwrap().tool_prompt_generator = generator;
+    }
+
     /// Opt into rendering plugin hints only with a host-generated base prompt.
     pub fn enable_live_prompts(&self, enabled: bool) {
         self.inner.lock().unwrap().live_prompts = enabled;
@@ -3408,6 +3418,26 @@ impl AgentHarness {
         live_prompts: bool,
         continue_live_selections: &[LiveSelectionContinuation],
     ) -> HarnessResult<()> {
+        self.install_tool_prompt(
+            tools,
+            active_names,
+            system_prompt,
+            live_prompts,
+            continue_live_selections,
+            None,
+        )
+        .await
+    }
+
+    pub async fn install_tool_prompt(
+        &self,
+        tools: Vec<HarnessTool>,
+        active_names: Option<Vec<String>>,
+        system_prompt: Option<String>,
+        live_prompts: bool,
+        continue_live_selections: &[LiveSelectionContinuation],
+        generator: Option<ToolPromptGenerator>,
+    ) -> HarnessResult<()> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err(HarnessError::closed());
@@ -3432,6 +3462,7 @@ impl AgentHarness {
         }
         inner.system_prompt = system_prompt;
         inner.live_prompts = live_prompts;
+        inner.tool_prompt_generator = generator;
         drop(inner);
         drop(retired);
         Ok(())
@@ -3745,7 +3776,35 @@ impl AgentHarness {
         if inner.closed {
             return Err(HarnessError::closed());
         }
-        Ok(inner.live_prompt())
+        let Some(generate) = inner
+            .tool_prompt_generator
+            .clone()
+            .filter(|_| inner.live_prompts)
+        else {
+            return Ok(inner.live_prompt());
+        };
+        let active = inner.effective_tool_names();
+        let tools = inner.tools.clone();
+        drop(inner);
+        let names: Vec<_> = tools
+            .iter()
+            .filter(|t| {
+                active.contains(&t.tool.schema().name)
+                    && !t.tool.hidden()
+                    && !t.tool.codemode_only()
+                    && !discovery::deferred(t)
+                    && t.tool.is_current()
+            })
+            .map(|t| t.tool.schema().name.clone())
+            .collect();
+        let mut base = generate(&names);
+        discovery::append_prompt(
+            &mut base,
+            tools
+                .iter()
+                .filter(|t| names.contains(&t.tool.schema().name)),
+        );
+        Ok(Some(base))
     }
 
     // ---- B5d: reload mutation setters -------------------------------------
@@ -3777,6 +3836,7 @@ impl AgentHarness {
         }
         inner.system_prompt = prompt;
         inner.live_prompts = false;
+        inner.tool_prompt_generator = None;
         Ok(())
     }
 
@@ -5005,6 +5065,7 @@ impl AgentHarness {
             thinking_level: inner.model.clamp_thinking_level(inner.thinking_level),
             active_tool_names: inner.effective_tool_names(),
             live_prompts: inner.live_prompts,
+            tool_prompt_generator: inner.tool_prompt_generator.clone(),
             tools: inner.tools.clone(),
             system_prompt: inner.system_prompt.clone(),
             client_prompt_append: inner.client_prompt_append.clone(),
@@ -6299,6 +6360,33 @@ impl AgentHarness {
                 })
                 .collect(),
         ));
+        // Freeze the generated scaffold and live bindings with this run. Never
+        // re-read a different session's registry while preparing a request.
+        if let Some(generate) = snap
+            .tool_prompt_generator
+            .clone()
+            .filter(|_| snap.live_prompts)
+        {
+            let resources = snap.resources.clone();
+            let client = snap.client_prompt_append.clone();
+            let live: Vec<_> = snap
+                .tools
+                .iter()
+                .filter(|t| t.tool.live_metadata().is_some())
+                .cloned()
+                .collect();
+            let _ = settle_state.tool_prompt.set(Arc::new(move |names| {
+                let base = generate(names);
+                let mut prompt =
+                    Self::compose_prompt(Some(&base), client.as_deref(), &resources, names);
+                discovery::append_prompt(
+                    &mut prompt,
+                    live.iter()
+                        .filter(|t| names.contains(&t.tool.schema().name)),
+                );
+                prompt
+            }));
+        }
         // A deferred poll's assistant is already history, but this fresh run
         // has not observed its MessageEnd. Seed call registrations from the
         // durable source entry, never by searching for matching text/content
@@ -7272,6 +7360,7 @@ struct ConfigSnapshot {
     model: Model,
     thinking_level: ThinkingLevel,
     active_tool_names: Vec<String>,
+    tool_prompt_generator: Option<ToolPromptGenerator>,
     live_prompts: bool,
     tools: Vec<HarnessTool>,
     system_prompt: Option<String>,
