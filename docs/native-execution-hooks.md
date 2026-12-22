@@ -223,3 +223,21 @@ A declared list narrows only nested ToolProgram admission. It does not grant
 permissions, activate a tool, bypass approvals, or override session and live
 tool revocation. Hidden and model-only tools remain unavailable. Names are
 matched exactly and the declaration is limited to 256 names of 200 bytes each.
+
+## Pending namespaces
+
+A plugin that connects to an external tool service asynchronously can publish a
+namespace before its tools are ready through the appended runtime actions.
+`rpi_plugin_sdk::register_pending_namespace` accepts the same namespace object
+used by tool contracts and returns a generation. When connection completes,
+call `settle_pending_namespace(name, "ready", None)`. A failed connection uses
+`"failed"` and a bounded error message. `get_pending_namespaces` returns only
+connecting namespaces owned by the current plugin registration.
+
+The pending state is registration-scoped and is removed when the plugin bridge
+is invalidated or reloaded. A tool callback, child invocation, and unrelated
+plugin cannot register or settle another plugin's namespace. The actions are
+appended runtime IDs, so older hosts return an unsupported action result and
+remain ABI compatible. This first host slice exposes the state to trusted
+extension code. CodeMode waiting and UI presentation consume the pending list
+in a follow-up integration once the client has a stable catalog revision.

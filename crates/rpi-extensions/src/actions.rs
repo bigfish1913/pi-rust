@@ -44,6 +44,26 @@ static BRIDGES: OnceLock<Mutex<HashMap<usize, RegistryEntry>>> = OnceLock::new()
 fn bridges() -> &'static Mutex<HashMap<usize, RegistryEntry>> {
     BRIDGES.get_or_init(Mutex::default)
 }
+
+#[derive(Clone, serde::Serialize)]
+struct PendingNamespaceState {
+    namespace: serde_json::Value,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    generation: u64,
+}
+static PENDING_NAMESPACES: OnceLock<Mutex<HashMap<u64, HashMap<String, PendingNamespaceState>>>> =
+    OnceLock::new();
+fn pending_namespaces() -> &'static Mutex<HashMap<u64, HashMap<String, PendingNamespaceState>>> {
+    PENDING_NAMESPACES.get_or_init(Mutex::default)
+}
+fn clear_pending_namespaces(owner: u64) {
+    pending_namespaces()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(&owner);
+}
 thread_local! {
     static CURRENT_INVOCATION: std::cell::RefCell<Option<Arc<ActionBridge>>> = const { std::cell::RefCell::new(None) };
 }
@@ -1475,6 +1495,9 @@ impl ActionBridge {
     /// the old `user_data` pointer fail fast with a staleness error instead of
     /// driving the swapped-out session. Idempotent.
     pub fn invalidate(&self) {
+        if let Some((owner, _)) = &self.plugin_identity {
+            clear_pending_namespaces(*owner);
+        }
         self.seal_live_tools();
         let owners = {
             let owners = self
@@ -1699,6 +1722,90 @@ pub fn reload_callback_from_mailbox(
 /// host-only path.
 /// The mailbox-only `RelayUiDialog` action.
 ///
+fn handle_pending_namespace_action(
+    bridge: &Arc<ActionBridge>,
+    action: RuntimeActionId,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let owner = bridge
+        .plugin_identity
+        .as_ref()
+        .map(|(id, _)| *id)
+        .ok_or("plugin registration required")?;
+    if bridge.invocation.is_some() || !bridge.is_active() {
+        return Err("pending namespace action requires an active plugin registration".into());
+    }
+    let mut all = pending_namespaces()
+        .lock()
+        .map_err(|_| "pending namespace state unavailable")?;
+    let owned = all.entry(owner).or_default();
+    match action {
+        RuntimeActionId::RegisterPendingNamespace => {
+            let namespace = args
+                .get("namespace")
+                .cloned()
+                .ok_or("namespace is required")?;
+            let name = namespace
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("namespace.name is required")?
+                .to_owned();
+            let namespace: rpi_agent::ToolNamespace =
+                serde_json::from_value(namespace).map_err(|_| "invalid namespace")?;
+            namespace.validate()?;
+            let generation = owned
+                .get(&name)
+                .map_or(1, |state| state.generation.saturating_add(1));
+            owned.insert(
+                name.clone(),
+                PendingNamespaceState {
+                    namespace: serde_json::to_value(namespace)
+                        .map_err(|_| "namespace encoding failed")?,
+                    status: "connecting".into(),
+                    error: None,
+                    generation,
+                },
+            );
+            Ok(serde_json::json!({"namespace":name,"status":"connecting","generation":generation}))
+        }
+        RuntimeActionId::SettlePendingNamespace => {
+            let name = args
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("name is required")?;
+            let state = owned.get_mut(name).ok_or("unknown pending namespace")?;
+            let status = args
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("status is required")?;
+            if !matches!(status, "ready" | "failed") {
+                return Err("status must be ready or failed".into());
+            }
+            state.status = status.into();
+            state.error = args
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .map(|error| error.chars().take(2048).collect());
+            Ok(serde_json::to_value(state.clone())
+                .map_err(|_| "pending namespace encoding failed")?)
+        }
+        RuntimeActionId::GetPendingNamespaces => {
+            let mut list: Vec<_> = owned
+                .values()
+                .filter(|state| state.status == "connecting")
+                .cloned()
+                .collect();
+            list.sort_by(|left, right| {
+                left.namespace["name"]
+                    .as_str()
+                    .cmp(&right.namespace["name"].as_str())
+            });
+            Ok(serde_json::json!({"namespaces":list}))
+        }
+        _ => Err("unsupported pending namespace action".into()),
+    }
+}
+
 /// Split out so the trampoline can run it on a plain thread instead of a Tokio
 /// worker (see the `RelayUiDialog` arm at the spawn site).
 fn dispatch_relay_ui_dialog(
@@ -1782,6 +1889,11 @@ async fn dispatch(
         RuntimeActionId::GetSessionBranch => host.get_session_branch(args).await,
         RuntimeActionId::GetContextUsage => host.get_context_usage(args).await,
         RuntimeActionId::GetExecutionContext => host.get_execution_context(args).await,
+        RuntimeActionId::RegisterPendingNamespace
+        | RuntimeActionId::SettlePendingNamespace
+        | RuntimeActionId::GetPendingNamespaces => {
+            Err("pending namespace action requires a plugin bridge".into())
+        }
         RuntimeActionId::ToolProgram => Err("ToolProgram requires a live invocation bridge".into()),
         RuntimeActionId::IndependentRun => Err("IndependentRun requires a plugin bridge".into()),
         RuntimeActionId::SideQuestion => Err("SideQuestion requires a plugin bridge".into()),
@@ -1953,7 +2065,14 @@ fn run_action(
     let editor_text = bridge.editor_text.clone();
     let reload_cb = bridge.reload.clone();
     let execution_context = bridge.execution_context.clone();
-    if action == RuntimeActionId::StdioLifecycle {
+    if matches!(
+        action,
+        RuntimeActionId::RegisterPendingNamespace
+            | RuntimeActionId::SettlePendingNamespace
+            | RuntimeActionId::GetPendingNamespaces
+    ) {
+        let _ = tx.send(handle_pending_namespace_action(&bridge, action, args));
+    } else if action == RuntimeActionId::StdioLifecycle {
         let result = bridge.stdio.handle(
             bridge.plugin_identity.as_ref().map_or(0, |(id, _)| *id),
             args,
@@ -2270,10 +2389,21 @@ mod tests {
             RuntimeActionId::try_from(35),
             Ok(RuntimeActionId::GetContextUsage)
         );
+        assert_eq!(
+            RuntimeActionId::try_from(36),
+            Ok(RuntimeActionId::RegisterPendingNamespace)
+        );
+        assert_eq!(
+            RuntimeActionId::try_from(37),
+            Ok(RuntimeActionId::SettlePendingNamespace)
+        );
+        assert_eq!(
+            RuntimeActionId::try_from(38),
+            Ok(RuntimeActionId::GetPendingNamespaces)
+        );
         assert!(
-            RuntimeActionId::try_from(36).is_err(),
-            "a new RuntimeActionId was added: re-verify that host-only child-agent control \
-             (un-owner-scoped roster/stop) is still unreachable from the plugin ABI"
+            RuntimeActionId::try_from(39).is_err(),
+            "host-only child-agent control remains unreachable from the plugin ABI"
         );
     }
 

@@ -1367,6 +1367,12 @@ pub enum RuntimeActionId {
     /// Read the current main session context estimate, window and compaction
     /// settings. Accepts `{}`. No messages, credentials or control handles.
     GetContextUsage = 35,
+    /// Register a namespace that is connecting. Returns `{namespace, status, generation}`.
+    RegisterPendingNamespace = 36,
+    /// Settle a pending namespace with `{name, status:"ready"|"failed", error?}`.
+    SettlePendingNamespace = 37,
+    /// Read pending namespaces owned by the current plugin registration.
+    GetPendingNamespaces = 38,
 }
 
 /// Error returned when a plugin passes a numeric runtime-action id that this
@@ -1422,6 +1428,9 @@ impl TryFrom<u32> for RuntimeActionId {
             33 => Ok(Self::IndependentRun),
             34 => Ok(Self::UiNotify),
             35 => Ok(Self::GetContextUsage),
+            36 => Ok(Self::RegisterPendingNamespace),
+            37 => Ok(Self::SettlePendingNamespace),
+            38 => Ok(Self::GetPendingNamespaces),
             other => Err(UnknownRuntimeActionId(other)),
         }
     }
@@ -1470,6 +1479,9 @@ impl RuntimeActionId {
         Self::IndependentRun,
         Self::UiNotify,
         Self::GetContextUsage,
+        Self::RegisterPendingNamespace,
+        Self::SettlePendingNamespace,
+        Self::GetPendingNamespaces,
     ];
 
     /// The highest defined action id.
@@ -2357,6 +2369,55 @@ pub fn register_tool_outcome(
     data: *mut c_void,
 ) -> i32 {
     register_execution_hook(api, "tool_outcome", handler, data)
+}
+
+/// Declare a namespace whose tools are still connecting. The declaration is
+/// owned by this plugin registration and disappears on reload.
+pub fn register_pending_namespace(
+    api: &PluginApi,
+    namespace: &serde_json::Value,
+) -> Result<serde_json::Value, i32> {
+    let payload = serde_json::json!({"namespace":namespace});
+    let (rc, text) = call_action!(
+        api,
+        RuntimeActionId::RegisterPendingNamespace,
+        &payload.to_string()
+    );
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+
+/// Mark a pending namespace ready or failed.
+pub fn settle_pending_namespace(
+    api: &PluginApi,
+    name: &str,
+    status: &str,
+    error: Option<&str>,
+) -> Result<serde_json::Value, i32> {
+    let mut payload = serde_json::json!({"name":name,"status":status});
+    if let Some(error) = error {
+        payload["error"] = serde_json::Value::String(error.into());
+    }
+    let (rc, text) = call_action!(
+        api,
+        RuntimeActionId::SettlePendingNamespace,
+        &payload.to_string()
+    );
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+
+/// Read pending namespaces for this plugin registration.
+pub fn get_pending_namespaces(api: &PluginApi) -> Result<serde_json::Value, i32> {
+    let (rc, text) = call_action!(api, RuntimeActionId::GetPendingNamespaces, "{}");
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
 }
 
 /// Supply request-local system text from a named context source. The callback
@@ -3340,7 +3401,10 @@ mod tests {
         assert_eq!(u32::from(RuntimeActionId::IndependentRun), 33);
         assert_eq!(u32::from(RuntimeActionId::UiNotify), 34);
         assert_eq!(u32::from(RuntimeActionId::GetContextUsage), 35);
-        assert_eq!(RuntimeActionId::MAX, 35);
+        assert_eq!(u32::from(RuntimeActionId::RegisterPendingNamespace), 36);
+        assert_eq!(u32::from(RuntimeActionId::SettlePendingNamespace), 37);
+        assert_eq!(u32::from(RuntimeActionId::GetPendingNamespaces), 38);
+        assert_eq!(RuntimeActionId::MAX, 38);
         // One past the highest defined id is rejected (nothing is silently
         // accepted), and so is the u32 ceiling.
         let one_past_last = RuntimeActionId::MAX + 1;
