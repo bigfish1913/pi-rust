@@ -260,8 +260,79 @@ then stores a branch-scoped usage record with the supplied `kind`, optional
 provider/model and note. The record does not start a run, change the transcript,
 or alter the current assistant usage.
 
-Counters are nonnegative and limited to `u32::MAX`. Reasoning cannot exceed
-output tokens and one-hour cache writes cannot exceed total cache writes. Costs
-must be finite and nonnegative. Notes and labels are bounded. The active
-session and lane own the record, so a stale plugin bridge cannot append after
-reload. Older hosts return an unsupported runtime action result.
+
+Supply `kind` (1–64 bytes), a complete `Usage`, and optional `provider`, `model`
+and `note` strings of at most 1024 bytes each. Counters are nonnegative and
+limited to `u32::MAX`. Reasoning tokens and one-hour writes are subsets of
+output and cache writes. Costs must be finite and nonnegative. Do not retry
+an uncertain write automatically.
+
+## message_end replacement
+
+A trusted plugin can register `message_end` to edit unsigned text in a new
+assistant message or tool result. It receives `{kind:"message_end", message:<AgentMessage>}`.
+Return `{}` to keep the current message or `{"action":"replace","value":<AgentMessage>}`
+with the edited text. Each handler sees the preceding accepted edit. Invalid
+edits are discarded and the original operation continues. Cancellation drops
+late replies. Existing input entries and injected messages keep their own
+persistence and delivery rules.
+
+The role, block order, tool calls and arguments, provider signatures, result
+identity, details, usage, status and other metadata must remain unchanged.
+The loop uses the accepted message for `message_end`, turn history, the next
+request and the session journal. Streaming deltas, `after_response` and
+`tool_execution_end` still expose the original values. This hook cannot redact
+data already sent to a stream consumer. Run `scripts/native-message-end-smoke.py`
+with the CLI and plugin-stub library paths to check both edits and rejection.
+
+## session_compact_failed
+
+The `session_compact_failed` execution hook is an observation event emitted by
+the host after a manual compaction failure. Its payload includes `reason`,
+`errorMessage`, `aborted`, `willRetry` and `fromExtension`. The callback result
+is ignored. A failed observer cannot change the compaction outcome or revive a
+cancelled operation. The event is stale-safe and uses the same registration
+lifetime and blocking callback limits as the other execution hooks.
+
+## Effective settings and capabilities
+
+With the SDK's `json` feature, `get_settings(api)` returns the active model,
+thinking level, tools, effective compaction settings, project resource and
+startup approval state, and session mode flags. The response omits raw CLI
+flags, provider credentials, headers, endpoints and storage directories.
+`get_capabilities(api)` reports the supported action IDs, model modalities and
+limits, and the current registration's `execGranted` and `appendUsageGranted`.
+Action availability alone grants no access. Older hosts return status 2 for
+unknown action IDs.
+
+## Host exec
+
+`rpi_plugin_sdk::exec` requires an explicit grant in `plugin-exec.json` in the
+user agent directory. Use canonical absolute paths for both the loaded plugin
+and the executable. The action accepts the same absolute executable path.
+
+```json
+[{"plugin":"/opt/rpi/plugins/libexample.so","commands":["/usr/bin/printf"]}]
+```
+
+The host passes an argument vector directly to the program, without shell
+interpolation or inherited process environment. The working directory defaults
+to the workspace. Relative paths resolve inside it. The host checks the resolved
+directory again after the Bash tool policy and approval gate. Windows requires
+an `.exe`. Granting an interpreter or a general-purpose tool can allow arbitrary
+commands. A cwd restriction does not sandbox filesystem access. Only install
+trusted native libraries and protect the authorized executable paths.
+
+Requests accept at most 128 arguments of 4096 bytes each. Execution has a
+30-second default deadline, up to 120 seconds. Each output stream has a 1 MiB
+limit. Cancellation and overflow terminate the child through the normal host
+process cleanup path. Nonzero exits return `stdout`, `stderr`, `code`,
+`exitCode` and `killed`. Timeouts and cancellation report errors. Effects of a
+started command can survive failure.
+
+Both permission files are user-only regular files of at most 64 KiB with up to
+128 grants. Reload resources to apply changes or revoke a grant. A malformed
+policy leaves its channel disabled in the new generation. Exact and shared
+Host sessions do not activate these grants. The SDK keeps the existing C ABI
+layout. The new actions use IDs 39 through 42.
+
