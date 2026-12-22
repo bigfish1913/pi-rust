@@ -72,6 +72,7 @@ impl ExtensionSession {
         let mut seen = HashSet::new();
         let mut routes = Vec::new();
         for grant in grants {
+            let plugin = crate::grant_path::identity(&grant.plugin);
             if !grant.plugin.is_absolute()
                 || grant.tool.is_empty()
                 || grant.tool.len() > 200
@@ -80,14 +81,12 @@ impl ExtensionSession {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
                 || !(grant.is_error || grant.usage)
-                || !seen.insert((&grant.plugin, &grant.tool))
+                || !seen.insert((plugin.clone(), &grant.tool))
             {
                 return Err("invalid or duplicate tool outcome grant".into());
             }
             if let Some(owner) = self.routable_plugins().find_map(|(path, bridge)| {
-                (path == grant.plugin)
-                    .then(|| bridge.live_tool_owner())
-                    .flatten()
+                (path == plugin).then(|| bridge.live_tool_owner()).flatten()
             }) {
                 if snapshot
                     .tool_hooks

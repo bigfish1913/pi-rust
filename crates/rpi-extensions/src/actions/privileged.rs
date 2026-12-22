@@ -36,6 +36,7 @@ fn validate(grants: Vec<PluginGrant>) -> Result<HashMap<PathBuf, HashSet<PathBuf
         }
         let mut programs = HashSet::new();
         for program in grant.commands {
+            let program = crate::grant_path::identity(&program);
             if !program.is_absolute()
                 || program.to_str().is_none_or(|name| name.len() > 4096)
                 || program.canonicalize().ok().as_ref() != Some(&program)
@@ -45,7 +46,10 @@ fn validate(grants: Vec<PluginGrant>) -> Result<HashMap<PathBuf, HashSet<PathBuf
                 return Err("exec grants require unique canonical executable paths".into());
             }
         }
-        if checked.insert(grant.plugin, programs).is_some() {
+        if checked
+            .insert(crate::grant_path::identity(&grant.plugin), programs)
+            .is_some()
+        {
             return Err("duplicate plugin exec grant".into());
         }
     }
@@ -75,7 +79,7 @@ impl ExtensionSession {
         if paths.len() > 128
             || paths
                 .iter()
-                .any(|p| !p.is_absolute() || !seen.insert(p.as_path()))
+                .any(|p| !p.is_absolute() || !seen.insert(crate::grant_path::identity(p)))
         {
             return Err("expected unique absolute plugin paths".into());
         }
@@ -130,13 +134,18 @@ impl ActionBridge {
             }
             RuntimeActionId::Exec => {
                 let command = args["command"].as_str().ok_or("missing executable")?;
-                if !permissions
+                let requested = std::path::Path::new(command);
+                let command = permissions
                     .programs
                     .get()
-                    .is_some_and(|paths| paths.contains(std::path::Path::new(command)))
-                {
-                    return Err("host exec is not authorized for this plugin".into());
-                }
+                    .and_then(|paths| {
+                        paths
+                            .iter()
+                            .find(|allowed| crate::grant_path::matches(allowed, requested))
+                    })
+                    .ok_or("host exec is not authorized for this plugin")?;
+                // Approval and spawning always use the exact path from the grant.
+                args["command"] = json!(command);
                 let cancel = permissions.cancel.child_token();
                 let invocation = self
                     .invocation

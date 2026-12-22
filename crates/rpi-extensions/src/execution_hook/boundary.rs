@@ -20,13 +20,13 @@ impl ExtensionSession {
         if paths.len() > 32
             || paths
                 .iter()
-                .any(|p| !p.is_absolute() || !seen.insert(p.as_path()))
+                .any(|p| !p.is_absolute() || !seen.insert(crate::grant_path::identity(p)))
         {
             return Err("expected up to 32 unique absolute plugin paths".into());
         }
         let owners: HashSet<_> = self
             .routable_plugins()
-            .filter(|(path, _)| seen.contains(path))
+            .filter(|(path, _)| seen.contains(*path))
             .filter_map(|(_, bridge)| bridge.live_tool_owner())
             .collect();
         let handlers = snapshot
