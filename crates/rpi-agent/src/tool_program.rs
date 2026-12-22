@@ -58,6 +58,17 @@ pub fn nested_parent() -> Option<NestedParent> {
 pub fn current() -> Option<Arc<ToolProgram>> {
     CURRENT.try_with(Clone::clone).ok()
 }
+/// True only for the selected root call while executing its driver. Direct
+/// controller and nested requests have their own independent admission checks.
+pub fn is_model_invocation(name: &str) -> bool {
+    CURRENT
+        .try_with(|program| {
+            program.ancestors.len() == 1
+                && program.ancestors[0] == name
+                && !program.signal.is_cancelled()
+        })
+        .unwrap_or(false)
+}
 /// True only inside the selected native child of a host-recognized CodeMode entry.
 /// An ordinary program calling CodeMode cannot delegate this privilege.
 pub fn is_codemode_child(name: &str) -> bool {

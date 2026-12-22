@@ -1276,6 +1276,14 @@ pub async fn run_direct_tool(
     call: ToolCall,
     config: &AgentLoopConfig,
 ) -> Result<(AgentToolResult, bool), AgentError> {
+    if tool.exposure() != crate::LiveToolExposure::Direct
+        || tool.is_codemode_entry()
+        || !tool.is_current()
+    {
+        return Err(AgentError::State(
+            "tool is unavailable for direct execution".into(),
+        ));
+    }
     let mut message = AssistantMessage::empty(
         config.model.api.clone(),
         &config.model.provider,

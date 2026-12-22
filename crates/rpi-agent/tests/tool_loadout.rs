@@ -1,3 +1,4 @@
+mod common;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -128,4 +129,37 @@ fn loadout_separates_registered_callable_and_declared_tools() {
     assert_eq!(loadout.prompt_guidelines("direct"), Vec::<String>::new());
     assert!(ToolReachability::Names(vec!["direct".into()]).permits("direct"));
     assert!(!ToolReachability::Names(vec!["direct".into()]).permits("code"));
+}
+
+#[tokio::test]
+async fn controller_entrypoint_cannot_impersonate_a_model_or_search() {
+    use rpi_ai::types::{ToolCall, ToolCallType};
+    for exposure in [
+        LiveToolExposure::Hidden,
+        LiveToolExposure::ModelOnly,
+        LiveToolExposure::Deferred,
+        LiveToolExposure::CodeMode,
+        LiveToolExposure::Direct,
+    ] {
+        let call = ToolCall {
+            kind: ToolCallType,
+            id: "c".into(),
+            name: "echo".into(),
+            arguments: json!({}),
+            thought_signature: None,
+            namespace: None,
+            recorded: None,
+        };
+        let result = rpi_agent::agent_loop::run_direct_tool(
+            fixture("echo", exposure),
+            call,
+            &common::base_config(),
+        )
+        .await;
+        assert_eq!(
+            result.is_ok(),
+            exposure == LiveToolExposure::Direct,
+            "{exposure:?}"
+        );
+    }
 }

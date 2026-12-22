@@ -207,9 +207,12 @@ while active and excludes nested and controller tool calls. `hidden` stays regis
 host integrations and is omitted from provider, search, and model execution
 paths. None of these modes grants access or bypasses approval.
 
-The tool catalog reports `modelOnly` and `hidden` for controllers. Catalog
-selection and execution still recheck the current registration. A replacement
-or reload cannot turn an old hidden or model-only binding into a callable one.
+`get_available_tools` reports each exposure in its metadata catalog. Hidden
+tools stay in the registered set. Selecting a hidden name fails without changing
+the selection. Only direct tools can receive a Session Tool binding. The
+`scripts/native-exposure-smoke.py` fixture checks all five exposures on both
+static and live registrations, including the actual native callback, search,
+provider declarations and the optional CodeMode catalog.
 
 ## Declarative tool presentation
 

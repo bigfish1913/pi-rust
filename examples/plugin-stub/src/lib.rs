@@ -131,7 +131,7 @@ rpi_plugin_sdk::execute_handler! {
                 match op {
                     "batch" | "clear_batch" => {
                         let definitions = if op == "batch" {
-                            vec![serde_json::json!({"name":"live_echo","description":"Dynamic echo","parameters":{"type":"object"},"renderer":{"renderCall":{"label":"Dynamic input","fields":["text"]},"renderResult":{"label":"Dynamic reply"}},"promptSnippet":"Echo a live value","promptGuidelines":["Use live echo carefully","Use live echo carefully"]}),
+                            vec![serde_json::json!({"name":"live_echo","description":"Dynamic echo","parameters":{"type":"object"},"exposure":std::env::var("RPI_PLUGIN_STUB_LIVE_EXPOSURE").unwrap_or_else(|_|"direct".into()),"renderer":{"renderCall":{"label":"Dynamic input","fields":["text"]},"renderResult":{"label":"Dynamic reply"}},"promptSnippet":"Echo a live value","promptGuidelines":["Use live echo carefully","Use live echo carefully"]}),
                                  serde_json::json!({"name":"live_peer","description":"Dynamic peer","parameters":{"type":"object"},"defaultActive":false,"promptSnippet":"Opt-in peer"})]
                         } else { Vec::new() };
                         let remove=if op=="clear_batch" {tokens.as_slice()} else {&[]};
@@ -963,17 +963,21 @@ rpi_plugin_sdk::export_plugin!(|api| {
         description: StbString::from_string(
             "Echoes back the provided text (a B2 ABI smoke-test tool).".to_string(),
         ),
-        parameters: StbString::from_string(if contract {
-            serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],
+        parameters: StbString::from_string(
+            if let Ok(exposure) = std::env::var("RPI_PLUGIN_STUB_STATIC_EXPOSURE") {
+                serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-exposure":exposure}).to_string()
+            } else if contract {
+                serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],
                 "x-rpi-output-schema":{"type":"object","properties":{"echo":{"type":"string"}},"required":["echo"]},
                 "x-rpi-annotations":{"readOnlyHint":true,"openWorldHint":false},
                 "x-rpi-constrained-sampling":{"type":"json_schema","strict":"prefer"},
                 "x-rpi-namespace":{"name":"mcp__fixture","aliases":["fixture"],"description":"Fixture tools"},
                 "x-rpi-renderer":{"renderShell":"self","renderCall":{"label":"Echo input","fields":["text"]},"renderResult":{"label":"Echo reply"}},
                 "x-rpi-reaches-tools":["echo"]}).to_string()
-        } else {
-            r#"{"type":"object","properties":{"text":{"type":"string","description":"The text to echo back."}},"required":["text"]}"#.to_string()
-        }),
+            } else {
+                r#"{"type":"object","properties":{"text":{"type":"string","description":"The text to echo back."}},"required":["text"]}"#.to_string()
+            },
+        ),
     });
     let schema_ptr = &*schema as *const StableToolSchema;
 

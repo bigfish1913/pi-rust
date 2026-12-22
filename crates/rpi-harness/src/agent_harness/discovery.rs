@@ -19,7 +19,7 @@ pub(super) fn deferred(t: &HarnessTool) -> bool {
 pub(super) fn defaults(tools: &[HarnessTool]) -> Vec<String> {
     tools
         .iter()
-        .filter(|t| t.tool.live_metadata().is_none_or(|m| m.default_active))
+        .filter(|t| !t.tool.hidden() && t.tool.live_metadata().is_none_or(|m| m.default_active))
         .map(|t| t.tool.schema().name.clone())
         .collect()
 }
@@ -32,7 +32,7 @@ pub(super) fn append_prompt<'a>(base: &mut String, tools: impl Iterator<Item = &
         let Some(meta) = t.tool.live_metadata() else {
             continue;
         };
-        if t.tool.codemode_only() || !t.tool.is_current() {
+        if t.tool.hidden() || t.tool.codemode_only() || !t.tool.is_current() {
             continue;
         }
         let snippet = meta

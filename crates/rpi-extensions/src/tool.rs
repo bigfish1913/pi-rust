@@ -1001,8 +1001,13 @@ impl AgentTool for PluginToolAdapter {
         signal: CancellationToken,
         on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
     ) -> Result<AgentToolResult, AgentError> {
-        if self.hidden() || self.model_only() {
-            return Err(AgentError::State("tool is not callable by a model".into()));
+        if self.hidden()
+            || (self.model_only()
+                && !rpi_agent::tool_program::is_model_invocation(&self.schema.name))
+        {
+            return Err(AgentError::State(
+                "tool is unavailable for this invocation".into(),
+            ));
         }
         if self.codemode_only() && !rpi_agent::tool_program::is_codemode_child(&self.schema.name) {
             return Err(AgentError::State(

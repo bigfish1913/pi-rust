@@ -896,6 +896,7 @@ impl HarnessInner {
             .filter(|name| {
                 self.tools.iter().any(|t| {
                     t.tool.schema().name == **name
+                        && !t.tool.hidden()
                         && !self.pending_live_selections.contains_key(*name)
                         && (self.follow_tool_registry
                             || t.tool.live_registration_owner()
@@ -3278,7 +3279,9 @@ impl AgentHarness {
                 tools
                     .iter()
                     .filter(|t| {
-                        eligible(t) && t.tool.live_metadata().is_none_or(|m| m.default_active)
+                        eligible(t)
+                            && !t.tool.hidden()
+                            && t.tool.live_metadata().is_none_or(|m| m.default_active)
                     })
                     .map(|t| t.tool.schema().name.clone()),
             );
@@ -7668,6 +7671,14 @@ impl AgentLane for AgentHarness {
                 "set_active_tools unsupported with exact resources; changes require a new session and restart",
             ));
         }
+        // Never filter a hidden-only request down to the legacy empty/all sentinel.
+        if inner
+            .tools
+            .iter()
+            .any(|t| t.tool.hidden() && names.contains(&t.tool.schema().name))
+        {
+            return Err(HarnessError::io("hidden tools cannot be activated"));
+        }
         inner.select_tools(names, false);
         Ok(())
     }
@@ -8031,6 +8042,14 @@ impl AgentLane for LaneHandle {
             return Err(HarnessError::io(
                 "set_active_tools unsupported with exact resources; changes require a new session and restart",
             ));
+        }
+        // Never filter a hidden-only request down to the legacy empty/all sentinel.
+        if inner
+            .tools
+            .iter()
+            .any(|t| t.tool.hidden() && names.contains(&t.tool.schema().name))
+        {
+            return Err(HarnessError::io("hidden tools cannot be activated"));
         }
         inner.select_tools(names, false);
         Ok(())

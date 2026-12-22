@@ -195,6 +195,11 @@ impl ToolContract {
 }
 
 impl ExtensionTool {
+    /// Static exposure, after validating and splitting the native schema.
+    pub fn exposure(&self) -> rpi_agent::LiveToolExposure {
+        self.contract.exposure
+    }
+
     pub fn new(tool: Tool, handle: PluginToolHandle) -> Self {
         Self {
             tool,
