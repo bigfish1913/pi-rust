@@ -2411,7 +2411,7 @@ pub fn register_message_end(
     handler: BeforeAgentStartFn,
     data: *mut c_void,
 ) -> i32 {
-    register_execution_hook(api, "message_end", handler, data)
+    register_execution_hook(api, "message_end_edit", handler, data)
 }
 
 /// Register an opted-in message_end editor for new user and custom inputs.

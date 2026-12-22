@@ -28,7 +28,7 @@ pub(crate) struct BoundaryGrants {
 impl RegistrySnapshot {
     pub(super) fn boundary_grants_for(&self, kind: &str) -> Option<&BoundaryGrants> {
         match kind {
-            "message_end" => self.generated_grants.get(),
+            "message_end_edit" => self.generated_grants.get(),
             "message_end_input" => self.input_grants.get(),
             "agent_before_settle" => self.boundary_grants.get(),
             _ => None,
@@ -42,7 +42,7 @@ impl ExtensionSession {
         paths: Vec<PathBuf>,
         context: ToolCallContext,
     ) -> Result<(), String> {
-        self.activate_boundary("message_end", paths, vec![], vec![], context)
+        self.activate_boundary("message_end_edit", paths, vec![], vec![], context)
     }
 
     pub fn activate_before_settle(
@@ -144,7 +144,7 @@ impl ExtensionSession {
             })
             .collect();
         let slot = match kind {
-            "message_end" => &snapshot.generated_grants,
+            "message_end_edit" => &snapshot.generated_grants,
             "message_end_input" => &snapshot.input_grants,
             "agent_before_settle" => &snapshot.boundary_grants,
             _ => return Err("unsupported boundary".into()),
@@ -182,7 +182,7 @@ impl BoundaryGrants {
         }
         if matches!(
             event["kind"].as_str(),
-            Some("message_end" | "message_end_input")
+            Some("message_end_edit" | "message_end_input")
         ) {
             let input = event["kind"] == "message_end_input";
             match (input, event["message"]["kind"].as_str()) {
@@ -341,11 +341,11 @@ mod message_end_tests {
         let registry = crate::registry::ExtensionRegistry::new();
         let snapshot = Arc::new(registry.snapshot());
         let event = json!({"sessionId":"bound","message":{"kind":"assistant","role":"assistant","content":[{"type":"text","text":"hello"}]}});
-        assert!(!snapshot.has_execution_hook("message_end"));
+        assert!(!snapshot.has_execution_hook("message_end_edit"));
         assert!(apply(
             snapshot.clone(),
             PluginKeepalive::empty(),
-            "message_end",
+            "message_end_edit",
             event.clone(),
             Default::default()
         )
@@ -389,7 +389,7 @@ mod message_end_tests {
         let result = apply(
             snapshot,
             PluginKeepalive::empty(),
-            "message_end",
+            "message_end_edit",
             event,
             Default::default(),
         )

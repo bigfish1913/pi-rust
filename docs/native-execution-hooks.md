@@ -421,8 +421,8 @@ text in a new assistant message or tool result. The user must list the absolute
 library path in `plugin-generated-edits.json` in the agent directory. Supply an
 array of at most 32 unique paths. A missing or invalid file disables the editor.
 Reload after removing a path to revoke it. Input, settlement and tool outcome
-grants do not confer this permission. Ordinary `MessageEnd` event subscribers
-remain read-only. An authorized editor receives `{kind:"message_end", message:<AgentMessage>}`.
+grants do not confer this permission. Ordinary `MessageEnd` event subscribers remain read-only. The editable hook is
+kept on a separate host action and cannot be enabled by event registration. An authorized editor receives `{kind:"message_end", message:<AgentMessage>}`.
 Return `{}` to keep the current message or `{"action":"replace","value":<AgentMessage>}`
 with the edited text. Each handler sees the preceding accepted edit. Invalid
 edits are discarded and the original operation continues. Cancellation drops

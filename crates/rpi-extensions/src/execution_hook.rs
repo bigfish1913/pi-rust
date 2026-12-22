@@ -47,7 +47,7 @@ pub(crate) extern "C" fn register(
                 | "tool_outcome"
                 | "agent_before_settle"
                 | "prepare_loadout"
-                | "message_end"
+                | "message_end_edit"
                 | "message_end_input"
                 | "reaches_tools"
         ) {
@@ -118,7 +118,7 @@ impl RegistrySnapshot {
                 .get()
                 .is_some_and(LoadoutGrants::active),
             "prepare_loadout" => self.loadout_grants.get().is_some_and(LoadoutGrants::active),
-            "message_end" | "message_end_input" | "agent_before_settle" => self
+            "message_end_edit" | "message_end_input" | "agent_before_settle" => self
                 .boundary_grants_for(kind)
                 .is_some_and(BoundaryGrants::active),
             "prepare_arguments" => self.tool_hooks.iter().any(|h| h.kind == kind),
