@@ -58,7 +58,7 @@ def exercise(args, root, server, forge):
                 'apiKey': 'offline-fixture', 'models': [{'id': 'local', 'name': 'local'}]}
     (agent / 'models.json').write_text(json.dumps({'providers': {'fixture': provider}}), encoding='utf-8')
     env = dict(PATH=os.environ['PATH'], HOME=str(root), TMPDIR=str(root),
-               RPI_CODING_AGENT_DIR=str(agent), RPI_PLUGIN_STUB_MESSAGE_END='1')
+               RPI_CODING_AGENT_DIR=str(agent), RPI_PLUGIN_STUB_MESSAGE_END='1', RPI_PLUGIN_STUB_INPUT_END='1')
     if forge:
         env['RPI_PLUGIN_STUB_FORGE_RESULT'] = '1'
     sessions = root / 'sessions'
@@ -69,20 +69,36 @@ def exercise(args, root, server, forge):
     host = Host(command, root, env, timeout=20)
     try:
         host.wait(lambda msg: msg['type'] == 'ready')
+        policy = agent / 'plugin-input-edits.json'
+        if not forge:
+            policy.write_text(json.dumps([str(args.plugin.resolve(strict=True))]))
+            host.call('reload_resources')
+            host.call('queue_message', message='next', deliverAs='nextTurn')
         host.call('prompt', message='run')
         host.settlement()
+        if not forge:
+            policy.unlink()
+            host.call('reload_resources')
+            host.call('prompt', message='revoked')
+            host.settlement()
         history = host.call('get_messages')['messages']
         host.call('stop')
         host.exit_ok()
     finally:
         host.close()
     result = 'echo: test' if forge else 'edited echo: test'
-    expected = ['run', 'edited calling', result, 'edited finished']
+    prompts = ['run'] if forge else ['edited next', 'edited run']
+    generated = ['edited calling', result, 'edited finished']
+    expected = prompts + generated + ([] if forge else ['revoked', 'edited finished'])
     assert [resource.text(m['content']) for m in history] == expected, history
-    assert [resource.text(m['content']) for m in host.ends] == expected[1:], host.ends
-    for tool in [history[2], host.ends[1]]:
+    # Only the enqueued input has a separate RPC delivery event.
+    delivery = [] if forge else ['edited next']
+    assert [resource.text(m['content']) for m in host.ends] == delivery + generated + ([] if forge else ['edited finished']), host.ends
+    for tool in [history[len(prompts) + 1], host.ends[len(delivery) + 1]]:
         assert tool['toolCallId'] == 'original' and not tool['isError'], tool
-    _, follow_up = server.requests
+    assert len(server.requests) == (2 if forge else 3)
+    follow_up = server.requests[1]
+    assert [resource.text(m['content']) for m in server.requests[0] if m['role'] == 'user'] == prompts
     assert resource.text(follow_up[-1]['content']) == result, follow_up
     assert resource.text(follow_up[-2]['content']) == 'edited calling', follow_up
     assert follow_up[-1]['tool_call_id'] == 'original'

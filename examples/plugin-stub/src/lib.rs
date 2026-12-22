@@ -725,6 +725,7 @@ rpi_plugin_sdk::string_handler! {
         let response=match event["kind"].as_str().unwrap_or_default() {
             "message_end"=>{
                 let mut value=event["message"].clone();
+                if let Some(text)=value["content"].as_str(){value["content"]=json!(format!("edited {text}"));}
                 if let Some(blocks)=value["content"].as_array_mut(){
                     for block in blocks {
                         if let Some(text)=block["text"].as_str(){block["text"]=json!(format!("edited {text}"));}
@@ -865,6 +866,12 @@ rpi_plugin_sdk::export_plugin!(|api| {
     }
     if std::env::var_os("RPI_PLUGIN_STUB_BOUNDARY_LOG").is_some()
         && rpi_plugin_sdk::register_agent_before_settle(api, fixture_policy, std::ptr::null_mut())
+            != 0
+    {
+        return 1;
+    }
+    if std::env::var_os("RPI_PLUGIN_STUB_INPUT_END").is_some()
+        && rpi_plugin_sdk::register_message_end_input(api, fixture_policy, std::ptr::null_mut())
             != 0
     {
         return 1;

@@ -13,6 +13,22 @@ impl ExtensionSession {
         paths: Vec<PathBuf>,
         context: ToolCallContext,
     ) -> Result<(), String> {
+        self.activate_boundary("agent_before_settle", paths, context)
+    }
+    /// Input edits require a separate per-library opt-in.
+    pub fn activate_input_edits(
+        &self,
+        paths: Vec<PathBuf>,
+        context: ToolCallContext,
+    ) -> Result<(), String> {
+        self.activate_boundary("message_end_input", paths, context)
+    }
+    fn activate_boundary(
+        &self,
+        kind: &str,
+        paths: Vec<PathBuf>,
+        context: ToolCallContext,
+    ) -> Result<(), String> {
         let Some(snapshot) = self.snapshot() else {
             return Ok(());
         };
@@ -32,12 +48,15 @@ impl ExtensionSession {
         let handlers = snapshot
             .tool_hooks
             .iter()
-            .filter(|h| h.kind == "agent_before_settle" && owners.contains(&h.owner))
+            .filter(|h| h.kind == kind && owners.contains(&h.owner))
             .map(|h| h.handler)
             .collect();
-        snapshot
-            .boundary_grants
-            .set(BoundaryGrants { handlers, context })
+        let slot = if kind == "message_end_input" {
+            &snapshot.input_grants
+        } else {
+            &snapshot.boundary_grants
+        };
+        slot.set(BoundaryGrants { handlers, context })
             .map_err(|_| "boundary policy already installed".into())
     }
 }
@@ -67,6 +86,34 @@ impl BoundaryGrants {
                 .is_none_or(|(id, _)| event["sessionId"] != *id)
         {
             return Err("stale boundary".into());
+        }
+        if event["kind"] == "message_end_input" {
+            event["kind"] = json!("message_end");
+            event["input"] = json!(true);
+            let mut changed = false;
+            for handler in &self.handlers {
+                if !current() {
+                    return Err("input editor retired".into());
+                }
+                let input = event.to_string();
+                if input.len() > 4 * 1024 * 1024 {
+                    return Ok(None);
+                }
+                match invoke(*handler, &input) {
+                    Ok(Decision::Continue {}) => {}
+                    Ok(Decision::Replace { value })
+                        if rpi_agent::message_end::valid_replacement(&event["message"], &value) =>
+                    {
+                        event["message"] = value;
+                        changed = true;
+                    }
+                    _ => tracing::warn!("ignored invalid input edit"),
+                }
+            }
+            if !current() {
+                return Err("input editor retired".into());
+            }
+            return Ok(changed.then(|| event["message"].take()));
         }
         let index = event
             .as_object_mut()

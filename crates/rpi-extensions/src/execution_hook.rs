@@ -42,7 +42,11 @@ pub(crate) extern "C" fn register(
         let kind = unsafe { kind.as_str() };
         if matches!(
             kind,
-            "prepare_arguments" | "tool_outcome" | "agent_before_settle" | "prepare_loadout"
+            "prepare_arguments"
+                | "tool_outcome"
+                | "agent_before_settle"
+                | "prepare_loadout"
+                | "message_end_input"
         ) {
             return tool_hooks::register(
                 kind,
@@ -108,6 +112,7 @@ impl RegistrySnapshot {
     pub fn has_execution_hook(&self, kind: &str) -> bool {
         match kind {
             "prepare_loadout" => self.loadout_grants.get().is_some_and(LoadoutGrants::active),
+            "message_end_input" => self.input_grants.get().is_some_and(BoundaryGrants::active),
             "agent_before_settle" => self
                 .boundary_grants
                 .get()
@@ -195,6 +200,11 @@ pub(crate) async fn apply(
             .loadout_grants
             .get()
             .and_then(LoadoutGrants::binding)
+    } else if kind == "message_end_input" {
+        snapshot
+            .input_grants
+            .get()
+            .and_then(BoundaryGrants::binding)
     } else if kind == "agent_before_settle" {
         snapshot
             .boundary_grants
@@ -211,6 +221,13 @@ pub(crate) async fn apply(
                 .loadout_grants
                 .get()
                 .ok_or("loadout unavailable")?
+                .apply(&snapshot, &worker_cancel, event, binding);
+        }
+        if kind == "message_end_input" {
+            return snapshot
+                .input_grants
+                .get()
+                .ok_or("input editing unavailable")?
                 .apply(&snapshot, &worker_cancel, event, binding);
         }
         if kind == "agent_before_settle" {

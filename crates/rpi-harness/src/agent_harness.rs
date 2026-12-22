@@ -1841,17 +1841,47 @@ impl AgentHarness {
         Ok((decision, Some(binding)))
     }
 
+    async fn edit_message_input(
+        &self,
+        message: &mut AgentMessage,
+        signal: &CancellationToken,
+    ) -> HarnessResult<Option<String>> {
+        let hooks = self.inner.lock().unwrap().provider_hooks.clone();
+        if !hooks.is_some_and(|h| h.has_execution_hook("message_end_input")) {
+            return Ok(None);
+        }
+        let eligible = matches!(message, AgentMessage::User(_))
+            || crate::messages::custom_data(message)
+                .is_some_and(|data| !data.custom_type.starts_with("rpi."));
+        if !eligible {
+            return Ok(None);
+        }
+        let event = serde_json::json!({"message":message});
+        let (decision, binding) = self
+            .check_bound_operation("message_end_input", event, signal.clone())
+            .await?;
+        if signal.is_cancelled() {
+            return Err(HarnessError::agent("message edit cancelled"));
+        }
+        if let Some(replacement) = decision {
+            rpi_agent::message_end::edit_input(message, &replacement);
+        }
+        Ok(binding)
+    }
+
     async fn check_input(
         &self,
         mut message: AgentMessage,
         signal: &CancellationToken,
     ) -> HarnessResult<(AgentMessage, Option<String>)> {
+        let edit_binding = self.edit_message_input(&mut message, signal).await?;
         let hooks = self.inner.lock().unwrap().provider_hooks.clone();
         let Some(hooks) = hooks.filter(|h| h.has_execution_hook("before_input")) else {
-            return Ok((message, None));
+            return Ok((message, edit_binding));
         };
         if let AgentMessage::User(user) = &mut message {
-            let binding = self.session.binding_id();
+            let binding = edit_binding.unwrap_or_else(|| self.session.binding_id());
+            self.check_input_binding(Some(&binding))?;
             let session = self.session_id();
             let mut texts: Vec<&mut String> = match &mut user.content {
                 UserContent::Text(text) => vec![text],
@@ -1895,7 +1925,7 @@ impl AgentHarness {
             self.check_input_binding(Some(&binding))?;
             return Ok((message, Some(binding)));
         }
-        Ok((message, None))
+        Ok((message, edit_binding))
     }
 
     fn check_input_binding(&self, binding: Option<&str>) -> HarnessResult<()> {
@@ -2162,8 +2192,12 @@ impl AgentHarness {
     /// lane without running the agent. During an operation the message is
     /// durably queued until a turn boundary. The returned id is reserved, so
     /// `get_entry` may return `None` until the message has been committed.
-    pub async fn append_message(&self, message: AgentMessage) -> HarnessResult<String> {
+    pub async fn append_message(&self, mut message: AgentMessage) -> HarnessResult<String> {
+        let binding = self
+            .edit_message_input(&mut message, &CancellationToken::new())
+            .await?;
         let gate = self.message_writes.lock().await;
+        self.check_input_binding(binding.as_deref())?;
         let result = self.append_message_locked(message.clone()).await;
         drop(gate);
         let (id, _, appended) = match result {

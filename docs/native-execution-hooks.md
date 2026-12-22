@@ -339,6 +339,16 @@ edits are discarded and the original operation continues. Cancellation drops
 late replies. Existing input entries and injected messages keep their own
 persistence and delivery rules.
 
+To edit new user and custom messages, register `register_message_end_input`
+and grant the absolute plugin library path in a separate JSON array in
+`plugin-input-edits.json`. A generated-message hook or a pre-settlement
+grant cannot enable input access. The callback receives `kind: "message_end"`
+with `input: true` before admission. It can edit nonempty unsigned text in place.
+The normal input policy still checks the edited user prompt. Reserved notices,
+images and non-text blocks keep their identity. Inputs larger than the hook
+frame budget bypass editing. Queued messages retain the accepted edit and
+entry ID across delivery and recovery. Revoking access affects future inputs.
+
 The role, block order, tool calls and arguments, provider signatures, result
 identity, details, usage, status and other metadata must remain unchanged.
 The loop uses the accepted message for `message_end`, turn history, the next

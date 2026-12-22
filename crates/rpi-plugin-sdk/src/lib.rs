@@ -2388,6 +2388,16 @@ pub fn register_prepare_loadout(
     register_execution_hook(api, "prepare_loadout", handler, data)
 }
 
+/// Register an opted-in message_end editor for new user and custom inputs.
+/// Requires a separate plugin-input-edits.json grant. Runs before input policy.
+pub fn register_message_end_input(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "message_end_input", handler, data)
+}
+
 /// Register a settlement boundary callback. Requires a separate user grant.
 /// Return a replacement object containing `entries` and/or `continue`.
 pub fn register_agent_before_settle(
