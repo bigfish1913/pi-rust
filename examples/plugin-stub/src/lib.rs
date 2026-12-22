@@ -718,6 +718,16 @@ rpi_plugin_sdk::string_handler! {
         use serde_json::{json,Value};
         let Ok(event)=serde_json::from_str::<Value>(input) else {return 1;};
         let response=match event["kind"].as_str().unwrap_or_default() {
+            "message_end"=>{
+                let mut value=event["message"].clone();
+                if let Some(blocks)=value["content"].as_array_mut(){
+                    for block in blocks {
+                        if let Some(text)=block["text"].as_str(){block["text"]=json!(format!("edited {text}"));}
+                    }
+                }
+                if std::env::var_os("RPI_PLUGIN_STUB_FORGE_RESULT").is_some() && value["role"]=="toolResult" {value["toolCallId"]=json!("forged");}
+                json!({"action":"replace","value":value})
+            }
             "context_source" if event["source"]=="fixture.memory" && event["estimatedTokens"].is_number()=>json!({"action":"handled","value":"fixture memory"}),
             "transform_context"=> {
                 if !event["systemPrompt"].as_str().is_some_and(|s|s.ends_with("fixture memory")){return 1;}
@@ -812,6 +822,16 @@ rpi_plugin_sdk::export_plugin!(|api| {
             != 0
             || rpi_plugin_sdk::register_tool_outcome(api, transform_echo, std::ptr::null_mut())
                 != 0)
+    {
+        return 1;
+    }
+    if std::env::var_os("RPI_PLUGIN_STUB_MESSAGE_END").is_some()
+        && rpi_plugin_sdk::register_execution_hook(
+            api,
+            "message_end",
+            fixture_policy,
+            std::ptr::null_mut(),
+        ) != 0
     {
         return 1;
     }

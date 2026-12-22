@@ -3789,6 +3789,7 @@ impl AgentHarness {
         Ok(())
     }
 
+
     /// Install an optional loss-detecting execution observer before exposing a
     /// transport. It is independent of reloadable UI/plugin emitters.
     pub fn set_execution_observer(&self, observer: Option<crate::execution::ExecutionObserver>) {
