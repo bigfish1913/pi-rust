@@ -90,7 +90,61 @@ pub struct ExtensionTool {
     /// Optional prompt contributions owned by the same registration as the tool.
     pub prompt: ToolPromptMetadata,
     pub(crate) handle: PluginToolHandle,
-    pub(crate) output_schema: Option<rpi_ai::schema::ToolOutputSchema>,
+    pub(crate) contract: ToolContract,
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct ToolContract {
+    pub output: Option<rpi_ai::schema::ToolOutputSchema>,
+    pub annotations: Option<rpi_agent::agent_tool::ToolAnnotations>,
+    pub sampling: Option<rpi_ai::types::ConstrainedSamplingConfig>,
+}
+
+impl ToolContract {
+    pub(crate) fn parse(tool: &Tool) -> Result<Self, rpi_ai::AiError> {
+        use rpi_ai::types::ConstrainedSamplingConfig;
+        use rpi_plugin_sdk::{TOOL_ANNOTATIONS_KEY, TOOL_OUTPUT_SCHEMA_KEY, TOOL_SAMPLING_KEY};
+        let parameters = tool.parameters.as_value();
+        let invalid = || rpi_ai::AiError::Schema {
+            message: "invalid native tool metadata".into(),
+        };
+        let output = parameters
+            .get(TOOL_OUTPUT_SCHEMA_KEY)
+            .cloned()
+            .map(rpi_ai::schema::ToolOutputSchema::compile)
+            .transpose()?;
+        let annotations = parameters
+            .get(TOOL_ANNOTATIONS_KEY)
+            .map(|v| {
+                if !v
+                    .as_object()
+                    .is_some_and(|fields| fields.values().all(serde_json::Value::is_boolean))
+                {
+                    return Err(invalid());
+                }
+                serde_json::from_value(v.clone()).map_err(|_| invalid())
+            })
+            .transpose()?;
+        let sampling = match parameters.get(TOOL_SAMPLING_KEY) {
+            None => tool.constrained_sampling.clone(),
+            Some(serde_json::Value::Bool(false)) => None,
+            Some(value) => {
+                let config: ConstrainedSamplingConfig =
+                    serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+                if value.as_object().is_none_or(|fields| fields.len() != 2)
+                    || matches!(&config, ConstrainedSamplingConfig::Grammar{variants} if variants.is_empty() || variants.values().any(|s|s.trim().is_empty()))
+                {
+                    return Err(invalid());
+                }
+                Some(config)
+            }
+        };
+        Ok(Self {
+            output,
+            annotations,
+            sampling,
+        })
+    }
 }
 
 impl ExtensionTool {
@@ -99,27 +153,16 @@ impl ExtensionTool {
             tool,
             prompt: ToolPromptMetadata::default(),
             handle,
-            output_schema: None,
+            contract: ToolContract::default(),
         }
     }
 
     pub(crate) fn try_new(tool: Tool, handle: PluginToolHandle) -> Result<Self, rpi_ai::AiError> {
-        let output_schema = Self::compile_output_schema(&tool)?;
+        let contract = ToolContract::parse(&tool)?;
         Ok(Self {
-            output_schema,
+            contract,
             ..Self::new(tool, handle)
         })
-    }
-
-    pub(crate) fn compile_output_schema(
-        tool: &Tool,
-    ) -> Result<Option<rpi_ai::schema::ToolOutputSchema>, rpi_ai::AiError> {
-        tool.parameters
-            .as_value()
-            .get(rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY)
-            .cloned()
-            .map(rpi_ai::schema::ToolOutputSchema::compile)
-            .transpose()
     }
 
     /// Pass this opaque binding and the session keepalive to the adapter.
@@ -491,6 +534,7 @@ pub struct ExtensionRegistry {
     before_agent_start: Vec<BeforeAgentStartHandler>,
     before_provider_headers: Vec<BeforeProviderHeadersHandler>,
     pub(crate) execution_hooks: Vec<(String, JsonTransformHandler)>,
+    pub(crate) tool_hooks: Vec<crate::execution_hook::ToolHook>,
     /// `tool_result` transforms, chained in registration order.
     tool_result: Vec<ToolResultHandler>,
     /// Autocomplete providers registered by plugins (pi's
@@ -557,6 +601,7 @@ impl ExtensionRegistry {
             before_agent_start: Vec::new(),
             before_provider_headers: Vec::new(),
             execution_hooks: Vec::new(),
+            tool_hooks: Vec::new(),
             tool_result: Vec::new(),
             autocomplete: Vec::new(),
             argument_suggesters: Vec::new(),
@@ -1050,6 +1095,8 @@ impl ExtensionRegistry {
             before_agent_start: self.before_agent_start.clone(),
             before_provider_headers: self.before_provider_headers.clone(),
             execution_hooks: self.execution_hooks.clone(),
+            tool_hooks: self.tool_hooks.clone(),
+            outcome_grants: Default::default(),
             tool_result: self.tool_result.clone(),
             autocomplete: self.autocomplete.clone(),
             argument_suggesters: self.argument_suggesters.clone(),
@@ -1141,6 +1188,7 @@ impl ExtensionRegistry {
         self.before_provider_headers
             .append(&mut other.before_provider_headers);
         self.execution_hooks.append(&mut other.execution_hooks);
+        self.tool_hooks.append(&mut other.tool_hooks);
         self.plugin_events.append(&mut other.plugin_events);
         self.live_command_handlers += other.live_command_handlers;
         self.services.append(&mut other.services);
@@ -1227,6 +1275,7 @@ impl ExtensionRegistry {
 /// registry (on session swap) invalidates this snapshot too.
 pub struct RegistrySnapshot {
     pub(crate) live_commands: Arc<crate::live_commands::Table>,
+    pub(crate) outcome_grants: std::sync::OnceLock<crate::execution_hook::OutcomeGrants>,
     tools: Vec<ExtensionTool>,
     commands: Vec<RegisteredCommand>,
     flags: Vec<RegisteredFlag>,
@@ -1236,6 +1285,7 @@ pub struct RegistrySnapshot {
     before_agent_start: Vec<BeforeAgentStartHandler>,
     before_provider_headers: Vec<BeforeProviderHeadersHandler>,
     pub(crate) execution_hooks: Vec<(String, JsonTransformHandler)>,
+    pub(crate) tool_hooks: Vec<crate::execution_hook::ToolHook>,
     tool_result: Vec<ToolResultHandler>,
     autocomplete: Vec<RegisteredAutocompleteProvider>,
     argument_suggesters: Vec<ArgumentSuggester>,

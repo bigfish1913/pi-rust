@@ -374,6 +374,10 @@ pub struct StableToolSchema {
 /// the JSON Schema for `structuredContent`. Hosts with output validation remove
 /// this keyword from the model-facing parameter schema.
 pub const TOOL_OUTPUT_SCHEMA_KEY: &str = "x-rpi-output-schema";
+/// Optional unverified MCP-style boolean hints. No hint grants permission.
+pub const TOOL_ANNOTATIONS_KEY: &str = "x-rpi-annotations";
+/// Optional provider sampling request. `false` is equivalent to omission.
+pub const TOOL_SAMPLING_KEY: &str = "x-rpi-constrained-sampling";
 
 /// Reserved key the host adds to a **plugin** tool call's arguments.
 ///
@@ -2332,6 +2336,29 @@ pub fn register_execution_hook(
     })
 }
 
+/// Register one argument preparer for this plugin instance's own tools. Receives
+/// `toolName`, `toolCallId` and raw arguments in `value`. Return `{}` to keep,
+/// `{"action":"replace","value":{...}}` to rewrite, or `block` to reject.
+/// The resulting arguments still pass through validation and approval.
+pub fn register_prepare_arguments(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "prepare_arguments", handler, data)
+}
+
+/// Register one user-granted error/usage transformer. Only fields authorized by
+/// `plugin-tool-outcomes.json` appear in `value` and may be replaced. Legacy
+/// tool-result observers and transformations receive no new authority.
+pub fn register_tool_outcome(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "tool_outcome", handler, data)
+}
+
 /// Supply request-local system text from a named context source. The callback
 /// can continue without contributing or return `{"action":"handled","value":"..."}`.
 /// Use `GetContextUsage` to inspect the active source inventory.
@@ -2565,7 +2592,7 @@ pub fn update_tool_live(api: &PluginApi, token: i32, schema: LiveToolSchema<'_>)
 /// Publish an atomic delta. Each definition contains `name`, `description`,
 /// `parameters` (an object), and optional `defaultActive` (true), `exposure`
 /// (`direct`, `deferred` or `codemode`), `promptSnippet`, `promptGuidelines`
-/// and `outputSchema`. All new
+/// `outputSchema`, `annotations` and `constrainedSampling`. All new
 /// entries share these callbacks. Only the supplied tokens are retired. Use an
 /// empty `remove` for bulk registration, or empty definitions for withdrawal.
 /// Errors preserve the original catalog. Older hosts return `REGISTER_TOOL_LIVE_UNSUPPORTED`.

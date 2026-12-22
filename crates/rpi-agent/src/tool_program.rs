@@ -259,14 +259,10 @@ impl ToolProgram {
                     return Err("tool catalog exceeds 4096 entries".into());
                 }
                 // Bound the complete catalog as well as each page.
-                let all: Vec<_> = tools.iter().map(|tool| {
-                    let schema = tool.schema();
-                    let mut entry = json!({"name":schema.name,"description":schema.description,"parameters":schema.parameters});
-                    if let Some(output) = tool.output_schema() {
-                        entry["outputSchema"] = output.definition().clone();
-                    }
-                    entry
-                }).collect();
+                let all: Vec<_> = tools
+                    .iter()
+                    .map(|tool| crate::agent_tool::catalog_entry(tool.as_ref()))
+                    .collect();
                 bounded(&json!(all))?;
                 let end = offset.saturating_add(limit).min(all.len());
                 let page = all.get(offset..end).unwrap_or(&[]);

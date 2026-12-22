@@ -195,7 +195,7 @@ impl CacheEntry {
         for item in &manifest.tools {
             if item.tool.name.trim().is_empty()
                 || !item.tool.parameters.as_value().is_object()
-                || crate::registry::ExtensionTool::compile_output_schema(&item.tool).is_err()
+                || crate::registry::ToolContract::parse(&item.tool).is_err()
                 || !names.insert(&item.tool.name)
             {
                 return None;

@@ -123,3 +123,46 @@ async fn transformations_can_redact_valid_output_but_cannot_publish_an_invalid_r
     assert!(is_error);
     assert!(result.structured_content.is_none());
 }
+
+#[tokio::test]
+async fn outcome_transforms_cannot_turn_invalid_output_or_denied_calls_into_success() {
+    struct Outcome;
+    impl rpi_ai::ProviderHooks for Outcome {
+        fn has_execution_hook(&self, kind: &str) -> bool {
+            kind == "tool_outcome"
+        }
+        fn execution_hook<'a>(
+            &'a self,
+            kind: &'static str,
+            event: Value,
+            _: CancellationToken,
+        ) -> rpi_ai::provider::ProviderHookFuture<'a, Result<Option<Value>, String>> {
+            assert_eq!(kind, "tool_outcome");
+            assert!(event.get("arguments").is_none() && event.get("details").is_none());
+            let mut usage = Usage::zero();
+            usage.input = 7;
+            usage.total_tokens = 7;
+            Box::pin(async move { Ok(Some(json!({"usage":usage,"isError":false}))) })
+        }
+    }
+    let mut config = common::base_config();
+    config.provider_hooks = Some(Arc::new(Outcome));
+    let (result, failed) = call(Some(json!(42)), true, config.clone()).await;
+    assert!(!failed);
+    assert_eq!(result.usage.unwrap().total_tokens, 7);
+    let (result, failed) = call(Some(json!("wrong")), true, config.clone()).await;
+    assert!(failed && result.structured_content.is_none());
+    let (result, failed) = call(Some(json!("wrong")), false, config.clone()).await;
+    assert!(failed && result.structured_content.is_none());
+    assert_eq!(result.usage.unwrap().total_tokens, 0);
+    config.before_tool_call = Some(Arc::new(|_, _| {
+        Box::pin(async {
+            Some(rpi_agent::BeforeToolCallResult {
+                block: true,
+                ..Default::default()
+            })
+        })
+    }));
+    let (result, failed) = call(Some(json!(42)), false, config).await;
+    assert!(failed && result.usage.is_none());
+}

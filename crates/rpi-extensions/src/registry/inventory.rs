@@ -110,6 +110,7 @@ impl ExtensionRegistry {
                 .execution_hooks
                 .iter()
                 .map(|(name, _)| name.clone())
+                .chain(self.tool_hooks.iter().map(|h| h.kind.to_string()))
                 .collect(),
             tool_result: self.tool_result.len(),
             autocomplete: self.autocomplete.len(),

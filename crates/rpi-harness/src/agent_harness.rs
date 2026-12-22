@@ -4130,7 +4130,11 @@ impl AgentHarness {
     }
 
     fn has_tool_policy(hooks: Option<&dyn rpi_ai::ProviderHooks>) -> bool {
-        hooks.is_some_and(|hooks| hooks.has_execution_hook("before_tool_call"))
+        hooks.is_some_and(|hooks| {
+            ["before_tool_call", "prepare_arguments", "tool_outcome"]
+                .iter()
+                .any(|kind| hooks.has_execution_hook(kind))
+        })
     }
 
     /// Startup repair must never bypass a host authorization hook or wait for
