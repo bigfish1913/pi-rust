@@ -36,6 +36,9 @@ impl AgentTool for ImageTool {
     fn selected_by_default(&self) -> bool {
         self.0.selected_by_default()
     }
+    fn prompt_snippet(&self) -> Option<&str> {
+        self.0.prompt_snippet()
+    }
     fn prompt_guidelines(&self) -> &[String] {
         self.0.prompt_guidelines()
     }

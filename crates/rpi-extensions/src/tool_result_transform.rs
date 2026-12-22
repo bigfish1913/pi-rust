@@ -227,6 +227,9 @@ impl AgentTool for TransformedTool {
     fn selected_by_default(&self) -> bool {
         self.tool.selected_by_default()
     }
+    fn prompt_snippet(&self) -> Option<&str> {
+        self.tool.prompt_snippet()
+    }
     fn prompt_guidelines(&self) -> &[String] {
         self.tool.prompt_guidelines()
     }

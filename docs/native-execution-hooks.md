@@ -207,6 +207,12 @@ registry. Explicit `--tools`, user `defaultTools` or an active tool selection ca
 opt it in. Exclusions, hidden exposure, resource policies and approvals still
 apply. The provider input schema omits this preference.
 
+Use `x-rpi-execution-mode` for a static or single live registration and
+`executionMode` for a live batch. Accepted values are `sequential` and `parallel`.
+The host strips this field from provider parameters and reports the scheduling
+hint in the metadata catalog alongside `promptSnippet` and `promptGuidelines`.
+A sequential tool or a session-wide sequential policy serializes the batch.
+
 `direct` keeps the ordinary behavior. `deferred` is discovered through
 `tool_search` after a successful search. `codemode` is callable only by a
 trusted top-level CodeMode program. `model-only` accepts direct model calls

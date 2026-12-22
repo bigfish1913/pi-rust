@@ -747,6 +747,8 @@ pub struct PluginToolAdapter {
     namespace: Option<rpi_agent::agent_tool::ToolNamespace>,
     reaches_tools: Option<rpi_agent::agent_tool::ToolReachability>,
     exposure: rpi_agent::agent_tool::LiveToolExposure,
+    snippet: Option<String>,
+    execution_mode: ToolExecutionMode,
     guidelines: Vec<String>,
     live_registration: Option<(Arc<crate::LiveToolTable>, i32)>,
     live_owner: Option<u64>,
@@ -772,7 +774,21 @@ impl PluginToolAdapter {
     /// Build an adapter from the registered schema + handle + the session's
     /// keepalive. `label` defaults to the tool name. The keepalive clone keeps
     /// the owning cdylib mapped for the adapter's lifetime.
-    pub fn new(schema: Tool, handle: PluginToolHandle, keepalive: Arc<PluginKeepalive>) -> Self {
+    pub fn new(
+        mut schema: Tool,
+        handle: PluginToolHandle,
+        keepalive: Arc<PluginKeepalive>,
+    ) -> Self {
+        let mode = schema
+            .parameters
+            .0
+            .as_object_mut()
+            .and_then(|fields| fields.remove(rpi_plugin_sdk::TOOL_EXECUTION_MODE_KEY));
+        let execution_mode = if mode.as_ref().and_then(Value::as_str) == Some("sequential") {
+            ToolExecutionMode::Sequential
+        } else {
+            ToolExecutionMode::Parallel
+        };
         let label = schema.name.clone();
         Self {
             schema,
@@ -787,6 +803,8 @@ impl PluginToolAdapter {
             exposure: rpi_agent::agent_tool::LiveToolExposure::Direct,
             label,
             handle,
+            snippet: None,
+            execution_mode,
             guidelines: Vec::new(),
             live_registration: None,
             live_owner: None,
@@ -825,6 +843,7 @@ impl PluginToolAdapter {
         adapter.annotations = tool.contract.annotations.clone();
         adapter.namespace = tool.contract.namespace.clone();
         adapter.reaches_tools = tool.contract.reaches_tools.clone();
+        adapter.snippet = tool.prompt.prompt_snippet.clone();
         adapter.guidelines = tool.prompt.prompt_guidelines.clone();
         adapter.exposure = tool.contract.exposure;
         adapter
@@ -953,6 +972,9 @@ impl AgentTool for PluginToolAdapter {
     fn renderer(&self) -> Option<&rpi_agent::presentation::ToolRenderer> {
         self.renderer.as_ref()
     }
+    fn prompt_snippet(&self) -> Option<&str> {
+        self.snippet.as_deref()
+    }
     fn prompt_guidelines(&self) -> &[String] {
         &self.guidelines
     }
@@ -1006,12 +1028,7 @@ impl AgentTool for PluginToolAdapter {
     }
 
     fn execution_mode(&self) -> ToolExecutionMode {
-        // A JSON Schema extension keyword works with old SDK raw registration.
-        if self.schema.parameters.as_value()["x-rpi-execution-mode"] == "sequential" {
-            ToolExecutionMode::Sequential
-        } else {
-            ToolExecutionMode::Parallel
-        }
+        self.execution_mode
     }
 
     async fn execute(
@@ -1482,12 +1499,18 @@ mod tests {
 
     #[test]
     fn tool_program_sequential_metadata_supports_old_raw_schema() {
-        let mut adapter = echo_adapter();
+        let adapter = echo_adapter();
         assert_eq!(adapter.execution_mode(), ToolExecutionMode::Parallel);
-        adapter.schema.parameters = rpi_ai::types::Schema::new(serde_json::json!({
+        let mut schema = adapter.schema.clone();
+        schema.parameters = rpi_ai::types::Schema::new(serde_json::json!({
             "type": "object", "x-rpi-execution-mode": "sequential"
         }));
+        let adapter = PluginToolAdapter::new(schema, stub_handle(), PluginKeepalive::empty());
         assert_eq!(adapter.execution_mode(), ToolExecutionMode::Sequential);
+        assert_eq!(
+            adapter.schema.parameters.as_value(),
+            &serde_json::json!({"type":"object"})
+        );
     }
 
     struct BindingHost;

@@ -875,6 +875,20 @@ pub(crate) mod tests {
         let mut a = def("one");
         a["defaultActive"] = json!(false);
         a["exposure"] = json!("deferred");
+        for mode in [json!(null), json!("invalid"), json!(true)] {
+            a["executionMode"] = mode;
+            assert_eq!(
+                replace(7, &[], json!([a])),
+                REGISTER_TOOL_LIVE_INVALID_SCHEMA
+            );
+        }
+        a["executionMode"] = json!("sequential");
+        a["parameters"]["x-rpi-execution-mode"] = json!("parallel");
+        assert_eq!(
+            replace(7, &[], json!([a])),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        a["parameters"] = json!({"type":"object"});
         a["promptSnippet"] = json!("  test   prompt ");
         a["promptGuidelines"] = json!([" rule ", "rule"]);
         let first = replace(7, &[], json!([a, def("two")]));

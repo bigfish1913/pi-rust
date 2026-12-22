@@ -159,6 +159,12 @@ impl ToolContract {
             }
             _ => return Err(invalid()),
         };
+        if parameters
+            .get(rpi_plugin_sdk::TOOL_EXECUTION_MODE_KEY)
+            .is_some_and(|mode| !matches!(mode.as_str(), Some("parallel" | "sequential")))
+        {
+            return Err(invalid());
+        }
         let default_active = parameters
             .get(rpi_plugin_sdk::TOOL_DEFAULT_ACTIVE_KEY)
             .map(|v| v.as_bool().ok_or_else(invalid))

@@ -83,6 +83,11 @@ def exercise(root, args, server, text, granted, expected):
         while not (root / 'connecting').exists():
             assert time.monotonic() < deadline
             time.sleep(.04)
+        catalog = host.call('get_available_tools', includeMetadata=True, includeSchemas=True)['catalog']
+        echo, = [tool for tool in catalog if tool['name'] == 'echo']
+        assert echo['executionMode'] == 'sequential' and 'x-rpi-execution-mode' not in echo['parameters']
+        assert echo['promptSnippet'] == 'Echo the supplied text'
+        assert echo['promptGuidelines'] == ['Use echo only when an echo is requested']
         if expected:
             release.start()
         started = time.monotonic()
@@ -92,6 +97,7 @@ def exercise(root, args, server, text, granted, expected):
             assert time.monotonic() - started < 4, 'unrelated input waited for a connection'
         first, second = server.requests
         assert 'mcp__demo__echo' not in str(first['tools'])
+        assert 'x-rpi-execution-mode' not in str(first['tools'])
         result = json.loads(second['messages'][-1]['content'].removeprefix('echo: '))
         assert result == {'rc': 0, 'names': ['mcp__demo__echo'] if expected else [], 'pending': False}, result
         assert not (root / 'unexpected').exists()
