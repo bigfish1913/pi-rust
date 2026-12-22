@@ -118,6 +118,10 @@ fn result_to_json(result: &AgentToolResult) -> String {
         }
     }
     txt.push(']');
+    if let Some(output) = &result.structured_content {
+        txt.push_str(",\"structuredContent\":");
+        txt.push_str(&output.to_string());
+    }
     txt.push_str(",\"details\":");
     txt.push_str(&serde_json::to_string(&result.details).unwrap_or_else(|_| "null".into()));
     txt.push_str(",\"terminate\":");
@@ -172,6 +176,7 @@ fn json_to_result(text: &str) -> AgentToolResult {
                 }
             }
         }
+        result.structured_content = obj.get("structuredContent").cloned();
         if let Some(details) = obj.get("details") {
             result.details = details.clone();
         }
@@ -329,6 +334,7 @@ fn parse_result_envelope_with(
     }
     let result = AgentToolResult {
         content,
+        structured_content: result.get("structuredContent").cloned(),
         details,
         terminate,
         usage,
@@ -1462,6 +1468,7 @@ mod tests {
         details[format!("prefix-{key}-suffix")] = json!("renamed");
         let mut result = super::result_envelope_tests::envelope(false)["result"].clone();
         result["content"] = json!([{"type":"text", "text":details.to_string(), "textSignature":"stable-signature"}]);
+        result["structuredContent"] = json!({"secret":key,"id":7});
         result["details"] = details;
         result
     }
@@ -1501,6 +1508,10 @@ mod tests {
     fn assert_public_binding_result(result: &AgentToolResult, key: &str, envelope: bool) {
         let public = result_to_json(result);
         assert!(!public.contains(key), "credential escaped output guard");
+        assert_eq!(
+            result.structured_content,
+            Some(json!({"secret":"[redacted invocation credential]","id":7}))
+        );
         assert!(result.details["alias"].is_null());
         assert_eq!(
             result.details["secretAlias"],

@@ -180,6 +180,7 @@ mod tests {
             ],
             details: serde_json::json!({"retained": true, "nested": {"id": 7}}),
             usage: Some(usage),
+            structured_content: Some(serde_json::json!({"id":7})),
             added_tool_names: vec!["z".into(), "a".into()],
             terminate: true,
         };
@@ -204,6 +205,7 @@ mod tests {
         assert!(
             matches!(&result.content[1], TextContentOrImage::Text(text) if text.text.contains("Image omitted"))
         );
+        assert_eq!(result.structured_content, original.structured_content);
         assert_eq!(result.details, original.details);
         assert_eq!(
             serde_json::to_value(&result.usage).unwrap(),

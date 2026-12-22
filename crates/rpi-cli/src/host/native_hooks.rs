@@ -258,6 +258,7 @@ fn after_tool_call(
                 .expect("Host hook snapshot became stale")
                 .map(|result| rpi_agent::AfterToolCallResult {
                     content: Some(result.content),
+                    structured_content: result.structured_content,
                     details: Some(result.details),
                     ..Default::default()
                 })

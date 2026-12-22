@@ -2058,6 +2058,7 @@ fn extension_tool_result_hook(sessions: ExtensionSessionCell) -> rpi_agent::Afte
             };
             Some(rpi_agent::AfterToolCallResult {
                 content: Some(changed.content),
+                structured_content: changed.structured_content,
                 details: Some(changed.details),
                 ..Default::default()
             })

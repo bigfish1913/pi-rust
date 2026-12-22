@@ -41,6 +41,14 @@ impl ToolProgram {
             .checked_mul(2)
             .and_then(|n| n.checked_add(4096))
             .and_then(|n| n.checked_add(value_overhead(&native.details)?))
+            .and_then(|n| {
+                n.checked_add(
+                    native
+                        .structured_content
+                        .as_ref()
+                        .map_or(Some(0), value_overhead)?,
+                )
+            })
             .and_then(|n| n.checked_add(native.content.len().checked_mul(256)?))
             .filter(|n| *n <= TREE_BYTES)
             .ok_or("ToolProgram result reference byte quota exceeded")?;

@@ -437,6 +437,7 @@ mod tests {
             ],
             details: serde_json::json!({"runtimeKey":"business", "runtimeHandle":{"id":7},
                 "__rpi":{"owner":"customer"}, "__rpiRuntimeKey":"unchanged"}),
+            structured_content: Some(serde_json::json!({"ids":[1,2]})),
             usage: Some(rpi_ai::types::Usage::zero()),
             added_tool_names: vec!["read".into(), "read".into()],
             terminate: true,
@@ -476,11 +477,13 @@ mod tests {
         let wire = serde_json::to_value(RemoteEvent::from_agent_event(&event)).unwrap();
         assert_eq!(wire["type"], "tool_execution_end");
         assert_eq!(wire["result"], expected);
+        assert_eq!(wire["result"]["structuredContent"]["ids"][0], 1);
         assert!(wire["result"]["content"][0]["textSignature"].is_string());
         assert_eq!(wire["isError"], true);
         assert!(wire["result"].get("isError").is_none());
         let plain = tool_result_json(&AgentToolResult::text("unsigned"));
         assert!(plain["content"][0].get("textSignature").is_none());
+        assert!(plain.get("structuredContent").is_none());
         assert!(plain["usage"].is_null());
     }
 
