@@ -131,6 +131,24 @@ rpi_plugin_sdk::export_plugin!(|api| {
 `declare` 的 JSON 支持 `priority`（整数，越小越先）和 `platforms`（字符串数组，
 如 `["linux","windows","macos"]`）；宿主在分发事件处理器时跳过不匹配的平台。
 
+### 原生扩展兼容性与联调
+
+以下示例对应 pi-rust `0abf18ea9` 和 [rpi-extension `a807366`](https://github.com/pi-rust/rpi-extension/tree/a80736646f3a6bf210af7a7b43d498dfd227cff7)。
+宿主源码和 `v1.4.0` 标签的工作区版本号都写着 `1.4.0`，但该标签尚未包含下表的新接口。
+这版 rpi-extension 的常规构建固定使用 `rpi-plugin-sdk = "=0.31.0"`。联调时从同一份
+pi-rust 源码构建宿主和预览插件，并在运行时检查可选 ABI 槽位或 RPC 能力。
+
+| 能力 | 调用方及验证入口 | 兼容与授权边界 |
+| --- | --- | --- |
+| 动态工具、按需搜索和 CodeMode | [MCP 预览构建与测试](https://github.com/pi-rust/rpi-extension/blob/a80736646f3a6bf210af7a7b43d498dfd227cff7/packages/rpi-mcp-adapter/README.md#direct-deferred-and-codemode-tools) | 常规构建保留五个固定工具。动态注册、用户选择和执行审批分别生效。 |
+| [会话工具 RPC](../session-tools-rpc.md) | 控制端检查 `ready.sessionToolsVersion` 和 `supportedCommands` | 直接调用仅限当前会话允许的工具。绑定变化后重新取得 `schemaId` 并确认。 |
+| [执行钩子](../native-execution-hooks.md)、上下文和压缩 | `register_execution_hook`、`register_context_source`、`register_context_transform`、`register_compaction_handler` | 检查注册返回值。依赖策略钩子的功能在注册失败时应停止执行。 |
+| [事件](../plugin-events.md)和[服务](../plugin-services.md) | Workflow 调用 Todo 创建任务，Run Stats 接收 `todo.changed` | `plugin-events.json` 授权单向主题。`plugin-services.json` 单独授权客户端、提供方、服务名和版本。 |
+| [动态命令](../live-commands.md) | [预览构建与三插件联调](https://github.com/pi-rust/rpi-extension/blob/a80736646f3a6bf210af7a7b43d498dfd227cff7/docs/native-live-commands.md#build-and-verify)，独立 `rpi-tui` 的 `pty_live_commands.py` | `plugin-commands.json` 授权命令前缀。执行已选命令时回传 `liveCommandId`，避免命中同名替换项。 |
+
+事件、服务和动态命令的用户授权跟随动态库的规范路径。同一路径上的升级会沿用授权。
+只对受信任的安装目录授权。共享 Host 和精确资源会话不启用这三类授权文件。
+
 ### 会话启动后注册工具
 
 工具定义在加载时已知时，直接用 `register_tool`。如果连接 MCP 服务后才获得工具列表，
