@@ -12,6 +12,7 @@ pub use loadout::LoadoutGrant;
 pub(crate) use loadout::LoadoutGrants;
 mod boundary;
 pub(crate) use boundary::BoundaryGrants;
+pub use boundary::ContinuationGrant;
 mod tool_hooks;
 pub use tool_hooks::ToolOutcomeGrant;
 pub(crate) use tool_hooks::{OutcomeGrants, ToolHook};

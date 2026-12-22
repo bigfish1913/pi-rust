@@ -20,6 +20,8 @@ class Provider(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         self.server.requests.append(request['messages'])
         content = 'second response' if len(self.server.requests) == 3 else 'request continuation'
+        if getattr(self.server, 'repeat', False):
+            content = f'request continuation {len(self.server.requests)}'
         delta, finish = {'role': 'assistant', 'content': content}, 'stop'
         frame = {'id': 'fixture', 'object': 'chat.completion.chunk', 'model': 'local',
                  'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]}
@@ -31,7 +33,7 @@ class Provider(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def exercise(args, root, server):
+def exercise(args, root, server, repeated=False):
     server.requests = []
     (root / 'workspace').mkdir()
     agent = root / 'agent'
@@ -51,6 +53,43 @@ def exercise(args, root, server):
     host = resource.Host(command, root, env, timeout=20)
     try:
         host.wait(lambda msg: msg['type'] == 'ready')
+        if repeated:
+            server.repeat = True
+            grant = agent / 'plugin-continuations.json'
+            plugin = str(args.plugin.resolve(strict=True))
+            def allow(path, limit):
+                grant.write_text(json.dumps([{'plugin': path, 'maxContinuations': limit}]))
+                host.call('reload_resources')
+            def turn(message, count):
+                before = len(server.requests)
+                host.call('prompt', message=message)
+                host.settlement()
+                assert len(server.requests) == before + count, (message, len(server.requests), before)
+                for index, request in enumerate(server.requests[before:]):
+                    assert resource.text(request[-1]['content']) == (message if index == 0 else 'continue with this context')
+                    if index:
+                        assert resource.text(request[-2]['content']) == f'request continuation {before + index}'
+            allow(plugin, 3)
+            turn('no basic grant', 1)
+            assert not log.exists()
+            policy.write_text(json.dumps([plugin]))
+            allow(str(root / 'other'), 3)
+            turn('other library', 2)
+            allow(plugin, 3)
+            turn('three continuations', 4)
+            grant.unlink()
+            host.call('reload_resources')
+            turn('back to one', 2)
+            assert len(log.read_text().splitlines()) == 8
+            host.call('stop')
+            host.exit_ok()
+            records = [json.loads(line) for path in sessions.rglob('*.jsonl')
+                       for line in path.read_text(encoding='utf-8').splitlines()]
+            replies = [resource.text(row['message']['content']) for row in records
+                       if row.get('type') == 'message' and row['message']['role'] == 'assistant']
+            assert replies == [f'request continuation {n}' for n in range(1, 10)], replies
+            print('PASS repeated settlement limits, owner, revocation and persisted order')
+            return
         host.call('prompt', message='no grant')
         host.settlement()
         assert len(server.requests) == 1 and not log.exists()
@@ -72,6 +111,7 @@ def exercise(args, root, server):
         host.call('stop')
         host.exit_ok()
     finally:
+        server.repeat = False
         host.close()
     records = [json.loads(line) for path in sessions.rglob('*.jsonl')
                for line in path.read_text(encoding='utf-8').splitlines()]
@@ -142,6 +182,8 @@ if __name__ == '__main__':
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 exercise(args, Path(tmp).resolve(), server)
+            with tempfile.TemporaryDirectory() as tmp:
+                exercise(args, Path(tmp).resolve(), server, repeated=True)
             for mode, granted in [('replace', False), ('replace', True), ('omit', True),
                                   ('foreign', True), ('bad', True), ('summary', True)]:
                 with tempfile.TemporaryDirectory() as tmp:

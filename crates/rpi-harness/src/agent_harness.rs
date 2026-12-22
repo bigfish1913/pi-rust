@@ -6753,7 +6753,7 @@ impl AgentHarness {
             .provider_hooks
             .as_ref()
             .is_some_and(|h| h.has_execution_hook("agent_before_settle"));
-        let mut boundary_continued = false;
+        let mut continuations_used = 0u32;
         let mut overflow_retried = false;
         let result = loop {
             // An attempt owns its history. A retry reloads the durable branch
@@ -6763,7 +6763,7 @@ impl AgentHarness {
                 messages: std::mem::take(&mut agent_context.messages),
                 tools: agent_context.tools.clone(),
             };
-            if retry_attempt > 0 || boundary_continued || overflow_retried {
+            if retry_attempt > 0 || continuations_used > 0 || overflow_retried {
                 if let Some(run) = &discovery {
                     run.restore(&mut attempt_context);
                 }
@@ -6904,7 +6904,6 @@ impl AgentHarness {
                                 .release_pending_agent_end(frame_recorder.as_ref())
                                 .await;
                             let allow_continue = !from_assistant
-                                && !boundary_continued
                                 && message.stop_reason == StopReason::Stop
                                 && matches!(messages.last(), Some(AgentMessage::Assistant(_)));
                             if let Some(context) = self
@@ -6914,10 +6913,11 @@ impl AgentHarness {
                                     outcome,
                                     &signal,
                                     allow_continue,
+                                    continuations_used,
                                 )
                                 .await?
                             {
-                                boundary_continued = true;
+                                continuations_used += 1;
                                 settle_state.set_attempt(retry_attempt);
                                 post_compaction_cut.store(0, Ordering::Release);
                                 agent_context.messages = context;

@@ -3743,8 +3743,13 @@ fn activate_plugin_routes(
                 warnings.push(format!("warning: plugin-context-drafts.json: {error}"));
                 vec![]
             });
+        let continuations =
+            load_plugin_routes(home, "plugin-continuations.json").unwrap_or_else(|error| {
+                warnings.push(format!("warning: plugin-continuations.json: {error}"));
+                vec![]
+            });
         if let Err(e) = load_plugin_routes(home, "plugin-before-settle.json").and_then(|grants| {
-            session.activate_before_settle_drafts(grants, drafts, context.clone())
+            session.activate_before_settle_policy(grants, drafts, continuations, context.clone())
         }) {
             warnings.push(format!("warning: plugin-before-settle.json: {e}"));
         }

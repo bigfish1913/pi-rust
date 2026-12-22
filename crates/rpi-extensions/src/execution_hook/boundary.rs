@@ -1,11 +1,28 @@
 //! A grant follows the exact plugin registration and the bound session generation.
 use super::*;
 use crate::{ExtensionSession, ToolCallContext};
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroU32,
+    path::PathBuf,
+};
+
+/// Additional per-run permission. A matching basic boundary grant is still required.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContinuationGrant {
+    plugin: PathBuf,
+    max_continuations: NonZeroU32,
+}
+
+struct BoundaryHandler {
+    callback: JsonTransformHandler,
+    context_drafts: bool,
+    max_continuations: u32,
+}
 
 pub(crate) struct BoundaryGrants {
-    handlers: Vec<JsonTransformHandler>,
-    context_drafts: Vec<bool>,
+    handlers: Vec<BoundaryHandler>,
     context: ToolCallContext,
 }
 impl ExtensionSession {
@@ -14,7 +31,7 @@ impl ExtensionSession {
         paths: Vec<PathBuf>,
         context: ToolCallContext,
     ) -> Result<(), String> {
-        self.activate_boundary("agent_before_settle", paths, vec![], context)
+        self.activate_boundary("agent_before_settle", paths, vec![], vec![], context)
     }
     /// Input edits require a separate per-library opt-in.
     pub fn activate_input_edits(
@@ -22,7 +39,7 @@ impl ExtensionSession {
         paths: Vec<PathBuf>,
         context: ToolCallContext,
     ) -> Result<(), String> {
-        self.activate_boundary("message_end_input", paths, vec![], context)
+        self.activate_boundary("message_end_input", paths, vec![], vec![], context)
     }
     /// A second explicit grant is required to change the model history projection.
     pub fn activate_before_settle_drafts(
@@ -31,13 +48,23 @@ impl ExtensionSession {
         drafts: Vec<PathBuf>,
         context: ToolCallContext,
     ) -> Result<(), String> {
-        self.activate_boundary("agent_before_settle", paths, drafts, context)
+        self.activate_before_settle_policy(paths, drafts, vec![], context)
+    }
+    pub fn activate_before_settle_policy(
+        &self,
+        paths: Vec<PathBuf>,
+        drafts: Vec<PathBuf>,
+        continuations: Vec<ContinuationGrant>,
+        context: ToolCallContext,
+    ) -> Result<(), String> {
+        self.activate_boundary("agent_before_settle", paths, drafts, continuations, context)
     }
     fn activate_boundary(
         &self,
         kind: &str,
         paths: Vec<PathBuf>,
         drafts: Vec<PathBuf>,
+        continuations: Vec<ContinuationGrant>,
         context: ToolCallContext,
     ) -> Result<(), String> {
         let Some(snapshot) = self.snapshot() else {
@@ -69,23 +96,41 @@ impl ExtensionSession {
             .filter(|(path, _)| enabled.contains(*path))
             .filter_map(|(_, bridge)| bridge.live_tool_owner())
             .collect();
-        let (handlers, context_drafts) = snapshot
+        let mut limits = HashMap::new();
+        if continuations.len() > 32
+            || continuations.iter().any(|grant| {
+                !grant.plugin.is_absolute()
+                    || limits
+                        .insert(
+                            crate::grant_path::identity(&grant.plugin),
+                            grant.max_continuations.get(),
+                        )
+                        .is_some()
+            })
+        {
+            return Err("invalid or duplicate continuation grants".into());
+        }
+        let owner_limits: HashMap<_, _> = self
+            .routable_plugins()
+            .filter_map(|(path, bridge)| Some((bridge.live_tool_owner()?, *limits.get(path)?)))
+            .collect();
+        let handlers = snapshot
             .tool_hooks
             .iter()
             .filter(|h| h.kind == kind && owners.contains(&h.owner))
-            .map(|h| (h.handler, draft_owners.contains(&h.owner)))
-            .unzip();
+            .map(|h| BoundaryHandler {
+                callback: h.handler,
+                context_drafts: draft_owners.contains(&h.owner),
+                max_continuations: owner_limits.get(&h.owner).copied().unwrap_or(1),
+            })
+            .collect();
         let slot = if kind == "message_end_input" {
             &snapshot.input_grants
         } else {
             &snapshot.boundary_grants
         };
-        slot.set(BoundaryGrants {
-            handlers,
-            context,
-            context_drafts,
-        })
-        .map_err(|_| "boundary policy already installed".into())
+        slot.set(BoundaryGrants { handlers, context })
+            .map_err(|_| "boundary policy already installed".into())
     }
 }
 impl BoundaryGrants {
@@ -127,7 +172,7 @@ impl BoundaryGrants {
                 if input.len() > 4 * 1024 * 1024 {
                     return Ok(None);
                 }
-                match invoke(*handler, &input) {
+                match invoke(handler.callback, &input) {
                     Ok(Decision::Continue {}) => {}
                     Ok(Decision::Replace { value })
                         if rpi_agent::message_end::valid_replacement(&event["message"], &value) =>
@@ -152,13 +197,18 @@ impl BoundaryGrants {
         let Some(handler) = self.handlers.get(index) else {
             return Ok(None);
         };
-        let advanced = self.context_drafts.get(index) == Some(&true);
+        let advanced = handler.context_drafts;
+        let used = event["continuationsUsed"].as_u64().unwrap_or_default();
+        event["maxContinuations"] = json!(handler.max_continuations);
+        if used >= u64::from(handler.max_continuations) {
+            event["context"]["canContinue"] = json!(false);
+        }
         event["contextDrafts"] = json!(advanced);
         let input = event.to_string();
         if input.len() > 4 * 1024 * 1024 {
             return Err("boundary preview exceeds 4 MiB".into());
         }
-        let decision = invoke(*handler, &input);
+        let decision = invoke(handler.callback, &input);
         if !current() {
             return Err("boundary retired".into());
         }
@@ -184,7 +234,7 @@ impl BoundaryGrants {
             patch
         };
         Ok(Some(
-            json!({"patch":patch,"more":index+1<self.handlers.len()}),
+            json!({"patch":patch,"more":index+1<self.handlers.len(),"maxContinuations":handler.max_continuations}),
         ))
     }
 }
@@ -204,11 +254,14 @@ mod tests {
         let context = ToolCallContext::new("fixture");
         context.set_session_id("original");
         let grants = BoundaryGrants {
-            context_drafts: vec![false],
-            handlers: vec![JsonTransformHandler {
-                handler: respond,
-                plugin_free_string: rpi_plugin_sdk::callbacks::free_string,
-                user_data: std::ptr::null_mut(),
+            handlers: vec![BoundaryHandler {
+                context_drafts: false,
+                max_continuations: 1,
+                callback: JsonTransformHandler {
+                    handler: respond,
+                    plugin_free_string: rpi_plugin_sdk::callbacks::free_string,
+                    user_data: std::ptr::null_mut(),
+                },
             }],
             context: context.clone(),
         };
