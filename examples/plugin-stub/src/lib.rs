@@ -965,7 +965,7 @@ rpi_plugin_sdk::export_plugin!(|api| {
         ),
         parameters: StbString::from_string(
             if let Ok(exposure) = std::env::var("RPI_PLUGIN_STUB_STATIC_EXPOSURE") {
-                serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-exposure":exposure}).to_string()
+                serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-exposure":exposure,"x-rpi-namespace":{"name":"demo","aliases":["sample"],"description":"Example tools","instructions":"Fixture usage notes"}}).to_string()
             } else if contract {
                 serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],
                 "x-rpi-output-schema":{"type":"object","properties":{"echo":{"type":"string"}},"required":["echo"]},

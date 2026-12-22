@@ -139,6 +139,7 @@ impl Search {
             "type": "object", "required": ["query"], "additionalProperties": false,
             "properties": {
                 "query": {"type":"string", "minLength":1, "maxLength":200},
+                "namespace":{"type":"string","minLength":1,"maxLength":96},
                 "limit": {"type":"integer", "minimum":1, "maximum":8}
             }
         });
@@ -162,6 +163,9 @@ impl AgentTool for Search {
     fn label(&self) -> &str {
         "Tool search"
     }
+    fn exposure(&self) -> LiveToolExposure {
+        LiveToolExposure::ModelOnly
+    }
     fn tool_source(&self) -> &'static str {
         "search"
     }
@@ -184,6 +188,7 @@ impl AgentTool for Search {
             .filter(|s| !s.is_empty() && s.chars().count() <= 200)
             .ok_or_else(|| AgentError::tool("expected a nonblank search query"))?
             .to_lowercase();
+        let namespace = params["namespace"].as_str();
         let limit = params["limit"].as_u64().unwrap_or(5).clamp(1, 8) as usize;
         let mut matches = self
             .candidates
@@ -191,13 +196,34 @@ impl AgentTool for Search {
             .filter(|t| t.tool.is_current())
             .filter_map(|t| {
                 let s = t.tool.schema();
+                let group = t.tool.namespace();
+                if namespace.is_some_and(|wanted| !group.is_some_and(|ns| ns.matches(wanted))) {
+                    return None;
+                }
                 let name = s.name.to_lowercase();
                 let rank = if name == query {
                     0
                 } else if name.contains(&query) {
                     1
                 } else {
-                    let text = format!("{name} {}", s.description.to_lowercase());
+                    let mut text = format!("{name} {}", s.description.to_lowercase());
+                    if let Some(ns) = group.filter(|_| namespace.is_none()) {
+                        text.push_str(
+                            &format!(
+                                " {} {} {}",
+                                ns.name,
+                                ns.aliases.join(" "),
+                                ns.description.as_deref().unwrap_or("")
+                            )
+                            .to_lowercase(),
+                        );
+                    }
+                    if let Some(properties) = s.parameters.as_value()["properties"].as_object() {
+                        for key in properties.keys() {
+                            text.push(' ');
+                            text.push_str(&key.to_lowercase());
+                        }
+                    }
                     if !query.split_whitespace().all(|word| text.contains(word)) {
                         return None;
                     }

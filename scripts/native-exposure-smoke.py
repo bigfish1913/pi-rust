@@ -92,12 +92,18 @@ def exercise(args, server, root, exposure, live):
         assert (name in initial) == declared, (name, exposure, initial)
         assert log.exists() == declared, (exposure, server.requests[-1]['messages'][-1])
         if exposure == 'deferred':
-            before, after, _ = run(('tool_search', {'query': name, 'limit': 1}), target)
+            search = {'query': name, 'limit': 1}
+            if not live:
+                _, after = run(('tool_search', dict(search, namespace='foreign')))
+                assert name not in after
+                search.update(namespace='sample', query='text')
+            before, after, _ = run(('tool_search', search), target)
             assert 'tool_search' in before and name not in before and name in after
             assert log.read_text().splitlines() == ['echo']
         if args.codemode:
             run(('codemode', {'action': 'list', 'limit': 128}))
             listed = json.loads(server.requests[-1]['messages'][-1]['content'])['tools']
+            assert not any(t['name'] == 'tool_search' for t in listed)
             assert any(t['name'] == name for t in listed) == (exposure in ('direct', 'codemode'))
         host.call('stop')
         host.exit_ok()
