@@ -197,6 +197,13 @@ impl ToolLoadout {
         }
     }
 
+    pub fn get_exposure(&self, name: &str) -> Option<LiveToolExposure> {
+        self.registered
+            .iter()
+            .find(|t| t.schema().name == name)
+            .map(|t| t.exposure())
+    }
+
     pub fn get_namespace(&self, name: &str) -> Option<&ToolNamespace> {
         self.registered
             .iter()
@@ -208,8 +215,7 @@ impl ToolLoadout {
         self.registered
             .iter()
             .find(|tool| tool.schema().name == name)
-            .and_then(|tool| tool.live_metadata())
-            .map(|metadata| metadata.prompt_guidelines.clone())
+            .map(|tool| tool.prompt_guidelines().to_vec())
             .unwrap_or_default()
     }
 }
@@ -278,6 +284,10 @@ pub trait AgentTool: Send + Sync {
         None
     }
 
+    fn prompt_guidelines(&self) -> &[String] {
+        self.live_metadata()
+            .map_or(&[], |m| m.prompt_guidelines.as_slice())
+    }
     fn live_metadata(&self) -> Option<&LiveToolMetadata> {
         None
     }

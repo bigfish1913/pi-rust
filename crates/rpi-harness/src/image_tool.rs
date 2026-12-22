@@ -30,6 +30,9 @@ impl AgentTool for ImageTool {
     fn reaches_tools(&self) -> Option<&rpi_agent::agent_tool::ToolReachability> {
         self.0.reaches_tools()
     }
+    fn prompt_guidelines(&self) -> &[String] {
+        self.0.prompt_guidelines()
+    }
     fn preparation_owner(&self) -> Option<u64> {
         self.0.preparation_owner()
     }

@@ -211,6 +211,36 @@ The tool catalog reports `modelOnly` and `hidden` for controllers. Catalog
 selection and execution still recheck the current registration. A replacement
 or reload cannot turn an old hidden or model-only binding into a callable one.
 
+## prepare_loadout
+
+`register_prepare_loadout(api, handler, data)` registers a callback for a tool's
+model-facing declarations. Enable it with a separate `plugin-loadout.json` in
+the user agent directory. Each grant matches a loaded library path and a tool
+owned by that registration. An inactive, replaced or ungranted tool cannot
+apply the callback. Removing the grant and reloading revokes the route.
+
+```json
+[{"plugin":"/absolute/path/to/plugin.dylib","tool":"codemode"}]
+```
+
+For each provider request the active callbacks receive `toolName`, `declared`,
+`callable` and `registered`. The entries include exposure, namespace summaries
+and prompt guidelines. A recognized CodeMode root following the registry can
+also see `pendingNamespaces`. The callback can inspect the registry and alter
+presentation across the current model declarations. Review the plugin before
+granting access. Every handler sees the original descriptions.
+
+```json
+{"action":"replace","value":{"descriptions":{"codemode":"Run a small JavaScript tool program."},"hiddenDeclarations":["lookup"]}}
+```
+
+A description may contain up to 8192 bytes. Invalid targets or fields discard
+the whole patch. Later descriptions override earlier ones and hidden names
+accumulate. Only the outgoing tool list changes. Schemas, system prompt text,
+active selection, ToolProgram access, transcript and approvals are unchanged.
+`scripts/native-loadout-smoke.py` verifies provider requests and registry state
+with a real native library.
+
 ## reachesTools
 
 An orchestrating tool can declare which registered tools a nested ToolProgram may

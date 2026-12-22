@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 use std::{ffi::c_void, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+mod loadout;
+pub use loadout::LoadoutGrant;
+pub(crate) use loadout::LoadoutGrants;
 mod boundary;
 pub(crate) use boundary::BoundaryGrants;
 mod tool_hooks;
@@ -39,7 +42,7 @@ pub(crate) extern "C" fn register(
         let kind = unsafe { kind.as_str() };
         if matches!(
             kind,
-            "prepare_arguments" | "tool_outcome" | "agent_before_settle"
+            "prepare_arguments" | "tool_outcome" | "agent_before_settle" | "prepare_loadout"
         ) {
             return tool_hooks::register(
                 kind,
@@ -104,6 +107,7 @@ impl RegistrySnapshot {
 
     pub fn has_execution_hook(&self, kind: &str) -> bool {
         match kind {
+            "prepare_loadout" => self.loadout_grants.get().is_some_and(LoadoutGrants::active),
             "agent_before_settle" => self
                 .boundary_grants
                 .get()
@@ -167,6 +171,15 @@ pub(crate) async fn apply(
     if !tool_hooks::matches(&snapshot, kind, &event) {
         return Ok(None);
     }
+    if kind == "prepare_loadout"
+        && snapshot
+            .loadout_grants
+            .get()
+            .and_then(|g| g.handler(&event))
+            .is_none()
+    {
+        return Ok(None);
+    }
     event["kind"] = json!(kind);
     let cancel = signal.child_token();
     let worker_cancel = cancel.clone();
@@ -177,7 +190,12 @@ pub(crate) async fn apply(
     let slot = SLOTS
         .try_acquire()
         .map_err(|_| "execution hook capacity exhausted")?;
-    let binding = if kind == "agent_before_settle" {
+    let binding = if kind == "prepare_loadout" {
+        snapshot
+            .loadout_grants
+            .get()
+            .and_then(LoadoutGrants::binding)
+    } else if kind == "agent_before_settle" {
         snapshot
             .boundary_grants
             .get()
@@ -188,6 +206,13 @@ pub(crate) async fn apply(
     let task = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let _keepalive = keepalive;
+        if kind == "prepare_loadout" {
+            return snapshot
+                .loadout_grants
+                .get()
+                .ok_or("loadout unavailable")?
+                .apply(&snapshot, &worker_cancel, event, binding);
+        }
         if kind == "agent_before_settle" {
             return snapshot
                 .boundary_grants

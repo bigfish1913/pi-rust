@@ -131,6 +131,14 @@ impl ProviderHooks for ExtensionProviderHooks {
     fn has_execution_hook(&self, kind: &str) -> bool {
         self.snapshot.has_execution_hook(kind)
     }
+    fn prepares_loadout(&self, owner: u64, tool: &str) -> bool {
+        self.snapshot.is_active()
+            && self
+                .snapshot
+                .loadout_grants
+                .get()
+                .is_some_and(|g| g.permits(owner, tool))
+    }
     fn execution_hook<'a>(
         &'a self,
         kind: &'static str,

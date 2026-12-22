@@ -3641,6 +3641,11 @@ fn activate_plugin_routes(
         {
             warnings.push(format!("warning: plugin-usage.json: {e}"));
         }
+        if let Err(e) = load_plugin_routes(home, "plugin-loadout.json")
+            .and_then(|grants| session.activate_tool_loadout(grants, context.clone()))
+        {
+            warnings.push(format!("warning: plugin-loadout.json: {e}"));
+        }
         if let Err(e) = load_plugin_routes(home, "plugin-before-settle.json")
             .and_then(|grants| session.activate_before_settle(grants, context.clone()))
         {

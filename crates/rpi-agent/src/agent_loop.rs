@@ -752,6 +752,7 @@ async fn stream_assistant_response(
             .map(|t| t.schema().clone())
             .collect(),
     };
+    crate::loadout::prepare(context, config, emit, &mut llm_context).await;
     if let Some(started) = context_build_started {
         diagnostics.context_build_ns = AssistantRequestDiagnostics::elapsed_ns(started);
     }

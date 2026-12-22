@@ -35,6 +35,9 @@ impl AgentTool for ToolExecutionBarrier {
     fn reaches_tools(&self) -> Option<&rpi_agent::agent_tool::ToolReachability> {
         self.tool.reaches_tools()
     }
+    fn prompt_guidelines(&self) -> &[String] {
+        self.tool.prompt_guidelines()
+    }
     fn preparation_owner(&self) -> Option<u64> {
         self.tool.preparation_owner()
     }
