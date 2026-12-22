@@ -99,7 +99,7 @@ impl ToolRegistrySnapshot {
                         "source": t.tool.tool_source(),
                         "active": active,
                         "defaultActive": meta.is_none_or(|m| m.default_active),
-                        "exposure": meta.map(|m|m.exposure).unwrap_or_default(),
+                        "exposure": t.tool.exposure(),
                         "codeModeCallable": active && t.tool.codemode_only() && code_enabled && t.tool.is_current(),
                         "searchable": active && deferred(t) && search_enabled,
                     });
@@ -112,8 +112,9 @@ impl ToolRegistrySnapshot {
                         item["annotations"] = json!(hints);
                     }
                     if let Some(namespace) = t.tool.namespace() {
-                        item["namespace"] = json!(namespace);
+                        item["namespace"] = namespace.listing();
                     }
+                    if let Some(reaches)=t.tool.reaches_tools(){item["reachesTools"]=reaches.to_json();}
                     if schemas {
                         item["parameters"] = schema.parameters.as_value().clone();
                         if let Some(output) = t.tool.output_schema() {

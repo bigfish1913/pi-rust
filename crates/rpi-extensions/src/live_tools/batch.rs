@@ -94,6 +94,9 @@ impl LiveToolTable {
                 .parameters
                 .as_object_mut()
                 .expect("validated parameters object");
+            if parameters.contains_key("x-rpi-exposure") {
+                return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+            }
             for (key, value) in [
                 (rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY, def.output_schema),
                 (
