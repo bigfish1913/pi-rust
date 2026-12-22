@@ -103,6 +103,16 @@ pub struct ToolNamespace {
 }
 
 impl ToolNamespace {
+    pub fn matches(&self, name: &str) -> bool {
+        self.name == name || self.aliases.iter().any(|a| a == name)
+    }
+    pub fn listing(&self) -> serde_json::Value {
+        let mut value = serde_json::json!({"name":self.name,"aliases":self.aliases});
+        if let Some(description) = &self.description {
+            value["description"] = description.clone().into();
+        }
+        value
+    }
     pub fn validate(&self) -> Result<(), String> {
         if self.name.is_empty()
             || self.name.len() > 96
@@ -125,7 +135,11 @@ impl ToolNamespace {
             return Err("invalid tool namespace alias".into());
         }
         if self.aliases.iter().any(|alias| alias == &self.name)
-            || self.aliases.windows(2).any(|pair| pair[0] == pair[1])
+            || self
+                .aliases
+                .iter()
+                .enumerate()
+                .any(|(i, a)| self.aliases[..i].contains(a))
         {
             return Err("duplicate tool namespace alias".into());
         }
@@ -156,7 +170,13 @@ impl ToolLoadout {
     pub fn from_tools(tools: Vec<Arc<dyn AgentTool>>, active: &[String]) -> Self {
         let callable = tools
             .iter()
-            .filter(|tool| !tool.hidden() && !tool.model_only())
+            .filter(|tool| {
+                active.contains(&tool.schema().name)
+                    && tool.is_current()
+                    && !tool.hidden()
+                    && !tool.model_only()
+                    && tool.exposure() != LiveToolExposure::Deferred
+            })
             .cloned()
             .collect();
         let declared = tools
@@ -164,7 +184,9 @@ impl ToolLoadout {
             .filter(|tool| {
                 active.iter().any(|name| name == &tool.schema().name)
                     && !tool.hidden()
+                    && tool.is_current()
                     && !tool.codemode_only()
+                    && tool.exposure() != LiveToolExposure::Deferred
             })
             .cloned()
             .collect();
@@ -203,7 +225,7 @@ pub fn catalog_entry(tool: &dyn AgentTool) -> serde_json::Value {
         entry["annotations"] = serde_json::json!(hints);
     }
     if let Some(namespace) = tool.namespace() {
-        entry["namespace"] = serde_json::json!(namespace);
+        entry["namespace"] = namespace.listing();
     }
     if let Some(reaches) = tool.reaches_tools() {
         entry["reachesTools"] = reaches.to_json();
@@ -248,6 +270,11 @@ pub trait AgentTool: Send + Sync {
     /// Session-local owner of a dynamically registered tool. A replacement
     /// from the same owner may retain an explicit selection across refreshes.
     fn live_registration_owner(&self) -> Option<u64> {
+        None
+    }
+
+    /// Host-only, never reused. Pins a late publication across registry refreshes.
+    fn live_registration_token(&self) -> Option<i32> {
         None
     }
 
