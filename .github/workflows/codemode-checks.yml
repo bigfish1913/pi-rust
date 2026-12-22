@@ -47,6 +47,7 @@ jobs:
       - name: Test tool program execution, auth and durable intent
         run: cargo test --locked -p rpi-agent -p rpi-plugin-sdk -p rpi-extensions -p rpi-harness tool_program
       - name: Run integration targets without a test-name filter
+        shell: bash
         run: |
           cargo test --locked -p rpi-agent --test tool_program --test tool_loadout --test tool_output_schema
           cargo test --locked -p rpi-harness --test before_settle --test compaction_events --test overflow_recovery --test compaction_cut_point
@@ -55,6 +56,7 @@ jobs:
           cargo test --locked -p rpi-extensions --lib grant_path::
           cargo test --locked -p rpi-extensions --lib privileged::
       - name: Test opt-in envelopes and native image finalization
+        shell: bash
         run: |
           cargo test --locked -p rpi-extensions --lib tool::
           cargo test --locked -p rpi-harness --lib image_tool::

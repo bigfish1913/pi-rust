@@ -206,6 +206,12 @@ class Host:
     """Owns only its Popen PID. Drop partial snapshots, never retain an event backlog."""
     def __init__(self, command, root, env, timeout, secret="", raw=False):
         self.timeout, self.secret, self.raw = timeout, secret, raw
+        if sys.platform == "win32":
+            # Winsock and the side-by-side assembly loader need SystemRoot.
+            # Retain only OS plumbing and keep the fixture home and temp private.
+            system = {key: value for key, value in os.environ.items()
+                      if key.upper() in {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PATHEXT", "COMSPEC"}}
+            env = {**system, "TEMP": str(root), "TMP": str(root), "USERPROFILE": str(root), **env}
         self.queue = queue.Queue(maxsize=32)
         self.error, self.counter, self.closed = None, 0, False
         self.log_lock, self.log_bytes = threading.Lock(), 0
@@ -289,7 +295,9 @@ class Host:
         frame = self.__dict__.pop("settled", None)
         if frame is None:
             frame = self.wait(lambda f: f.get("type") == "agent_settled")
-        require(frame.get("outcome") == "completed", "agent_settled not completed", "semantic")
+        require(frame.get("outcome") == "completed",
+                "agent_settled not completed: " + redact(frame.get("error", frame.get("outcome")), self.secret)[:512],
+                "semantic")
 
     def exit_ok(self):
         self.proc.stdin.close()
