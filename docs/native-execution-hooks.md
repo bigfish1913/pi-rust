@@ -241,3 +241,17 @@ appended runtime IDs, so older hosts return an unsupported action result and
 remain ABI compatible. This first host slice exposes the state to trusted
 extension code. CodeMode waiting and UI presentation consume the pending list
 in a follow-up integration once the client has a stable catalog revision.
+
+## Plugin usage records
+
+A plugin may append a host-owned usage record with
+`rpi_plugin_sdk::append_usage`. The host validates the complete `Usage` object,
+then stores a branch-scoped usage record with the supplied `kind`, optional
+provider/model and note. The record does not start a run, change the transcript,
+or alter the current assistant usage.
+
+Counters are nonnegative and limited to `u32::MAX`. Reasoning cannot exceed
+output tokens and one-hour cache writes cannot exceed total cache writes. Costs
+must be finite and nonnegative. Notes and labels are bounded. The active
+session and lane own the record, so a stale plugin bridge cannot append after
+reload. Older hosts return an unsupported runtime action result.
