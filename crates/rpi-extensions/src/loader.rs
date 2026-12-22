@@ -91,6 +91,8 @@ pub struct LoadedPlugin {
     /// The registry snapshot built from this plugin's registrations. The host
     /// merges snapshots from all loaded plugins into one session registry.
     pub registry: ExtensionRegistry,
+    /// Provider ids registered by this plugin, retained after `registry` is absorbed.
+    pub(crate) provider_ids: Vec<String>,
     /// Retains the plugin-scoped action bridge used by its FFI callbacks.
     pub action_bridge: Option<Arc<ActionBridge>>,
     host_api: Option<Arc<HostApi>>,
@@ -326,6 +328,7 @@ fn register_library(
         path: path.clone(),
         abi_version,
         registry: ExtensionRegistry::new(),
+        provider_ids: Vec::new(),
         host_api: None,
         diagnostics: diagnostics.clone(),
         host_guard,
@@ -444,6 +447,7 @@ fn register_library(
 
     tracing::debug!(path = %path.display(), abi_version, "loaded native plugin");
 
+    loaded.provider_ids = registry.provider_ids();
     loaded.registry = registry;
     Ok(loaded)
 }
@@ -647,7 +651,23 @@ impl ExtensionSession {
                 .iter()
                 .filter_map(|plugin| plugin.action_bridge.as_ref())
                 .filter_map(|plugin| plugin.live_tool_owner());
+            let mut provider_owners = std::collections::BTreeMap::new();
+            for plugin in &keepalive.plugins {
+                let Some(owner) = plugin
+                    .action_bridge
+                    .as_ref()
+                    .and_then(|bridge| bridge.live_tool_owner())
+                else {
+                    continue;
+                };
+                for id in &plugin.provider_ids {
+                    provider_owners.entry(id.clone()).or_insert(owner);
+                }
+            }
             bridge.live_tools().install(&snapshot, owners);
+            let table = Arc::clone(bridge.live_provider_catalogs());
+            snapshot.attach_live_provider_catalogs(Arc::clone(&table));
+            table.install(&snapshot, provider_owners);
         }
         Self {
             suggest_service: Arc::new(crate::suggest_service::SuggestService::new()),
@@ -784,6 +804,15 @@ impl ExtensionSession {
         self.action_bridge
             .as_ref()
             .map(|bridge| Arc::clone(bridge.live_tools()))
+    }
+
+    /// The session's runtime-updated provider catalog table, when a plugin bridge exists.
+    pub fn live_provider_catalogs(
+        &self,
+    ) -> Option<Arc<crate::live_provider_catalog::LiveProviderCatalogTable>> {
+        self.action_bridge
+            .as_ref()
+            .map(|bridge| Arc::clone(bridge.live_provider_catalogs()))
     }
 
     /// Static snapshot tools plus tools registered at runtime, in order.

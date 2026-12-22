@@ -191,16 +191,27 @@ fn factories_from_session(session: &rpi_extensions::ExtensionSession) -> Runtime
 pub fn catalog_all(home: &config::AgentHome) -> Result<Vec<Model>, config::ConfigError> {
     catalog_with_manifests(home, &[])
 }
+pub fn manifests_from_snapshot(
+    snapshot: &rpi_extensions::RegistrySnapshot,
+) -> Vec<rpi_extensions::ProviderManifest> {
+    let mut seen = std::collections::BTreeSet::new();
+    snapshot
+        .providers()
+        .iter()
+        .filter_map(|provider| {
+            seen.insert(provider.provider_id.as_str())
+                .then(|| snapshot.effective_provider_manifest(&provider.provider_id))
+                .flatten()
+        })
+        .collect()
+}
+
 pub fn manifests_from_session(
     session: &rpi_extensions::ExtensionSession,
 ) -> Vec<rpi_extensions::ProviderManifest> {
-    session.snapshot().map_or_else(Vec::new, |snapshot| {
-        snapshot
-            .providers()
-            .iter()
-            .filter_map(|provider| snapshot.provider_manifest(&provider.provider_id).cloned())
-            .collect()
-    })
+    session
+        .snapshot()
+        .map_or_else(Vec::new, manifests_from_snapshot)
 }
 
 pub fn catalog_with_manifests(

@@ -2695,10 +2695,11 @@ where
 
     let has_package_providers = |session: &ExtensionSession| {
         session.snapshot().is_some_and(|snapshot| {
-            snapshot
-                .providers()
-                .iter()
-                .any(|provider| snapshot.provider_manifest(&provider.provider_id).is_some())
+            snapshot.providers().iter().any(|provider| {
+                snapshot
+                    .effective_provider_manifest(&provider.provider_id)
+                    .is_some()
+            })
         })
     };
     let packaged = has_package_providers(&extension_session)
@@ -2711,7 +2712,11 @@ where
                 .lock()
                 .unwrap()
                 .snapshot()
-                .is_some_and(|snapshot| snapshot.provider_manifest(&current.provider).is_some());
+                .is_some_and(|snapshot| {
+                    snapshot
+                        .effective_provider_manifest(&current.provider)
+                        .is_some()
+                });
             let has_replacement = extension_session.snapshot().is_some_and(|snapshot| {
                 snapshot
                     .providers()
@@ -3402,10 +3407,11 @@ fn build_models_with_extensions_for_reload(
         // Declared packages must enter through credential-bound factories.
         // Falling back to a raw adapter would reintroduce packages rejected by
         // auth filtering and would discard their configured model snapshot.
-        if extension_session
-            .snapshot()
-            .is_some_and(|snapshot| snapshot.provider_manifest(provider.id()).is_some())
-        {
+        if extension_session.snapshot().is_some_and(|snapshot| {
+            snapshot
+                .effective_provider_manifest(provider.id())
+                .is_some()
+        }) {
             continue;
         }
         if !models.iter().any(|known| known.id() == provider.id()) {

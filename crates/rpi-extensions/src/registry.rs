@@ -897,6 +897,13 @@ impl ExtensionRegistry {
             .find(|s| s.command == command)
     }
 
+    pub(crate) fn provider_ids(&self) -> Vec<String> {
+        self.providers
+            .iter()
+            .map(|provider| provider.provider_id.clone())
+            .collect()
+    }
+
     /// Register a custom provider (B5c). First-registration-wins on `provider_id`
     /// (a later registration for an existing id is dropped, mirroring tool/command
     /// first-wins). Returns `true` if a prior provider of the same id was kept.
@@ -1012,6 +1019,7 @@ impl ExtensionRegistry {
         }
         RegistrySnapshot {
             live_commands: Default::default(),
+            live_provider_catalogs: std::sync::OnceLock::new(),
             tools: self.tools.clone(),
             commands: self.commands.clone(),
             flags: self.flags.clone(),
@@ -1198,6 +1206,8 @@ impl ExtensionRegistry {
 /// registry (on session swap) invalidates this snapshot too.
 pub struct RegistrySnapshot {
     pub(crate) live_commands: Arc<crate::live_commands::Table>,
+    live_provider_catalogs:
+        std::sync::OnceLock<Arc<crate::live_provider_catalog::LiveProviderCatalogTable>>,
     tools: Vec<ExtensionTool>,
     commands: Vec<RegisteredCommand>,
     flags: Vec<RegisteredFlag>,
@@ -1350,6 +1360,29 @@ impl RegistrySnapshot {
             .any(|provider| provider.provider_id == id)
             .then(|| self.provider_manifests.get(id))
             .flatten()
+    }
+
+    pub(crate) fn provider_manifests_map(
+        &self,
+    ) -> &std::collections::BTreeMap<String, ProviderManifest> {
+        &self.provider_manifests
+    }
+
+    pub(crate) fn attach_live_provider_catalogs(
+        &self,
+        table: Arc<crate::live_provider_catalog::LiveProviderCatalogTable>,
+    ) {
+        let _ = self.live_provider_catalogs.set(table);
+    }
+
+    /// Effective manifest after applying any owner-published live catalog.
+    pub fn effective_provider_manifest(&self, id: &str) -> Option<ProviderManifest> {
+        if let Some(table) = self.live_provider_catalogs.get() {
+            if let Some(manifest) = table.manifest(id) {
+                return Some(manifest);
+            }
+        }
+        self.provider_manifest(id).cloned()
     }
 
     /// All registered renderers (B5c), registration order, across all three

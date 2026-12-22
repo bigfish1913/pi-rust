@@ -2287,6 +2287,17 @@ pub struct PluginApi {
     /// Optional registration-time callback and post-registration catalog edits.
     pub register_live_command_handler: Option<extern "C" fn(CommandHandlerFn, FreeStringFn) -> i64>,
     pub edit_live_commands: Option<extern "C" fn(*mut c_void, i64, StbStringRef) -> i64>,
+    /// Replace the declared model catalog for an existing provider id at
+    /// runtime. `provider_id` and `models_json` (a JSON array of model objects
+    /// in the same shape as `declare.providers[].models`) are borrowed for this
+    /// call only. `host_handle` is the plugin's captured `PluginApi::user_data`.
+    /// The host validates the provider identity, schema and size bounds, stores
+    /// the live manifest, and refreshes provider bindings without reloading
+    /// extensions. Returns `0` on success or a negative
+    /// `UPDATE_PROVIDER_CATALOG_*` code. Appended last to preserve all earlier
+    /// ABI offsets; older hosts expose `None`.
+    pub update_provider_catalog:
+        Option<extern "C" fn(StbStringRef, StbStringRef, *mut c_void) -> i32>,
 }
 unsafe impl Send for PluginApi {}
 unsafe impl Sync for PluginApi {}
@@ -2617,6 +2628,43 @@ pub fn unregister_tool_live(api: &PluginApi, token: i32) -> i32 {
     match api.unregister_tool_live {
         Some(unregister) => unregister(token, api.user_data),
         None => REGISTER_TOOL_LIVE_UNSUPPORTED,
+    }
+}
+
+/// Returned when the host predates `update_provider_catalog` or its
+/// `struct_size` does not reach the slot.
+pub const UPDATE_PROVIDER_CATALOG_UNSUPPORTED: i32 = -1;
+/// Returned when the provider id or models JSON is invalid or exceeds bounds.
+pub const UPDATE_PROVIDER_CATALOG_INVALID: i32 = -2;
+/// Returned when the provider id is not registered for this plugin.
+pub const UPDATE_PROVIDER_CATALOG_UNKNOWN_PROVIDER: i32 = -3;
+/// Returned when the catalog exceeds the host model-count or byte budget.
+pub const UPDATE_PROVIDER_CATALOG_CAPACITY: i32 = -4;
+/// Returned when the registration is invalidated or shutdown has begun.
+pub const UPDATE_PROVIDER_CATALOG_UNAVAILABLE: i32 = -5;
+
+/// Replace the model catalog for an existing provider id at runtime.
+///
+/// The models JSON is an array in the same shape as `declare.providers[].models`.
+/// The host validates every model's `provider` equals `provider_id`, keeps the
+/// registration's auth policy, and triggers a catalog-only refresh. Returns `0`
+/// on success or a negative [`UPDATE_PROVIDER_CATALOG_UNSUPPORTED`],
+/// [`UPDATE_PROVIDER_CATALOG_INVALID`], [`UPDATE_PROVIDER_CATALOG_UNKNOWN_PROVIDER`],
+/// [`UPDATE_PROVIDER_CATALOG_CAPACITY`] or [`UPDATE_PROVIDER_CATALOG_UNAVAILABLE`]
+/// code.
+pub fn update_provider_catalog(api: &PluginApi, provider_id: &str, models_json: &str) -> i32 {
+    let end =
+        core::mem::offset_of!(PluginApi, update_provider_catalog) + core::mem::size_of::<usize>();
+    if (api.struct_size as usize) < end {
+        return UPDATE_PROVIDER_CATALOG_UNSUPPORTED;
+    }
+    match api.update_provider_catalog {
+        Some(update) => update(
+            StbStringRef::from_str(provider_id),
+            StbStringRef::from_str(models_json),
+            api.user_data,
+        ),
+        None => UPDATE_PROVIDER_CATALOG_UNSUPPORTED,
     }
 }
 
@@ -3049,6 +3097,7 @@ mod tests {
             unregister_plugin_service: None,
             register_live_command_handler: None,
             edit_live_commands: None,
+            update_provider_catalog: None,
         };
         // All optional slots are null → plugin must degrade.
         assert!(api.register_tool.is_none());
@@ -3233,7 +3282,11 @@ mod tests {
             core::mem::offset_of!(PluginApi, edit_live_commands),
             hook + 8 * slot
         );
-        assert_eq!(size_of::<PluginApi>(), hook + 9 * slot);
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, update_provider_catalog),
+            hook + 9 * slot
+        );
+        assert_eq!(size_of::<PluginApi>(), hook + 10 * slot);
         assert_eq!(align_of::<PluginApi>(), align_of::<*const ()>());
     }
 
@@ -3362,7 +3415,50 @@ mod tests {
             unregister_plugin_service: None,
             register_live_command_handler: None,
             edit_live_commands: None,
+            update_provider_catalog: None,
         }
+    }
+
+    #[test]
+    fn provider_catalog_update_checks_tail_and_forwards_borrowed_refs() {
+        #[derive(Default)]
+        struct Host {
+            status: i32,
+            seen: [String; 2],
+        }
+        extern "C" fn update(
+            provider_id: StbStringRef,
+            models_json: StbStringRef,
+            user_data: *mut c_void,
+        ) -> i32 {
+            let host = unsafe { &mut *(user_data as *mut Host) };
+            host.seen = [
+                unsafe { provider_id.as_str() }.to_owned(),
+                unsafe { models_json.as_str() }.to_owned(),
+            ];
+            host.status
+        }
+        let mut api = entrypoint_test_api();
+        let mut host = Host {
+            status: 5,
+            ..Default::default()
+        };
+        api.user_data = &mut host as *mut Host as *mut c_void;
+        let update_end = core::mem::offset_of!(PluginApi, update_provider_catalog)
+            + core::mem::size_of::<usize>();
+        api.struct_size = (update_end - 1) as u32;
+        assert_eq!(
+            update_provider_catalog(&api, "acme", "[]"),
+            UPDATE_PROVIDER_CATALOG_UNSUPPORTED
+        );
+        api.struct_size = update_end as u32;
+        assert_eq!(
+            update_provider_catalog(&api, "acme", "[]"),
+            UPDATE_PROVIDER_CATALOG_UNSUPPORTED
+        );
+        api.update_provider_catalog = Some(update);
+        assert_eq!(update_provider_catalog(&api, "acme", "[]"), 5);
+        assert_eq!(host.seen, ["acme", "[]"]);
     }
 
     mod live_tools {
