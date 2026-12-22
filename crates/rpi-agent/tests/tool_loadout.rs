@@ -67,7 +67,7 @@ fn namespace_validation_rejects_unsafe_or_duplicate_metadata() {
     };
     assert!(valid.validate().is_ok());
     let mut invalid = valid.clone();
-    invalid.aliases.push("docs".into());
+    invalid.aliases = vec!["docs".into(), "other".into(), "docs".into()];
     assert!(invalid.validate().is_err());
     invalid.aliases = vec!["bad/name".into()];
     assert!(invalid.validate().is_err());
@@ -77,6 +77,8 @@ fn namespace_validation_rejects_unsafe_or_duplicate_metadata() {
 fn loadout_separates_registered_callable_and_declared_tools() {
     let tools = vec![
         fixture("direct", LiveToolExposure::Direct),
+        fixture("inactive", LiveToolExposure::Direct),
+        fixture("later", LiveToolExposure::Deferred),
         fixture("model", LiveToolExposure::ModelOnly),
         fixture("code", LiveToolExposure::CodeMode),
         fixture("hidden", LiveToolExposure::Hidden),
@@ -90,14 +92,14 @@ fn loadout_separates_registered_callable_and_declared_tools() {
             "hidden".into(),
         ],
     );
-    assert_eq!(loadout.registered.len(), 4);
+    assert_eq!(loadout.registered.len(), 6);
     assert_eq!(
         loadout
             .callable
             .iter()
             .map(|tool| tool.schema().name.as_str())
             .collect::<Vec<_>>(),
-        vec!["direct", "code"]
+        vec!["direct", "later", "code"]
     );
     assert_eq!(
         loadout
@@ -107,6 +109,10 @@ fn loadout_separates_registered_callable_and_declared_tools() {
             .collect::<Vec<_>>(),
         vec!["direct", "model"]
     );
-    assert_eq!(loadout.get_namespace("direct").unwrap().aliases, ["docs"]);
+    assert_eq!(loadout.get_namespace("docs").unwrap().name, "mcp__docs");
+    assert_eq!(
+        loadout.get_namespace("mcp__docs").unwrap().aliases,
+        ["docs"]
+    );
     assert_eq!(loadout.prompt_guidelines("direct"), Vec::<String>::new());
 }

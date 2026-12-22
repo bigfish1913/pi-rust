@@ -103,8 +103,11 @@ impl ToolNamespace {
         {
             return Err("invalid tool namespace alias".into());
         }
-        if self.aliases.iter().any(|alias| alias == &self.name)
-            || self.aliases.windows(2).any(|pair| pair[0] == pair[1])
+        let mut seen = std::collections::HashSet::new();
+        if self
+            .aliases
+            .iter()
+            .any(|alias| alias == &self.name || !seen.insert(alias))
         {
             return Err("duplicate tool namespace alias".into());
         }
@@ -135,7 +138,15 @@ impl ToolLoadout {
     pub fn from_tools(tools: Vec<Arc<dyn AgentTool>>, active: &[String]) -> Self {
         let callable = tools
             .iter()
-            .filter(|tool| !tool.hidden() && !tool.model_only())
+            .filter(|tool| {
+                !tool.hidden()
+                    && !tool.model_only()
+                    && (active.iter().any(|name| name == &tool.schema().name)
+                        || matches!(
+                            tool.exposure(),
+                            LiveToolExposure::CodeMode | LiveToolExposure::Deferred
+                        ))
+            })
             .cloned()
             .collect();
         let declared = tools
@@ -157,8 +168,10 @@ impl ToolLoadout {
     pub fn get_namespace(&self, name: &str) -> Option<&ToolNamespace> {
         self.registered
             .iter()
-            .find(|tool| tool.schema().name == name)
-            .and_then(|tool| tool.namespace())
+            .filter_map(|tool| tool.namespace())
+            .find(|namespace| {
+                namespace.name == name || namespace.aliases.iter().any(|alias| alias == name)
+            })
     }
 
     pub fn prompt_guidelines(&self, name: &str) -> Vec<String> {
