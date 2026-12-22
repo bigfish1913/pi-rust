@@ -4,6 +4,20 @@ use super::*;
 use crate::compaction::compaction::CompactionErrorCode;
 use crate::compaction::{CompactResult, CompactionError, CompactionPreparation};
 
+#[derive(Clone, Copy)]
+pub(super) struct Trigger {
+    pub reason: CompactionReason,
+    pub will_retry: bool,
+}
+impl From<CompactionReason> for Trigger {
+    fn from(reason: CompactionReason) -> Self {
+        Self {
+            reason,
+            will_retry: false,
+        }
+    }
+}
+
 pub(super) struct Summary {
     pub result: CompactResult,
     pub from_extension: bool,
@@ -18,12 +32,13 @@ impl AgentHarness {
     pub(super) async fn compaction_failed(
         &self,
         run_id: &str,
-        reason: CompactionReason,
+        trigger: impl Into<Trigger>,
         aborted: bool,
         from_extension: bool,
         error: &str,
     ) {
-        let mut event = serde_json::json!({"kind":"session_compact_failed","reason":reason,"runId":run_id,"aborted":aborted,"willRetry":reason==CompactionReason::Overflow,"fromExtension":from_extension});
+        let trigger = trigger.into();
+        let mut event = serde_json::json!({"kind":"session_compact_failed","reason":trigger.reason,"runId":run_id,"aborted":aborted,"willRetry":trigger.will_retry,"fromExtension":from_extension});
         if !aborted {
             event["errorMessage"] = error.chars().take(4096).collect::<String>().into();
         }
@@ -35,16 +50,17 @@ impl AgentHarness {
     pub(super) async fn prepare_summary(
         &self,
         run_id: &str,
-        reason: CompactionReason,
+        trigger: impl Into<Trigger>,
         path: &[Entry],
         settings: CompactionSettings,
         signal: &CancellationToken,
     ) -> Result<Option<CompactionPreparation>, CompactionError> {
+        let trigger = trigger.into();
         let prep = prepare_compaction(path, settings);
         if let Err(error) = &prep {
             self.compaction_failed(
                 run_id,
-                reason,
+                trigger,
                 signal.is_cancelled() || error.code == CompactionErrorCode::Aborted,
                 false,
                 &error.message,
@@ -56,20 +72,20 @@ impl AgentHarness {
     pub(super) async fn compact_prepared(
         &self,
         run_id: &str,
-        reason: CompactionReason,
+        trigger: impl Into<Trigger>,
         prep: &CompactionPreparation,
         opts: &CompactionLlmOptions,
     ) -> Result<Summary, SummaryFailure> {
-        if reason != CompactionReason::Manual {
-            let event =
-                serde_json::json!({"runId":run_id,"reason":reason,"customInstructions":null});
+        let trigger = trigger.into();
+        if trigger.reason != CompactionReason::Manual {
+            let event = serde_json::json!({"runId":run_id,"reason":trigger.reason,"willRetry":trigger.will_retry,"customInstructions":null});
             if let Err(error) = self
                 .check_operation("before_compact", event, opts.signal.clone())
                 .await
             {
                 self.compaction_failed(
                     run_id,
-                    reason,
+                    trigger,
                     opts.signal.is_cancelled(),
                     false,
                     &error.to_string(),
@@ -82,7 +98,7 @@ impl AgentHarness {
             }
         }
         let (result, from_extension) =
-            match self.extension_summary(run_id, reason, prep, opts).await {
+            match self.extension_summary(run_id, trigger, prep, opts).await {
                 Ok(Some(summary)) => (Ok(summary), true),
                 Ok(None) => (compact(prep, opts).await, false),
                 Err(error) => (Err(error), true),
@@ -95,7 +111,7 @@ impl AgentHarness {
             Err(error) => {
                 self.compaction_failed(
                     run_id,
-                    reason,
+                    trigger,
                     opts.signal.is_cancelled() || error.code == CompactionErrorCode::Aborted,
                     from_extension,
                     &error.message,
@@ -112,15 +128,18 @@ impl AgentHarness {
         &self,
         run_id: &str,
         summary: &Summary,
-        reason: CompactionReason,
+        trigger: impl Into<Trigger>,
     ) -> HarnessResult<Entry> {
-        let result = self
-            .persist_compaction_entry(run_id, &summary.result, reason)
-            .await;
+        let trigger = trigger.into();
+        let result = {
+            let gate = self.message_writes.lock().await;
+            self.persist_compaction_entry(&gate, run_id, &summary.result, trigger.reason)
+                .await
+        };
         if let Err(error) = &result {
             self.compaction_failed(
                 run_id,
-                reason,
+                trigger,
                 false,
                 summary.from_extension,
                 &error.to_string(),

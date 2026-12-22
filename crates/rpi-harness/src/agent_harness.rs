@@ -34,6 +34,7 @@
 mod before_settle;
 mod compaction_events;
 mod discovery;
+mod overflow;
 pub use discovery::{search_tool, SEARCH_NAME};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5135,6 +5136,7 @@ impl AgentHarness {
     ///   would appear to have information it cannot check.
     async fn persist_compaction_entry(
         &self,
+        _gate: &tokio::sync::MutexGuard<'_, ()>,
         run_id: &str,
         result: &crate::compaction::CompactResult,
         reason: CompactionReason,
@@ -5156,7 +5158,6 @@ impl AgentHarness {
         };
 
         self.write_write_deferred(run_id, &entry).await?;
-        let _gate = self.message_writes.lock().await;
         let committed = self
             .session
             .append_entry(entry, &self.lane)
@@ -6020,6 +6021,9 @@ impl AgentHarness {
         // will use, but retain it when no compaction is needed. The old path
         // loaded and projected the complete branch here and then rebuilt it
         // again immediately below.
+        // A successful response after a threshold cut can still report a large
+        // retained tail. Avoid charging for another summary in the same run.
+        let compacted_this_run = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut prebuilt_context: Option<crate::session::context::SessionContext> = None;
         if snap.compaction.enabled && snap.model.context_window > 0 {
             let ctx = if build_opts.entry_transforms.is_empty()
@@ -6112,6 +6116,7 @@ impl AgentHarness {
                                         CompactionReason::Threshold,
                                     )
                                     .await?;
+                                compacted_this_run.store(true, Ordering::Release);
                                 compaction_applied = true;
                             }
                             Err(failure) => {
@@ -6337,6 +6342,7 @@ impl AgentHarness {
                 let compaction_error = Arc::clone(&context_write_error);
                 let rejection = Arc::clone(&summary_rejection);
                 if enabled && model.context_window > 0 && provider.is_some() {
+                    let compacted = compacted_this_run.clone();
                     let cut_for_hook = Arc::clone(&post_compaction_cut);
                     Some(Arc::new(move |ctx: ShouldStopAfterTurnContext<'_>| -> BoxFuture<'static, Option<rpi_agent::AgentLoopTurnUpdate>> {
                         let tokens = estimate_usage(&ctx.context.messages).tokens;
@@ -6346,6 +6352,7 @@ impl AgentHarness {
                         let harness = harness.clone();
                         let model = model.clone();
                         let provider = provider.clone().expect("checked above");
+                        let compacted=compacted.clone();
                         let cut = Arc::clone(&cut_for_hook);
                         let compaction_signal = compaction_signal.clone();
                         let stream_options = stream_options.clone();
@@ -6386,6 +6393,7 @@ impl AgentHarness {
                             // context over the threshold.
                             if harness.commit_summary(&compaction_run_id, &result, CompactionReason::Threshold).await.is_err() { return None; }
                             let result=result.result;
+                            compacted.store(true, Ordering::Release);
                             cut.store(new_messages_len, Ordering::Release);
                             let mut messages = Vec::with_capacity(result.retained_tail.len() + 1);
                             messages.push(create_context_compaction_summary(&result.summary, result.tokens_before, 0, result.retained_tail.len()));
@@ -6545,6 +6553,7 @@ impl AgentHarness {
             .as_ref()
             .is_some_and(|h| h.has_execution_hook("agent_before_settle"));
         let mut boundary_continued = false;
+        let mut overflow_retried = false;
         let result = loop {
             // An attempt owns its history. A retry reloads the durable branch
             // below, so retaining a deep copy of these messages is unnecessary.
@@ -6553,7 +6562,7 @@ impl AgentHarness {
                 messages: std::mem::take(&mut agent_context.messages),
                 tools: agent_context.tools.clone(),
             };
-            if retry_attempt > 0 || boundary_continued {
+            if retry_attempt > 0 || boundary_continued || overflow_retried {
                 if let Some(run) = &discovery {
                     run.restore(&mut attempt_context);
                 }
@@ -6582,6 +6591,67 @@ impl AgentHarness {
             self.close_active_prompt_attempt(&run_id).await;
             if let Some(error) = settle_state.identity_error() {
                 return Err(HarnessError::io(error));
+            }
+            if snap.compaction.enabled
+                && !from_assistant
+                && !signal.is_cancelled()
+                && !stopped.load(Ordering::SeqCst)
+                && context_write_error.lock().unwrap().is_none()
+            {
+                if let Ok(messages) = &attempt_result {
+                    if let Some(AgentMessage::Assistant(assistant)) = messages.last() {
+                        if rpi_ai::overflow::needs_compaction(assistant, &snap.model)
+                            && (assistant.stop_reason != StopReason::Stop
+                                || (!compacted_this_run.load(Ordering::Acquire)
+                                    && !overflow_retried))
+                            && !assistant
+                                .content
+                                .iter()
+                                .any(|b| matches!(b, Content::ToolCall(_)))
+                        {
+                            let start = post_compaction_cut
+                                .load(Ordering::Acquire)
+                                .min(messages.len());
+                            self.persist_new_messages(&messages[start..], start, &settle_state)
+                                .await?;
+                            settle_state
+                                .release_pending_agent_end(frame_recorder.as_ref())
+                                .await;
+                            if let Some(id) = settle_state.entry_at(messages.len() - 1) {
+                                let trigger = compaction_events::Trigger {
+                                    reason: CompactionReason::Overflow,
+                                    will_retry: assistant.stop_reason != StopReason::Stop
+                                        && !overflow_retried,
+                                };
+                                if assistant.stop_reason != StopReason::Stop && overflow_retried {
+                                    self.compaction_failed(
+                                        &run_id,
+                                        trigger,
+                                        false,
+                                        false,
+                                        "Context overflow after one compact-and-retry attempt",
+                                    )
+                                    .await;
+                                } else if self
+                                    .recover_overflow(&run_id, &id, trigger, &signal)
+                                    .await?
+                                    && trigger.will_retry
+                                    && !signal.is_cancelled()
+                                    && !self.stop_round.swap(false, Ordering::SeqCst)
+                                {
+                                    overflow_retried = true;
+                                    settle_state.set_attempt(retry_attempt);
+                                    post_compaction_cut.store(0, Ordering::Release);
+                                    let path =
+                                        self.branch_path_oldest_first(Some("compaction")).await?;
+                                    agent_context.messages =
+                                        build_session_context_owned(path, &build_opts).messages;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let retry_error = attempt_result
                 .as_ref()
@@ -6894,7 +6964,7 @@ impl AgentHarness {
     async fn extension_summary(
         &self,
         run_id: &str,
-        reason: CompactionReason,
+        trigger: compaction_events::Trigger,
         prep: &crate::compaction::CompactionPreparation,
         opts: &CompactionLlmOptions,
     ) -> Result<Option<crate::compaction::CompactResult>, crate::compaction::CompactionError> {
@@ -6905,7 +6975,7 @@ impl AgentHarness {
                 serialize_conversation(&harness_convert_to_llm(messages.to_vec()))
             };
             let event = serde_json::json!({
-                "runId":run_id,"reason":reason,
+                "runId":run_id,"reason":trigger.reason,"willRetry":trigger.will_retry,
                 "tokensBefore":prep.tokens_before,"retainedCount":prep.retained_tail.len(),
                 "reserveTokens":prep.settings.reserve_tokens,"keepRecentTokens":prep.settings.keep_recent_tokens,
                 "customInstructions":opts.custom_instructions,"previousSummary":prep.previous_summary,

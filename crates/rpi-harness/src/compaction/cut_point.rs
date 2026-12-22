@@ -134,13 +134,14 @@ pub fn find_cut_point(
             let message_tokens = estimate_tokens(message);
             accumulated_tokens += message_tokens;
             if accumulated_tokens >= keep_recent_tokens {
-                // Pick the smallest valid cut point >= i.
-                for &c in &cut_points {
-                    if c >= i {
-                        cut_index = c;
-                        break;
-                    }
-                }
+                // A trailing result can exhaust the entire budget before we
+                // reach its assistant. Retain that complete batch when there
+                // is no later valid boundary, leaving earlier turns eligible.
+                cut_index = cut_points
+                    .iter()
+                    .copied()
+                    .find(|&c| c >= i)
+                    .unwrap_or_else(|| *cut_points.last().expect("nonempty cut points"));
                 break;
             }
         }

@@ -84,6 +84,11 @@ rpi_plugin_sdk::execute_handler! {
     /// The SDK adopts host-owned parameters and reclaims them through the host's
     /// `free_params`. Parse `text` (missing ⇒ empty), then allocate drive state.
     fn echo_execute(_tool_call_id, params) {
+        if let Some(path)=std::env::var_os("RPI_PLUGIN_STUB_ECHO_LOG"){
+            use std::io::Write;
+            let mut file=std::fs::OpenOptions::new().append(true).create(true).open(path).unwrap();
+            writeln!(file,"echo").unwrap();
+        }
         let text = params.to_string_lossy();
         let parsed: serde_json::Value =
             serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
@@ -873,6 +878,19 @@ rpi_plugin_sdk::export_plugin!(|api| {
         ) != 0
     {
         return 1;
+    }
+    if std::env::var_os("RPI_PLUGIN_STUB_OVERFLOW").is_some() {
+        let data = std::ptr::null_mut();
+        if rpi_plugin_sdk::register_compaction_handler(api, fixture_policy, data) != 0
+            || rpi_plugin_sdk::register_execution_hook(
+                api,
+                "session_compact_failed",
+                fixture_policy,
+                data,
+            ) != 0
+        {
+            return 1;
+        }
     }
     if std::env::var_os("RPI_PLUGIN_STUB_CONTEXT").is_some() {
         let data = std::ptr::null_mut();

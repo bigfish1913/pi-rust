@@ -100,7 +100,7 @@ query returns an error. No transcript or child-agent controls are returned.
 ## Custom compaction
 
 Use `register_compaction_handler` for `custom_compaction`.
-`before_compact` runs for explicit requests and automatic threshold cuts. After
+`before_compact` runs for manual, threshold and overflow compactions. After
 the host prepares a cut, `custom_compaction` receives `lane`, `runId`, `reason`
 (`manual` or `threshold`), `customInstructions`, `tokensBefore`, `reserveTokens`,
 `keepRecentTokens`, `retainedCount`, `previousSummary`, `splitTurn`, `history`
@@ -351,15 +351,26 @@ with paths to the CLI and plugin-stub library for the grant and revocation test.
 
 ## session_compact_failed
 
-`session_compact_failed` observes manual and automatic threshold failures.
+`session_compact_failed` observes manual, threshold and overflow failures.
 The event carries `runId`, `sessionId`, `lane`, `reason`, `aborted`, `willRetry`
 and `fromExtension`. Non-abort failures include `errorMessage` capped at 4096
 characters. Provider aborts are recognized even when the run token is still
 active. A rejected custom summary sets `fromExtension`. Successful and declined
 compactions produce no failure event. Observer decisions are ignored.
 
-Current manual and threshold paths set `willRetry` to false. The stored
-`overflow` reason is reserved for a separate overflow recovery path.
+Manual and threshold paths set `willRetry` to false. With compaction enabled,
+a same-model context capacity error or a length stop below the requested
+output limit may trigger one `overflow` compaction and continuation per run.
+Only the terminal attempt is omitted from the summary input. Its transcript
+entry stays durable. The next provider request uses the committed summary
+and retained history, including any completed tool batch. A completed response
+reporting input above the window can trigger compaction without continuation.
+
+No overflow retry runs on cancellation, StopRound, a terminal tool-call block,
+a resumed tool batch, an invalid summary or a changed branch. Repeated overflow
+reports `willRetry: false`. The host detects common provider error messages,
+so unrecognized formats may still require manual compaction. Test with
+`scripts/native-overflow-smoke.py` and the CLI and plugin-stub library paths.
 
 ## Effective settings and capabilities
 

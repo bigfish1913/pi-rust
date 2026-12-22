@@ -585,6 +585,9 @@ fn is_terminal_provider_error(message: &str) -> bool {
 /// transient text heuristics for unstructured errors. Quota, billing, and
 /// explicit terminal provider errors take precedence over retryable statuses.
 pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
+    if rpi_ai::overflow::explicit_overflow(message) {
+        return false;
+    }
     if message.stop_reason != StopReason::Error {
         return false;
     }
