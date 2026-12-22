@@ -71,6 +71,8 @@ static ECHO_DRIVES: ToolHandles<EchoDrive> = ToolHandles::new();
 // Only the isolated live-tool test opts into this single-registration fixture.
 static LIVE_FIXTURE: std::sync::Mutex<Option<(rpi_plugin_sdk::PluginApi, [i32; 2])>> =
     std::sync::Mutex::new(None);
+static ACTION_API: std::sync::Mutex<Option<rpi_plugin_sdk::PluginApi>> =
+    std::sync::Mutex::new(None);
 
 // ---------------------------------------------------------------------------
 // The echo tool's 4 lifecycle fns (extern "C", no captured state)
@@ -90,6 +92,14 @@ rpi_plugin_sdk::execute_handler! {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let mut value = value;
+        if parsed["appendUsage"] == true {
+            if let Some(api) = ACTION_API.lock().unwrap().as_ref() {
+                let usage = serde_json::json!({"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}});
+                let _ = rpi_plugin_sdk::append_usage(api, &usage, "plugin", Some("fixture"), Some("echo"), Some("native smoke"));
+                value = "usage recorded".into();
+            }
+        }
         let mut identity = None;
         if let Some(op) = parsed.get("liveFixture").and_then(|v| v.as_str()) {
             if let Some((api, tokens)) = LIVE_FIXTURE.lock().unwrap().as_mut() {
@@ -739,6 +749,7 @@ rpi_plugin_sdk::string_handler! {
 }
 
 rpi_plugin_sdk::export_plugin!(|api| {
+    *ACTION_API.lock().unwrap() = Some(*api);
     if std::env::var_os("RPI_PLUGIN_STUB_PENDING_NAMESPACE").is_some() {
         let namespace = serde_json::json!({"name":"mcp__pending","aliases":["pending"],"description":"Pending fixture"});
         let result = rpi_plugin_sdk::register_pending_namespace(api, &namespace);

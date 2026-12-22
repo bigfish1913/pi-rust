@@ -46,6 +46,8 @@ def exercise(runtime, plugin, root):
                                  schemaId=entry['schemaId'], arguments=args)
             result = call({'legacyText': 'prepared'})
             assert result['text'] == 'echo: prepared' and result['isError'] is expected_error, result
+            usage_result = call({'text': 'prepared', 'appendUsage': True})
+            assert 'usage recorded' in usage_result['text'], usage_result
             rejected = call({'legacyText': {'bad': True}})
             assert rejected['isError'] and not rejected['text'].startswith('echo: '), rejected
 
