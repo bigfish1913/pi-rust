@@ -242,6 +242,31 @@ approval payloads stay unchanged. Older clients and reopened history use
 the ordinary tool card. Run `scripts/native-tool-presentation-smoke.py` with
 the CLI and plugin-stub library to verify static and live tools in both RPC modes.
 
+`renderResult.blocks` can additionally project text, badges, progress, lists
+and tables from the same result `details`. For example, a registration can use
+
+```json
+{
+  "renderResult": {
+    "label": "File review",
+    "blocks": [
+      {"type": "badge", "field": "phase"},
+      {"type": "progress", "field": "percent"},
+      {"type": "text", "field": "summary"},
+      {"type": "list", "field": "warnings"},
+      {"type": "table", "field": "files", "columns": ["name", "lines"]}
+    ]
+  }
+}
+```
+
+Progress must be an integer from 0 to 100. A list selects scalar values and a
+table selects named scalar columns from an array of records. Each declaration
+supports up to six blocks, six columns and twelve rows per block. The host
+omits malformed or oversized blocks and limits the combined block payload to
+16 KiB. The native clients render text literally and keep original results and
+errors accessible. These display blocks cannot trigger client actions.
+
 ## prepare_loadout
 
 `register_prepare_loadout(api, handler, data)` registers a callback for a tool's

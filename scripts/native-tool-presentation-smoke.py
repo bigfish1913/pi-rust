@@ -59,7 +59,7 @@ def exercise(root, args, server, correlated):
                 'apiKey': 'offline-fixture', 'models': [{'id': 'local', 'name': 'local'}]}
     (agent / 'models.json').write_text(json.dumps({'providers': {'fixture': provider}}))
     env = dict(PATH=os.environ['PATH'], HOME=str(root), TMPDIR=str(root), RPI_CODING_AGENT_DIR=str(agent),
-               RPI_PLUGIN_STUB_TOOL_CONTRACT='1', RPI_PLUGIN_STUB_LAZY_TOOLS='0', RPI_PLUGIN_STUB_LIVE_FIXTURE='1')
+               RPI_PLUGIN_STUB_TOOL_CONTRACT='1', RPI_PLUGIN_STUB_BLOCKS='1', RPI_PLUGIN_STUB_LAZY_TOOLS='0', RPI_PLUGIN_STUB_LIVE_FIXTURE='1')
     if correlated:
         env['RPI_RPC_EXECUTION_LIFECYCLE'] = 'correlated-v1'
     command = [str(args.runtime.resolve(strict=True)), '--mode', 'rpc', '--no-session', '--no-approve',
@@ -90,6 +90,11 @@ def exercise(root, args, server, correlated):
             assert first['toolPresentation']['label'] == title + ' input', first
             assert first['toolPresentation']['fields'] == [{'name': 'text', 'value': 'check'}]
             assert last['toolPresentation']['label'] == title + ' reply', last
+            if name == 'echo':
+                blocks = last['toolPresentation']['blocks']
+                assert [b['type'] for b in blocks] == ['badge', 'progress', 'table', 'list', 'text']
+                assert blocks[1]['value'] == 75 and blocks[2]['rows'] == [['a.rs', '17']]
+                assert 'not displayed' not in str(blocks)
         else:
             assert not any('toolPresentation' in frame for frame in host.events)
 

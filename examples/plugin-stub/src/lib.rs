@@ -250,8 +250,11 @@ extern "C" fn echo_poll(
 
         // Second poll: terminal Done with the echoed text.
         let body = if std::env::var_os("RPI_PLUGIN_STUB_TOOL_CONTRACT").is_some() {
+            let details=if std::env::var_os("RPI_PLUGIN_STUB_BLOCKS").is_some(){
+                serde_json::json!({"ui":"fixture","completion":75,"files":[{"name":"a.rs","lines":17,"other":"not displayed"}],"warnings":["reviewed","pending"],"summary":"Fixture summary"})
+            }else{serde_json::json!({"ui":"fixture"})};
             serde_json::json!({"content":[{"type":"text","text":format!("echo: {text}")}],
-                "structuredContent":{"echo":text},"details":{"ui":"fixture"}})
+                "structuredContent":{"echo":text},"details":details})
             .to_string()
         } else {
             match context {
@@ -979,7 +982,7 @@ rpi_plugin_sdk::export_plugin!(|api| {
                 "x-rpi-annotations":{"readOnlyHint":true,"openWorldHint":false},
                 "x-rpi-constrained-sampling":{"type":"json_schema","strict":"prefer"},
                 "x-rpi-namespace":{"name":"mcp__fixture","aliases":["fixture"],"description":"Fixture tools"},
-                "x-rpi-renderer":{"renderShell":"self","renderCall":{"label":"Echo input","fields":["text"]},"renderResult":{"label":"Echo reply"}},
+                "x-rpi-renderer":{"renderShell":"self","renderCall":{"label":"Echo input","fields":["text"]},"renderResult":{"label":"Echo reply","blocks":[{"type":"badge","field":"ui"},{"type":"progress","field":"completion"},{"type":"table","field":"files","columns":["name","lines"]},{"type":"list","field":"warnings"},{"type":"text","field":"summary"}]}},
                 "x-rpi-reaches-tools":["echo"]}).to_string()
             } else {
                 r#"{"type":"object","properties":{"text":{"type":"string","description":"The text to echo back."}},"required":["text"]}"#.to_string()
