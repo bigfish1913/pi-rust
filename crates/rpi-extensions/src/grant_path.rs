@@ -3,13 +3,18 @@
 //! of the same absolute path. Never resolve a different policy target.
 use std::path::{Path, PathBuf};
 
+#[cfg(not(windows))]
+pub(crate) fn matches(canonical: &Path, candidate: &Path) -> bool {
+    canonical == candidate
+}
+
 /// Compare to a retained canonical spelling without opening an untrusted
 /// caller-supplied path. Only verbatim drive and UNC prefixes can differ.
+#[cfg(windows)]
 pub(crate) fn matches(canonical: &Path, candidate: &Path) -> bool {
     if canonical == candidate {
         return true;
     }
-    #[cfg(windows)]
     if candidate.is_absolute() {
         use std::path::{Component, Prefix};
         if let Some(Component::Prefix(prefix)) = canonical.components().next() {
@@ -48,6 +53,7 @@ mod tests {
     fn relative_and_parent_aliases_do_not_turn_into_canonical_grants() {
         let path = Path::new("relative-plugin.dll");
         assert_eq!(identity(path), path);
+        assert!(matches(path, path));
         let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
         let dir = exe.parent().unwrap();
         // PathBuf::push normalizes parent components on verbatim Windows paths.
