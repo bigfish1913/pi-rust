@@ -132,6 +132,9 @@ impl AgentTool for DirectBinding {
     fn schema(&self) -> &Tool {
         self.inner.schema()
     }
+    fn output_schema(&self) -> Option<&rpi_ai::schema::ToolOutputSchema> {
+        self.inner.output_schema()
+    }
     fn label(&self) -> &str {
         self.inner.label()
     }

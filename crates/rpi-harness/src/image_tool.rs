@@ -18,6 +18,9 @@ impl AgentTool for ImageTool {
     fn schema(&self) -> &Tool {
         self.0.schema()
     }
+    fn output_schema(&self) -> Option<&rpi_ai::schema::ToolOutputSchema> {
+        self.0.output_schema()
+    }
     fn is_codemode_entry(&self) -> bool {
         self.0.is_codemode_entry()
     }

@@ -19,6 +19,9 @@ impl rpi_agent::AgentTool for ChildTool {
     fn schema(&self) -> &rpi_ai::types::Tool {
         self.tool.schema()
     }
+    fn output_schema(&self) -> Option<&rpi_ai::schema::ToolOutputSchema> {
+        self.tool.output_schema()
+    }
     fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
         self.tool.live_metadata()
     }

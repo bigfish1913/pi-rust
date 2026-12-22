@@ -148,7 +148,10 @@ impl Calls {
                     if !binding.matches(&tool) {
                         *binding = Binding::new(&tool);
                     }
-                    let item = json!({"name":schema.name,"schemaId":binding.id,"parameters":schema.parameters,"description":schema.description});
+                    let mut item = json!({"name":schema.name,"schemaId":binding.id,"parameters":schema.parameters,"description":schema.description});
+                    if let Some(output) = tool.output_schema() {
+                        item["outputSchema"] = output.definition().clone();
+                    }
                     let bytes = item.to_string().len() + 1;
                     if size + bytes > 56 * 1024 {
                         truncated = true;

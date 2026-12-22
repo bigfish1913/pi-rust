@@ -3727,7 +3727,7 @@ fn merge_extension_tools(
         if !seen.insert(name) || !tool_name_allowed(name, args) {
             continue;
         }
-        let adapter = PluginToolAdapter::new(et.tool.clone(), et.handle(), session.keepalive())
+        let adapter = PluginToolAdapter::from_registration(et, session.keepalive())
             .with_context(tool_context.clone());
         let harness_tool = HarnessTool::new(Arc::new(adapter));
         match tools.iter_mut().find(|t| t.tool.schema().name == *name) {
@@ -3776,8 +3776,7 @@ fn live_extension_tools(
                 && seen.insert(entry.tool.tool.name.clone())
         })
         .filter_map(|entry| {
-            let et = entry.tool;
-            let adapter = PluginToolAdapter::new(et.tool.clone(), et.handle(), session.keepalive())
+            let adapter = PluginToolAdapter::from_registration(&entry.tool, session.keepalive())
                 .with_live_registration(table.clone(), entry.token)
                 .with_context(tool_context.clone());
             rpi_agent::AgentTool::live_registration_owner(&adapter)
