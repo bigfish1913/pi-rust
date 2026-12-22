@@ -105,6 +105,7 @@ fn api() -> sdk::PluginApi {
         unregister_plugin_service: None,
         register_live_command_handler: None,
         edit_live_commands: None,
+        update_provider_catalog: None,
     }
 }
 

@@ -136,8 +136,10 @@ mod plugin_services;
 pub use plugin_events::PluginEventRoute;
 pub use plugin_services::PluginServiceRoute;
 mod live_commands;
+mod live_provider_catalog;
 mod live_tools;
 pub use live_commands::{LiveCommand, LiveCommandGrant};
+pub use live_provider_catalog::LiveProviderCatalogTable;
 mod loader;
 mod oauth;
 mod prompt_transform;
@@ -404,6 +406,7 @@ impl HostApi {
             unregister_plugin_service: Some(plugin_services::unregister),
             register_live_command_handler: Some(live_commands::register),
             edit_live_commands: Some(live_commands::edit),
+            update_provider_catalog: Some(trampoline_update_provider_catalog),
             runtime_action: runtime_action_fn,
             dispatch_event: Some(trampoline_dispatch_event),
             user_data: ud,
@@ -713,6 +716,31 @@ extern "C" fn trampoline_unregister_tool_live(token: i32, host_handle: *mut c_vo
             return rpi_plugin_sdk::REGISTER_TOOL_LIVE_UNAVAILABLE;
         };
         bridge.live_tools().unregister(owner, token)
+    })
+}
+
+extern "C" fn trampoline_update_provider_catalog(
+    provider_id: StbStringRef,
+    models_json: StbStringRef,
+    host_handle: *mut c_void,
+) -> i32 {
+    rpi_plugin_sdk::guard_or(rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_INVALID, || {
+        if host_handle.is_null() || provider_id.ptr.is_null() || models_json.ptr.is_null() {
+            return rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_UNSUPPORTED;
+        }
+        let Some(bridge) = ActionBridge::resolve_handle(host_handle as usize) else {
+            return rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_UNAVAILABLE;
+        };
+        let Some(owner) = bridge.live_tool_owner() else {
+            return rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_UNAVAILABLE;
+        };
+        // SAFETY: both inputs are borrowed for this synchronous call only.
+        let provider_id = unsafe { provider_id.as_str() };
+        let bytes =
+            unsafe { std::slice::from_raw_parts(models_json.ptr.cast::<u8>(), models_json.len) };
+        bridge
+            .live_provider_catalogs()
+            .update(owner, provider_id, bytes)
     })
 }
 
