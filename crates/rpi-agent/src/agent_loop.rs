@@ -748,7 +748,7 @@ async fn stream_assistant_response(
         tools: context
             .tools
             .iter()
-            .filter(|t| !t.codemode_only())
+            .filter(|t| !t.codemode_only() && !t.hidden())
             .map(|t| t.schema().clone())
             .collect(),
     };
@@ -1462,6 +1462,8 @@ async fn prepare_tool_call(
         .iter()
         .find(|t| {
             t.schema().name == tool_call.name
+                && !t.hidden()
+                && !t.model_only()
                 && (!t.codemode_only() || program.is_some_and(|p| p.permits(t.as_ref())))
         })
         .cloned();

@@ -13,9 +13,7 @@ pub fn search_tool() -> HarnessTool {
 }
 
 pub(super) fn deferred(t: &HarnessTool) -> bool {
-    t.tool
-        .live_metadata()
-        .is_some_and(|m| m.exposure == LiveToolExposure::Deferred)
+    t.tool.exposure() == LiveToolExposure::Deferred
 }
 
 pub(super) fn defaults(tools: &[HarnessTool]) -> Vec<String> {
