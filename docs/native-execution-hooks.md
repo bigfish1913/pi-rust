@@ -446,6 +446,21 @@ one additional model continuation in a run. Only grant it to trusted libraries.
 Remove a path and reload resources to revoke access. Project settings and
 existing tool, event and command grants never enable this hook.
 
+For more than one continuation, authorize the same library in the user file
+`plugin-continuations.json`. Each entry specifies a positive total per run.
+
+```json
+[{"plugin":"/absolute/path/to/library.so","maxContinuations":3}]
+```
+
+`continuationsUsed` counts all accepted continuations in the run, including
+those requested by other handlers. `maxContinuations` is specific to the
+current registration. Limits do not add together. Once its limit is reached,
+a handler cannot request another turn or replace a pending continuation's
+entries while keeping that request active. It can still cancel a continuation.
+Removing the additional grant and reloading restores the one-continuation
+limit. The additional grant alone never enables a callback.
+
 The callback runs after the attempt's messages are durable and normal retries
 have ended. Each callback receives the current `entries`, `continue`, `outcome`
 and `context` preview. The preview includes source entry IDs and types, context

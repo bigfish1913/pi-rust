@@ -173,6 +173,7 @@ impl AgentHarness {
         outcome: &str,
         signal: &CancellationToken,
         allow_continue: bool,
+        continuations_used: u32,
     ) -> HarnessResult<Option<Vec<AgentMessage>>> {
         let binding = self.session.binding_id();
         let gate = self.message_writes.lock().await;
@@ -213,6 +214,7 @@ impl AgentHarness {
             let event = json!({
                 "kind":"agent_before_settle", "runId":run_id, "handlerIndex":index,
                 "outcome":outcome, "entries":entries, "continue":resume,
+                "continuationsUsed":continuations_used,
                 "context":{
                     "contextEntries":sources, "contextMessages":context, "llmMessages":llm,
                     "pendingMessages":self.boundary_pending(), "canContinue":runnable
@@ -228,6 +230,14 @@ impl AgentHarness {
             let Ok(patch) = serde_json::from_value::<Patch>(value["patch"].clone()) else {
                 continue;
             };
+            let may_resume = continuations_used
+                < value["maxContinuations"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(1);
+            if resume && !may_resume && patch.entries.is_some() && patch.resume != Some(false) {
+                continue;
+            }
             if let Some(drafts) = patch.entries {
                 if drafts.len() > 32 {
                     continue;
@@ -260,8 +270,12 @@ impl AgentHarness {
                 entries = drafts;
                 staged = next;
             }
+            // The bridge supplies the limit beside the untrusted patch. A handler
+            // cannot borrow an earlier callback's grant to replace a pending draft.
             if let Some(next) = patch.resume {
-                resume = next;
+                if !next || may_resume {
+                    resume = next;
+                }
             }
         }
         let gate = self.message_writes.lock().await;
