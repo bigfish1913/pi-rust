@@ -103,6 +103,7 @@ pub struct ToolProgram {
     ordered: bool,
     code_entry: bool,
     code_child: bool,
+    reachability: Option<crate::agent_tool::ToolReachability>,
     terminated: AtomicBool,
     progress: Arc<Progress>,
     pub(crate) signal: CancellationToken,
@@ -168,6 +169,11 @@ impl ToolProgram {
             // Only a top-level, host-recognized entry gets the code-only tools.
             // A nested program (even another CodeMode invocation) cannot inherit them.
             code_entry: previous.is_none() && selected.is_codemode_entry(),
+            reachability: selected.reaches_tools().cloned().or_else(|| {
+                selected
+                    .is_codemode_entry()
+                    .then_some(crate::agent_tool::ToolReachability::All)
+            }),
             code_child: previous.as_ref().is_some_and(|parent| parent.code_entry)
                 && selected.codemode_only(),
             ordered: config.tool_execution == ToolExecutionMode::Sequential
@@ -190,6 +196,14 @@ impl ToolProgram {
         })
     }
     pub(crate) fn permits(&self, tool: &dyn crate::AgentTool) -> bool {
+        if tool.hidden() || tool.model_only() {
+            return false;
+        }
+        if let Some(reachability) = &self.reachability {
+            if !reachability.permits(&tool.schema().name) {
+                return false;
+            }
+        }
         !tool.codemode_only() || (self.code_entry && tool.is_current())
     }
     /// Effective names, including this tool, for the existing names-only action.

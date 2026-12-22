@@ -3,6 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use rpi_agent::{
     AgentError, AgentTool, AgentToolResult, LiveToolExposure, ToolLoadout, ToolNamespace,
+    ToolReachability,
 };
 use rpi_ai::types::Tool;
 use serde_json::json;
@@ -21,6 +22,9 @@ impl AgentTool for Fixture {
     }
     fn namespace(&self) -> Option<&ToolNamespace> {
         self.namespace.as_ref()
+    }
+    fn reaches_tools(&self) -> Option<&ToolReachability> {
+        None
     }
     fn exposure(&self) -> LiveToolExposure {
         self.exposure
@@ -109,4 +113,6 @@ fn loadout_separates_registered_callable_and_declared_tools() {
     );
     assert_eq!(loadout.get_namespace("direct").unwrap().aliases, ["docs"]);
     assert_eq!(loadout.prompt_guidelines("direct"), Vec::<String>::new());
+    assert!(ToolReachability::Names(vec!["direct".into()]).permits("direct"));
+    assert!(!ToolReachability::Names(vec!["direct".into()]).permits("code"));
 }

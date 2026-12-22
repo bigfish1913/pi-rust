@@ -742,6 +742,7 @@ pub struct PluginToolAdapter {
     output_schema: Option<rpi_ai::schema::ToolOutputSchema>,
     annotations: Option<rpi_agent::agent_tool::ToolAnnotations>,
     namespace: Option<rpi_agent::agent_tool::ToolNamespace>,
+    reaches_tools: Option<rpi_agent::agent_tool::ToolReachability>,
     exposure: rpi_agent::agent_tool::LiveToolExposure,
     live_registration: Option<(Arc<crate::LiveToolTable>, i32)>,
     live_owner: Option<u64>,
@@ -775,6 +776,7 @@ impl PluginToolAdapter {
             output_schema: None,
             annotations: None,
             namespace: None,
+            reaches_tools: None,
             exposure: rpi_agent::agent_tool::LiveToolExposure::Direct,
             label,
             handle,
@@ -804,11 +806,13 @@ impl PluginToolAdapter {
             fields.remove(rpi_plugin_sdk::TOOL_SAMPLING_KEY);
             fields.remove("x-rpi-exposure");
             fields.remove("x-rpi-namespace");
+            fields.remove("x-rpi-reaches-tools");
         }
         adapter.schema.constrained_sampling = tool.contract.sampling.clone();
         adapter.output_schema = tool.contract.output.clone();
         adapter.annotations = tool.contract.annotations.clone();
         adapter.namespace = tool.contract.namespace.clone();
+        adapter.reaches_tools = tool.contract.reaches_tools.clone();
         adapter.exposure = tool.contract.exposure;
         adapter
     }
@@ -917,6 +921,9 @@ impl AgentTool for PluginToolAdapter {
     }
     fn namespace(&self) -> Option<&rpi_agent::agent_tool::ToolNamespace> {
         self.namespace.as_ref()
+    }
+    fn reaches_tools(&self) -> Option<&rpi_agent::agent_tool::ToolReachability> {
+        self.reaches_tools.as_ref()
     }
     fn exposure(&self) -> rpi_agent::agent_tool::LiveToolExposure {
         self.exposure

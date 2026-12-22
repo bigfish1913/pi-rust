@@ -34,6 +34,27 @@ pub enum LiveToolExposure {
     Hidden,
 }
 
+/// Declares which tools an orchestrator may reach through a ToolProgram.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolReachability {
+    All,
+    Names(Vec<String>),
+}
+
+impl ToolReachability {
+    pub fn permits(&self, name: &str) -> bool {
+        matches!(self, Self::All)
+            || matches!(self, Self::Names(names) if names.iter().any(|candidate| candidate == name))
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::All => serde_json::Value::String("all".into()),
+            Self::Names(names) => serde_json::json!(names),
+        }
+    }
+}
+
 /// Host-owned registration metadata, kept outside provider parameter schemas.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveToolMetadata {
@@ -184,6 +205,9 @@ pub fn catalog_entry(tool: &dyn AgentTool) -> serde_json::Value {
     if let Some(namespace) = tool.namespace() {
         entry["namespace"] = serde_json::json!(namespace);
     }
+    if let Some(reaches) = tool.reaches_tools() {
+        entry["reachesTools"] = reaches.to_json();
+    }
     entry
 }
 
@@ -206,6 +230,9 @@ pub trait AgentTool: Send + Sync {
         None
     }
     fn namespace(&self) -> Option<&ToolNamespace> {
+        None
+    }
+    fn reaches_tools(&self) -> Option<&ToolReachability> {
         None
     }
 

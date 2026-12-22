@@ -210,3 +210,16 @@ paths. None of these modes grants access or bypasses approval.
 The tool catalog reports `modelOnly` and `hidden` for controllers. Catalog
 selection and execution still recheck the current registration. A replacement
 or reload cannot turn an old hidden or model-only binding into a callable one.
+
+## reachesTools
+
+An orchestrating tool can declare which registered tools a nested ToolProgram may
+reach with `x-rpi-reaches-tools`. Use the string `"all"` or an array of exact
+tool names. The host strips this private keyword from provider parameters and
+includes the public `reachesTools` field in catalogs.
+
+A CodeMode entry without a declaration keeps the existing all-tools behavior.
+A declared list narrows only nested ToolProgram admission. It does not grant
+permissions, activate a tool, bypass approvals, or override session and live
+tool revocation. Hidden and model-only tools remain unavailable. Names are
+matched exactly and the declaration is limited to 256 names of 200 bytes each.

@@ -100,6 +100,7 @@ pub(crate) struct ToolContract {
     pub sampling: Option<rpi_ai::types::ConstrainedSamplingConfig>,
     pub exposure: rpi_agent::agent_tool::LiveToolExposure,
     pub namespace: Option<rpi_agent::agent_tool::ToolNamespace>,
+    pub reaches_tools: Option<rpi_agent::agent_tool::ToolReachability>,
 }
 
 impl ToolContract {
@@ -137,6 +138,25 @@ impl ToolContract {
                 Ok(namespace)
             })
             .transpose()?;
+        let reaches_tools = match parameters.get("x-rpi-reaches-tools") {
+            None => None,
+            Some(serde_json::Value::String(value)) if value == "all" => {
+                Some(rpi_agent::agent_tool::ToolReachability::All)
+            }
+            Some(serde_json::Value::Array(values))
+                if values.len() <= 256 && values.iter().all(serde_json::Value::is_string) =>
+            {
+                let names = values
+                    .iter()
+                    .map(|value| value.as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>();
+                if names.iter().any(|name| name.is_empty() || name.len() > 200) {
+                    return Err(invalid());
+                }
+                Some(rpi_agent::agent_tool::ToolReachability::Names(names))
+            }
+            _ => return Err(invalid()),
+        };
         let exposure = parameters
             .get("x-rpi-exposure")
             .cloned()
@@ -163,6 +183,7 @@ impl ToolContract {
             sampling,
             exposure,
             namespace,
+            reaches_tools,
         })
     }
 }
@@ -1551,6 +1572,12 @@ mod tests {
         assert_eq!(
             ToolContract::parse(&tool).unwrap().exposure,
             rpi_agent::agent_tool::LiveToolExposure::Hidden
+        );
+        tool.parameters = rpi_ai::types::Schema::new(
+            serde_json::json!({"type":"object","x-rpi-reaches-tools":["read","write"]}),
+        );
+        assert!(
+            matches!(ToolContract::parse(&tool).unwrap().reaches_tools, Some(rpi_agent::agent_tool::ToolReachability::Names(names)) if names == ["read", "write"])
         );
         tool.parameters = rpi_ai::types::Schema::new(
             serde_json::json!({"type":"object","x-rpi-exposure":"unknown"}),
