@@ -256,6 +256,17 @@ pub fn prepare_compaction(
     path_entries: &[Entry],
     settings: CompactionSettings,
 ) -> Result<Option<CompactionPreparation>, CompactionError> {
+    let mut projected;
+    let path_entries = if path_entries
+        .iter()
+        .any(crate::session::context_edits::is_edit)
+    {
+        projected = path_entries.to_vec();
+        crate::session::context_edits::project(&mut projected);
+        projected.as_slice()
+    } else {
+        path_entries
+    };
     if path_entries.is_empty() {
         return Ok(None);
     }
@@ -727,7 +738,7 @@ fn build_summary_options(
 }
 
 // Reject heading-only responses and explicit refusals, not empty sections.
-fn validate_summary(text: &str) -> Result<(), CompactionError> {
+pub(crate) fn validate_summary(text: &str) -> Result<(), CompactionError> {
     let content = text
         .lines()
         .map(str::trim)

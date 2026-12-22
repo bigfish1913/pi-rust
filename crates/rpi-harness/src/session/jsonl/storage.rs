@@ -2603,7 +2603,16 @@ impl SessionStorage for JsonlSessionStorage {
         &self,
         lane: &str,
     ) -> SessionResult<Option<crate::compaction::ContextUsageEstimate>> {
-        let plan = self.state.lock().await.context_usage_plan(lane)?;
+        let state = self.state.lock().await;
+        if let Some(edited) = state.edited_usage_plan(lane)? {
+            drop(state);
+            let context = edited.read().await?;
+            return Ok(Some(crate::compaction::tokens::estimate_stored_context(
+                &context.messages,
+            )));
+        }
+        let plan = state.context_usage_plan(lane)?;
+        drop(state);
         Ok(Some(plan.read().await?))
     }
 

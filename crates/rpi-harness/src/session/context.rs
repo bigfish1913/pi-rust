@@ -116,6 +116,9 @@ fn context_entries<'a>(
     } else {
         std::borrow::Cow::Borrowed(slice)
     };
+    if entries.iter().any(super::context_edits::is_edit) {
+        super::context_edits::project(entries.to_mut());
+    }
     for transform in &options.entry_transforms {
         let mut transformed = transform(&entries);
         transformed.retain(|entry| !is_body_entry(entry));
@@ -140,7 +143,12 @@ pub(crate) fn build_session_context_owned(
     // A transform or projector receives entry references and can inspect indexes
     // and the complete slice. Keep the borrowed implementation for those cases;
     // this also ensures stateful hook output is never cached or otherwise reused.
-    if !options.entry_transforms.is_empty() || !options.entry_projectors.is_empty() {
+    if !options.entry_transforms.is_empty()
+        || !options.entry_projectors.is_empty()
+        || default_context_entries(&path_entries)
+            .iter()
+            .any(super::context_edits::is_edit)
+    {
         return build_session_context(&path_entries, options);
     }
 
@@ -193,6 +201,22 @@ pub(crate) fn build_session_context_from_borrowed(path_entries: &[&Entry]) -> Se
         .iter()
         .rposition(|entry| matches!(entry, Entry::Compaction(_)))
         .unwrap_or(0);
+    if path_entries[start..]
+        .iter()
+        .any(|e| super::context_edits::is_edit(e))
+    {
+        let mut entries: Vec<_> = path_entries[start..]
+            .iter()
+            .copied()
+            .filter(|e| !is_body_entry(e))
+            .cloned()
+            .collect();
+        super::context_edits::project(&mut entries);
+        for entry in &entries {
+            append_borrowed_context_messages(entry, &mut ctx.messages);
+        }
+        return ctx;
+    }
     let mut messages = Vec::new();
     for entry in path_entries.iter().skip(start).copied() {
         append_borrowed_context_messages(entry, &mut messages);

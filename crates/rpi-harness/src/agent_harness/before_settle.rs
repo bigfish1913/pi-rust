@@ -18,6 +18,15 @@ struct Patch {
     deny_unknown_fields
 )]
 enum Draft {
+    ContextEdit {
+        target_id: String,
+        replacement: Value,
+    },
+    Compaction {
+        summary: String,
+        first_kept_entry_id: Value,
+        details: Option<Value>,
+    },
     Custom {
         custom_type: String,
         data: Option<Value>,
@@ -29,26 +38,75 @@ enum Draft {
         details: Option<Value>,
     },
 }
-fn validate(drafts: &[Value]) -> Option<Vec<ProvisionedKind>> {
-    if drafts.len() > 32 {
-        return None;
-    }
-    drafts.iter().map(validate_entry).collect()
-}
-fn validate_entry(value: &Value) -> Option<ProvisionedKind> {
+fn validate_entry(
+    value: &Value,
+    path: &[Entry],
+    options: &SessionContextBuildOptions,
+) -> Option<ProvisionedKind> {
     let draft: Draft = serde_json::from_value(value.clone()).ok()?;
-    let name = match &draft {
-        Draft::Custom { custom_type, .. } | Draft::CustomMessage { custom_type, .. } => custom_type,
-    };
-    if name.trim().is_empty()
-        || name.len() > 128
-        || name.starts_with("rpi.")
-        || crate::durable::reserved_control_type(name)
-        || crate::session::types::is_tool_program_body_type(name)
+    if let Draft::Custom {
+        custom_type: name, ..
+    }
+    | Draft::CustomMessage {
+        custom_type: name, ..
+    } = &draft
     {
-        return None;
+        if name.trim().is_empty()
+            || name.len() > 128
+            || name.starts_with("rpi.")
+            || crate::durable::reserved_control_type(name)
+            || crate::session::types::is_tool_program_body_type(name)
+        {
+            return None;
+        }
     }
     match draft {
+        Draft::ContextEdit {
+            target_id,
+            replacement,
+        } => crate::session::context_edits::draft(path, &target_id, replacement),
+        Draft::Compaction {
+            summary,
+            first_kept_entry_id,
+            details,
+        } => {
+            crate::compaction::compaction::validate_summary(&summary).ok()?;
+            let projected = build_context_entries(path, options);
+            let first = if first_kept_entry_id.is_null() {
+                projected.len()
+            } else {
+                let id = first_kept_entry_id.as_str()?;
+                projected.iter().position(|entry| entry.id() == id)?
+            };
+            if projected
+                .get(first)
+                .is_some_and(|entry| matches!(entry, Entry::Compaction(_)))
+            {
+                return None;
+            }
+            let mut messages = Vec::new();
+            let mut cut = 0;
+            for (index, entry) in projected.iter().enumerate() {
+                messages.extend(session_entry_to_context_messages(
+                    entry, index, &projected, options,
+                ));
+                if index < first {
+                    cut = messages.len();
+                }
+            }
+            if matches!(messages.get(cut), Some(AgentMessage::ToolResult(_))) {
+                return None;
+            }
+            let tokens_before =
+                crate::compaction::tokens::estimate_stored_context(&messages).tokens;
+            Some(ProvisionedKind::Compaction {
+                summary,
+                retained_tail: messages.split_off(cut),
+                tokens_before,
+                details,
+                usage: None,
+            })
+        }
         Draft::Custom { custom_type, data } => Some(ProvisionedKind::Custom { custom_type, data }),
         Draft::CustomMessage {
             custom_type,
@@ -56,9 +114,25 @@ fn validate_entry(value: &Value) -> Option<ProvisionedKind> {
             display,
             details,
         } => {
-            let valid=match &content{
-                UserContent::Text(s)=>!s.trim().is_empty(),
-                UserContent::Blocks(blocks)=>!blocks.is_empty() && blocks.iter().all(|b|matches!(b,Content::Text(t) if !t.text.trim().is_empty() && t.text_signature.is_none())),
+            let valid = match &content {
+                UserContent::Text(s) => !s.trim().is_empty(),
+                UserContent::Blocks(blocks) => {
+                    !blocks.is_empty()
+                        && blocks.len() <= 32
+                        && blocks.iter().all(|b| match b {
+                            Content::Text(t) => {
+                                !t.text.trim().is_empty() && t.text_signature.is_none()
+                            }
+                            Content::Image(image) => {
+                                rpi_tools::image_processing::validate_rpc_inline_image(
+                                    &image.data,
+                                    &image.mime_type,
+                                )
+                                .is_ok()
+                            }
+                            _ => false,
+                        })
+                }
             };
             valid.then(|| ProvisionedKind::Message {
                 message: crate::messages::create_custom_message(
@@ -155,13 +229,15 @@ impl AgentHarness {
                 continue;
             };
             if let Some(drafts) = patch.entries {
-                let Some(kinds) = validate(&drafts) else {
+                if drafts.len() > 32 {
                     continue;
-                };
-                entries = drafts;
-                path.truncate(original_len);
-                staged.clear();
-                for kind in kinds {
+                }
+                let previous = path.split_off(original_len);
+                let mut next = Vec::new();
+                for draft in &drafts {
+                    let Some(kind) = validate_entry(draft, &path, options) else {
+                        break;
+                    };
                     let provisioned = ProvisionedEntry {
                         id: self.next_entry_id(),
                         kind,
@@ -174,8 +250,15 @@ impl AgentHarness {
                         parent,
                         now_ms(),
                     ));
-                    staged.push(provisioned);
+                    next.push(provisioned);
                 }
+                if next.len() != drafts.len() {
+                    path.truncate(original_len);
+                    path.extend(previous);
+                    continue;
+                }
+                entries = drafts;
+                staged = next;
             }
             if let Some(next) = patch.resume {
                 resume = next;
@@ -195,7 +278,16 @@ impl AgentHarness {
         }
         let mut appended = Vec::new();
         for entry in staged {
-            if let Entry::Message(entry) = self.append_provisioned_locked(entry).await? {
+            let committed = if matches!(&entry.kind,ProvisionedKind::Custom{custom_type,..} if custom_type==crate::session::context_edits::TYPE)
+            {
+                self.session
+                    .append_context_edit(entry, &self.lane)
+                    .await
+                    .map_err(session_to_harness_err)?
+            } else {
+                self.append_provisioned_locked(entry).await?
+            };
+            if let Entry::Message(entry) = committed {
                 appended.push((entry.base.id, entry.message));
             }
         }
@@ -203,5 +295,23 @@ impl AgentHarness {
         self.emit_appended_messages(appended).await;
         let stopped = signal.is_cancelled() || self.stop_round.swap(false, Ordering::SeqCst);
         Ok((resume && runnable && !stopped).then_some(context))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn boundary_checks_images_and_never_adopts_forged_usage() {
+        let check = |draft| validate_entry(&draft, &[], &Default::default());
+        let mut image = json!({"type":"custom_message","customType":"attachment","display":true,"content":[{"type":"image","mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg4RD4DwABTAEc6BPG4AAAAABJRU5ErkJggg=="}]});
+        assert!(check(image.clone()).is_some());
+        image["content"][0]["data"] = json!("invalid");
+        assert!(check(image).is_none());
+        assert!(check(json!({"type":"compaction","firstKeptEntryId":null,"summary":"A valid summary.","usage":{"input":4}})).is_none());
+        assert!(check(
+            json!({"type":"compaction","firstKeptEntryId":"foreign","summary":"A valid summary."})
+        )
+        .is_none());
     }
 }

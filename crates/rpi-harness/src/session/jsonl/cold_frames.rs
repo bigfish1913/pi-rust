@@ -736,6 +736,22 @@ impl ResidentState {
     /// Pin the lane leaf and payload generations together under the caller's
     /// state lock. Only default model-visible rows after the latest compaction
     /// can contribute; an ordinary assistant usage lets us skip earlier bodies.
+    pub fn edited_usage_plan(&self, lane: &str) -> SessionResult<Option<ContextPlan>> {
+        let Some(leaf) = self.reducer.require_lane(lane)? else {
+            return Ok(None);
+        };
+        if !self.reducer.has_context_edits(&leaf)? {
+            return Ok(None);
+        }
+        self.context_plan(
+            &BranchBounds {
+                stop_at_type: Some("compaction"),
+                ..Default::default()
+            },
+            &leaf,
+        )
+        .map(Some)
+    }
     pub fn context_usage_plan(&self, lane: &str) -> SessionResult<ContextUsagePlan> {
         let leaf = self.reducer.require_lane(lane)?;
         let selection = self.reducer.context_usage_selection(leaf.as_deref())?;

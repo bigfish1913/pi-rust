@@ -3698,9 +3698,14 @@ fn activate_plugin_routes(
         {
             warnings.push(format!("warning: plugin-input-edits.json: {e}"));
         }
-        if let Err(e) = load_plugin_routes(home, "plugin-before-settle.json")
-            .and_then(|grants| session.activate_before_settle(grants, context.clone()))
-        {
+        let drafts =
+            load_plugin_routes(home, "plugin-context-drafts.json").unwrap_or_else(|error| {
+                warnings.push(format!("warning: plugin-context-drafts.json: {error}"));
+                vec![]
+            });
+        if let Err(e) = load_plugin_routes(home, "plugin-before-settle.json").and_then(|grants| {
+            session.activate_before_settle_drafts(grants, drafts, context.clone())
+        }) {
             warnings.push(format!("warning: plugin-before-settle.json: {e}"));
         }
         if let Err(e) = load_plugin_routes(home, "plugin-tool-outcomes.json")

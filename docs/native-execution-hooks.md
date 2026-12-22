@@ -435,10 +435,32 @@ either field or both. The next handler sees the updated preview.
 {"action":"replace","value":{"entries":[{"type":"custom","customType":"example.state","data":{"step":2}},{"type":"custom_message","customType":"example.review","display":true,"content":"Check the remaining item."}],"continue":true}}
 ```
 
-This version accepts up to 32 `custom` or `custom_message` drafts. Message
-content can be a string or unsigned text blocks. The host assigns identities
-and timestamps. An invalid draft rejects that handler's entire patch. Reserved
-host types, image blocks, context edits and compaction drafts are unsupported.
+A patch accepts up to 32 drafts. The basic grant allows `custom` and
+`custom_message` drafts with plain strings or unsigned text blocks. The host
+assigns identities and timestamps. An invalid draft rejects that handler's
+entire patch. Host-reserved types are protected.
+
+To enable additional drafts, add the same library path to a second array in
+`plugin-context-drafts.json`. This grant alone does not enable callbacks. The
+handler sees `contextDrafts: true` only when both grants match its registration.
+
+- `custom_message` may then include validated inline PNG and JPEG blocks.
+- `context_edit` takes `targetId` and `replacement`. A replacement object
+  contains `content` with plain text or unsigned text blocks. `null` omits an
+  eligible message from model context. The target must be on the active branch
+  since its latest compaction. Signed content, tool calls and reserved host
+  notices are protected. A tool result may have its text replaced but cannot be
+  omitted alone. The latest edit wins. The source transcript stays intact.
+- `compaction` takes a validated `summary`, `firstKeptEntryId` and optional
+  `details`. Use `null` for no retained tail. A retained range cannot begin
+  with an orphan tool result. The host calculates the context size. Meter
+  independent usage through `append_usage` with its own grant.
+
+Context edits use a host-reserved append-only entry. A host predating this
+feature will ignore the projection and see the original text. Do not use
+context edits as data deletion or secret removal. Revocation prevents new
+edits and keeps accepted branch history intact.
+
 Valid drafts are appended in order. Storage failure stops the operation and can
 leave an already committed prefix. A continuation requires runnable context,
 a completed assistant response and remaining turn budget. Cancellation,

@@ -1225,13 +1225,27 @@ impl Session {
         self.commit_record_checked(record, Some(expected)).await
     }
 
+    pub(crate) async fn append_context_edit(
+        &self,
+        entry: ProvisionedEntry,
+        lane: &str,
+    ) -> SessionResult<Entry> {
+        if !matches!(&entry.kind,ProvisionedKind::Custom{custom_type,..} if custom_type==super::context_edits::TYPE)
+        {
+            return Err(SessionError::invalid_payload(
+                "expected validated context edit",
+            ));
+        }
+        self.commit_entry_checked(entry, lane, None).await
+    }
+
     /// `commitEntry(entry, lane)` — `assertJsonSerializable` then
     /// `storage.appendEntry`. Mirrors TS private `Session.commitEntry`.
     async fn commit_entry(&self, entry: ProvisionedEntry, lane: &str) -> SessionResult<Entry> {
         // Generic extension/runtime append APIs cannot mint journal authority.
         // The native writer uses the crate-private conditional append path.
         if matches!(&entry.kind, ProvisionedKind::Custom { custom_type, .. }
-            if crate::tool_program_journal::is_reserved_custom_type(custom_type)
+            if custom_type == super::context_edits::TYPE || crate::tool_program_journal::is_reserved_custom_type(custom_type)
                 || crate::durable::reserved_host_admission_type(custom_type))
         {
             return Err(SessionError::invalid_payload(

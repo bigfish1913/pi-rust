@@ -5,6 +5,7 @@ use std::{collections::HashSet, path::PathBuf};
 
 pub(crate) struct BoundaryGrants {
     handlers: Vec<JsonTransformHandler>,
+    context_drafts: Vec<bool>,
     context: ToolCallContext,
 }
 impl ExtensionSession {
@@ -13,7 +14,7 @@ impl ExtensionSession {
         paths: Vec<PathBuf>,
         context: ToolCallContext,
     ) -> Result<(), String> {
-        self.activate_boundary("agent_before_settle", paths, context)
+        self.activate_boundary("agent_before_settle", paths, vec![], context)
     }
     /// Input edits require a separate per-library opt-in.
     pub fn activate_input_edits(
@@ -21,12 +22,22 @@ impl ExtensionSession {
         paths: Vec<PathBuf>,
         context: ToolCallContext,
     ) -> Result<(), String> {
-        self.activate_boundary("message_end_input", paths, context)
+        self.activate_boundary("message_end_input", paths, vec![], context)
+    }
+    /// A second explicit grant is required to change the model history projection.
+    pub fn activate_before_settle_drafts(
+        &self,
+        paths: Vec<PathBuf>,
+        drafts: Vec<PathBuf>,
+        context: ToolCallContext,
+    ) -> Result<(), String> {
+        self.activate_boundary("agent_before_settle", paths, drafts, context)
     }
     fn activate_boundary(
         &self,
         kind: &str,
         paths: Vec<PathBuf>,
+        drafts: Vec<PathBuf>,
         context: ToolCallContext,
     ) -> Result<(), String> {
         let Some(snapshot) = self.snapshot() else {
@@ -45,19 +56,36 @@ impl ExtensionSession {
             .filter(|(path, _)| seen.contains(*path))
             .filter_map(|(_, bridge)| bridge.live_tool_owner())
             .collect();
-        let handlers = snapshot
+        let mut enabled = HashSet::new();
+        if drafts.len() > 32
+            || drafts
+                .iter()
+                .any(|p| !p.is_absolute() || !enabled.insert(crate::grant_path::identity(p)))
+        {
+            return Err("invalid context draft grants".into());
+        }
+        let draft_owners: HashSet<_> = self
+            .routable_plugins()
+            .filter(|(path, _)| enabled.contains(*path))
+            .filter_map(|(_, bridge)| bridge.live_tool_owner())
+            .collect();
+        let (handlers, context_drafts) = snapshot
             .tool_hooks
             .iter()
             .filter(|h| h.kind == kind && owners.contains(&h.owner))
-            .map(|h| h.handler)
-            .collect();
+            .map(|h| (h.handler, draft_owners.contains(&h.owner)))
+            .unzip();
         let slot = if kind == "message_end_input" {
             &snapshot.input_grants
         } else {
             &snapshot.boundary_grants
         };
-        slot.set(BoundaryGrants { handlers, context })
-            .map_err(|_| "boundary policy already installed".into())
+        slot.set(BoundaryGrants {
+            handlers,
+            context,
+            context_drafts,
+        })
+        .map_err(|_| "boundary policy already installed".into())
     }
 }
 impl BoundaryGrants {
@@ -124,6 +152,8 @@ impl BoundaryGrants {
         let Some(handler) = self.handlers.get(index) else {
             return Ok(None);
         };
+        let advanced = self.context_drafts.get(index) == Some(&true);
+        event["contextDrafts"] = json!(advanced);
         let input = event.to_string();
         if input.len() > 4 * 1024 * 1024 {
             return Err("boundary preview exceeds 4 MiB".into());
@@ -139,6 +169,19 @@ impl BoundaryGrants {
                 tracing::warn!("ignored invalid boundary response");
                 json!({})
             }
+        };
+        let patch = if !advanced
+            && patch["entries"].as_array().is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    matches!(entry["type"].as_str(), Some("context_edit" | "compaction"))
+                        || entry["content"]
+                            .as_array()
+                            .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "image"))
+                })
+            }) {
+            json!({})
+        } else {
+            patch
         };
         Ok(Some(
             json!({"patch":patch,"more":index+1<self.handlers.len()}),
@@ -161,6 +204,7 @@ mod tests {
         let context = ToolCallContext::new("fixture");
         context.set_session_id("original");
         let grants = BoundaryGrants {
+            context_drafts: vec![false],
             handlers: vec![JsonTransformHandler {
                 handler: respond,
                 plugin_free_string: rpi_plugin_sdk::callbacks::free_string,
