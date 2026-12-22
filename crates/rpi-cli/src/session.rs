@@ -3777,7 +3777,8 @@ fn live_extension_tools(
         .entries()
         .into_iter()
         .filter(|entry| {
-            live_tool_allowed(&entry.tool.tool.name, args)
+            entry.metadata.exposure != rpi_agent::agent_tool::LiveToolExposure::Hidden
+                && live_tool_allowed(&entry.tool.tool.name, args)
                 && seen.insert(entry.tool.tool.name.clone())
         })
         .filter_map(|entry| {
@@ -3792,11 +3793,9 @@ fn live_extension_tools(
     if !args.no_builtin_tools
         && tool_name_allowed(search, args)
         && !seen.contains(search)
-        && tools.iter().any(|t| {
-            t.tool
-                .live_metadata()
-                .is_some_and(|m| m.exposure == rpi_agent::agent_tool::LiveToolExposure::Deferred)
-        })
+        && tools
+            .iter()
+            .any(|t| t.tool.exposure() == rpi_agent::agent_tool::LiveToolExposure::Deferred)
     {
         tools.push(rpi_harness::agent_harness::search_tool());
     }

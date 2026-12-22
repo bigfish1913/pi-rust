@@ -212,6 +212,15 @@ impl AgentTool for TransformedTool {
     fn preparation_owner(&self) -> Option<u64> {
         self.tool.preparation_owner()
     }
+    fn exposure(&self) -> rpi_agent::agent_tool::LiveToolExposure {
+        self.tool.exposure()
+    }
+    fn model_only(&self) -> bool {
+        self.tool.model_only()
+    }
+    fn hidden(&self) -> bool {
+        self.tool.hidden()
+    }
     fn label(&self) -> &str {
         self.tool.label()
     }

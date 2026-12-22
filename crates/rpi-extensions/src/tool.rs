@@ -741,6 +741,7 @@ pub struct PluginToolAdapter {
     deferred_schema: Option<Tool>,
     output_schema: Option<rpi_ai::schema::ToolOutputSchema>,
     annotations: Option<rpi_agent::agent_tool::ToolAnnotations>,
+    exposure: rpi_agent::agent_tool::LiveToolExposure,
     live_registration: Option<(Arc<crate::LiveToolTable>, i32)>,
     live_owner: Option<u64>,
     metadata: Option<rpi_agent::agent_tool::LiveToolMetadata>,
@@ -772,6 +773,7 @@ impl PluginToolAdapter {
             deferred_schema: None,
             output_schema: None,
             annotations: None,
+            exposure: rpi_agent::agent_tool::LiveToolExposure::Direct,
             label,
             handle,
             live_registration: None,
@@ -798,10 +800,12 @@ impl PluginToolAdapter {
             fields.remove(rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY);
             fields.remove(rpi_plugin_sdk::TOOL_ANNOTATIONS_KEY);
             fields.remove(rpi_plugin_sdk::TOOL_SAMPLING_KEY);
+            fields.remove("x-rpi-exposure");
         }
         adapter.schema.constrained_sampling = tool.contract.sampling.clone();
         adapter.output_schema = tool.contract.output.clone();
         adapter.annotations = tool.contract.annotations.clone();
+        adapter.exposure = tool.contract.exposure;
         adapter
     }
 
@@ -812,6 +816,7 @@ impl PluginToolAdapter {
         if let Some((owner, metadata, source)) = table.identity(token) {
             self.live_source = source;
             self.live_owner = Some(owner);
+            self.exposure = metadata.exposure;
             self.metadata = Some(metadata);
         }
         self.live_registration = Some((table, token));
@@ -906,6 +911,9 @@ impl AgentTool for PluginToolAdapter {
     fn annotations(&self) -> Option<&rpi_agent::agent_tool::ToolAnnotations> {
         self.annotations.as_ref()
     }
+    fn exposure(&self) -> rpi_agent::agent_tool::LiveToolExposure {
+        self.exposure
+    }
 
     fn preparation_owner(&self) -> Option<u64> {
         let ToolSource::Native(functions) = self.handle.0 else {
@@ -963,6 +971,9 @@ impl AgentTool for PluginToolAdapter {
         signal: CancellationToken,
         on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
     ) -> Result<AgentToolResult, AgentError> {
+        if self.hidden() || self.model_only() {
+            return Err(AgentError::State("tool is not callable by a model".into()));
+        }
         if self.codemode_only() && !rpi_agent::tool_program::is_codemode_child(&self.schema.name) {
             return Err(AgentError::State(
                 "tool requires a CodeMode invocation".into(),

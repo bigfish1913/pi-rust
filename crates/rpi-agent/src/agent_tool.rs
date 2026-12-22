@@ -28,6 +28,10 @@ pub enum LiveToolExposure {
     Direct,
     Deferred,
     CodeMode,
+    #[serde(rename = "model-only")]
+    ModelOnly,
+    #[serde(rename = "hidden")]
+    Hidden,
 }
 
 /// Host-owned registration metadata, kept outside provider parameter schemas.
@@ -119,9 +123,18 @@ pub trait AgentTool: Send + Sync {
     fn is_codemode_entry(&self) -> bool {
         false
     }
-    fn codemode_only(&self) -> bool {
+    fn exposure(&self) -> LiveToolExposure {
         self.live_metadata()
-            .is_some_and(|m| m.exposure == LiveToolExposure::CodeMode)
+            .map_or(LiveToolExposure::Direct, |m| m.exposure)
+    }
+    fn codemode_only(&self) -> bool {
+        self.exposure() == LiveToolExposure::CodeMode
+    }
+    fn model_only(&self) -> bool {
+        self.exposure() == LiveToolExposure::ModelOnly
+    }
+    fn hidden(&self) -> bool {
+        self.exposure() == LiveToolExposure::Hidden
     }
     fn is_current(&self) -> bool {
         true

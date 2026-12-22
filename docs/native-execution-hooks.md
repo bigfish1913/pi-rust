@@ -193,3 +193,20 @@ cancellation and infrastructure failures cannot be reclassified here.
 Run `python3 scripts/native-tool-contract-smoke.py <rpi> <plugin-stub>` with
 local builds to exercise preparation, validation, grant activation and revocation
 in a temporary agent directory.
+
+## Exposure modes
+
+Native registrations may set `x-rpi-exposure` to `direct`, `deferred`,
+`codemode`, `model-only` or `hidden`. Live batch definitions use the same value
+as `exposure`. The host keeps this value outside the provider input schema.
+
+`direct` keeps the ordinary behavior. `deferred` is discovered through
+`tool_search` after a successful search. `codemode` is callable only by a
+trusted top-level CodeMode program. `model-only` appears in the provider tool
+list but a model tool call is rejected. `hidden` stays registered for trusted
+host integrations and is omitted from provider, search, and model execution
+paths. None of these modes grants access or bypasses approval.
+
+The tool catalog reports `modelOnly` and `hidden` for controllers. Catalog
+selection and execution still recheck the current registration. A replacement
+or reload cannot turn an old hidden or model-only binding into a callable one.

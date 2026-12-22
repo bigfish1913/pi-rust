@@ -141,6 +141,15 @@ impl AgentTool for DirectBinding {
     fn preparation_owner(&self) -> Option<u64> {
         self.inner.preparation_owner()
     }
+    fn exposure(&self) -> rpi_agent::agent_tool::LiveToolExposure {
+        self.inner.exposure()
+    }
+    fn model_only(&self) -> bool {
+        self.inner.model_only()
+    }
+    fn hidden(&self) -> bool {
+        self.inner.hidden()
+    }
     fn label(&self) -> &str {
         self.inner.label()
     }
