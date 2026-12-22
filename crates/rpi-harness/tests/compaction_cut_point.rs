@@ -178,8 +178,9 @@ fn oversized_final_results_keep_their_assistant_and_allow_earlier_compaction() {
         tool_result_msg(6, Some("entry-5")),
     ];
     let cut = find_cut_point(&entries, 0, entries.len(), 1);
-    assert_eq!(cut.first_kept_entry_index, 3);
-    assert_eq!(cut.turn_start_index, Some(2));
+    assert_eq!(cut.first_kept_entry_index, 2);
+    assert_eq!(cut.turn_start_index, None);
+    assert!(!cut.is_split_turn);
 }
 
 #[test]

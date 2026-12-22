@@ -135,13 +135,17 @@ pub fn find_cut_point(
             accumulated_tokens += message_tokens;
             if accumulated_tokens >= keep_recent_tokens {
                 // A trailing result can exhaust the entire budget before we
-                // reach its assistant. Retain that complete batch when there
-                // is no later valid boundary, leaving earlier turns eligible.
+                // reach its assistant. Keep the entire owning turn if possible:
+                // splitting off the user prompt would cause an extra summary
+                // request for the prefix of a batch that we must retain.
                 cut_index = cut_points
                     .iter()
                     .copied()
                     .find(|&c| c >= i)
-                    .unwrap_or_else(|| *cut_points.last().expect("nonempty cut points"));
+                    .unwrap_or_else(|| {
+                        let last = *cut_points.last().expect("nonempty cut points");
+                        find_turn_start_index(entries, last, start_index).unwrap_or(last)
+                    });
                 break;
             }
         }

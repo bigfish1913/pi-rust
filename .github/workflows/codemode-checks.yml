@@ -50,7 +50,10 @@ jobs:
         shell: bash
         run: |
           cargo test --locked -p rpi-agent --test tool_program --test tool_loadout --test tool_output_schema
-          cargo test --locked -p rpi-harness --test before_settle --test compaction_events --test overflow_recovery --test compaction_cut_point
+          cargo test --locked -p rpi-harness --test before_settle --test compaction_events --test overflow_recovery --test compaction_cut_point --test message_input_edits
+          cargo test --locked -p rpi-harness --lib context_edits::
+          cargo test --locked -p rpi-harness --lib boundary_checks_images
+          cargo test --locked -p rpi-harness --test durable_session_policy automatic::real_pre_run_and_mid_loop_compaction_preserve_control_receipts_and_prior_audit
           cargo test --locked -p rpi-extensions --lib execution_hook::
           cargo test --locked -p rpi-extensions --lib live_tools::
           cargo test --locked -p rpi-extensions --lib grant_path::
