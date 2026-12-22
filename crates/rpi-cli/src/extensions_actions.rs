@@ -41,7 +41,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
 
-use rpi_ai::types::ThinkingLevel;
+use rpi_ai::types::{ThinkingLevel, Usage};
 use rpi_extensions::RuntimeActionHost;
 use rpi_harness::agent_harness::{
     AgentHarness, HarnessRunOutcome, NavigationOutcome, SendMessageResult, WeakAgentHarness,
@@ -977,6 +977,65 @@ impl RuntimeActionHost for HarnessActionHost {
             None => serde_json::json!({"sources":[],"transformers":0,"compactionHandlers":0}),
         };
         Ok(result)
+    }
+
+    async fn append_usage(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        let usage: Usage =
+            serde_json::from_value(args.get("usage").cloned().ok_or("usage is required")?)
+                .map_err(|_| "invalid usage".to_string())?;
+        let values = [
+            usage.input,
+            usage.output,
+            usage.cache_read,
+            usage.cache_write,
+            usage.total_tokens,
+            usage.reasoning.unwrap_or(0),
+            usage.cache_write_1h.unwrap_or(0),
+        ];
+        if values
+            .iter()
+            .any(|value| *value < 0 || *value > u32::MAX as i64)
+            || usage.reasoning.unwrap_or(0) > usage.output
+            || usage.cache_write_1h.unwrap_or(0) > usage.cache_write
+            || [
+                usage.cost.input,
+                usage.cost.output,
+                usage.cost.cache_read,
+                usage.cost.cache_write,
+                usage.cost.total,
+            ]
+            .iter()
+            .any(|value| !value.is_finite() || *value < 0.0)
+        {
+            return Err("usage is outside host limits".into());
+        }
+        let kind = args
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("plugin");
+        if kind.is_empty() || kind.len() > 64 {
+            return Err("kind must contain 1–64 bytes".into());
+        }
+        let mut details = serde_json::Map::new();
+        for field in ["kind", "provider", "model", "note"] {
+            if let Some(value) = args.get(field) {
+                if let Some(text) = value.as_str() {
+                    if text.len() > 1024 {
+                        return Err(format!("{field} exceeds 1024 bytes"));
+                    }
+                    details.insert(field.into(), serde_json::Value::String(text.into()));
+                } else if field != "note" {
+                    return Err(format!("{field} must be a string"));
+                }
+            }
+        }
+        let entry_id = args.get("entryId").and_then(serde_json::Value::as_str);
+        self.harness()?
+            .lane("main")
+            .record_usage(usage, entry_id, Some(serde_json::Value::Object(details)))
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({"recorded":true}))
     }
 
     async fn get_session_branch(

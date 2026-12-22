@@ -1008,6 +1008,11 @@ pub trait RuntimeActionHost: Send + Sync {
         Err("context usage lookup is not configured".into())
     }
 
+    /// Append a plugin-owned usage record to the active main lane.
+    async fn append_usage(&self, _args: serde_json::Value) -> Result<serde_json::Value, String> {
+        Err("appendUsage is not supported by this host".into())
+    }
+
     /// `GetSessionBranch` — query custom entries on the current main branch.
     /// Required: non-empty `customTypes` string array. Optional: `afterSeq`
     /// (exclusive), `limit` (positive), `order` (`oldestFirst` default or
@@ -1917,6 +1922,7 @@ async fn dispatch(
         RuntimeActionId::GetEditorText => editor_text.handle_get(args),
         RuntimeActionId::GetSessionBranch => host.get_session_branch(args).await,
         RuntimeActionId::GetContextUsage => host.get_context_usage(args).await,
+        RuntimeActionId::AppendUsage => host.append_usage(args).await,
         RuntimeActionId::GetExecutionContext => host.get_execution_context(args).await,
         RuntimeActionId::RegisterPendingNamespace
         | RuntimeActionId::SettlePendingNamespace

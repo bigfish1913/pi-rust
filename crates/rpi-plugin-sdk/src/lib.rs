@@ -1373,6 +1373,8 @@ pub enum RuntimeActionId {
     SettlePendingNamespace = 37,
     /// Read pending namespaces owned by the current plugin registration.
     GetPendingNamespaces = 38,
+    /// Append a plugin-owned usage record with `{usage, kind, provider, model, note}`.
+    AppendUsage = 39,
 }
 
 /// Error returned when a plugin passes a numeric runtime-action id that this
@@ -1431,6 +1433,7 @@ impl TryFrom<u32> for RuntimeActionId {
             36 => Ok(Self::RegisterPendingNamespace),
             37 => Ok(Self::SettlePendingNamespace),
             38 => Ok(Self::GetPendingNamespaces),
+            39 => Ok(Self::AppendUsage),
             other => Err(UnknownRuntimeActionId(other)),
         }
     }
@@ -1482,6 +1485,7 @@ impl RuntimeActionId {
         Self::RegisterPendingNamespace,
         Self::SettlePendingNamespace,
         Self::GetPendingNamespaces,
+        Self::AppendUsage,
     ];
 
     /// The highest defined action id.
@@ -2405,6 +2409,33 @@ pub fn settle_pending_namespace(
         RuntimeActionId::SettlePendingNamespace,
         &payload.to_string()
     );
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+
+/// Append a plugin-owned usage record. The host validates the complete Usage
+/// object and stores the note/kind in the branch usage record.
+pub fn append_usage(
+    api: &PluginApi,
+    usage: &serde_json::Value,
+    kind: &str,
+    provider: Option<&str>,
+    model: Option<&str>,
+    note: Option<&str>,
+) -> Result<serde_json::Value, i32> {
+    let mut payload = serde_json::json!({"usage":usage,"kind":kind});
+    if let Some(provider) = provider {
+        payload["provider"] = serde_json::Value::String(provider.into());
+    }
+    if let Some(model) = model {
+        payload["model"] = serde_json::Value::String(model.into());
+    }
+    if let Some(note) = note {
+        payload["note"] = serde_json::Value::String(note.into());
+    }
+    let (rc, text) = call_action!(api, RuntimeActionId::AppendUsage, &payload.to_string());
     if rc != 0 {
         return Err(rc);
     }
@@ -3404,7 +3435,8 @@ mod tests {
         assert_eq!(u32::from(RuntimeActionId::RegisterPendingNamespace), 36);
         assert_eq!(u32::from(RuntimeActionId::SettlePendingNamespace), 37);
         assert_eq!(u32::from(RuntimeActionId::GetPendingNamespaces), 38);
-        assert_eq!(RuntimeActionId::MAX, 38);
+        assert_eq!(u32::from(RuntimeActionId::AppendUsage), 39);
+        assert_eq!(RuntimeActionId::MAX, 39);
         // One past the highest defined id is rejected (nothing is silently
         // accepted), and so is the u32 ceiling.
         let one_past_last = RuntimeActionId::MAX + 1;
