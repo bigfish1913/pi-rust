@@ -711,57 +711,6 @@ impl ExtensionSession {
         })
     }
 
-    /// Activate explicit command allowlists for the host exec action.
-    pub fn activate_plugin_exec(&self, grants: &[serde_json::Value]) -> Result<(), String> {
-        if grants.len() > 128 {
-            return Err("too many exec grants".into());
-        }
-        for grant in grants {
-            let path = std::fs::canonicalize(
-                grant["plugin"]
-                    .as_str()
-                    .ok_or("exec grant plugin is required")?,
-            )
-            .map_err(|error| error.to_string())?;
-            let commands = grant["commands"]
-                .as_array()
-                .ok_or("exec grant commands must be an array")?;
-            if commands.is_empty()
-                || commands.len() > 64
-                || commands.iter().any(|command| {
-                    command
-                        .as_str()
-                        .is_none_or(|value| value.is_empty() || value.len() > 256)
-                })
-            {
-                return Err("invalid exec grant command list".into());
-            }
-            let owner = self
-                .keepalive
-                .plugins
-                .iter()
-                .find_map(|plugin| {
-                    (plugin.path == path)
-                        .then(|| {
-                            plugin
-                                .action_bridge
-                                .as_ref()
-                                .and_then(|bridge| bridge.live_tool_owner())
-                        })
-                        .flatten()
-                })
-                .ok_or("exec grant plugin is not loaded")?;
-            crate::actions::grant_exec(
-                owner,
-                commands
-                    .iter()
-                    .map(|command| command.as_str().unwrap().to_owned())
-                    .collect(),
-            );
-        }
-        Ok(())
-    }
-
     /// Activate explicitly granted routes only after this load commits. The
     /// lookup uses retained registrations, never a plugin-supplied name.
     pub fn activate_plugin_events(

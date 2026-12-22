@@ -3631,10 +3631,15 @@ fn activate_plugin_routes(
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     if !session.is_empty() {
-        if let Err(e) = load_plugin_routes::<serde_json::Value>(home, "plugin-exec.json")
-            .and_then(|grants| session.activate_plugin_exec(&grants))
+        if let Err(e) = load_plugin_routes::<rpi_extensions::PluginGrant>(home, "plugin-exec.json")
+            .and_then(|grants| session.activate_plugin_exec(grants))
         {
             warnings.push(format!("warning: plugin-exec.json: {e}"));
+        }
+        if let Err(e) = load_plugin_routes(home, "plugin-usage.json")
+            .and_then(|grants| session.activate_plugin_usage(grants))
+        {
+            warnings.push(format!("warning: plugin-usage.json: {e}"));
         }
         if let Err(e) = load_plugin_routes(home, "plugin-tool-outcomes.json")
             .and_then(|grants| session.activate_tool_outcomes(&grants, context.clone()))

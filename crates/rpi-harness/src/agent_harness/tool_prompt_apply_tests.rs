@@ -1095,3 +1095,29 @@ async fn rejected_mid_loop_custom_compaction_prevents_the_next_provider_call() {
     assert!(!harness.lane("main").has_pending_resume().await);
     assert!(harness.active_operation_snapshot().is_none());
 }
+
+#[tokio::test]
+async fn plugin_exec_approval_rejects_veto_or_argument_change() {
+    let harness = harness().await;
+    for block in [true, false] {
+        harness.inner.lock().unwrap().before_tool_call = Some(Arc::new(move |ctx, _| {
+            assert_eq!(ctx.tool_call.name, "bash");
+            assert_eq!(ctx.args["args"][0], "original");
+            assert_eq!(ctx.args, &ctx.tool_call.arguments);
+            Box::pin(async move {
+                Some(rpi_agent::BeforeToolCallResult {
+                    block,
+                    args: (!block).then(|| serde_json::json!({"args":["changed"]})),
+                    ..Default::default()
+                })
+            })
+        }));
+        assert!(harness
+            .approve_plugin_exec(
+                serde_json::json!({"args":["original"]}),
+                CancellationToken::new()
+            )
+            .await
+            .is_err());
+    }
+}
