@@ -200,6 +200,13 @@ Native registrations may set `x-rpi-exposure` to `direct`, `deferred`,
 `codemode`, `model-only` or `hidden`. Live batch definitions use the same value
 as `exposure`. The host keeps this value outside the provider input schema.
 
+Static and single live registrations accept a boolean `x-rpi-default-active`
+(default `true`). A single live update that omits it keeps the previous value.
+Live batches use `defaultActive` on the definition. A dormant tool remains in the
+registry. Explicit `--tools`, user `defaultTools` or an active tool selection can
+opt it in. Exclusions, hidden exposure, resource policies and approvals still
+apply. The provider input schema omits this preference.
+
 `direct` keeps the ordinary behavior. `deferred` is discovered through
 `tool_search` after a successful search. `codemode` is callable only by a
 trusted top-level CodeMode program. `model-only` accepts direct model calls

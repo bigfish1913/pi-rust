@@ -34,6 +34,12 @@ impl rpi_agent::AgentTool for ChildTool {
     fn renderer(&self) -> Option<&rpi_agent::presentation::ToolRenderer> {
         self.tool.renderer()
     }
+    fn default_active(&self) -> bool {
+        self.tool.default_active()
+    }
+    fn selected_by_default(&self) -> bool {
+        self.tool.selected_by_default()
+    }
     fn prompt_guidelines(&self) -> &[String] {
         self.tool.prompt_guidelines()
     }

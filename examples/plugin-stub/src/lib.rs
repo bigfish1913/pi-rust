@@ -1008,6 +1008,8 @@ rpi_plugin_sdk::export_plugin!(|api| {
         parameters: StbString::from_string(
             if std::env::var_os("RPI_PLUGIN_STUB_HINTS").is_some() {
                 serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-execution-mode":"sequential","x-rpi-reaches-tools":["mcp__demo__echo"]}).to_string()
+            } else if std::env::var_os("RPI_PLUGIN_STUB_DORMANT").is_some() {
+                serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-default-active":false}).to_string()
             } else if let Ok(exposure) = std::env::var("RPI_PLUGIN_STUB_STATIC_EXPOSURE") {
                 serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-exposure":exposure,"x-rpi-namespace":{"name":"demo","aliases":["sample"],"description":"Example tools","instructions":"Fixture usage notes"}}).to_string()
             } else if contract {

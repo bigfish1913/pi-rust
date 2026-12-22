@@ -1086,10 +1086,21 @@ pub async fn build_prepared(
     let reviewed = extension_session
         .live_tools()
         .is_some_and(|t| t.review_required());
+    let saved_settings = home.settings().unwrap_or_default();
+    let requested = if resource_selection.is_none() {
+        args.tools
+            .as_ref()
+            .or(saved_settings.default_tools.as_ref())
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let applied = merge_extension_tools(
         &mut tools,
         &extension_session,
         args,
+        requested,
         &tool_context,
         resource_selection.is_none() || reviewed,
     );
@@ -1102,6 +1113,18 @@ pub async fn build_prepared(
                     .collect::<Vec<_>>(),
             )
             .map_err(BuildError::HarnessCreate)?
+            .into_iter()
+            .filter(|name| {
+                tools.iter().any(|t| {
+                    t.tool.schema().name == *name
+                        && !t.tool.hidden()
+                        && (!matches!(
+                            selected.selection.tools,
+                            crate::resource_selection::ToolSelection::Default {}
+                        ) || t.tool.default_active())
+                })
+            })
+            .collect()
     } else {
         filter_active_tool_names(active_tool_names(&tools, args), args)
     };
@@ -1416,11 +1439,6 @@ pub async fn build_prepared(
         }
         None => broadcast_emitter,
     };
-
-    // Saved user defaults. Best-effort: a missing or malformed file must not stop
-    // a session from starting, and every accessor falls back to the harness
-    // default when its key is absent.
-    let saved_settings = home.settings().unwrap_or_default();
 
     // `httpProxy` applies to rpi's own HTTP clients. Setting the environment is how
     // they are configured (`pi-ai/src/http.rs`), and upstream does the same thing
@@ -1871,6 +1889,7 @@ fn install_live_tool_refresh(
 
 /// Weak identities do not extend the lifetime of unloaded plugin libraries.
 struct AppliedLiveTools {
+    requested: Arc<Vec<String>>,
     // Reload can change the policy independently of the initial CLI arguments.
     args: Arc<Args>,
     revision: u64,
@@ -1878,8 +1897,14 @@ struct AppliedLiveTools {
 }
 
 impl AppliedLiveTools {
-    fn new(args: Arc<Args>, revision: u64, tools: &[HarnessTool]) -> Self {
+    fn new(
+        args: Arc<Args>,
+        requested: Arc<Vec<String>>,
+        revision: u64,
+        tools: &[HarnessTool],
+    ) -> Self {
         Self {
+            requested,
             args,
             revision,
             bindings: tools.iter().map(|t| Arc::downgrade(&t.tool)).collect(),
@@ -1917,8 +1942,18 @@ impl LiveToolRefresher {
         if previous.revision == revision {
             return Ok(());
         }
-        let tools = live_extension_tools(&session, &previous.args, &self.tool_context);
-        let next = AppliedLiveTools::new(previous.args.clone(), revision, &tools);
+        let tools = live_extension_tools(
+            &session,
+            &previous.args,
+            &previous.requested,
+            &self.tool_context,
+        );
+        let next = AppliedLiveTools::new(
+            previous.args.clone(),
+            previous.requested.clone(),
+            revision,
+            &tools,
+        );
         // The harness derives live hints from this same registry snapshot.
         harness
             .replace_live_tools(&previous.bindings, tools)
@@ -2713,6 +2748,11 @@ where
         &mut tools,
         &extension_session,
         &effective_args,
+        effective_args
+            .tools
+            .clone()
+            .or_else(|| ctx.home.settings().ok()?.default_tools)
+            .unwrap_or_default(),
         &ctx.tool_context,
         true,
     );
@@ -3799,6 +3839,7 @@ fn merge_extension_tools(
     tools: &mut Vec<HarnessTool>,
     session: &ExtensionSession,
     args: &Args,
+    requested: Vec<String>,
     tool_context: &rpi_extensions::ToolCallContext,
     allow_live: bool,
 ) -> Option<AppliedLiveTools> {
@@ -3810,6 +3851,7 @@ fn merge_extension_tools(
             continue;
         }
         let adapter = PluginToolAdapter::from_registration(et, session.keepalive())
+            .with_requested_tools(&requested)
             .with_context(tool_context.clone());
         let harness_tool = HarnessTool::new(Arc::new(adapter));
         match tools.iter_mut().find(|t| t.tool.schema().name == *name) {
@@ -3831,8 +3873,9 @@ fn merge_extension_tools(
         return None;
     }
     let revision = session.live_tools()?.revision();
-    let live = live_extension_tools(session, args, tool_context);
-    let applied = AppliedLiveTools::new(Arc::new(args.clone()), revision, &live);
+    let live = live_extension_tools(session, args, &requested, tool_context);
+    let applied =
+        AppliedLiveTools::new(Arc::new(args.clone()), Arc::new(requested), revision, &live);
     tools.extend(live);
     Some(applied)
 }
@@ -3850,6 +3893,7 @@ pub(crate) fn live_tool_allowed(name: &str, args: &Args) -> bool {
 fn live_extension_tools(
     session: &ExtensionSession,
     args: &Args,
+    requested: &[String],
     tool_context: &rpi_extensions::ToolCallContext,
 ) -> Vec<HarnessTool> {
     let mut seen: HashSet<String> = session
@@ -3870,6 +3914,7 @@ fn live_extension_tools(
         .filter_map(|entry| {
             let adapter = PluginToolAdapter::from_registration(&entry.tool, session.keepalive())
                 .with_live_registration(table.clone(), entry.token)
+                .with_requested_tools(requested)
                 .with_context(tool_context.clone());
             rpi_agent::AgentTool::live_registration_owner(&adapter)
                 .map(|_| HarnessTool::new(Arc::new(adapter)))
@@ -4032,7 +4077,10 @@ fn declared_prompt_names(tools: &[HarnessTool], names: &[String]) -> Vec<String>
 /// active.
 fn active_tool_names(tools: &[HarnessTool], args: &Args) -> Vec<String> {
     filter_active_tool_names(
-        tools.iter().map(|tool| tool.tool.schema().name.clone()),
+        tools
+            .iter()
+            .filter(|tool| !tool.tool.hidden() && tool.tool.selected_by_default())
+            .map(|tool| tool.tool.schema().name.clone()),
         args,
     )
 }

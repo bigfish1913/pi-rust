@@ -30,6 +30,12 @@ impl AgentTool for ImageTool {
     fn reaches_tools(&self) -> Option<&rpi_agent::agent_tool::ToolReachability> {
         self.0.reaches_tools()
     }
+    fn default_active(&self) -> bool {
+        self.0.default_active()
+    }
+    fn selected_by_default(&self) -> bool {
+        self.0.selected_by_default()
+    }
     fn prompt_guidelines(&self) -> &[String] {
         self.0.prompt_guidelines()
     }

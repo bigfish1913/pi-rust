@@ -291,6 +291,14 @@ pub trait AgentTool: Send + Sync {
         self.live_metadata()
             .map_or(&[], |m| m.prompt_guidelines.as_slice())
     }
+    /// Registration preference before explicit host selection.
+    fn default_active(&self) -> bool {
+        self.live_metadata().is_none_or(|m| m.default_active)
+    }
+    /// Effective startup preference after applying host configuration.
+    fn selected_by_default(&self) -> bool {
+        self.default_active()
+    }
     fn live_metadata(&self) -> Option<&LiveToolMetadata> {
         None
     }

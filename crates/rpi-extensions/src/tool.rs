@@ -737,6 +737,8 @@ fn with_host_context(params: Value, context_json: Value) -> Value {
 /// is `Arc`-shared with every other adapter built from the same session, so the
 /// last drop — which can only happen once the harness's tool vec drops — unloads.
 pub struct PluginToolAdapter {
+    default_active: bool,
+    requested: bool,
     renderer: Option<rpi_agent::presentation::ToolRenderer>,
     schema: Tool,
     deferred_schema: Option<Tool>,
@@ -775,6 +777,8 @@ impl PluginToolAdapter {
         Self {
             schema,
             deferred_schema: None,
+            default_active: true,
+            requested: false,
             renderer: None,
             output_schema: None,
             annotations: None,
@@ -805,6 +809,7 @@ impl PluginToolAdapter {
             adapter.deferred_schema = Some(tool.tool.clone());
         }
         if let Some(fields) = adapter.schema.parameters.0.as_object_mut() {
+            fields.remove(rpi_plugin_sdk::TOOL_DEFAULT_ACTIVE_KEY);
             fields.remove(rpi_plugin_sdk::TOOL_RENDERER_KEY);
             fields.remove(rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY);
             fields.remove(rpi_plugin_sdk::TOOL_ANNOTATIONS_KEY);
@@ -814,6 +819,7 @@ impl PluginToolAdapter {
             fields.remove("x-rpi-reaches-tools");
         }
         adapter.schema.constrained_sampling = tool.contract.sampling.clone();
+        adapter.default_active = tool.contract.default_active.unwrap_or(true);
         adapter.renderer = tool.contract.renderer.clone();
         adapter.output_schema = tool.contract.output.clone();
         adapter.annotations = tool.contract.annotations.clone();
@@ -824,6 +830,13 @@ impl PluginToolAdapter {
         adapter
     }
 
+    /// Explicit user settings may opt a dormant tool into the initial selection.
+    /// Host access checks still apply to its registration and each invocation.
+    pub fn with_requested_tools(mut self, names: &[String]) -> Self {
+        self.requested = names.contains(&self.schema.name);
+        self
+    }
+
     /// Bind a live adapter to its registration for admission of future calls.
     pub fn with_live_registration(mut self, table: Arc<crate::LiveToolTable>, token: i32) -> Self {
         // Keep the identity available after unregister, without taking the
@@ -832,6 +845,7 @@ impl PluginToolAdapter {
             self.live_source = source;
             self.live_owner = Some(owner);
             self.exposure = metadata.exposure;
+            self.default_active = metadata.default_active;
             self.metadata = Some(metadata);
         }
         self.live_registration = Some((table, token));
@@ -953,6 +967,12 @@ impl AgentTool for PluginToolAdapter {
         &self.label
     }
 
+    fn default_active(&self) -> bool {
+        self.default_active
+    }
+    fn selected_by_default(&self) -> bool {
+        self.default_active || self.requested
+    }
     fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
         self.metadata.as_ref()
     }
