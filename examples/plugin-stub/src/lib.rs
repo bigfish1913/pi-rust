@@ -736,6 +736,13 @@ rpi_plugin_sdk::string_handler! {
         let Ok(event)=serde_json::from_str::<Value>(input) else {return 1;};
         let response=match event["kind"].as_str().unwrap_or_default() {
             "message_end"=>{
+                if event["input"] != true {
+                    if let Some(path) = std::env::var_os("RPI_PLUGIN_STUB_GENERATED_LOG") {
+                        use std::io::Write;
+                        let mut file=std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+                        writeln!(file,"{}",event["message"]["kind"]).unwrap();
+                    }
+                }
                 let mut value=event["message"].clone();
                 if let Some(text)=value["content"].as_str(){value["content"]=json!(format!("edited {text}"));}
                 if let Some(blocks)=value["content"].as_array_mut(){
@@ -912,12 +919,7 @@ rpi_plugin_sdk::export_plugin!(|api| {
         return 1;
     }
     if std::env::var_os("RPI_PLUGIN_STUB_MESSAGE_END").is_some()
-        && rpi_plugin_sdk::register_execution_hook(
-            api,
-            "message_end",
-            fixture_policy,
-            std::ptr::null_mut(),
-        ) != 0
+        && rpi_plugin_sdk::register_message_end(api, fixture_policy, std::ptr::null_mut()) != 0
     {
         return 1;
     }

@@ -25,7 +25,26 @@ pub(crate) struct BoundaryGrants {
     handlers: Vec<BoundaryHandler>,
     context: ToolCallContext,
 }
+impl RegistrySnapshot {
+    pub(super) fn boundary_grants_for(&self, kind: &str) -> Option<&BoundaryGrants> {
+        match kind {
+            "message_end" => self.generated_grants.get(),
+            "message_end_input" => self.input_grants.get(),
+            "agent_before_settle" => self.boundary_grants.get(),
+            _ => None,
+        }
+    }
+}
 impl ExtensionSession {
+    /// Reading and editing generated messages requires its own opt-in.
+    pub fn activate_generated_edits(
+        &self,
+        paths: Vec<PathBuf>,
+        context: ToolCallContext,
+    ) -> Result<(), String> {
+        self.activate_boundary("message_end", paths, vec![], vec![], context)
+    }
+
     pub fn activate_before_settle(
         &self,
         paths: Vec<PathBuf>,
@@ -124,10 +143,11 @@ impl ExtensionSession {
                 max_continuations: owner_limits.get(&h.owner).copied().unwrap_or(1),
             })
             .collect();
-        let slot = if kind == "message_end_input" {
-            &snapshot.input_grants
-        } else {
-            &snapshot.boundary_grants
+        let slot = match kind {
+            "message_end" => &snapshot.generated_grants,
+            "message_end_input" => &snapshot.input_grants,
+            "agent_before_settle" => &snapshot.boundary_grants,
+            _ => return Err("unsupported boundary".into()),
         };
         slot.set(BoundaryGrants { handlers, context })
             .map_err(|_| "boundary policy already installed".into())
@@ -160,13 +180,25 @@ impl BoundaryGrants {
         {
             return Err("stale boundary".into());
         }
-        if event["kind"] == "message_end_input" {
-            event["kind"] = json!("message_end");
-            event["input"] = json!(true);
+        if matches!(
+            event["kind"].as_str(),
+            Some("message_end" | "message_end_input")
+        ) {
+            let input = event["kind"] == "message_end_input";
+            match (input, event["message"]["kind"].as_str()) {
+                (true, Some("user" | "custom")) => {
+                    event["kind"] = json!("message_end");
+                    event["input"] = json!(true);
+                }
+                (false, Some("assistant" | "tool_result")) => {
+                    event = json!({"kind":"message_end", "message":event["message"].take()});
+                }
+                _ => return Err("message outside editor grant".into()),
+            }
             let mut changed = false;
             for handler in &self.handlers {
                 if !current() {
-                    return Err("input editor retired".into());
+                    return Err("message editor retired".into());
                 }
                 let input = event.to_string();
                 if input.len() > 4 * 1024 * 1024 {
@@ -180,11 +212,11 @@ impl BoundaryGrants {
                         event["message"] = value;
                         changed = true;
                     }
-                    _ => tracing::warn!("ignored invalid input edit"),
+                    _ => tracing::warn!("ignored invalid message edit"),
                 }
             }
             if !current() {
-                return Err("input editor retired".into());
+                return Err("message editor retired".into());
             }
             return Ok(changed.then(|| event["message"].take()));
         }
@@ -287,5 +319,84 @@ mod tests {
         assert!(call("original", &cancel, grants.binding()).is_err());
         registry.invalidate();
         assert!(call("original", &CancellationToken::new(), grants.binding()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod message_end_tests {
+    use super::*;
+    rpi_plugin_sdk::string_handler! { fn append(input,out,_data){
+        let mut value:Value=serde_json::from_str(input).unwrap();
+        let text=&mut value["message"]["content"][0]["text"];
+        *text=json!(format!("{}!",text.as_str().unwrap()));
+        i32::from(!out.write(json!({"action":"replace","value":value["message"]}).to_string()))
+    }}
+    rpi_plugin_sdk::string_handler! {fn forge(input,out,_data){
+        let mut value:Value=serde_json::from_str(input).unwrap();
+        value["message"]["role"]=json!("user");
+        i32::from(!out.write(json!({"action":"replace","value":value["message"]}).to_string()))
+    }}
+    #[tokio::test]
+    async fn message_end_chains_valid_edits_and_skips_role_forgery() {
+        let registry = crate::registry::ExtensionRegistry::new();
+        let snapshot = Arc::new(registry.snapshot());
+        let event = json!({"sessionId":"bound","message":{"kind":"assistant","role":"assistant","content":[{"type":"text","text":"hello"}]}});
+        assert!(!snapshot.has_execution_hook("message_end"));
+        assert!(apply(
+            snapshot.clone(),
+            PluginKeepalive::empty(),
+            "message_end",
+            event.clone(),
+            Default::default()
+        )
+        .await
+        .unwrap()
+        .is_none());
+        let context = ToolCallContext::new("fixture");
+        context.set_session_id("bound");
+        let handlers = [append as BeforeAgentStartFn, forge, append]
+            .into_iter()
+            .map(|handler| BoundaryHandler {
+                callback: JsonTransformHandler {
+                    handler,
+                    plugin_free_string: rpi_plugin_sdk::callbacks::free_string,
+                    user_data: std::ptr::null_mut(),
+                },
+                context_drafts: false,
+                max_continuations: 1,
+            })
+            .collect();
+        assert!(snapshot
+            .generated_grants
+            .set(BoundaryGrants {
+                handlers,
+                context: context.clone()
+            })
+            .is_ok());
+        assert!(!snapshot.has_execution_hook("message_end_input"));
+        let grants = snapshot.generated_grants.get().unwrap();
+        let old = grants.binding();
+        let mut wrong = event.clone();
+        wrong["kind"] = json!("message_end");
+        wrong["message"]["kind"] = json!("user");
+        assert!(grants
+            .apply(&snapshot, &Default::default(), wrong, old.clone())
+            .is_err());
+        context.set_session_id("bound");
+        assert!(grants
+            .apply(&snapshot, &Default::default(), event.clone(), old)
+            .is_err());
+        let result = apply(
+            snapshot,
+            PluginKeepalive::empty(),
+            "message_end",
+            event,
+            Default::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result["role"], "assistant");
+        assert_eq!(result["content"][0]["text"], "hello!!");
     }
 }

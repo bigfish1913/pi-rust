@@ -3733,6 +3733,11 @@ fn activate_plugin_routes(
         {
             warnings.push(format!("warning: plugin-loadout.json: {e}"));
         }
+        if let Err(e) = load_plugin_routes(home, "plugin-generated-edits.json")
+            .and_then(|grants| session.activate_generated_edits(grants, context.clone()))
+        {
+            warnings.push(format!("warning: plugin-generated-edits.json: {e}"));
+        }
         if let Err(e) = load_plugin_routes(home, "plugin-input-edits.json")
             .and_then(|grants| session.activate_input_edits(grants, context.clone()))
         {

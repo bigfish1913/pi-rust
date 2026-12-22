@@ -2404,6 +2404,16 @@ pub fn register_prepare_loadout(
     register_execution_hook(api, "prepare_loadout", handler, data)
 }
 
+/// Register an editor for unsigned generated assistant and tool-result text.
+/// Requires plugin-generated-edits.json on hosts supporting scoped edits.
+pub fn register_message_end(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "message_end", handler, data)
+}
+
 /// Register an opted-in message_end editor for new user and custom inputs.
 /// Requires a separate plugin-input-edits.json grant. Runs before input policy.
 pub fn register_message_end_input(

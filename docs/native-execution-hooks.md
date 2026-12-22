@@ -416,8 +416,13 @@ an uncertain write automatically.
 
 ## message_end replacement
 
-A trusted plugin can register `message_end` to edit unsigned text in a new
-assistant message or tool result. It receives `{kind:"message_end", message:<AgentMessage>}`.
+A trusted plugin can use `register_message_end` to request edits to unsigned
+text in a new assistant message or tool result. The user must list the absolute
+library path in `plugin-generated-edits.json` in the agent directory. Supply an
+array of at most 32 unique paths. A missing or invalid file disables the editor.
+Reload after removing a path to revoke it. Input, settlement and tool outcome
+grants do not confer this permission. Ordinary `MessageEnd` event subscribers
+remain read-only. An authorized editor receives `{kind:"message_end", message:<AgentMessage>}`.
 Return `{}` to keep the current message or `{"action":"replace","value":<AgentMessage>}`
 with the edited text. Each handler sees the preceding accepted edit. Invalid
 edits are discarded and the original operation continues. Cancellation drops
