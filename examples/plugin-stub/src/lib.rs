@@ -728,6 +728,14 @@ rpi_plugin_sdk::string_handler! {
                 if std::env::var_os("RPI_PLUGIN_STUB_FORGE_RESULT").is_some() && value["role"]=="toolResult" {value["toolCallId"]=json!("forged");}
                 json!({"action":"replace","value":value})
             }
+            "session_compact_failed"=>{
+                if let Some(path)=std::env::var_os("RPI_PLUGIN_STUB_COMPACT_LOG"){
+                    use std::io::Write;
+                    let mut file=std::fs::OpenOptions::new().append(true).create(true).open(path).unwrap();
+                    writeln!(file,"{event}").unwrap();
+                }
+                json!({"action":"block","reason":"observer cannot block"})
+            }
             "context_source" if event["source"]=="fixture.memory" && event["estimatedTokens"].is_number()=>json!({"action":"handled","value":"fixture memory"}),
             "transform_context"=> {
                 if !event["systemPrompt"].as_str().is_some_and(|s|s.ends_with("fixture memory")){return 1;}
@@ -840,6 +848,12 @@ rpi_plugin_sdk::export_plugin!(|api| {
         if rpi_plugin_sdk::register_context_source(api, "fixture.memory", fixture_policy, data) != 0
             || rpi_plugin_sdk::register_context_transform(api, fixture_policy, data) != 0
             || rpi_plugin_sdk::register_compaction_handler(api, fixture_policy, data) != 0
+            || rpi_plugin_sdk::register_execution_hook(
+                api,
+                "session_compact_failed",
+                fixture_policy,
+                data,
+            ) != 0
         {
             return 1;
         }

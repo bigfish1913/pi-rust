@@ -288,12 +288,15 @@ with the CLI and plugin-stub library paths to check both edits and rejection.
 
 ## session_compact_failed
 
-The `session_compact_failed` execution hook is an observation event emitted by
-the host after a manual compaction failure. Its payload includes `reason`,
-`errorMessage`, `aborted`, `willRetry` and `fromExtension`. The callback result
-is ignored. A failed observer cannot change the compaction outcome or revive a
-cancelled operation. The event is stale-safe and uses the same registration
-lifetime and blocking callback limits as the other execution hooks.
+`session_compact_failed` observes manual and automatic threshold failures.
+The event carries `runId`, `sessionId`, `lane`, `reason`, `aborted`, `willRetry`
+and `fromExtension`. Non-abort failures include `errorMessage` capped at 4096
+characters. Provider aborts are recognized even when the run token is still
+active. A rejected custom summary sets `fromExtension`. Successful and declined
+compactions produce no failure event. Observer decisions are ignored.
+
+Current manual and threshold paths set `willRetry` to false. The stored
+`overflow` reason is reserved for a separate overflow recovery path.
 
 ## Effective settings and capabilities
 

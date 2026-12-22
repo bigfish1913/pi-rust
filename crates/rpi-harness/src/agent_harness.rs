@@ -31,6 +31,7 @@
 //! `RunOutcome::Suspended` (the operation stays open until `resume`). All
 //! rejections are `Result<T, HarnessError>`.
 
+mod compaction_events;
 mod discovery;
 pub use discovery::{search_tool, SEARCH_NAME};
 use std::collections::{BTreeMap, VecDeque};
@@ -3789,22 +3790,6 @@ impl AgentHarness {
         Ok(())
     }
 
-    /// Notify native extensions after compaction fails or is aborted.
-    pub(crate) async fn notify_compaction_failed(&self, event: serde_json::Value) {
-        let hooks = self
-            .inner
-            .lock()
-            .ok()
-            .and_then(|inner| inner.provider_hooks.clone());
-        let Some(hooks) = hooks.filter(|hooks| hooks.has_execution_hook("session_compact_failed"))
-        else {
-            return;
-        };
-        let _ = hooks
-            .execution_hook("session_compact_failed", event, CancellationToken::new())
-            .await;
-    }
-
     /// Install an optional loss-detecting execution observer before exposing a
     /// transport. It is independent of reloadable UI/plugin emitters.
     pub fn set_execution_observer(&self, observer: Option<crate::execution::ExecutionObserver>) {
@@ -6058,7 +6043,16 @@ impl AgentHarness {
                 self.validate_native_durable_current().await?;
                 let path = self.branch_path_oldest_first(Some("compaction")).await?;
                 let mut compaction_applied = false;
-                if let Ok(Some(prep)) = prepare_compaction(&path, snap.compaction) {
+                if let Ok(Some(prep)) = self
+                    .prepare_summary(
+                        &run_id,
+                        CompactionReason::Threshold,
+                        &path,
+                        snap.compaction,
+                        &signal,
+                    )
+                    .await
+                {
                     let compaction_provider = Self::resolve_provider(&snap.models, &snap.model)
                         .or_else(|_| {
                             // Fall back to first provider if the model's
@@ -6068,6 +6062,16 @@ impl AgentHarness {
                                 .cloned()
                                 .ok_or_else(|| HarnessError::agent("No provider for compaction"))
                         });
+                    if let Err(error) = &compaction_provider {
+                        self.compaction_failed(
+                            &run_id,
+                            CompactionReason::Threshold,
+                            signal.is_cancelled(),
+                            false,
+                            &error.to_string(),
+                        )
+                        .await;
+                    }
                     if let Ok(provider) = compaction_provider {
                         let llm_opts = CompactionLlmOptions {
                             provider,
@@ -6087,12 +6091,17 @@ impl AgentHarness {
                             let _progress = crate::events::CompactionProgressGuard::new(
                                 &self.bus, &self.lane, false,
                             );
-                            self.compact_prepared(&run_id, false, &prep, &llm_opts)
-                                .await
+                            self.compact_prepared(
+                                &run_id,
+                                CompactionReason::Threshold,
+                                &prep,
+                                &llm_opts,
+                            )
+                            .await
                         } {
                             Ok(result) => {
                                 let _ = self
-                                    .persist_compaction_entry(
+                                    .commit_summary(
                                         &run_id,
                                         &result,
                                         // The pre-run check fires when the context
@@ -6104,7 +6113,8 @@ impl AgentHarness {
                                     .await?;
                                 compaction_applied = true;
                             }
-                            Err(e) => {
+                            Err(failure) => {
+                                let e = failure.error;
                                 let mut outcome = HarnessRunOutcome::Failed {
                                     leaf_id: String::new(),
                                     error: OperationError {
@@ -6367,16 +6377,15 @@ impl AgentHarness {
                                 base: crate::session::types::EntryBase { entry_type: "message".into(), id: format!("runtime-{i}"), seq: i as u64 + 1, parent_id: None, timestamp: i as i64 },
                                 message: message.clone(), terminate: None,
                             })).collect();
-                            let prep = match prepare_compaction(&entries, settings) { Ok(Some(p)) => p, _ => return None };
+                            let prep = harness.prepare_summary(&compaction_run_id,CompactionReason::Threshold,&entries,settings,&compaction_signal).await.ok()??;
                             let opts = CompactionLlmOptions { provider, model: model.clone(), api_key: None, signal: compaction_signal.clone(), thinking_level: None, retry: None, custom_instructions: None, stream_options };
                             let result = {
                                 let _progress = crate::events::CompactionProgressGuard::new(&harness.bus, &harness.lane, false);
-                                match harness.extension_summary(&compaction_run_id,false,&prep,&opts).await {
-                                    Ok(Some(result)) => result,
-                                    Ok(None) => compact(&prep,&opts).await.ok()?,
-                                    Err(error) => {
-                                        if !compaction_signal.is_cancelled() {
-                                            rejection.lock().unwrap().get_or_insert(error.message);
+                                match harness.compact_prepared(&compaction_run_id,CompactionReason::Threshold,&prep,&opts).await {
+                                    Ok(summary) => summary,
+                                    Err(failure) => {
+                                        if failure.rejected && !compaction_signal.is_cancelled() {
+                                            rejection.lock().unwrap().get_or_insert(failure.error.message);
                                             compaction_signal.cancel();
                                         }
                                         return None;
@@ -6385,7 +6394,8 @@ impl AgentHarness {
                             };
                             // Mid-loop compaction fires because the turn pushed the
                             // context over the threshold.
-                            if harness.persist_compaction_entry(&compaction_run_id, &result, CompactionReason::Threshold).await.is_err() { return None; }
+                            if harness.commit_summary(&compaction_run_id, &result, CompactionReason::Threshold).await.is_err() { return None; }
+                            let result=result.result;
                             cut.store(new_messages_len, Ordering::Release);
                             let mut messages = Vec::with_capacity(result.retained_tail.len() + 1);
                             messages.push(create_context_compaction_summary(&result.summary, result.tokens_before, 0, result.retained_tail.len()));
@@ -6840,41 +6850,21 @@ impl AgentHarness {
         Ok(())
     }
 
-    async fn compact_prepared(
-        &self,
-        run_id: &str,
-        manual: bool,
-        prep: &crate::compaction::CompactionPreparation,
-        opts: &CompactionLlmOptions,
-    ) -> Result<crate::compaction::CompactResult, crate::compaction::CompactionError> {
-        match self.extension_summary(run_id, manual, prep, opts).await? {
-            Some(result) => Ok(result),
-            None => compact(prep, opts).await,
-        }
-    }
-
     async fn extension_summary(
         &self,
         run_id: &str,
-        manual: bool,
+        reason: CompactionReason,
         prep: &crate::compaction::CompactionPreparation,
         opts: &CompactionLlmOptions,
     ) -> Result<Option<crate::compaction::CompactResult>, crate::compaction::CompactionError> {
         use crate::compaction::{serialize_conversation, CompactionError};
-        if !manual {
-            let event =
-                serde_json::json!({"runId":run_id,"reason":"threshold","customInstructions":null});
-            self.check_operation("before_compact", event, opts.signal.clone())
-                .await
-                .map_err(|e| CompactionError::summarization_failed(e.to_string()))?;
-        }
         let hooks = self.inner.lock().unwrap().provider_hooks.clone();
         if hooks.is_some_and(|h| h.has_execution_hook("custom_compaction")) {
             let render = |messages: &[AgentMessage]| {
                 serialize_conversation(&harness_convert_to_llm(messages.to_vec()))
             };
             let event = serde_json::json!({
-                "runId":run_id,"reason":if manual{"manual"}else{"threshold"},
+                "runId":run_id,"reason":reason,
                 "tokensBefore":prep.tokens_before,"retainedCount":prep.retained_tail.len(),
                 "reserveTokens":prep.settings.reserve_tokens,"keepRecentTokens":prep.settings.keep_recent_tokens,
                 "customInstructions":opts.custom_instructions,"previousSummary":prep.previous_summary,
@@ -6915,8 +6905,20 @@ impl AgentHarness {
         let event = serde_json::json!({
             "runId": run_id, "reason": "manual", "customInstructions": custom_instructions
         });
-        self.check_operation("before_compact", event, signal.clone())
-            .await?;
+        if let Err(error) = self
+            .check_operation("before_compact", event, signal.clone())
+            .await
+        {
+            self.compaction_failed(
+                &run_id,
+                CompactionReason::Manual,
+                signal.is_cancelled(),
+                false,
+                &error.to_string(),
+            )
+            .await;
+            return Err(error);
+        }
         let recovery_tools = self.recovery_tools();
         self.mark_execution_recovery();
         // `true`: a run starting here retries through its own retry loop, so a
@@ -6961,7 +6963,16 @@ impl AgentHarness {
                 leaf_id: source_leaf.unwrap_or_default(),
             }
         } else {
-            match prepare_compaction(&path, snap.compaction) {
+            match self
+                .prepare_summary(
+                    &run_id,
+                    CompactionReason::Manual,
+                    &path,
+                    snap.compaction,
+                    &signal,
+                )
+                .await
+            {
                 Ok(None) => CompactionOutcome::Declined {
                     leaf_id: source_leaf.unwrap_or_default(),
                 },
@@ -6981,6 +6992,14 @@ impl AgentHarness {
                                     Some(err.clone()),
                                 )
                                 .await?;
+                                self.compaction_failed(
+                                    &run_id,
+                                    CompactionReason::Manual,
+                                    signal.is_cancelled(),
+                                    false,
+                                    &err.message,
+                                )
+                                .await;
                                 let outcome = CompactionOutcome::Failed {
                                     leaf_id: source_leaf.unwrap_or_default(),
                                     error: err,
@@ -6989,7 +7008,7 @@ impl AgentHarness {
                                     outcome.clone(),
                                 ));
                                 self.finish_context_writes(&run_id, None).await?;
-                                self.notify_compaction_failed(serde_json::json!({"kind":"session_compact_failed","reason":"manual","errorMessage":match &outcome { CompactionOutcome::Failed { error, .. } => error.message.clone(), _ => "compaction failed".into() },"aborted":false,"willRetry":false,"fromExtension":false})).await;
+
                                 return Ok(CompactionResult { run_id, outcome });
                             }
                         },
@@ -7012,11 +7031,12 @@ impl AgentHarness {
                         let _progress = crate::events::CompactionProgressGuard::new(
                             &self.bus, &self.lane, true,
                         );
-                        self.compact_prepared(&run_id, true, &prep, &llm_opts).await
+                        self.compact_prepared(&run_id, CompactionReason::Manual, &prep, &llm_opts)
+                            .await
                     } {
                         Ok(result) => {
                             let entry = self
-                                .persist_compaction_entry(
+                                .commit_summary(
                                     &run_id,
                                     &result,
                                     // `/compact` and the compaction command run when
@@ -7036,7 +7056,8 @@ impl AgentHarness {
                                 entry,
                             }
                         }
-                        Err(e) => {
+                        Err(failure) => {
+                            let e = failure.error;
                             let err = OperationError {
                                 code: "compaction_failed".into(),
                                 message: e.message.clone(),
@@ -7076,9 +7097,6 @@ impl AgentHarness {
         if matches!(outcome, CompactionOutcome::Declined { .. }) {
             self.write_operation_finished(&run_id, OperationOutcome::Declined, None)
                 .await?;
-        }
-        if let CompactionOutcome::Failed { error, .. } = &outcome {
-            self.notify_compaction_failed(serde_json::json!({"kind":"session_compact_failed","reason":"manual","errorMessage":error.message,"aborted":signal.is_cancelled(),"willRetry":false,"fromExtension":false})).await;
         }
         self.stage_execution(crate::execution::ExecutionOutcome::Compact(outcome.clone()));
         self.finish_context_writes(&run_id, None).await?;
