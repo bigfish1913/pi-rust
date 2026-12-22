@@ -950,6 +950,50 @@ impl RuntimeActionHost for HarnessActionHost {
         Ok(serde_json::json!({ "entryId": id }))
     }
 
+    async fn get_settings(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        if !args.as_object().is_some_and(|object| object.is_empty()) {
+            return Err("GetSettings expects an empty object".into());
+        }
+        let harness = self.harness()?;
+        let model = harness
+            .lane("main")
+            .get_model()
+            .await
+            .map_err(|error| error.to_string())?;
+        let tools = harness
+            .tool_registry_snapshot()
+            .map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({
+            "cwd": self.cwd,
+            "sessionDir": self.session_dir,
+            "model": {"id":model.id,"provider":model.provider,"api":model.api},
+            "activeTools": tools.effective,
+            "projectStartupApproved": self.project_startup_approved.load(std::sync::atomic::Ordering::Acquire),
+            "nativeDurable": self.native_durable,
+            "ephemeralSessionsOnly": self.ephemeral_sessions_only,
+            "cliFlags": self.cli_flags,
+        }))
+    }
+
+    async fn get_capabilities(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        if !args.as_object().is_some_and(|object| object.is_empty()) {
+            return Err("GetCapabilities expects an empty object".into());
+        }
+        let registry = self.registry_snapshot();
+        let tools = self
+            .harness()?
+            .tool_registry_snapshot()
+            .map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({
+            "runtimeActions": rpi_plugin_sdk::RuntimeActionId::ALL.iter().map(|id| u32::from(*id)).collect::<Vec<_>>(),
+            "toolProgram": true,
+            "sessionTools": true,
+            "liveTools": registry.as_ref().and_then(|snapshot| snapshot.is_active().then_some(true)).unwrap_or(false),
+            "extensionEvents": registry.as_ref().map(|snapshot| !snapshot.handlers_for(rpi_plugin_sdk::EventTag::MessageEnd).is_empty()).unwrap_or(false),
+            "registeredTools": tools.tools.len(),
+        }))
+    }
+
     async fn get_context_usage(
         &self,
         args: serde_json::Value,

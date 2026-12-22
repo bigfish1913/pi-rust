@@ -1012,6 +1012,15 @@ pub trait RuntimeActionHost: Send + Sync {
     async fn append_usage(&self, _args: serde_json::Value) -> Result<serde_json::Value, String> {
         Err("appendUsage is not supported by this host".into())
     }
+    async fn get_settings(&self, _args: serde_json::Value) -> Result<serde_json::Value, String> {
+        Err("settings lookup is not supported by this host".into())
+    }
+    async fn get_capabilities(
+        &self,
+        _args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err("capability lookup is not supported by this host".into())
+    }
 
     /// `GetSessionBranch` — query custom entries on the current main branch.
     /// Required: non-empty `customTypes` string array. Optional: `afterSeq`
@@ -1923,6 +1932,8 @@ async fn dispatch(
         RuntimeActionId::GetSessionBranch => host.get_session_branch(args).await,
         RuntimeActionId::GetContextUsage => host.get_context_usage(args).await,
         RuntimeActionId::AppendUsage => host.append_usage(args).await,
+        RuntimeActionId::GetSettings => host.get_settings(args).await,
+        RuntimeActionId::GetCapabilities => host.get_capabilities(args).await,
         RuntimeActionId::GetExecutionContext => host.get_execution_context(args).await,
         RuntimeActionId::RegisterPendingNamespace
         | RuntimeActionId::SettlePendingNamespace

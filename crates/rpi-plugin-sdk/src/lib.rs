@@ -1375,6 +1375,10 @@ pub enum RuntimeActionId {
     GetPendingNamespaces = 38,
     /// Append a plugin-owned usage record with `{usage, kind, provider, model, note}`.
     AppendUsage = 39,
+    /// Read safe effective settings and session-independent host fields.
+    GetSettings = 40,
+    /// Read host/plugin capabilities without credentials or endpoints.
+    GetCapabilities = 41,
 }
 
 /// Error returned when a plugin passes a numeric runtime-action id that this
@@ -1434,6 +1438,8 @@ impl TryFrom<u32> for RuntimeActionId {
             37 => Ok(Self::SettlePendingNamespace),
             38 => Ok(Self::GetPendingNamespaces),
             39 => Ok(Self::AppendUsage),
+            40 => Ok(Self::GetSettings),
+            41 => Ok(Self::GetCapabilities),
             other => Err(UnknownRuntimeActionId(other)),
         }
     }
@@ -1486,6 +1492,8 @@ impl RuntimeActionId {
         Self::SettlePendingNamespace,
         Self::GetPendingNamespaces,
         Self::AppendUsage,
+        Self::GetSettings,
+        Self::GetCapabilities,
     ];
 
     /// The highest defined action id.
@@ -2409,6 +2417,22 @@ pub fn settle_pending_namespace(
         RuntimeActionId::SettlePendingNamespace,
         &payload.to_string()
     );
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+
+/// Read safe settings and capability projections.
+pub fn get_settings(api: &PluginApi) -> Result<serde_json::Value, i32> {
+    let (rc, text) = call_action!(api, RuntimeActionId::GetSettings, "{}");
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+pub fn get_capabilities(api: &PluginApi) -> Result<serde_json::Value, i32> {
+    let (rc, text) = call_action!(api, RuntimeActionId::GetCapabilities, "{}");
     if rc != 0 {
         return Err(rc);
     }
@@ -3436,7 +3460,9 @@ mod tests {
         assert_eq!(u32::from(RuntimeActionId::SettlePendingNamespace), 37);
         assert_eq!(u32::from(RuntimeActionId::GetPendingNamespaces), 38);
         assert_eq!(u32::from(RuntimeActionId::AppendUsage), 39);
-        assert_eq!(RuntimeActionId::MAX, 39);
+        assert_eq!(u32::from(RuntimeActionId::GetSettings), 40);
+        assert_eq!(u32::from(RuntimeActionId::GetCapabilities), 41);
+        assert_eq!(RuntimeActionId::MAX, 41);
         // One past the highest defined id is rejected (nothing is silently
         // accepted), and so is the u32 ceiling.
         let one_past_last = RuntimeActionId::MAX + 1;
