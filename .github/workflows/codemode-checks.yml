@@ -8,6 +8,14 @@ on:
       - 'crates/rpi-extensions/**'
       - 'crates/rpi-harness/**'
       - 'crates/rpi-cli/src/extensions_actions.rs'
+      - 'crates/rpi-cli/src/extensions_actions/**'
+      - 'crates/rpi-cli/src/rpc/session_tools.rs'
+      - 'crates/rpi-cli/src/rpc/execution.rs'
+      - 'crates/rpi-ai/src/cache.rs'
+      - 'crates/rpi-ai/src/overflow.rs'
+      - 'examples/plugin-stub/**'
+      - 'scripts/native-*-smoke.py'
+      - 'scripts/native-contract-matrix.py'
       - 'scripts/codemode-smoke.py'
       - 'scripts/fixtures/codemode-parity/**'
       - 'docs/extensions/tool-program.md'
@@ -38,6 +46,12 @@ jobs:
         run: cargo fmt -p rpi-agent -p rpi-plugin-sdk -p rpi-extensions -p rpi-harness -- --check
       - name: Test tool program execution, auth and durable intent
         run: cargo test --locked -p rpi-agent -p rpi-plugin-sdk -p rpi-extensions -p rpi-harness tool_program
+      - name: Run integration targets without a test-name filter
+        run: |
+          cargo test --locked -p rpi-agent --test tool_program --test tool_loadout --test tool_output_schema
+          cargo test --locked -p rpi-harness --test before_settle --test compaction_events --test overflow_recovery --test compaction_cut_point
+          cargo test --locked -p rpi-extensions --lib execution_hook::
+          cargo test --locked -p rpi-extensions --lib live_tools::
       - name: Test opt-in envelopes and native image finalization
         run: |
           cargo test --locked -p rpi-extensions --lib tool::
@@ -46,7 +60,9 @@ jobs:
         run: cargo fmt --manifest-path scripts/fixtures/codemode-parity/Cargo.toml -- --check
       - name: Build test-only native ABI parity fixture
         run: cargo build --locked --manifest-path scripts/fixtures/codemode-parity/Cargo.toml --target-dir target/codemode-parity-fixture
-      - name: Check CLI binding
-        run: cargo check --locked -p rpi-cli
+      - name: Build native host and fixture library
+        run: cargo build --locked -p rpi-cli -p plugin-stub
+      - name: Verify native contracts through CLI and loopback providers
+        run: python -B scripts/native-contract-matrix.py
       - name: Check native smoke syntax (not native qualification)
         run: python -c "import ast,pathlib; ast.parse(pathlib.Path('scripts/codemode-smoke.py').read_text(encoding='utf-8'))"
