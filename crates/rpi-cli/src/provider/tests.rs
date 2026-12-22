@@ -748,3 +748,167 @@ mod package_oauth_refresh {
         ));
     }
 }
+
+mod multi_api_provider {
+    use super::*;
+    use rpi_extensions::{
+        ExtensionRegistry, ExtensionSession, PluginKeepalive, RegisteredProvider,
+    };
+    use rpi_plugin_sdk::{callbacks::free_string, StbString, StbStringRef};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn reply(out: *mut StbString, api: &str, model: &str, text: &str) {
+        let body = json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": text}],
+            "api": api,
+            "provider": "acme",
+            "model": model,
+            "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0,
+                "totalTokens": 0, "cost": {"input": 0.0, "output": 0.0,
+                "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.0}},
+            "stopReason": "stop",
+            "timestamp": 0,
+        });
+        // SAFETY: the host passes an exclusive output slot for this call.
+        unsafe { *out = StbString::from_string(body.to_string()) };
+    }
+
+    extern "C" fn anthropic_provider(
+        _: StbStringRef,
+        out: *mut StbString,
+        _: *mut std::ffi::c_void,
+    ) -> i32 {
+        reply(out, "anthropic-messages", "claude-model", "anthropic route");
+        0
+    }
+
+    extern "C" fn completions_provider(
+        _: StbStringRef,
+        out: *mut StbString,
+        _: *mut std::ffi::c_void,
+    ) -> i32 {
+        reply(
+            out,
+            "openai-completions",
+            "openai-model",
+            "completions route",
+        );
+        0
+    }
+
+    fn session() -> ExtensionSession {
+        let mut registry = ExtensionRegistry::new();
+        let models = [
+            Model::new(
+                "claude-model",
+                "Claude",
+                rpi_ai::Api::AnthropicMessages,
+                "acme",
+                "http://127.0.0.1:9",
+            ),
+            Model::new(
+                "openai-model",
+                "OpenAI",
+                rpi_ai::Api::OpenaiCompletions,
+                "acme",
+                "http://127.0.0.1:9",
+            ),
+        ];
+        assert!(registry.apply_declaration_json(
+            &json!({"providers": [{"id": "acme", "requiresAuth": false, "models": models}]})
+                .to_string()
+        ));
+        for (style, request_fn) in [
+            (
+                "anthropic-messages",
+                anthropic_provider as rpi_plugin_sdk::ProviderRequestFn,
+            ),
+            (
+                "openai-completions",
+                completions_provider as rpi_plugin_sdk::ProviderRequestFn,
+            ),
+        ] {
+            assert!(!registry.register_provider(RegisteredProvider {
+                provider_id: "acme".into(),
+                base_url: "http://127.0.0.1:9".into(),
+                api_style: style.into(),
+                request_fn,
+                stream_fn: None,
+                plugin_free_string: free_string,
+                user_data: std::ptr::null_mut(),
+            }));
+        }
+        ExtensionSession::from_parts(
+            Arc::new(registry.snapshot()),
+            PluginKeepalive::empty(),
+            vec![],
+            None,
+        )
+    }
+
+    fn resolve(session: &ExtensionSession, model: &str) -> ResolvedModel {
+        let args = crate::args::Args {
+            provider: Some("acme".into()),
+            model: Some(model.into()),
+            ..Default::default()
+        };
+        let cwd = tempfile::tempdir().unwrap();
+        resolve_with_extensions(
+            &crate::config::AgentHome::process(),
+            &args,
+            cwd.path(),
+            false,
+            session,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_provider_id_routes_models_by_api_style() {
+        let _env = TestEnv::new();
+        let session = session();
+        assert_eq!(manifests_from_session(&session).len(), 1);
+
+        let anthropic = resolve(&session, "claude-model");
+        let mut ids: Vec<_> = available_catalog(&anthropic)
+            .into_iter()
+            .map(|model| model.id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["claude-model", "openai-model"]);
+        let message = anthropic
+            .provider
+            .stream_simple(
+                &anthropic.model,
+                &rpi_ai::Context::default(),
+                &rpi_ai::SimpleStreamOptions::default(),
+            )
+            .await
+            .result()
+            .await
+            .unwrap();
+        assert_eq!(
+            rpi_ai::types::Content::text_only(&message.content, ""),
+            "anthropic route"
+        );
+
+        let completions = resolve(&session, "openai-model");
+        let message = completions
+            .provider
+            .stream_simple(
+                &completions.model,
+                &rpi_ai::Context::default(),
+                &rpi_ai::SimpleStreamOptions::default(),
+            )
+            .await
+            .result()
+            .await
+            .unwrap();
+        assert_eq!(
+            rpi_ai::types::Content::text_only(&message.content, ""),
+            "completions route"
+        );
+    }
+}
