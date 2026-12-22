@@ -2582,3 +2582,149 @@ async fn code_only_tools_require_the_recognized_root_and_each_childs_approval() 
     assert_eq!(approvals.load(Ordering::SeqCst), 2);
     assert_eq!(count.load(Ordering::SeqCst), 1);
 }
+
+struct Restricted(
+    Program,
+    rpi_agent::ToolReachability,
+    rpi_agent::LiveToolExposure,
+);
+#[async_trait::async_trait]
+impl AgentTool for Restricted {
+    fn schema(&self) -> &Tool {
+        self.0.schema()
+    }
+    fn label(&self) -> &str {
+        self.0.label()
+    }
+    fn reaches_tools(&self) -> Option<&rpi_agent::ToolReachability> {
+        Some(&self.1)
+    }
+    fn exposure(&self) -> rpi_agent::LiveToolExposure {
+        self.2
+    }
+    fn execution_mode(&self) -> ToolExecutionMode {
+        ToolExecutionMode::Sequential
+    }
+    async fn execute(
+        &self,
+        id: &str,
+        args: Value,
+        signal: CancellationToken,
+        update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        self.0.execute(id, args, signal, update).await
+    }
+}
+
+#[tokio::test]
+async fn model_only_can_orchestrate_but_nested_all_cannot_widen_the_outer_selection() {
+    use rpi_agent::{
+        LiveToolExposure::{Direct, ModelOnly},
+        ToolReachability::{All, Names},
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let nested = calls.clone();
+    let inner: Body = Arc::new(move |p| {
+        let calls = nested.clone();
+        Box::pin(async move {
+            let list = p.handle(json!({"op":"list"})).await.unwrap();
+            assert_eq!(list["tools"], json!([]));
+            assert!(start_result(&p).await.is_err());
+            calls.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+    let outer: Body = Arc::new(|p| {
+        Box::pin(async move {
+            let list = p.handle(json!({"op":"list"})).await.unwrap();
+            assert_eq!(list["tools"].as_array().unwrap().len(), 1);
+            assert_eq!(list["tools"][0]["name"], "inner");
+            assert!(p
+                .handle(json!({"op":"start","name":"private","arguments":{"value":"test"}}))
+                .await
+                .is_err());
+            let request = p
+                .handle(json!({"op":"start","name":"inner","arguments":{"value":"test"}}))
+                .await
+                .unwrap();
+            let reply = poll(&p, &request["requestId"]).await;
+            assert_eq!(reply["isError"], false, "{reply}");
+        })
+    });
+    let make = |name: &str, body: Body| Program {
+        schema: schema(name),
+        body,
+        mode: ToolExecutionMode::Sequential,
+    };
+    run_tools(
+        vec![
+            Arc::new(Restricted(
+                make("codemode", outer),
+                Names(vec!["inner".into(), "private".into()]),
+                ModelOnly,
+            )),
+            Arc::new(Restricted(make("inner", inner.clone()), All, Direct)),
+            Arc::new(Restricted(make("private", inner), All, ModelOnly)),
+            Arc::new(Effect {
+                schema: schema("effect"),
+                count: calls.clone(),
+                delay: 0,
+                sequential: true,
+            }),
+        ],
+        common::base_config(),
+    )
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn waiting_is_bounded_cancellable_and_does_not_follow_reconnects() {
+    use rpi_agent::tool_program::{PendingNamespace, Publication};
+    let body: Body = Arc::new(|p| {
+        Box::pin(async move {
+            let state = Arc::new(Mutex::new(PendingNamespace {
+                owner: 17,
+                generation: 3,
+                namespace: rpi_agent::ToolNamespace {
+                    name: "docs".into(),
+                    ..Default::default()
+                },
+                publication: Publication::Connecting,
+            }));
+            p.bind_live_catalog(Arc::new(Vec::new));
+            let current = state.clone();
+            p.set_pending_namespace_provider(Arc::new(move || {
+                vec![current.lock().unwrap().clone()]
+            }));
+            let wait = |timeout: u64| {
+                p.handle(
+                    json!({"op":"wait_namespace","name":"docs","generation":3,"timeoutMs":timeout}),
+                )
+            };
+            assert_eq!(wait(5).await.unwrap()["status"], "timeout");
+            state.lock().unwrap().publication = Publication::Failed;
+            assert_eq!(wait(500).await.unwrap()["status"], "failed");
+            state.lock().unwrap().generation = 4;
+            assert_eq!(wait(500).await.unwrap()["status"], "retired");
+            {
+                let mut s = state.lock().unwrap();
+                s.generation = 3;
+                s.publication = Publication::Connecting;
+            }
+            let (result, ()) = tokio::join!(wait(5000), async {
+                tokio::task::yield_now().await;
+                p.cancel_all()
+            });
+            assert!(result.is_err());
+        })
+    });
+    run_tools(
+        vec![Arc::new(CodeEntry(Program {
+            schema: schema("codemode"),
+            body,
+            mode: ToolExecutionMode::Sequential,
+        }))],
+        common::base_config(),
+    )
+    .await;
+}

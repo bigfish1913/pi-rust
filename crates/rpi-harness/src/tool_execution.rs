@@ -56,6 +56,9 @@ impl AgentTool for ToolExecutionBarrier {
     fn is_current(&self) -> bool {
         self.tool.is_current()
     }
+    fn live_registration_token(&self) -> Option<i32> {
+        self.tool.live_registration_token()
+    }
     fn live_registration_owner(&self) -> Option<u64> {
         self.tool.live_registration_owner()
     }
@@ -77,6 +80,44 @@ impl AgentTool for ToolExecutionBarrier {
     ) -> Result<AgentToolResult, AgentError> {
         if signal.is_cancelled() || self.signal.is_cancelled() {
             return Err(AgentError::Abort);
+        }
+        if self.tool.is_codemode_entry()
+            && self
+                .harness
+                .tool_registry_snapshot()
+                .is_ok_and(|s| s.follows_registry)
+        {
+            if let Some(program) = rpi_agent::tool_program::current() {
+                let harness = self.harness.clone();
+                let settle = self.settle.clone();
+                let write_error = self.write_error.clone();
+                let run_signal = self.signal.clone();
+                program.bind_live_catalog(Arc::new(move || {
+                    let Ok(snapshot) = harness.tool_registry_snapshot() else {
+                        return vec![];
+                    };
+                    if !snapshot.follows_registry || run_signal.is_cancelled() {
+                        return vec![];
+                    }
+                    snapshot
+                        .tools
+                        .into_iter()
+                        .filter(|t| {
+                            t.tool.live_registration_token().is_some()
+                                && snapshot.effective.contains(&t.tool.schema().name)
+                        })
+                        .map(|t| {
+                            Arc::new(ToolExecutionBarrier {
+                                tool: crate::image_tool::wrap(t.tool),
+                                harness: harness.clone(),
+                                settle: settle.clone(),
+                                write_error: write_error.clone(),
+                                signal: run_signal.clone(),
+                            }) as Arc<dyn AgentTool>
+                        })
+                        .collect()
+                }));
+            }
         }
         let parent = rpi_agent::tool_program::nested_parent();
         if parent.is_some()

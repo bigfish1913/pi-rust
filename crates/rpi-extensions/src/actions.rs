@@ -45,51 +45,8 @@ fn bridges() -> &'static Mutex<HashMap<usize, RegistryEntry>> {
     BRIDGES.get_or_init(Mutex::default)
 }
 
-#[derive(Clone, serde::Serialize)]
-struct PendingNamespaceState {
-    namespace: serde_json::Value,
-    status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    generation: u64,
-}
-static PENDING_NAMESPACES: OnceLock<Mutex<HashMap<u64, HashMap<String, PendingNamespaceState>>>> =
-    OnceLock::new();
-fn pending_namespaces() -> &'static Mutex<HashMap<u64, HashMap<String, PendingNamespaceState>>> {
-    PENDING_NAMESPACES.get_or_init(Mutex::default)
-}
 mod privileged;
 pub use privileged::PluginGrant;
-fn clear_pending_namespaces(owner: u64) {
-    pending_namespaces()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .remove(&owner);
-}
-
-pub(crate) fn pending_namespaces_for_owner(owner: u64) -> serde_json::Value {
-    let all = pending_namespaces()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let Some(owned) = all.get(&owner) else {
-        return serde_json::json!([]);
-    };
-    let mut list: Vec<_> = owned
-        .values()
-        .filter(|state| state.status == "connecting")
-        .cloned()
-        .collect();
-    list.sort_by(|left, right| {
-        left.namespace["name"]
-            .as_str()
-            .cmp(&right.namespace["name"].as_str())
-    });
-    serde_json::Value::Array(
-        list.into_iter()
-            .filter_map(|state| serde_json::to_value(state).ok())
-            .collect(),
-    )
-}
 thread_local! {
     static CURRENT_INVOCATION: std::cell::RefCell<Option<Arc<ActionBridge>>> = const { std::cell::RefCell::new(None) };
 }
@@ -1172,11 +1129,8 @@ impl ActionBridge {
         let tool_program = rpi_agent::tool_program::current();
         if let Some(program) = &tool_program {
             program.bind_signal(signal.clone());
-            if let Some(owner) = self.plugin_identity.as_ref().map(|(id, _)| *id) {
-                program.set_pending_namespace_provider(Arc::new(move || {
-                    pending_namespaces_for_owner(owner)
-                }));
-            }
+            let table = self.live_tools.clone();
+            program.set_pending_namespace_provider(Arc::new(move || table.pending_snapshot()));
         }
         let mut execution_context = rpi_agent::tool_execution_scope::public_execution_context();
         // Released Goal plugins use this field to reject mutations of the
@@ -1554,9 +1508,6 @@ impl ActionBridge {
     /// the old `user_data` pointer fail fast with a staleness error instead of
     /// driving the swapped-out session. Idempotent.
     pub fn invalidate(&self) {
-        if let Some((owner, _)) = &self.plugin_identity {
-            clear_pending_namespaces(*owner);
-        }
         self.seal_live_tools();
         let owners = {
             let owners = self
@@ -1795,75 +1746,7 @@ fn handle_pending_namespace_action(
     if bridge.invocation.is_some() || !bridge.is_active() {
         return Err("pending namespace action requires an active plugin registration".into());
     }
-    let mut all = pending_namespaces()
-        .lock()
-        .map_err(|_| "pending namespace state unavailable")?;
-    let owned = all.entry(owner).or_default();
-    match action {
-        RuntimeActionId::RegisterPendingNamespace => {
-            let namespace = args
-                .get("namespace")
-                .cloned()
-                .ok_or("namespace is required")?;
-            let name = namespace
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .ok_or("namespace.name is required")?
-                .to_owned();
-            let namespace: rpi_agent::ToolNamespace =
-                serde_json::from_value(namespace).map_err(|_| "invalid namespace")?;
-            namespace.validate()?;
-            let generation = owned
-                .get(&name)
-                .map_or(1, |state| state.generation.saturating_add(1));
-            owned.insert(
-                name.clone(),
-                PendingNamespaceState {
-                    namespace: serde_json::to_value(namespace)
-                        .map_err(|_| "namespace encoding failed")?,
-                    status: "connecting".into(),
-                    error: None,
-                    generation,
-                },
-            );
-            Ok(serde_json::json!({"namespace":name,"status":"connecting","generation":generation}))
-        }
-        RuntimeActionId::SettlePendingNamespace => {
-            let name = args
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .ok_or("name is required")?;
-            let state = owned.get_mut(name).ok_or("unknown pending namespace")?;
-            let status = args
-                .get("status")
-                .and_then(serde_json::Value::as_str)
-                .ok_or("status is required")?;
-            if !matches!(status, "ready" | "failed") {
-                return Err("status must be ready or failed".into());
-            }
-            state.status = status.into();
-            state.error = args
-                .get("error")
-                .and_then(serde_json::Value::as_str)
-                .map(|error| error.chars().take(2048).collect());
-            Ok(serde_json::to_value(state.clone())
-                .map_err(|_| "pending namespace encoding failed")?)
-        }
-        RuntimeActionId::GetPendingNamespaces => {
-            let mut list: Vec<_> = owned
-                .values()
-                .filter(|state| state.status == "connecting")
-                .cloned()
-                .collect();
-            list.sort_by(|left, right| {
-                left.namespace["name"]
-                    .as_str()
-                    .cmp(&right.namespace["name"].as_str())
-            });
-            Ok(serde_json::json!({"namespaces":list}))
-        }
-        _ => Err("unsupported pending namespace action".into()),
-    }
+    bridge.live_tools.pending_action(owner, action, args)
 }
 
 /// Split out so the trampoline can run it on a plain thread instead of a Tokio

@@ -91,12 +91,18 @@ fn loadout_separates_registered_callable_and_declared_tools() {
         tools,
         &[
             "direct".into(),
+            "later".into(),
             "model".into(),
             "code".into(),
             "hidden".into(),
         ],
     );
     assert_eq!(loadout.registered.len(), 6);
+    assert!(
+        !rpi_agent::agent_tool::catalog_entry(loadout.registered[0].as_ref())
+            .to_string()
+            .contains("Search before opening")
+    );
     assert_eq!(
         loadout
             .callable

@@ -2411,10 +2411,11 @@ pub fn register_pending_namespace(
 pub fn settle_pending_namespace(
     api: &PluginApi,
     name: &str,
+    generation: u64,
     status: &str,
     error: Option<&str>,
 ) -> Result<serde_json::Value, i32> {
-    let mut payload = serde_json::json!({"name":name,"status":status});
+    let mut payload = serde_json::json!({"name":name,"generation":generation,"status":status});
     if let Some(error) = error {
         payload["error"] = serde_json::Value::String(error.into());
     }
