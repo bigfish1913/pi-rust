@@ -48,7 +48,8 @@ def exercise(args, root, server):
     provider = {'api': 'openai-completions', 'baseUrl': f'http://127.0.0.1:{server.server_port}/v1',
                 'apiKey': 'offline-fixture', 'models': [{'id': 'local', 'name': 'local'}]}
     (agent / 'models.json').write_text(json.dumps({'providers': {'fixture': provider}}), encoding='utf-8')
-    env = dict(PATH=os.environ['PATH'], HOME=str(root), TMPDIR=str(root),
+    failures = root / 'compaction-failures.jsonl'
+    env = dict(RPI_PLUGIN_STUB_COMPACT_LOG=str(failures), PATH=os.environ['PATH'], HOME=str(root), TMPDIR=str(root),
                RPI_CODING_AGENT_DIR=str(agent), RPI_PLUGIN_STUB_CONTEXT='1')
     command = [str(args.runtime.resolve(strict=True)), '--mode', 'rpc', '--no-session', '--no-context-files',
                '--no-skills', '--no-prompt-templates', '--local-only', '--extension', str(args.plugin.resolve(strict=True)),
@@ -69,6 +70,10 @@ def exercise(args, root, server):
         host.exit_ok()
     finally:
         host.close()
+    event, = [json.loads(line) for line in failures.read_text(encoding='utf-8').splitlines()]
+    require(event['kind'] == 'session_compact_failed' and event['reason'] == 'manual', 'missing failure event')
+    require(event['fromExtension'] and not event['aborted'] and not event['willRetry'], 'incorrect failure source')
+    require('headings' in event['errorMessage'], 'incorrect validation error')
     require(len(server.requests) == 2 and not server.extra_request, 'unexpected summary request')
     for messages in server.requests:
         require(resource.text(messages[-1]['content']) == 'temporary user text', 'user edit missing')

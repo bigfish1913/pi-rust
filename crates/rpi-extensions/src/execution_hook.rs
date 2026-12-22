@@ -211,6 +211,11 @@ pub(crate) async fn apply(
             if input.len() > 4 * 1024 * 1024 {
                 return Err("execution hook input exceeds 4 MiB".into());
             }
+            if kind == "session_compact_failed" {
+                // An observer failure must not suppress subsequent observers.
+                let _ = invoke(*handler, &input);
+                continue;
+            }
             if kind == "message_end" {
                 match invoke(*handler, &input) {
                     Ok(Decision::Continue {}) => {}
