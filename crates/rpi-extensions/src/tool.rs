@@ -737,6 +737,7 @@ fn with_host_context(params: Value, context_json: Value) -> Value {
 /// is `Arc`-shared with every other adapter built from the same session, so the
 /// last drop — which can only happen once the harness's tool vec drops — unloads.
 pub struct PluginToolAdapter {
+    renderer: Option<rpi_agent::presentation::ToolRenderer>,
     schema: Tool,
     deferred_schema: Option<Tool>,
     output_schema: Option<rpi_ai::schema::ToolOutputSchema>,
@@ -774,6 +775,7 @@ impl PluginToolAdapter {
         Self {
             schema,
             deferred_schema: None,
+            renderer: None,
             output_schema: None,
             annotations: None,
             namespace: None,
@@ -803,6 +805,7 @@ impl PluginToolAdapter {
             adapter.deferred_schema = Some(tool.tool.clone());
         }
         if let Some(fields) = adapter.schema.parameters.0.as_object_mut() {
+            fields.remove(rpi_plugin_sdk::TOOL_RENDERER_KEY);
             fields.remove(rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY);
             fields.remove(rpi_plugin_sdk::TOOL_ANNOTATIONS_KEY);
             fields.remove(rpi_plugin_sdk::TOOL_SAMPLING_KEY);
@@ -811,6 +814,7 @@ impl PluginToolAdapter {
             fields.remove("x-rpi-reaches-tools");
         }
         adapter.schema.constrained_sampling = tool.contract.sampling.clone();
+        adapter.renderer = tool.contract.renderer.clone();
         adapter.output_schema = tool.contract.output.clone();
         adapter.annotations = tool.contract.annotations.clone();
         adapter.namespace = tool.contract.namespace.clone();
@@ -932,6 +936,9 @@ impl AgentTool for PluginToolAdapter {
         self.exposure
     }
 
+    fn renderer(&self) -> Option<&rpi_agent::presentation::ToolRenderer> {
+        self.renderer.as_ref()
+    }
     fn prompt_guidelines(&self) -> &[String] {
         &self.guidelines
     }

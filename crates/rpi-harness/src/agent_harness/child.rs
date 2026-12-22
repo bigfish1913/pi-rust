@@ -31,6 +31,9 @@ impl rpi_agent::AgentTool for ChildTool {
     fn reaches_tools(&self) -> Option<&rpi_agent::agent_tool::ToolReachability> {
         self.tool.reaches_tools()
     }
+    fn renderer(&self) -> Option<&rpi_agent::presentation::ToolRenderer> {
+        self.tool.renderer()
+    }
     fn prompt_guidelines(&self) -> &[String] {
         self.tool.prompt_guidelines()
     }

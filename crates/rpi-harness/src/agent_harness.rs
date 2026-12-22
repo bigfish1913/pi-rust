@@ -6510,7 +6510,9 @@ impl AgentHarness {
                 .as_ref()
                 .and_then(|run| run.execution.as_ref())
             {
-                Some(execution) => execution.emitter(base_emitter, &run_id),
+                Some(execution) => {
+                    execution.emitter(base_emitter, &run_id, &snap.tools, &snap.active_tool_names)
+                }
                 None => base_emitter,
             }
         };

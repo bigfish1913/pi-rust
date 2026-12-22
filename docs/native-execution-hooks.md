@@ -211,6 +211,34 @@ The tool catalog reports `modelOnly` and `hidden` for controllers. Catalog
 selection and execution still recheck the current registration. A replacement
 or reload cannot turn an old hidden or model-only binding into a callable one.
 
+## Declarative tool presentation
+
+A tool registration may include `x-rpi-renderer` in its parameter schema.
+Use the `renderer` field on a live batch definition. Supply at least one section.
+
+```json
+{
+  "renderShell": "self",
+  "renderCall": {"label": "Open document", "fields": ["name"]},
+  "renderResult": {"label": "Document opened", "fields": ["pages"]}
+}
+```
+
+`renderCall` selects top-level argument fields. `renderResult` selects fields
+from partial and final result `details`. Choose up to four non-sensitive fields
+per section. The host projects strings, numbers and booleans only, removes
+control characters and limits strings to 160 characters. Labels have a 96-byte
+limit. Unknown keys and invalid fields reject the registration. `renderShell`
+defaults to `default` (name first). `self` puts the section first and retains
+the actual tool name. Clients own the error indicator, raw content and controls.
+
+Live RPC execution events carry an optional `toolPresentation` object with
+`version: 1`, `slot`, `shell`, `label` and `fields`. The host checks the original
+registration before projecting. The provider schema, durable messages and
+approval payloads stay unchanged. Older clients and reopened history use
+the ordinary tool card. Run `scripts/native-tool-presentation-smoke.py` with
+the CLI and plugin-stub library to verify static and live tools in both RPC modes.
+
 ## prepare_loadout
 
 `register_prepare_loadout(api, handler, data)` registers a callback for a tool's

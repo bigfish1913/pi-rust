@@ -89,8 +89,16 @@ pub(crate) async fn forward(out: &RpcWriter, event: ExecutionEvent, correlated: 
             identity,
             run_id,
             event,
+            presentation,
         } => {
-            if correlated {
+            if let Some(presentation)=presentation {
+                let mut value=super::events::project(&event);
+                if let Some(fields)=value.as_object_mut(){
+                    fields.insert("toolPresentation".into(),presentation);
+                    if correlated{attach(&mut value,&identity);value["runId"]=json!(run_id);}
+                    write_line(out,&value).await;
+                }
+            } else if correlated {
                 write_observed_agent_event(out, &event, &identity, &run_id).await;
             } else {
                 write_agent_event(out, &event).await;

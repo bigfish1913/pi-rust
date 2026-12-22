@@ -284,6 +284,9 @@ pub trait AgentTool: Send + Sync {
         None
     }
 
+    fn renderer(&self) -> Option<&crate::presentation::ToolRenderer> {
+        None
+    }
     fn prompt_guidelines(&self) -> &[String] {
         self.live_metadata()
             .map_or(&[], |m| m.prompt_guidelines.as_slice())

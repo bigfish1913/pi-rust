@@ -143,7 +143,12 @@ async fn tool_partial_flood_preserves_start_release_and_barrier_order() {
     let failed = CancellationToken::new();
     let (observer, mut events) = ExecutionObserver::channel(4, failed.clone());
     let lease = ExecutionLease::new(observer.clone(), "main");
-    let emitter = lease.emitter(Arc::new(rpi_agent::CollectorEmitter::default()), "run");
+    let emitter = lease.emitter(
+        Arc::new(rpi_agent::CollectorEmitter::default()),
+        "run",
+        &[],
+        &[],
+    );
     for _ in 0..1000 {
         emitter.try_emit(tool_partial());
     }

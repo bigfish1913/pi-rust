@@ -95,6 +95,7 @@ pub struct ExtensionTool {
 
 #[derive(Default, Clone)]
 pub(crate) struct ToolContract {
+    pub renderer: Option<rpi_agent::presentation::ToolRenderer>,
     pub output: Option<rpi_ai::schema::ToolOutputSchema>,
     pub annotations: Option<rpi_agent::agent_tool::ToolAnnotations>,
     pub sampling: Option<rpi_ai::types::ConstrainedSamplingConfig>,
@@ -163,6 +164,10 @@ impl ToolContract {
             .map(|value| serde_json::from_value(value).map_err(|_| invalid()))
             .transpose()?
             .unwrap_or_default();
+        let renderer = parameters
+            .get(rpi_plugin_sdk::TOOL_RENDERER_KEY)
+            .map(|v| rpi_agent::presentation::ToolRenderer::parse(v).ok_or_else(invalid))
+            .transpose()?;
         let sampling = match parameters.get(TOOL_SAMPLING_KEY) {
             None => tool.constrained_sampling.clone(),
             Some(serde_json::Value::Bool(false)) => None,
@@ -178,6 +183,7 @@ impl ToolContract {
             }
         };
         Ok(Self {
+            renderer,
             output,
             annotations,
             sampling,

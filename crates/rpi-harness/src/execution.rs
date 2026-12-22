@@ -82,6 +82,7 @@ pub enum ExecutionEvent {
         identity: ExecutionIdentity,
         run_id: String,
         event: AgentEvent,
+        presentation: Option<Value>,
     },
     Released {
         identity: ExecutionIdentity,
@@ -217,6 +218,7 @@ impl ExecutionObserver {
             inner,
             observer: self.clone(),
             identity: None,
+            renderers: Default::default(),
             run_id: String::new(),
         })
     }
@@ -252,8 +254,24 @@ impl ExecutionLease {
             durable_intent: false,
         }
     }
-    pub fn emitter(&self, inner: Arc<dyn AgentEmitter>, run_id: &str) -> Arc<dyn AgentEmitter> {
+    pub fn emitter(
+        &self,
+        inner: Arc<dyn AgentEmitter>,
+        run_id: &str,
+        tools: &[crate::types::HarnessTool],
+        active: &[String],
+    ) -> Arc<dyn AgentEmitter> {
+        let renderers = tools
+            .iter()
+            .filter_map(|t| {
+                let name = &t.tool.schema().name;
+                t.tool.renderer()?;
+                (active.contains(name) && !t.tool.hidden() && !t.tool.codemode_only())
+                    .then(|| (name.clone(), t.tool.clone()))
+            })
+            .collect();
         Arc::new(ObservedEmitter {
+            renderers,
             inner,
             observer: self.observer.clone(),
             identity: Some(self.identity.clone()),
@@ -271,15 +289,41 @@ impl ExecutionLease {
     }
 }
 struct ObservedEmitter {
+    renderers: std::collections::HashMap<String, Arc<dyn rpi_agent::AgentTool>>,
     inner: Arc<dyn AgentEmitter>,
     observer: ExecutionObserver,
     identity: Option<ExecutionIdentity>,
     run_id: String,
 }
 impl ObservedEmitter {
+    fn presentation(&self, event: &AgentEvent) -> Option<Value> {
+        use AgentEvent::*;
+        // Use the original binding even if another tool of the same name is
+        // registered during the run. Injected messages never invoke a renderer.
+        let (name, call, fields) = match event {
+            ToolExecutionStart {
+                tool_name, args, ..
+            } => (tool_name, true, args),
+            ToolExecutionUpdate {
+                tool_name,
+                partial_result,
+                ..
+            } => (tool_name, false, &partial_result.details),
+            ToolExecutionEnd {
+                tool_name, result, ..
+            } => (tool_name, false, &result.details),
+            _ => return None,
+        };
+        let tool = self.renderers.get(name)?;
+        if !tool.is_current() {
+            return None;
+        }
+        tool.renderer()?.project(call, fields)
+    }
     fn progress(&self, event: AgentEvent) -> ExecutionEvent {
         match &self.identity {
             Some(identity) => ExecutionEvent::Progress {
+                presentation: self.presentation(&event),
                 identity: identity.clone(),
                 run_id: self.run_id.clone(),
                 event,
