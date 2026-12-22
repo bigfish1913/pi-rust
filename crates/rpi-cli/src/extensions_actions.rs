@@ -52,6 +52,7 @@ use tokio::runtime::Handle;
 
 use crate::session::{default_session_dir, open_session_by_id_in_dir};
 
+mod exec;
 mod independent_runs;
 pub(crate) use independent_runs::observations::{
     capabilities as child_observation_capabilities, COMMANDS as CHILD_OBSERVATION_COMMANDS,
@@ -955,103 +956,47 @@ impl RuntimeActionHost for HarnessActionHost {
             return Err("GetSettings expects an empty object".into());
         }
         let harness = self.harness()?;
-        let model = harness
-            .lane("main")
-            .get_model()
-            .await
-            .map_err(|error| error.to_string())?;
-        let tools = harness
-            .tool_registry_snapshot()
-            .map_err(|error| error.to_string())?;
-        Ok(serde_json::json!({
-            "cwd": self.cwd,
-            "sessionDir": self.session_dir,
-            "model": {"id":model.id,"provider":model.provider,"api":model.api},
-            "activeTools": tools.effective,
-            "projectStartupApproved": self.project_startup_approved.load(std::sync::atomic::Ordering::Acquire),
-            "nativeDurable": self.native_durable,
-            "ephemeralSessionsOnly": self.ephemeral_sessions_only,
-            "cliFlags": self.cli_flags,
-        }))
+        let config = harness.compaction_settings();
+        let mut result = harness.execution_context().map_err(|e| e.to_string())?;
+        result["compaction"] = serde_json::json!({"enabled":config.enabled,"reserveTokens":config.reserve_tokens,"keepRecentTokens":config.keep_recent_tokens});
+        result["projectResourcesAllowed"] =
+            self.tool_context.to_json().unwrap_or_default()["projectResourcesAllowed"].clone();
+        result["projectStartupApproved"] = serde_json::json!(
+            result["projectResourcesAllowed"] == true
+                && self
+                    .project_startup_approved
+                    .load(std::sync::atomic::Ordering::Acquire)
+        );
+        result["nativeDurable"] = self.native_durable.into();
+        result["ephemeralSessionsOnly"] = self.ephemeral_sessions_only.into();
+        Ok(result)
     }
 
-    async fn exec(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
-        let command = args
-            .get("command")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("command is required")?;
-        let arguments = args
-            .get("args")
-            .and_then(serde_json::Value::as_array)
-            .ok_or("args must be an array")?;
-        if command.is_empty()
-            || command.len() > 256
-            || arguments.len() > 128
-            || arguments
-                .iter()
-                .any(|arg| !arg.is_string() || arg.as_str().unwrap().len() > 4096)
-        {
-            return Err("invalid exec command or args".into());
-        }
-        let cwd = args
-            .get("cwd")
-            .and_then(serde_json::Value::as_str)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.cwd.clone());
-        let root = self.cwd.canonicalize().map_err(|error| error.to_string())?;
-        let cwd = cwd.canonicalize().map_err(|error| error.to_string())?;
-        if !cwd.starts_with(&root) {
-            return Err("exec cwd must stay inside the project".into());
-        }
-        let timeout_ms = args
-            .get("timeoutMs")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(30000)
-            .clamp(1, 120000);
-        fn quote(value: &str) -> String {
-            format!("'{}'", value.replace('\'', "'\\''"))
-        }
-        let command_line = std::iter::once(command)
-            .chain(arguments.iter().map(|value| value.as_str().unwrap()))
-            .map(quote)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let env = std::sync::Arc::new(rpi_tools::OsExecutionEnv::with_cwd(cwd));
-        let output = rpi_tools::Shell::exec(
-            &*env,
-            &command_line,
-            rpi_tools::ShellExecOptions {
-                cwd: None,
-                timeout: Some(timeout_ms as f64 / 1000.0),
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-        if output.stdout.len() > 1024 * 1024 || output.stderr.len() > 1024 * 1024 {
-            return Err("exec output exceeds 1 MiB per stream".into());
-        }
-        Ok(
-            serde_json::json!({"stdout":output.stdout,"stderr":output.stderr,"exitCode":output.exit_code}),
-        )
+    async fn exec(
+        &self,
+        args: serde_json::Value,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<serde_json::Value, String> {
+        exec::run(self, args, cancel).await
     }
 
     async fn get_capabilities(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
         if !args.as_object().is_some_and(|object| object.is_empty()) {
             return Err("GetCapabilities expects an empty object".into());
         }
+        let harness = self.harness()?;
+        let model = harness
+            .lane("main")
+            .get_model()
+            .await
+            .map_err(|e| e.to_string())?;
         let registry = self.registry_snapshot();
-        let tools = self
-            .harness()?
-            .tool_registry_snapshot()
-            .map_err(|error| error.to_string())?;
         Ok(serde_json::json!({
             "runtimeActions": rpi_plugin_sdk::RuntimeActionId::ALL.iter().map(|id| u32::from(*id)).collect::<Vec<_>>(),
-            "toolProgram": true,
-            "sessionTools": true,
-            "liveTools": registry.as_ref().and_then(|snapshot| snapshot.is_active().then_some(true)).unwrap_or(false),
-            "extensionEvents": registry.as_ref().map(|snapshot| !snapshot.handlers_for(rpi_plugin_sdk::EventTag::MessageEnd).is_empty()).unwrap_or(false),
-            "registeredTools": tools.tools.len(),
+            "toolProgram": true, "sessionToolsVersion": 1,
+            "provider":{"id":model.provider,"model":model.id,"api":model.api,"input":model.input,"reasoning":model.reasoning,"maxTokens":model.max_tokens,"contextWindow":model.context_window},
+            "liveTools": registry.as_ref().is_some_and(|snapshot|snapshot.is_active()) && !harness.has_exact_resources(),
+            "extensionEvents": true,
         }))
     }
 
@@ -1085,6 +1030,16 @@ impl RuntimeActionHost for HarnessActionHost {
     }
 
     async fn append_usage(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        if !args.as_object().is_some_and(|fields| {
+            fields.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "kind" | "plugin" | "provider" | "model" | "note" | "usage"
+                )
+            })
+        }) {
+            return Err("unexpected usage fields".into());
+        }
         let usage: Usage =
             serde_json::from_value(args.get("usage").cloned().ok_or("usage is required")?)
                 .map_err(|_| "invalid usage".to_string())?;
@@ -1117,27 +1072,25 @@ impl RuntimeActionHost for HarnessActionHost {
         let kind = args
             .get("kind")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("plugin");
+            .ok_or("usage kind is required")?;
         if kind.is_empty() || kind.len() > 64 {
             return Err("kind must contain 1–64 bytes".into());
         }
         let mut details = serde_json::Map::new();
-        for field in ["kind", "provider", "model", "note"] {
+        for field in ["kind", "provider", "model", "note", "plugin"] {
             if let Some(value) = args.get(field) {
                 if let Some(text) = value.as_str() {
                     if text.len() > 1024 {
                         return Err(format!("{field} exceeds 1024 bytes"));
                     }
                     details.insert(field.into(), serde_json::Value::String(text.into()));
-                } else if field != "note" {
+                } else {
                     return Err(format!("{field} must be a string"));
                 }
             }
         }
-        let entry_id = args.get("entryId").and_then(serde_json::Value::as_str);
         self.harness()?
-            .lane("main")
-            .record_usage(usage, entry_id, Some(serde_json::Value::Object(details)))
+            .record_plugin_usage(usage, serde_json::Value::Object(details))
             .await
             .map_err(|error| error.to_string())?;
         Ok(serde_json::json!({"recorded":true}))

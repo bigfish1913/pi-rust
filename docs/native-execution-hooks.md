@@ -194,6 +194,23 @@ Run `python3 scripts/native-tool-contract-smoke.py <rpi> <plugin-stub>` with
 local builds to exercise preparation, validation, grant activation and revocation
 in a temporary agent directory.
 
+## Exposure modes
+
+Native registrations may set `x-rpi-exposure` to `direct`, `deferred`,
+`codemode`, `model-only` or `hidden`. Live batch definitions use the same value
+as `exposure`. The host keeps this value outside the provider input schema.
+
+`direct` keeps the ordinary behavior. `deferred` is discovered through
+`tool_search` after a successful search. `codemode` is callable only by a
+trusted top-level CodeMode program. `model-only` appears in the provider tool
+list but a model tool call is rejected. `hidden` stays registered for trusted
+host integrations and is omitted from provider, search, and model execution
+paths. None of these modes grants access or bypasses approval.
+
+The tool catalog reports `modelOnly` and `hidden` for controllers. Catalog
+selection and execution still recheck the current registration. A replacement
+or reload cannot turn an old hidden or model-only binding into a callable one.
+
 ## reachesTools
 
 An orchestrating tool can declare which registered tools a nested ToolProgram may
@@ -221,7 +238,25 @@ The pending state is registration-scoped and is removed when the plugin bridge
 is invalidated or reloaded. A tool callback, child invocation, and unrelated
 plugin cannot register or settle another plugin's namespace. The actions are
 appended runtime IDs, so older hosts return an unsupported action result and
-remain ABI compatible.
+remain ABI compatible. This first host slice exposes the state to trusted
+extension code. CodeMode waiting and UI presentation consume the pending list
+in a follow-up integration once the client has a stable catalog revision.
+
+## Plugin usage records
+
+To enable `rpi_plugin_sdk::append_usage`, list canonical absolute library paths
+in the user agent directory's `plugin-usage.json`. For example, a single
+metering plugin uses `["/opt/rpi/plugins/libmeter.so"]`. The host adds the
+plugin filename and records an independent `adjustment` against the current
+lane, its current leaf when present and any open operation. The request cannot
+supply an entry ID or claim a different plugin. The record never enters the
+model prompt. Only report work not already accounted for by the host.
+
+Supply `kind` (1–64 bytes), a complete `Usage`, and optional `provider`, `model`
+and `note` strings of at most 1024 bytes each. Counters are nonnegative and
+limited to `u32::MAX`. Reasoning tokens and one-hour writes are subsets of
+output and cache writes. Costs must be finite and nonnegative. Do not retry
+an uncertain write automatically.
 
 ## message_end replacement
 
@@ -240,29 +275,47 @@ The `session_compact_failed` execution hook is an observation event emitted by
 the host after a manual compaction failure. Its payload includes `reason`,
 `errorMessage`, `aborted`, `willRetry` and `fromExtension`. The callback result
 is ignored. A failed observer cannot change the compaction outcome or revive a
-cancelled operation.
+cancelled operation. The event is stale-safe and uses the same registration
+lifetime and blocking callback limits as the other execution hooks.
 
-## Plugin usage records
+## Effective settings and capabilities
 
-A plugin may append a host-owned usage record with
-`rpi_plugin_sdk::append_usage`. The host validates the complete `Usage` object,
-then stores a branch-scoped usage record with the supplied `kind`, optional
-provider/model and note. The record does not start a run, change the transcript,
-or alter the current assistant usage.
-
-Counters are nonnegative and limited to `u32::MAX`. Reasoning cannot exceed
-output tokens and one-hour cache writes cannot exceed total cache writes. Costs
-must be finite and nonnegative. Notes and labels are bounded. The active
-session and lane own the record, so a stale plugin bridge cannot append after
-reload.
+With the SDK's `json` feature, `get_settings(api)` returns the active model,
+thinking level, tools, effective compaction settings, project resource and
+startup approval state, and session mode flags. The response omits raw CLI
+flags, provider credentials, headers, endpoints and storage directories.
+`get_capabilities(api)` reports the supported action IDs, model modalities and
+limits, and the current registration's `execGranted` and `appendUsageGranted`.
+Action availability alone grants no access. Older hosts return status 2 for
+unknown action IDs.
 
 ## Host exec
 
-A trusted plugin may request a structured host command through the appended
-`RuntimeActionId::Exec` action. The user must place a regular
-`plugin-exec.json` file in the agent directory with exact plugin paths and an
-allowlist of command names. The host rejects commands without an exact grant.
-Arguments are passed as structured strings, the working directory must stay
-inside the current project, the deadline is bounded, and stdout/stderr are
-limited. Plugin reload removes the old grant. Older hosts return an unsupported
-action result.
+`rpi_plugin_sdk::exec` requires an explicit grant in `plugin-exec.json` in the
+user agent directory. Use canonical absolute paths for both the loaded plugin
+and the executable. The action accepts the same absolute executable path.
+
+```json
+[{"plugin":"/opt/rpi/plugins/libexample.so","commands":["/usr/bin/printf"]}]
+```
+
+The host passes an argument vector directly to the program, without shell
+interpolation or inherited process environment. The working directory defaults
+to the workspace. Relative paths resolve inside it. The host checks the resolved
+directory again after the Bash tool policy and approval gate. Windows requires
+an `.exe`. Granting an interpreter or a general-purpose tool can allow arbitrary
+commands. A cwd restriction does not sandbox filesystem access. Only install
+trusted native libraries and protect the authorized executable paths.
+
+Requests accept at most 128 arguments of 4096 bytes each. Execution has a
+30-second default deadline, up to 120 seconds. Each output stream has a 1 MiB
+limit. Cancellation and overflow terminate the child through the normal host
+process cleanup path. Nonzero exits return `stdout`, `stderr`, `code`,
+`exitCode` and `killed`. Timeouts and cancellation report errors. Effects of a
+started command can survive failure.
+
+Both permission files are user-only regular files of at most 64 KiB with up to
+128 grants. Reload resources to apply changes or revoke a grant. A malformed
+policy leaves its channel disabled in the new generation. Exact and shared
+Host sessions do not activate these grants. The SDK keeps the existing C ABI
+layout. The new actions use IDs 39 through 42.
