@@ -495,11 +495,7 @@ fn detect_credential(
     let store = read_auth()?;
     let models = config::load_models_config()?;
     let manifests = snapshot.map_or_else(Vec::new, |snapshot| {
-        snapshot
-            .providers()
-            .iter()
-            .filter_map(|provider| snapshot.provider_manifest(&provider.provider_id).cloned())
-            .collect()
+        crate::provider::manifests_from_snapshot(snapshot)
     });
     Ok(crate::credentials::status(provider, &models, &store, &manifests).source)
 }
