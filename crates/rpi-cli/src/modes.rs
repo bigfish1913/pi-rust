@@ -2497,7 +2497,7 @@ where
             "set_thinking_level" => rpc_set_thinking_level(&lane, &msg).await,
             "get_available_tools" => rpc_get_available_tools(harness, &msg),
             "set_active_tools" => {
-                let result = rpc_set_active_tools(&lane, &msg).await;
+                let result = rpc_set_active_tools(harness, &msg);
                 controller_selected_tools |= result.is_ok();
                 result
             }
@@ -4252,6 +4252,9 @@ fn rpc_get_available_tools(
         "tools": tools,
         "activeTools": active,
         "effectiveActiveTools": effective,
+        "toolRevision": registry.revision,
+        "followsRegistry": registry.follows_registry,
+        "selectableTools": registry.tools.iter().filter(|t| !t.tool.hidden() && t.tool.is_current()).map(|t| &t.tool.schema().name).collect::<Vec<_>>(),
         "toolsEditable": editable,
         "loadout": loadout
     });
@@ -4357,8 +4360,17 @@ pub(crate) async fn rpc_set_thinking_level(
     Ok(serde_json::json!({"thinkingLevel": level}))
 }
 
-async fn rpc_set_active_tools(
-    lane: &Arc<dyn AgentLane>,
+pub(crate) fn expected_tool_revision(msg: &serde_json::Value) -> Result<Option<&str>, String> {
+    msg.get("expectedToolRevision")
+        .map(|v| {
+            v.as_str()
+                .ok_or_else(|| "expectedToolRevision must be a string".to_owned())
+        })
+        .transpose()
+}
+
+fn rpc_set_active_tools(
+    harness: &AgentHarness,
     msg: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let tools = msg
@@ -4374,8 +4386,8 @@ async fn rpc_set_active_tools(
                 .collect::<Result<Vec<_>, _>>()
         })
         .ok_or("set_active_tools requires a `tools` array")??;
-    lane.set_active_tools(tools.clone())
-        .await
+    harness
+        .apply_tool_selection(tools.clone(), expected_tool_revision(msg)?)
         .map_err(|e| e.to_string())?;
     Ok(serde_json::json!({"activeTools": tools}))
 }

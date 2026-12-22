@@ -1161,6 +1161,10 @@ impl RuntimeActionHost for HarnessActionHost {
                 .map_err(|e| e.to_string())?;
             return Ok(serde_json::json!({
                 "tools": registry.selected,
+                "effectiveActiveTools": registry.effective,
+                "toolRevision": registry.revision,
+                "followsRegistry": registry.follows_registry,
+                "toolsEditable": !registry.exact,
                 "catalog": registry.catalog(args["liveOnly"] == true, args["includeSchemas"] == true),
                 "loadout": {
                     "registered": registry.loadout.registered.iter().map(|tool| tool.schema().name.clone()).collect::<Vec<_>>(),
@@ -1176,9 +1180,8 @@ impl RuntimeActionHost for HarnessActionHost {
 
     async fn set_active_tools(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
         let tools = arg_str_array(&args, "tools")?;
-        let lane = self.harness()?.lane("main");
-        lane.set_active_tools(tools)
-            .await
+        self.harness()?
+            .apply_tool_selection(tools, crate::modes::expected_tool_revision(&args)?)
             .map_err(|e| e.to_string())?;
         Ok(serde_json::Value::Null)
     }

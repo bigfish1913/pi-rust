@@ -221,6 +221,21 @@ the selection. Only direct tools can receive a Session Tool binding. The
 static and live registrations, including the actual native callback, search,
 provider declarations and the optional CodeMode catalog.
 
+### Editing the active selection
+
+RPC `get_available_tools` returns `selectableTools`, `effectiveActiveTools`,
+`toolsEditable`, `followsRegistry` and an opaque `toolRevision`. Use the effective
+list for checked rows. An inactive or missing tool can still appear in the raw
+`activeTools` request. An empty request restores the default selection.
+
+Send the revision as `expectedToolRevision` with `set_active_tools`. The host
+checks it while pinning the current registrations. Reload, replacement, session
+switch and selection changes invalidate the revision. Refresh on rejection and
+let the user review the updated list before trying again. Native `GetActiveTools`
+with `includeMetadata` and `SetActiveTools` support the same revision. Older
+clients may omit it and keep the previous name-based behavior. The revision is
+not an authorization grant.
+
 ## Declarative tool presentation
 
 A tool registration may include `x-rpi-renderer` in its parameter schema.

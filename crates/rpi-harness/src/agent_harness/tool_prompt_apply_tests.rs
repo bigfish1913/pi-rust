@@ -1121,3 +1121,44 @@ async fn plugin_exec_approval_rejects_veto_or_argument_change() {
             .is_err());
     }
 }
+
+#[tokio::test]
+async fn guarded_selection_rejects_stale_replaced_absent_and_foreign_tools() {
+    let h = harness().await;
+    let other = harness().await;
+    let revision = || h.tool_registry_snapshot().unwrap().revision;
+    let query = || vec!["query".to_owned()];
+    let first = owned_probe("query", Some(7));
+    let previous = [Arc::downgrade(&first.tool)];
+    h.set_tools(vec![first], None).await.unwrap();
+    let initial = revision();
+    assert_eq!(revision(), initial);
+    assert!(h
+        .apply_tool_selection(
+            query(),
+            Some(&other.tool_registry_snapshot().unwrap().revision)
+        )
+        .is_err());
+    assert!(h
+        .apply_tool_selection(vec!["missing".into()], Some(&initial))
+        .is_err());
+    h.apply_tool_selection(query(), Some(&initial)).unwrap();
+    assert!(h.apply_tool_selection(vec![], Some(&initial)).is_err());
+    let selected = revision();
+    h.replace_live_tools(&previous, vec![owned_probe("query", Some(8))])
+        .unwrap();
+    assert!(h.apply_tool_selection(query(), Some(&selected)).is_err());
+    assert!(h.tool_registry_snapshot().unwrap().effective.is_empty());
+    let current = revision();
+    h.apply_tool_selection(query(), Some(&current)).unwrap();
+    assert_eq!(h.tool_registry_snapshot().unwrap().effective, query());
+    let before = revision();
+    h.update_client_tools(&[], vec![probe_tool("remote")], None)
+        .unwrap();
+    assert_ne!(before, revision());
+    let before = revision();
+    h.lane("main").set_active_tools(query()).await.unwrap();
+    assert_ne!(before, revision());
+    h.seal_resources(query()).unwrap();
+    assert!(h.apply_tool_selection(query(), Some(&revision())).is_err());
+}

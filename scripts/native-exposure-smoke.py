@@ -107,10 +107,20 @@ def exercise(args, server, root, exposure, live, selection=None):
                     log.unlink()
             verify(selection in ('explicit', 'settings'))
             if selection == 'dormant':
-                host.call('set_active_tools', tools=[name])
+                revision = host.call('get_available_tools')['toolRevision']
+                host.call('set_active_tools', tools=[name], expectedToolRevision=revision)
+                current = host.call('get_available_tools')
+                assert current['toolRevision'] != revision and not current['followsRegistry']
+                for index, invalid in enumerate((revision, None, 42)):
+                    ident = f'stale-{index}'
+                    host.send({'type': 'set_active_tools', 'id': ident, 'tools': [],
+                               'expectedToolRevision': invalid})
+                    assert not host.wait(lambda frame: frame.get('id') == ident)['success']
+                    assert host.call('get_available_tools')['toolRevision'] == current['toolRevision']
                 verify(True)
                 if not live:
                     host.call('reload_resources')
+                    assert host.call('get_available_tools')['toolRevision'] != current['toolRevision']
                     verify(True)
                 host.call('set_active_tools', tools=[])
                 verify(False)
@@ -119,6 +129,7 @@ def exercise(args, server, root, exposure, live, selection=None):
             print('PASS defaultActive', name, selection)
             return
         assert name in state['loadout']['registered']
+        assert (name in state['selectableTools']) == (exposure != 'hidden')
         assert (name in state['effectiveActiveTools']) == (exposure != 'hidden'), state
         assert (name in state['loadout']['declared']) == (exposure in ('direct', 'model-only'))
         assert bool(host.call('list_session_tools', names=[name])['tools']) == (exposure == 'direct')
