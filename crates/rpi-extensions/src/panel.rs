@@ -43,12 +43,56 @@ impl FooterVisibility {
     }
 }
 
-/// Theme colors for literal text highlights; terminal escapes are never accepted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
+/// Theme colors or an explicit `"#rrggbb"` color for literal text highlights;
+/// terminal escapes are never accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelHighlightColor {
     Warning,
     Error,
+    /// Explicit 24-bit color parsed from a strict `"#rrggbb"` string (no ANSI).
+    Rgb(u8, u8, u8),
+}
+
+impl PanelHighlightColor {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "warning" => Some(Self::Warning),
+            "error" => Some(Self::Error),
+            _ => {
+                let hex = value.strip_prefix('#')?;
+                if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                Some(Self::Rgb(
+                    u8::from_str_radix(&hex[0..2], 16).ok()?,
+                    u8::from_str_radix(&hex[2..4], 16).ok()?,
+                    u8::from_str_radix(&hex[4..6], 16).ok()?,
+                ))
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PanelHighlightColor {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(&value).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "invalid highlight color `{value}`: expected \"warning\", \"error\" or \"#rrggbb\""
+            ))
+        })
+    }
+}
+
+impl Serialize for PanelHighlightColor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let text = match self {
+            Self::Warning => "warning".to_owned(),
+            Self::Error => "error".to_owned(),
+            Self::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+        };
+        serializer.serialize_str(&text)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -132,5 +176,28 @@ impl ExtensionPanel {
             && self.offset_y == other.offset_y
             && self.width == other.width
             && self.max_height == other.max_height
+    }
+}
+
+#[cfg(test)]
+mod highlight_color_tests {
+    use super::PanelHighlightColor;
+
+    #[test]
+    fn hex_highlight_color_serde_roundtrip() {
+        let color: PanelHighlightColor =
+            serde_json::from_value(serde_json::json!("#9333EA")).unwrap();
+        assert_eq!(color, PanelHighlightColor::Rgb(0x93, 0x33, 0xea));
+        assert_eq!(
+            serde_json::to_value(color).unwrap(),
+            serde_json::json!("#9333ea")
+        );
+        for bad in ["#123", "#gggggg", "warning ", "rgb(1,2,3)", ""] {
+            assert!(serde_json::from_value::<PanelHighlightColor>(serde_json::json!(bad)).is_err());
+        }
+        assert_eq!(
+            serde_json::from_value::<PanelHighlightColor>(serde_json::json!("warning")).unwrap(),
+            PanelHighlightColor::Warning
+        );
     }
 }
