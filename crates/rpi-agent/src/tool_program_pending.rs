@@ -33,11 +33,18 @@ pub(super) struct Discovery {
 impl ToolProgram {
     /// Installed by the harness only when automatic live selection is enabled.
     pub fn bind_live_catalog(&self, resolve: Arc<Resolver>) {
-        if self.code_entry && matches!(self.reachability, Some(crate::ToolReachability::All)) {
+        if self.ancestors.len() == 1 && self.reachability.is_some() {
             let _ = self.discovery.resolve.set(resolve);
         }
     }
     pub fn set_pending_namespace_provider(&self, source: Arc<Source>) {
+        if self.code_entry && matches!(self.reachability, Some(crate::ToolReachability::All)) {
+            self.capture_pending_hints(source);
+        }
+    }
+    /// The host binds an input-hint callback before dispatching it. Only the
+    /// recognized CodeMode entry also receives a public pending list.
+    pub fn capture_pending_hints(&self, source: Arc<Source>) {
         if self.discovery.resolve.get().is_some() {
             self.discovery.source.get_or_init(|| {
                 let initial =
@@ -64,6 +71,9 @@ impl ToolProgram {
         Arc::new(ctx)
     }
     pub(super) fn pending_list(&self) -> Vec<Value> {
+        if !self.code_entry {
+            return vec![];
+        }
         let Some((source, initial)) = self.discovery.source.get() else {
             return vec![];
         };
@@ -89,6 +99,54 @@ impl ToolProgram {
             })
             .map(PendingNamespace::listing)
             .collect()
+    }
+    /// Wait only for registrations named in input. Failure to discover a
+    /// candidate never retries an effect and never broadens the static scope.
+    pub async fn await_hints(&self, hints: &Value) -> Result<(), String> {
+        let words = match hints {
+            Value::String(all) if all == "all" => None,
+            Value::Array(words)
+                if words.len() <= 256
+                    && words
+                        .iter()
+                        .all(|v| v.as_str().is_some_and(|w| !w.is_empty() && w.len() <= 200)) =>
+            {
+                Some(words)
+            }
+            _ => return Err("invalid discovery hints".into()),
+        };
+        let Some((_, initial)) = self.discovery.source.get() else {
+            return Ok(());
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        for item in initial {
+            let namespace = &item.namespace;
+            if words.is_some_and(|words| {
+                !words.iter().filter_map(Value::as_str).any(|word| {
+                    word.contains(&namespace.name)
+                        || namespace.aliases.iter().any(|a| word.contains(a))
+                })
+            }) {
+                continue;
+            }
+            if let Some(crate::ToolReachability::Names(names)) = &self.reachability {
+                if !names.iter().any(|name| {
+                    name.strip_prefix(&namespace.name)
+                        .is_some_and(|suffix| suffix.starts_with("__"))
+                }) {
+                    continue;
+                }
+            }
+            let remaining = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis();
+            if remaining == 0 {
+                break;
+            }
+            let args = json!({"name":namespace.name,"generation":item.generation,"timeoutMs":remaining as u64});
+            self.wait_namespace(&args).await?;
+        }
+        Ok(())
     }
     pub(super) async fn wait_namespace(&self, args: &Value) -> Result<Value, String> {
         let name = args["name"].as_str().ok_or("missing namespace")?;

@@ -311,6 +311,27 @@ tool revocation. Hidden and model-only tools remain unavailable. Nested programs
 Names match exactly, with at most 256 names of 200 bytes each. This native
 restriction is separate from input-dependent discovery hints in TypeScript Pi.
 
+### Input-dependent discovery
+
+`register_reaches_tools` is an optional callback for top-level native tools.
+The user grants the exact library and tool in `plugin-discovery.json`, with
+the same `[ { "plugin": "/absolute/plugin.dylib", "tool": "example" } ]`
+shape as the separate loadout policy. The tool must also declare its static
+`x-rpi-reaches-tools` scope. CodeMode keeps its own on-demand wait mechanism.
+
+The callback receives `toolName` and `input` after argument preparation and
+approval. Return `{"action":"replace","value":["mcp__docs__read"]}` to wait for
+matching pending namespaces, `"all"` as the value to wait for all eligible
+namespaces or `[]` to skip waiting. A word may contain a namespace name or
+alias. Up to 256 nonempty words of 200 bytes each share a five-second deadline.
+
+These hints only select discovery work. The original static limits still apply
+to catalog and execution. Only direct tools from a matching publication may
+join the invocation. Program code receives no pending list or wait handle.
+An unavailable, expired or timed-out publication contributes no new capability.
+Test with `scripts/native-discovery-hints-smoke.py` and paths to the CLI,
+plugin-stub and live MCP adapter.
+
 ## Pending namespaces
 
 Before asynchronous discovery, call `register_pending_namespace(api, &namespace)`

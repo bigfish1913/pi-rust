@@ -84,7 +84,7 @@ impl AgentTool for ToolExecutionBarrier {
         if signal.is_cancelled() || self.signal.is_cancelled() {
             return Err(AgentError::Abort);
         }
-        if self.tool.is_codemode_entry()
+        if (self.tool.is_codemode_entry() || self.tool.reaches_tools().is_some())
             && self
                 .harness
                 .tool_registry_snapshot()
@@ -179,6 +179,29 @@ impl AgentTool for ToolExecutionBarrier {
         // intent/prepared arguments are not proof execute was entered.
         if signal.is_cancelled() || self.signal.is_cancelled() {
             return Err(AgentError::Abort);
+        }
+        if parent.is_none() && !self.tool.is_codemode_entry() && self.tool.reaches_tools().is_some()
+        {
+            if let (Some(program), Some(owner)) = (
+                rpi_agent::tool_program::current(),
+                self.tool.preparation_owner(),
+            ) {
+                let event = serde_json::json!({"owner":owner,"toolName":self.tool.schema().name,"input":params});
+                if let Some(hints) = self
+                    .harness
+                    .check_operation("reaches_tools", event, signal.clone())
+                    .await
+                    .map_err(|e| AgentError::tool(e.to_string()))?
+                {
+                    program
+                        .await_hints(&hints)
+                        .await
+                        .map_err(AgentError::tool)?;
+                }
+                if signal.is_cancelled() || self.signal.is_cancelled() {
+                    return Err(AgentError::Abort);
+                }
+            }
         }
         // A user can disable either binding while an approval or checkpoint is pending.
         // Recheck both right before the native effect without widening the run snapshot.
