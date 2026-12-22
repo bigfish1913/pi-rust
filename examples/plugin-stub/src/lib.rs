@@ -114,7 +114,8 @@ rpi_plugin_sdk::execute_handler! {
                 if let Some(mode) = parsed["appendUsage"].as_str() {
                     let mut usage = serde_json::json!({"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}});
                     if mode == "invalid" { usage["input"] = serde_json::json!(-1); }
-                    value = match rpi_plugin_sdk::append_usage(&api, &usage, "plugin", Some("fixture"), Some("echo"), Some("native smoke")) {
+                    let record=rpi_plugin_sdk::UsageRecord{kind:"plugin",usage:&usage,provider:Some("fixture"),model:Some("echo"),note:Some("native smoke")};
+                    value = match record.append(&api) {
                         Ok(result) if result["recorded"] == true => "usage recorded".into(),
                         _ => "usage refused".into(),
                     };

@@ -1046,13 +1046,21 @@ impl RuntimeActionHost for HarnessActionHost {
     }
 
     async fn append_usage(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        const DETAILS: &[&str] = &[
+            "kind",
+            "provider",
+            "model",
+            "note",
+            "plugin",
+            "toolCallId",
+            "parentToolCallId",
+            "rootToolCallId",
+            "rootToolName",
+        ];
         if !args.as_object().is_some_and(|fields| {
-            fields.keys().all(|k| {
-                matches!(
-                    k.as_str(),
-                    "kind" | "plugin" | "provider" | "model" | "note" | "usage"
-                )
-            })
+            fields
+                .keys()
+                .all(|k| k == "usage" || DETAILS.contains(&k.as_str()))
         }) {
             return Err("unexpected usage fields".into());
         }
@@ -1093,7 +1101,7 @@ impl RuntimeActionHost for HarnessActionHost {
             return Err("kind must contain 1–64 bytes".into());
         }
         let mut details = serde_json::Map::new();
-        for field in ["kind", "provider", "model", "note", "plugin"] {
+        for &field in DETAILS {
             if let Some(value) = args.get(field) {
                 if let Some(text) = value.as_str() {
                     if text.len() > 1024 {

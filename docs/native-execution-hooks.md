@@ -340,13 +340,22 @@ apply. Waiting never starts a child. Refresh `list` after a successful wait.
 
 ## Plugin usage records
 
-To enable `rpi_plugin_sdk::append_usage`, list canonical absolute library paths
+Use `rpi_plugin_sdk::UsageRecord` with `.append(api)` or call the existing
+`rpi_plugin_sdk::append_usage` helper. Both send the same optional action 39.
+To enable metering, list canonical absolute library paths
 in the user agent directory's `plugin-usage.json`. For example, a single
 metering plugin uses `["/opt/rpi/plugins/libmeter.so"]`. The host adds the
 plugin filename and records an independent `adjustment` against the current
 lane, its current leaf when present and any open operation. The request cannot
 supply an entry ID or claim a different plugin. The record never enters the
 model prompt. Only report work not already accounted for by the host.
+
+The host adds the current tool call ID to adjustment details when the callback
+has an authenticated invocation. Nested ToolProgram adjustments also identify
+`parentToolCallId`, `rootToolCallId` and `rootToolName`. A plugin cannot supply
+these identity fields. Registration-level adjustments outside a tool omit them.
+`scripts/native-usage-smoke.py` accepts an optional `--codemode` library to
+exercise both invocation paths and check the stored branch association.
 
 Supply `kind` (1–64 bytes), a complete `Usage`, and optional `provider`, `model`
 and `note` strings of at most 1024 bytes each. Counters are nonnegative and

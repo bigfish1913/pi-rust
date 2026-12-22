@@ -1070,6 +1070,7 @@ pub struct ActionBridge {
 }
 
 struct ToolInvocation {
+    parent: Option<rpi_agent::tool_program::NestedParent>,
     child: bool,
     key: String,
     signal: tokio_util::sync::CancellationToken,
@@ -1147,6 +1148,7 @@ impl ActionBridge {
         }
         Arc::new(Self {
             invocation: Some(ToolInvocation {
+                parent: rpi_agent::tool_program::nested_parent(),
                 child,
                 key: uuid::Uuid::new_v4().to_string(),
                 signal,

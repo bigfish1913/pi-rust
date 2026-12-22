@@ -2498,6 +2498,32 @@ pub fn get_capabilities(api: &PluginApi) -> Result<serde_json::Value, i32> {
     serde_json::from_str(&text).map_err(|_| -2)
 }
 
+/// A provider-independent usage adjustment. The host supplies all identity
+/// and branch fields. `usage` contains the complete token and cost breakdown.
+#[cfg(feature = "json")]
+#[derive(Clone, Copy, Debug)]
+pub struct UsageRecord<'a> {
+    pub kind: &'a str,
+    pub usage: &'a serde_json::Value,
+    pub provider: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub note: Option<&'a str>,
+}
+#[cfg(feature = "json")]
+impl UsageRecord<'_> {
+    /// Submit once. Do not automatically retry an uncertain write.
+    pub fn append(&self, api: &PluginApi) -> Result<serde_json::Value, i32> {
+        append_usage(
+            api,
+            self.usage,
+            self.kind,
+            self.provider,
+            self.model,
+            self.note,
+        )
+    }
+}
+
 /// Append a plugin-owned usage record. The host validates the complete Usage
 /// object and stores the note/kind in the branch usage record.
 #[cfg(feature = "json")]

@@ -7,7 +7,7 @@ import sys
 
 CASES = (
     'tool-contract', 'exposure', 'loadout', 'tool-presentation', 'message-end',
-    'before-settle', 'context', 'overflow', 'cache-controls',
+    'before-settle', 'context', 'overflow', 'cache-controls', 'usage',
 )
 
 

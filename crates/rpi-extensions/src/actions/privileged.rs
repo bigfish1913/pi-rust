@@ -127,8 +127,31 @@ impl ActionBridge {
                     .get()
                     .ok_or("plugin usage is not authorized")?;
                 let fields = args.as_object_mut().ok_or("invalid usage envelope")?;
-                if fields.insert("plugin".into(), json!(plugin)).is_some() {
-                    return Err("reserved plugin field".into());
+                if [
+                    "plugin",
+                    "toolCallId",
+                    "parentToolCallId",
+                    "rootToolCallId",
+                    "rootToolName",
+                ]
+                .iter()
+                .any(|key| fields.contains_key(*key))
+                {
+                    return Err("reserved plugin usage identity".into());
+                }
+                fields.insert("plugin".into(), json!(plugin));
+                if let Some(invocation) = &self.invocation {
+                    if invocation.signal.is_cancelled() {
+                        return Err("usage invocation cancelled".into());
+                    }
+                    if let Some(id) = &invocation.tool_call_id {
+                        fields.insert("toolCallId".into(), json!(id));
+                    }
+                    if let Some(parent) = &invocation.parent {
+                        fields.insert("parentToolCallId".into(), json!(parent.parent_id));
+                        fields.insert("rootToolCallId".into(), json!(parent.root_id));
+                        fields.insert("rootToolName".into(), json!(parent.root_name));
+                    }
                 }
                 self.host.append_usage(args).await
             }
@@ -188,6 +211,20 @@ mod tests {
         assert!(Arc::ptr_eq(&invocation.privileged, &first.privileged));
         assert!(second.privileged.programs.get().is_none());
         assert!(second.privileged.usage.get().is_none());
+        for key in [
+            "toolCallId",
+            "parentToolCallId",
+            "rootToolCallId",
+            "rootToolName",
+        ] {
+            let mut forged = json!({});
+            forged[key] = json!("forged");
+            assert!(invocation
+                .privileged_action(RuntimeActionId::AppendUsage, forged)
+                .await
+                .unwrap_err()
+                .contains("reserved"));
+        }
         let args = json!({"command":exe,"args":[]});
         assert!(second
             .privileged_action(RuntimeActionId::Exec, args.clone())
