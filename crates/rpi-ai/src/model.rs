@@ -97,6 +97,7 @@ pub fn prior_reasoning_is_replayed(model: &Model) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct OpenaiCompletionsCompat {
+    pub prompt_cache_key_mode: Option<crate::cache::PromptCacheKeyMode>,
     pub supports_store: Option<bool>,
     pub supports_developer_role: Option<bool>,
     pub supports_reasoning_effort: Option<bool>,
@@ -146,6 +147,8 @@ pub enum MaxTokensField {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct OpenaiResponsesCompat {
+    pub prompt_cache_key_mode: Option<crate::cache::PromptCacheKeyMode>,
+    pub supports_explicit_prompt_cache_mode: Option<bool>,
     pub supports_developer_role: Option<bool>,
     pub supports_long_cache_retention: Option<bool>,
     pub supports_strict_mode: Option<bool>,

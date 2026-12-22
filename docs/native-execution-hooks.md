@@ -441,3 +441,38 @@ Both permission files are user-only regular files of at most 64 KiB with up to
 policy leaves its channel disabled in the new generation. Exact and shared
 Host sessions do not activate these grants. The SDK keeps the existing C ABI
 layout. The new actions use IDs 39 through 42.
+
+## Provider cache controls
+
+The user agent directory's `settings.json` accepts `cacheRetention` with a
+value of `none`, `short` or `long`. The default is `short`. A new CLI session
+reads this preference when constructing its stream options. The read-only
+settings action exposes the normalized value. The provider request event uses
+the same lowercase spelling. The streaming plugin request envelope keeps
+`None`, `Short` and `Long` for older SDKs. The new SDK accepts both forms.
+
+`get_capabilities` includes `provider.supportedThinkingLevels` and a bounded
+`provider.cache` object. It describes the host's generic protocol behavior
+under the current preference. Custom transports manage their own wire behavior.
+`provider.nativeRegistration` is null unless a live registration matches the
+provider ID. It reports `streaming`, the `declaredModels` count and whether an
+OAuth handler is registered. Registration alone does not prove the active
+transport path when a built-in provider has the same ID. The query never
+returns raw compatibility blobs, credentials or endpoint URLs.
+
+- On OpenAI Responses, a session key is enabled by default. Long retention
+  requests `24h` unless model `compat.supportsLongCacheRetention` is false.
+  With `compat.supportsExplicitPromptCacheMode` enabled, long retention uses
+  `prompt_cache_options.ttl` of `30m` and disabled retention requests explicit
+  mode without a key.
+- OpenAI Completions uses automatic session keys for the first-party HTTPS
+  origin and for compatible models explicitly supporting long retention when
+  requested. Set `compat.promptCacheKeyMode` to `enabled`, `disabled` or `auto`
+  on Completions or Responses to control key emission. Keys are limited to
+  64 Unicode scalar values. `none` suppresses keys and retention fields.
+- Anthropic Messages uses the existing ephemeral cache controls. Long retention
+  requests `1h` when supported. `none` suppresses cache markers.
+
+These preferences control request hints. A remote service determines actual
+retention and cache hits. `scripts/native-cache-controls-smoke.py` checks the
+read-only plugin projection and the outbound shapes with three loopback APIs.

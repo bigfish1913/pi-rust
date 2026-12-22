@@ -958,6 +958,7 @@ impl RuntimeActionHost for HarnessActionHost {
         let harness = self.harness()?;
         let config = harness.compaction_settings();
         let mut result = harness.execution_context().map_err(|e| e.to_string())?;
+        result["cacheRetention"] = serde_json::json!(harness.cache_retention());
         result["compaction"] = serde_json::json!({"enabled":config.enabled,"reserveTokens":config.reserve_tokens,"keepRecentTokens":config.keep_recent_tokens});
         result["projectResourcesAllowed"] =
             self.tool_context.to_json().unwrap_or_default()["projectResourcesAllowed"].clone();
@@ -991,10 +992,25 @@ impl RuntimeActionHost for HarnessActionHost {
             .await
             .map_err(|e| e.to_string())?;
         let registry = self.registry_snapshot();
+        let native = registry
+            .as_ref()
+            .filter(|s| s.is_active())
+            .and_then(|snapshot| {
+                let transport = snapshot
+                    .providers()
+                    .iter()
+                    .find(|p| p.provider_id == model.provider)?;
+                let manifest = snapshot.provider_manifest(&model.provider);
+                Some(serde_json::json!({
+                    "streaming":transport.stream_fn.is_some(),
+                    "declaredModels":manifest.map_or(0,|m|m.models.len()),
+                    "oauth":snapshot.oauth_provider(&model.provider).is_some(),
+                }))
+            });
         Ok(serde_json::json!({
             "runtimeActions": rpi_plugin_sdk::RuntimeActionId::ALL.iter().map(|id| u32::from(*id)).collect::<Vec<_>>(),
             "toolProgram": true, "sessionToolsVersion": 1,
-            "provider":{"id":model.provider,"model":model.id,"api":model.api,"input":model.input,"reasoning":model.reasoning,"maxTokens":model.max_tokens,"contextWindow":model.context_window},
+            "provider":{"id":model.provider,"model":model.id,"api":model.api,"input":model.input,"reasoning":model.reasoning,"maxTokens":model.max_tokens,"contextWindow":model.context_window,"supportedThinkingLevels":model.supported_thinking_levels(),"cache":model.cache_capabilities(harness.cache_retention()),"nativeRegistration":native},
             "liveTools": registry.as_ref().is_some_and(|snapshot|snapshot.is_active()) && !harness.has_exact_resources(),
             "extensionEvents": true,
         }))

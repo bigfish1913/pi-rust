@@ -252,6 +252,9 @@ pub struct Settings {
     /// Absent uses 300 seconds; zero disables it; the CLI flag takes priority.
     #[serde(default)]
     pub stream_idle_timeout: Option<u64>,
+    /// User cache lifetime preference. Keep invalid values isolated from the rest of settings.
+    #[serde(default)]
+    pub cache_retention: Option<serde_json::Value>,
     /// upstream's `thinkingBudgets`: token budgets for the minimal/low/medium/
     /// high levels on budget-based thinking models. Levels left out keep the
     /// built-in budgets.
@@ -792,6 +795,7 @@ fn save_settings_to_path(
                 .map(|v| serde_json::Value::Number(v.into())),
         ),
         ("httpIdleTimeout", settings.http_idle_timeout.clone()),
+        ("cacheRetention", settings.cache_retention.clone()),
         (
             "streamIdleTimeout",
             settings.stream_idle_timeout.map(serde_json::Value::from),

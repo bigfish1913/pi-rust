@@ -249,6 +249,7 @@ impl ProviderHooks for ExtensionProviderHooks {
             "streamIdleTimeoutMs": opts.stream_idle_timeout.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
             "headers": opts.headers,
             "metadata": opts.metadata,
+            "cacheRetention":opts.cache_retention,
             "maxTokens": opts.max_tokens,
             "temperature": opts.temperature,
             // (B) the model-facing messages, so observers (e.g. rpi-langfuse)
