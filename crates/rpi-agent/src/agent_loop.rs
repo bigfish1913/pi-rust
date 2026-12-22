@@ -1463,8 +1463,7 @@ async fn prepare_tool_call(
         .find(|t| {
             t.schema().name == tool_call.name
                 && !t.hidden()
-                && !t.model_only()
-                && (!t.codemode_only() || program.is_some_and(|p| p.permits(t.as_ref())))
+                && program.map_or_else(|| !t.codemode_only(), |p| p.permits(t.as_ref()))
         })
         .cloned();
     let tool = match tool {

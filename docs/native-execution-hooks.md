@@ -202,8 +202,8 @@ as `exposure`. The host keeps this value outside the provider input schema.
 
 `direct` keeps the ordinary behavior. `deferred` is discovered through
 `tool_search` after a successful search. `codemode` is callable only by a
-trusted top-level CodeMode program. `model-only` appears in the provider tool
-list but a model tool call is rejected. `hidden` stays registered for trusted
+trusted top-level CodeMode program. `model-only` accepts direct model calls
+while active and excludes nested and controller tool calls. `hidden` stays registered for trusted
 host integrations and is omitted from provider, search, and model execution
 paths. None of these modes grants access or bypasses approval.
 
@@ -221,26 +221,36 @@ includes the public `reachesTools` field in catalogs.
 A CodeMode entry without a declaration keeps the existing all-tools behavior.
 A declared list narrows only nested ToolProgram admission. It does not grant
 permissions, activate a tool, bypass approvals, or override session and live
-tool revocation. Hidden and model-only tools remain unavailable. Names are
-matched exactly and the declaration is limited to 256 names of 200 bytes each.
+tool revocation. Hidden and model-only tools remain unavailable. Nested programs inherit the intersection of their own and ancestor limits.
+Names match exactly, with at most 256 names of 200 bytes each. This native
+restriction is separate from input-dependent discovery hints in TypeScript Pi.
 
 ## Pending namespaces
 
-A plugin that connects to an external tool service asynchronously can publish a
-namespace before its tools are ready through the appended runtime actions.
-`rpi_plugin_sdk::register_pending_namespace` accepts the same namespace object
-used by tool contracts and returns a generation. When connection completes,
-call `settle_pending_namespace(name, "ready", None)`. A failed connection uses
-`"failed"` and a bounded error message. `get_pending_namespaces` returns only
-connecting namespaces owned by the current plugin registration.
+Before asynchronous discovery, call `register_pending_namespace(api, &namespace)`
+and keep the returned `generation` with that attempt. Publish the tools as one
+live batch with the same `namespace` metadata and names of the form
+`<namespace>__<tool>`. Then call
+`settle_pending_namespace(api, name, generation, "ready", None)`. Use `"failed"`
+on errors or cancellation. The host discards diagnostic text. A second settlement,
+a missing generation or a stale attempt fails. The registration action
+`get_pending_namespaces` returns that registration's connecting entries only.
+Actions 36 through 38 are optional and keep the existing C ABI layout.
 
-The pending state is registration-scoped and is removed when the plugin bridge
-is invalidated or reloaded. A tool callback, child invocation, and unrelated
-plugin cannot register or settle another plugin's namespace. The actions are
-appended runtime IDs, so older hosts return an unsupported action result and
-remain ABI compatible. This first host slice exposes the state to trusted
-extension code. CodeMode waiting and UI presentation consume the pending list
-in a follow-up integration once the client has a stable catalog revision.
+A top-level CodeMode invocation following the live registry can see other
+publishers' pending namespaces from the same session in ToolProgram `list`.
+Only namespaces still missing from its initial catalog qualify. Explicit selections,
+exact resource profiles, nested programs and restricted name lists stay fixed.
+Listings omit instructions. `describe_namespace` resolves an unambiguous name or
+alias against the effective catalog and returns the full namespace on demand.
+
+`wait_namespace` takes `name`, `generation` and `timeoutMs` (1 to 5000, default
+2000). The status is `ready`, `failed`, `retired` or `timeout`. A successful wait
+can add default-active direct or CodeMode children to this invocation. The host
+matches the original owner and publication tokens against current selection,
+keeps the original binding of any existing name and rechecks admission on start.
+The same execution journal, image processing, validation, approval and cancellation
+apply. Waiting never starts a child. Refresh `list` after a successful wait.
 
 ## Plugin usage records
 

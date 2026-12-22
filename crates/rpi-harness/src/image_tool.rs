@@ -51,6 +51,9 @@ impl AgentTool for ImageTool {
     fn is_current(&self) -> bool {
         self.0.is_current()
     }
+    fn live_registration_token(&self) -> Option<i32> {
+        self.0.live_registration_token()
+    }
     fn live_registration_owner(&self) -> Option<u64> {
         self.0.live_registration_owner()
     }

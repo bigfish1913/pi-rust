@@ -71,7 +71,7 @@ fn namespace_validation_rejects_unsafe_or_duplicate_metadata() {
     };
     assert!(valid.validate().is_ok());
     let mut invalid = valid.clone();
-    invalid.aliases.push("docs".into());
+    invalid.aliases.extend(["other".into(), "docs".into()]);
     assert!(invalid.validate().is_err());
     invalid.aliases = vec!["bad/name".into()];
     assert!(invalid.validate().is_err());
@@ -81,6 +81,8 @@ fn namespace_validation_rejects_unsafe_or_duplicate_metadata() {
 fn loadout_separates_registered_callable_and_declared_tools() {
     let tools = vec![
         fixture("direct", LiveToolExposure::Direct),
+        fixture("off", LiveToolExposure::Direct),
+        fixture("later", LiveToolExposure::Deferred),
         fixture("model", LiveToolExposure::ModelOnly),
         fixture("code", LiveToolExposure::CodeMode),
         fixture("hidden", LiveToolExposure::Hidden),
@@ -89,12 +91,18 @@ fn loadout_separates_registered_callable_and_declared_tools() {
         tools,
         &[
             "direct".into(),
+            "later".into(),
             "model".into(),
             "code".into(),
             "hidden".into(),
         ],
     );
-    assert_eq!(loadout.registered.len(), 4);
+    assert_eq!(loadout.registered.len(), 6);
+    assert!(
+        !rpi_agent::agent_tool::catalog_entry(loadout.registered[0].as_ref())
+            .to_string()
+            .contains("Search before opening")
+    );
     assert_eq!(
         loadout
             .callable

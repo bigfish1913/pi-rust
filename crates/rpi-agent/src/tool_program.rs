@@ -22,6 +22,9 @@ use tokio_util::sync::CancellationToken;
 
 #[path = "tool_program_accounting.rs"]
 mod accounting;
+#[path = "tool_program_pending.rs"]
+mod pending;
+pub use pending::{PendingNamespace, Publication};
 #[path = "tool_program_results.rs"]
 mod results;
 
@@ -106,7 +109,7 @@ pub struct ToolProgram {
     reachability: Option<crate::agent_tool::ToolReachability>,
     terminated: AtomicBool,
     progress: Arc<Progress>,
-    pending_namespaces: Arc<Mutex<Option<Arc<dyn Fn() -> serde_json::Value + Send + Sync>>>>,
+    discovery: pending::Discovery,
     pub(crate) signal: CancellationToken,
 }
 impl ToolProgram {
@@ -170,11 +173,21 @@ impl ToolProgram {
             // Only a top-level, host-recognized entry gets the code-only tools.
             // A nested program (even another CodeMode invocation) cannot inherit them.
             code_entry: previous.is_none() && selected.is_codemode_entry(),
-            reachability: selected.reaches_tools().cloned().or_else(|| {
-                selected
-                    .is_codemode_entry()
-                    .then_some(crate::agent_tool::ToolReachability::All)
-            }),
+            reachability: {
+                use crate::ToolReachability::{All, Names};
+                let own = selected
+                    .reaches_tools()
+                    .cloned()
+                    .or_else(|| selected.is_codemode_entry().then_some(All));
+                match (previous.as_ref().and_then(|p| p.reachability.as_ref()), own) {
+                    (Some(Names(outer)), Some(Names(mut inner))) => {
+                        inner.retain(|n| outer.contains(n));
+                        Some(Names(inner))
+                    }
+                    (Some(Names(outer)), _) => Some(Names(outer.clone())),
+                    (_, own) => own,
+                }
+            },
             code_child: previous.as_ref().is_some_and(|parent| parent.code_entry)
                 && selected.codemode_only(),
             ordered: config.tool_execution == ToolExecutionMode::Sequential
@@ -193,25 +206,12 @@ impl ToolProgram {
                         budget: Mutex::default(),
                     })
                 }),
-            pending_namespaces: previous
-                .as_ref()
-                .map(|p| p.pending_namespaces.clone())
-                .unwrap_or_else(|| Arc::new(Mutex::new(None))),
+            discovery: Default::default(),
             signal,
         })
     }
-    pub fn set_pending_namespace_provider(
-        &self,
-        provider: Arc<dyn Fn() -> serde_json::Value + Send + Sync>,
-    ) {
-        *self
-            .pending_namespaces
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(provider);
-    }
-
     pub(crate) fn permits(&self, tool: &dyn crate::AgentTool) -> bool {
-        if tool.hidden() || tool.model_only() {
+        if !tool.is_current() || tool.hidden() || tool.model_only() {
             return false;
         }
         if let Some(reachability) = &self.reachability {
@@ -219,11 +219,11 @@ impl ToolProgram {
                 return false;
             }
         }
-        !tool.codemode_only() || (self.code_entry && tool.is_current())
+        !tool.codemode_only() || self.code_entry
     }
     /// Effective names, including this tool, for the existing names-only action.
     pub fn active_tool_names(&self) -> Vec<String> {
-        self.context
+        self.effective_context()
             .tools
             .iter()
             .filter(|t| self.permits(t.as_ref()))
@@ -267,8 +267,10 @@ impl ToolProgram {
     async fn handle_inner(self: &Arc<Self>, args: Value) -> Result<Value, String> {
         bounded(&args)?;
         let op = args["op"].as_str().ok_or("op is required")?;
-        if matches!(op, "list" | "start")
-            && (self.signal.is_cancelled() || self.terminated.load(Ordering::SeqCst))
+        if matches!(
+            op,
+            "list" | "start" | "wait_namespace" | "describe_namespace"
+        ) && (self.signal.is_cancelled() || self.terminated.load(Ordering::SeqCst))
         {
             return Err("parent invocation is no longer active".into());
         }
@@ -276,8 +278,8 @@ impl ToolProgram {
             "list" => {
                 let offset = integer(&args, "offset", 0, 0, 4096)? as usize;
                 let limit = integer(&args, "limit", 32, 1, 128)? as usize;
-                let tools: Vec<_> = self
-                    .context
+                let context = self.effective_context();
+                let tools: Vec<_> = context
                     .tools
                     .iter()
                     .filter(|t| {
@@ -296,19 +298,31 @@ impl ToolProgram {
                 let end = offset.saturating_add(limit).min(all.len());
                 let page = all.get(offset..end).unwrap_or(&[]);
                 let mut response = json!({"protocolVersion":1,"capabilities":{"resultEnvelope":1,"hostAccounting":1,"parentProgress":1,"losslessValues":1,"resultReferences":1,"contentAttachments":1},"tools":page,"nextOffset":if end<all.len(){Some(end)}else{None}});
-                if let Some(provider) = self
-                    .pending_namespaces
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .as_ref()
-                {
-                    let pending = provider();
-                    if pending.as_array().is_some_and(|items| !items.is_empty()) {
-                        response["pendingNamespaces"] = pending;
-                    }
+                let pending = self.pending_list();
+                if !pending.is_empty() {
+                    response["pendingNamespaces"] = Value::Array(pending);
                 }
+                bounded(&response)?;
                 Ok(response)
             }
+            "describe_namespace" => {
+                let name = args["name"].as_str().ok_or("missing namespace")?;
+                let context = self.effective_context();
+                let mut matches = context
+                    .tools
+                    .iter()
+                    .filter(|t| {
+                        self.permits(t.as_ref()) && !self.ancestors.contains(&t.schema().name)
+                    })
+                    .filter_map(|t| t.namespace())
+                    .filter(|ns| ns.matches(name));
+                let namespace = matches.next().ok_or("namespace unavailable")?;
+                if matches.any(|other| other != namespace) {
+                    return Err("ambiguous namespace".into());
+                }
+                Ok(json!({"namespace":namespace}))
+            }
+            "wait_namespace" => self.wait_namespace(&args).await,
             "read_result" => self.read_result(&args),
             "measure_result_content" => self.measure_result_content(&args),
             "release_result" => self.release_result(&args),
@@ -330,8 +344,8 @@ impl ToolProgram {
                 if self.ancestors.contains(&name) || self.ancestors.len() >= 16 {
                     return Err("recursive/ancestor tool invocation is forbidden".into());
                 }
-                let tool = self
-                    .context
+                let context = self.effective_context();
+                let tool = context
                     .tools
                     .iter()
                     .find(|t| t.schema().name == name && self.permits(t.as_ref()))
@@ -489,7 +503,7 @@ impl ToolProgram {
                                 scope(
                                     this.clone(),
                                     crate::agent_loop::run_one_tool_call(
-                                        &this.context,
+                                        &context,
                                         &this.assistant,
                                         &call,
                                         &config,
