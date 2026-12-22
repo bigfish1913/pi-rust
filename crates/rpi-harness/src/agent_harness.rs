@@ -31,6 +31,7 @@
 //! `RunOutcome::Suspended` (the operation stays open until `resume`). All
 //! rejections are `Result<T, HarnessError>`.
 
+mod before_settle;
 mod compaction_events;
 mod discovery;
 pub use discovery::{search_tool, SEARCH_NAME};
@@ -6205,29 +6206,18 @@ impl AgentHarness {
         // being true ends the run at the turn boundary.
         //
         let stop_round_flag = Arc::clone(&self.stop_round);
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let budget_enabled = run_budget.lock().unwrap().is_enabled();
-        let should_stop_after_turn: Option<rpi_agent::ShouldStopAfterTurn> = if budget_enabled {
-            let budget = Arc::clone(&run_budget);
+        let should_stop_after_turn: Option<rpi_agent::ShouldStopAfterTurn> = {
+            let budget = run_budget.clone();
+            let stopped = stopped.clone();
             Some(Arc::new(
                 move |_ctx: ShouldStopAfterTurnContext<'_>| -> BoxFuture<'static, bool> {
-                    let budget = Arc::clone(&budget);
-                    let flag = Arc::clone(&stop_round_flag);
-                    Box::pin(async move {
-                        // The user's "stop after this round" wins and is
-                        // **one-shot**: consume the flag, or the next prompt
-                        // would stop immediately too.
-                        let requested = flag.swap(false, std::sync::atomic::Ordering::SeqCst);
-                        requested || budget.lock().unwrap().observe_turn().is_some()
-                    })
-                },
-            ))
-        } else {
-            // No turn ceiling, but the hook must still exist — without it
-            // `StopRound` has nowhere to take effect.
-            Some(Arc::new(
-                move |_ctx: ShouldStopAfterTurnContext<'_>| -> BoxFuture<'static, bool> {
-                    let flag = Arc::clone(&stop_round_flag);
-                    Box::pin(async move { flag.swap(false, std::sync::atomic::Ordering::SeqCst) })
+                    let requested = stop_round_flag.swap(false, Ordering::SeqCst);
+                    let stop = requested
+                        || (budget_enabled && budget.lock().unwrap().observe_turn().is_some());
+                    stopped.store(stop, Ordering::SeqCst);
+                    Box::pin(async move { stop })
                 },
             ))
         };
@@ -6550,6 +6540,11 @@ impl AgentHarness {
             self.clone(),
             signal.clone(),
         ));
+        let has_boundary = snap
+            .provider_hooks
+            .as_ref()
+            .is_some_and(|h| h.has_execution_hook("agent_before_settle"));
+        let mut boundary_continued = false;
         let result = loop {
             // An attempt owns its history. A retry reloads the durable branch
             // below, so retaining a deep copy of these messages is unnecessary.
@@ -6558,7 +6553,7 @@ impl AgentHarness {
                 messages: std::mem::take(&mut agent_context.messages),
                 tools: agent_context.tools.clone(),
             };
-            if retry_attempt > 0 {
+            if retry_attempt > 0 || boundary_continued {
                 if let Some(run) = &discovery {
                     run.restore(&mut attempt_context);
                 }
@@ -6614,6 +6609,52 @@ impl AgentHarness {
                 // so retrying would run them a second time. One attempt only.
                 || from_assistant
             {
+                if has_boundary
+                    && !signal.is_cancelled()
+                    && !stopped.load(Ordering::SeqCst)
+                    && context_write_error.lock().unwrap().is_none()
+                {
+                    if let Ok(messages) = &attempt_result {
+                        let last = messages.iter().rev().find_map(AgentMessage::as_assistant);
+                        if let Some(message) =
+                            last.filter(|m| m.stop_reason != StopReason::Deferred)
+                        {
+                            let outcome = match message.stop_reason {
+                                StopReason::Error => "error",
+                                StopReason::Aborted => "aborted",
+                                _ => "completed",
+                            };
+                            let start = post_compaction_cut
+                                .load(Ordering::Acquire)
+                                .min(messages.len());
+                            self.persist_new_messages(&messages[start..], start, &settle_state)
+                                .await?;
+                            settle_state
+                                .release_pending_agent_end(frame_recorder.as_ref())
+                                .await;
+                            let allow_continue = !from_assistant
+                                && !boundary_continued
+                                && message.stop_reason == StopReason::Stop
+                                && matches!(messages.last(), Some(AgentMessage::Assistant(_)));
+                            if let Some(context) = self
+                                .before_settle(
+                                    &run_id,
+                                    &build_opts,
+                                    outcome,
+                                    &signal,
+                                    allow_continue,
+                                )
+                                .await?
+                            {
+                                boundary_continued = true;
+                                settle_state.set_attempt(retry_attempt);
+                                post_compaction_cut.store(0, Ordering::Release);
+                                agent_context.messages = context;
+                                continue;
+                            }
+                        }
+                    }
+                }
                 break attempt_result;
             }
 

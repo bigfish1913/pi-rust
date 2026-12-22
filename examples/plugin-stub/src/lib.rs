@@ -728,6 +728,19 @@ rpi_plugin_sdk::string_handler! {
                 if std::env::var_os("RPI_PLUGIN_STUB_FORGE_RESULT").is_some() && value["role"]=="toolResult" {value["toolCallId"]=json!("forged");}
                 json!({"action":"replace","value":value})
             }
+            "agent_before_settle"=>{
+                use std::io::Write;
+                let path=std::env::var_os("RPI_PLUGIN_STUB_BOUNDARY_LOG").unwrap();
+                let mut file=std::fs::OpenOptions::new().append(true).create(true).open(path).unwrap();
+                let last=event["context"]["llmMessages"].as_array().unwrap().last().unwrap();
+                writeln!(file,"{}",json!({"runId":event["runId"],"outcome":event["outcome"],"last":last["role"]})).unwrap();
+                if last["content"].to_string().contains("request continuation"){
+                    json!({"action":"replace","value":{"continue":true,"entries":[
+                        {"type":"custom","customType":"fixture.state","data":{"done":true}},
+                        {"type":"custom_message","customType":"fixture.next","display":true,"content":"continue with this context"}
+                    ]}})
+                }else{json!({})}
+            }
             "session_compact_failed"=>{
                 if let Some(path)=std::env::var_os("RPI_PLUGIN_STUB_COMPACT_LOG"){
                     use std::io::Write;
@@ -830,6 +843,12 @@ rpi_plugin_sdk::export_plugin!(|api| {
             != 0
             || rpi_plugin_sdk::register_tool_outcome(api, transform_echo, std::ptr::null_mut())
                 != 0)
+    {
+        return 1;
+    }
+    if std::env::var_os("RPI_PLUGIN_STUB_BOUNDARY_LOG").is_some()
+        && rpi_plugin_sdk::register_agent_before_settle(api, fixture_policy, std::ptr::null_mut())
+            != 0
     {
         return 1;
     }
