@@ -52,6 +52,8 @@ jobs:
           cargo test --locked -p rpi-harness --test before_settle --test compaction_events --test overflow_recovery --test compaction_cut_point
           cargo test --locked -p rpi-extensions --lib execution_hook::
           cargo test --locked -p rpi-extensions --lib live_tools::
+          cargo test --locked -p rpi-extensions --lib grant_path::
+          cargo test --locked -p rpi-extensions --lib privileged::
       - name: Test opt-in envelopes and native image finalization
         run: |
           cargo test --locked -p rpi-extensions --lib tool::

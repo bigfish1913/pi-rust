@@ -27,7 +27,8 @@ impl ExtensionSession {
         }
         let mut seen = HashSet::new();
         let mut routes = Vec::new();
-        for grant in grants {
+        for mut grant in grants {
+            grant.plugin = crate::grant_path::identity(&grant.plugin);
             if !grant.plugin.is_absolute()
                 || grant.tool.is_empty()
                 || grant.tool.len() > 200
