@@ -58,7 +58,29 @@ static PENDING_NAMESPACES: OnceLock<Mutex<HashMap<u64, HashMap<String, PendingNa
 fn pending_namespaces() -> &'static Mutex<HashMap<u64, HashMap<String, PendingNamespaceState>>> {
     PENDING_NAMESPACES.get_or_init(Mutex::default)
 }
+static EXEC_GRANTS: OnceLock<Mutex<HashMap<u64, std::collections::HashSet<String>>>> =
+    OnceLock::new();
+fn exec_grants() -> &'static Mutex<HashMap<u64, std::collections::HashSet<String>>> {
+    EXEC_GRANTS.get_or_init(Mutex::default)
+}
+pub(crate) fn grant_exec(owner: u64, commands: Vec<String>) {
+    exec_grants()
+        .lock()
+        .unwrap()
+        .insert(owner, commands.into_iter().collect());
+}
+pub(crate) fn revoke_exec(owner: u64) {
+    exec_grants().lock().unwrap().remove(&owner);
+}
+fn exec_allowed(owner: u64, command: &str) -> bool {
+    exec_grants()
+        .lock()
+        .unwrap()
+        .get(&owner)
+        .is_some_and(|commands| commands.contains(command))
+}
 fn clear_pending_namespaces(owner: u64) {
+    revoke_exec(owner);
     pending_namespaces()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -1021,6 +1043,9 @@ pub trait RuntimeActionHost: Send + Sync {
     ) -> Result<serde_json::Value, String> {
         Err("capability lookup is not supported by this host".into())
     }
+    async fn exec(&self, _args: serde_json::Value) -> Result<serde_json::Value, String> {
+        Err("host exec is not supported by this host".into())
+    }
 
     /// `GetSessionBranch` — query custom entries on the current main branch.
     /// Required: non-empty `customTypes` string array. Optional: `afterSeq`
@@ -1934,6 +1959,7 @@ async fn dispatch(
         RuntimeActionId::AppendUsage => host.append_usage(args).await,
         RuntimeActionId::GetSettings => host.get_settings(args).await,
         RuntimeActionId::GetCapabilities => host.get_capabilities(args).await,
+        RuntimeActionId::Exec => host.exec(args).await,
         RuntimeActionId::GetExecutionContext => host.get_execution_context(args).await,
         RuntimeActionId::RegisterPendingNamespace
         | RuntimeActionId::SettlePendingNamespace
@@ -2111,7 +2137,24 @@ fn run_action(
     let editor_text = bridge.editor_text.clone();
     let reload_cb = bridge.reload.clone();
     let execution_context = bridge.execution_context.clone();
-    if matches!(
+    if action == RuntimeActionId::Exec {
+        let owner = bridge
+            .plugin_identity
+            .as_ref()
+            .map(|(id, _)| *id)
+            .unwrap_or(0);
+        let command = args
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if owner == 0 || !exec_allowed(owner, command) {
+            let _ = tx.send(Err("host exec is not authorized for this plugin".into()));
+        } else {
+            bridge.runtime.spawn(async move {
+                let _ = tx.send(host.exec(args).await);
+            });
+        }
+    } else if matches!(
         action,
         RuntimeActionId::RegisterPendingNamespace
             | RuntimeActionId::SettlePendingNamespace

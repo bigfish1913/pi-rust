@@ -1379,6 +1379,8 @@ pub enum RuntimeActionId {
     GetSettings = 40,
     /// Read host/plugin capabilities without credentials or endpoints.
     GetCapabilities = 41,
+    /// Execute a host-approved command with structured args, bounded output and timeout.
+    Exec = 42,
 }
 
 /// Error returned when a plugin passes a numeric runtime-action id that this
@@ -1440,6 +1442,7 @@ impl TryFrom<u32> for RuntimeActionId {
             39 => Ok(Self::AppendUsage),
             40 => Ok(Self::GetSettings),
             41 => Ok(Self::GetCapabilities),
+            42 => Ok(Self::Exec),
             other => Err(UnknownRuntimeActionId(other)),
         }
     }
@@ -1494,6 +1497,7 @@ impl RuntimeActionId {
         Self::AppendUsage,
         Self::GetSettings,
         Self::GetCapabilities,
+        Self::Exec,
     ];
 
     /// The highest defined action id.
@@ -2417,6 +2421,23 @@ pub fn settle_pending_namespace(
         RuntimeActionId::SettlePendingNamespace,
         &payload.to_string()
     );
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+
+/// Execute a command approved for this plugin installation.
+pub fn exec(
+    api: &PluginApi,
+    command: &str,
+    args: &[String],
+    cwd: Option<&str>,
+    timeout_ms: Option<u64>,
+) -> Result<serde_json::Value, i32> {
+    let payload =
+        serde_json::json!({"command":command,"args":args,"cwd":cwd,"timeoutMs":timeout_ms});
+    let (rc, text) = call_action!(api, RuntimeActionId::Exec, &payload.to_string());
     if rc != 0 {
         return Err(rc);
     }
@@ -3462,7 +3483,8 @@ mod tests {
         assert_eq!(u32::from(RuntimeActionId::AppendUsage), 39);
         assert_eq!(u32::from(RuntimeActionId::GetSettings), 40);
         assert_eq!(u32::from(RuntimeActionId::GetCapabilities), 41);
-        assert_eq!(RuntimeActionId::MAX, 41);
+        assert_eq!(u32::from(RuntimeActionId::Exec), 42);
+        assert_eq!(RuntimeActionId::MAX, 42);
         // One past the highest defined id is rejected (nothing is silently
         // accepted), and so is the u32 ceiling.
         let one_past_last = RuntimeActionId::MAX + 1;

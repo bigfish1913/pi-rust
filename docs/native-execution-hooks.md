@@ -194,23 +194,6 @@ Run `python3 scripts/native-tool-contract-smoke.py <rpi> <plugin-stub>` with
 local builds to exercise preparation, validation, grant activation and revocation
 in a temporary agent directory.
 
-## Exposure modes
-
-Native registrations may set `x-rpi-exposure` to `direct`, `deferred`,
-`codemode`, `model-only` or `hidden`. Live batch definitions use the same value
-as `exposure`. The host keeps this value outside the provider input schema.
-
-`direct` keeps the ordinary behavior. `deferred` is discovered through
-`tool_search` after a successful search. `codemode` is callable only by a
-trusted top-level CodeMode program. `model-only` appears in the provider tool
-list but a model tool call is rejected. `hidden` stays registered for trusted
-host integrations and is omitted from provider, search, and model execution
-paths. None of these modes grants access or bypasses approval.
-
-The tool catalog reports `modelOnly` and `hidden` for controllers. Catalog
-selection and execution still recheck the current registration. A replacement
-or reload cannot turn an old hidden or model-only binding into a callable one.
-
 ## reachesTools
 
 An orchestrating tool can declare which registered tools a nested ToolProgram may
@@ -238,23 +221,7 @@ The pending state is registration-scoped and is removed when the plugin bridge
 is invalidated or reloaded. A tool callback, child invocation, and unrelated
 plugin cannot register or settle another plugin's namespace. The actions are
 appended runtime IDs, so older hosts return an unsupported action result and
-remain ABI compatible. This first host slice exposes the state to trusted
-extension code. CodeMode waiting and UI presentation consume the pending list
-in a follow-up integration once the client has a stable catalog revision.
-
-## Plugin usage records
-
-A plugin may append a host-owned usage record with
-`rpi_plugin_sdk::append_usage`. The host validates the complete `Usage` object,
-then stores a branch-scoped usage record with the supplied `kind`, optional
-provider/model and note. The record does not start a run, change the transcript,
-or alter the current assistant usage.
-
-Counters are nonnegative and limited to `u32::MAX`. Reasoning cannot exceed
-output tokens and one-hour cache writes cannot exceed total cache writes. Costs
-must be finite and nonnegative. Notes and labels are bounded. The active
-session and lane own the record, so a stale plugin bridge cannot append after
-reload. Older hosts return an unsupported runtime action result.
+remain ABI compatible.
 
 ## message_end replacement
 
@@ -273,5 +240,29 @@ The `session_compact_failed` execution hook is an observation event emitted by
 the host after a manual compaction failure. Its payload includes `reason`,
 `errorMessage`, `aborted`, `willRetry` and `fromExtension`. The callback result
 is ignored. A failed observer cannot change the compaction outcome or revive a
-cancelled operation. The event is stale-safe and uses the same registration
-lifetime and blocking callback limits as the other execution hooks.
+cancelled operation.
+
+## Plugin usage records
+
+A plugin may append a host-owned usage record with
+`rpi_plugin_sdk::append_usage`. The host validates the complete `Usage` object,
+then stores a branch-scoped usage record with the supplied `kind`, optional
+provider/model and note. The record does not start a run, change the transcript,
+or alter the current assistant usage.
+
+Counters are nonnegative and limited to `u32::MAX`. Reasoning cannot exceed
+output tokens and one-hour cache writes cannot exceed total cache writes. Costs
+must be finite and nonnegative. Notes and labels are bounded. The active
+session and lane own the record, so a stale plugin bridge cannot append after
+reload.
+
+## Host exec
+
+A trusted plugin may request a structured host command through the appended
+`RuntimeActionId::Exec` action. The user must place a regular
+`plugin-exec.json` file in the agent directory with exact plugin paths and an
+allowlist of command names. The host rejects commands without an exact grant.
+Arguments are passed as structured strings, the working directory must stay
+inside the current project, the deadline is bounded, and stdout/stderr are
+limited. Plugin reload removes the old grant. Older hosts return an unsupported
+action result.

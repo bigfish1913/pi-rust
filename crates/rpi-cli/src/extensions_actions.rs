@@ -975,6 +975,67 @@ impl RuntimeActionHost for HarnessActionHost {
         }))
     }
 
+    async fn exec(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        let command = args
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("command is required")?;
+        let arguments = args
+            .get("args")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("args must be an array")?;
+        if command.is_empty()
+            || command.len() > 256
+            || arguments.len() > 128
+            || arguments
+                .iter()
+                .any(|arg| !arg.is_string() || arg.as_str().unwrap().len() > 4096)
+        {
+            return Err("invalid exec command or args".into());
+        }
+        let cwd = args
+            .get("cwd")
+            .and_then(serde_json::Value::as_str)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.cwd.clone());
+        let root = self.cwd.canonicalize().map_err(|error| error.to_string())?;
+        let cwd = cwd.canonicalize().map_err(|error| error.to_string())?;
+        if !cwd.starts_with(&root) {
+            return Err("exec cwd must stay inside the project".into());
+        }
+        let timeout_ms = args
+            .get("timeoutMs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(30000)
+            .clamp(1, 120000);
+        fn quote(value: &str) -> String {
+            format!("'{}'", value.replace('\'', "'\\''"))
+        }
+        let command_line = std::iter::once(command)
+            .chain(arguments.iter().map(|value| value.as_str().unwrap()))
+            .map(quote)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let env = std::sync::Arc::new(rpi_tools::OsExecutionEnv::with_cwd(cwd));
+        let output = rpi_tools::Shell::exec(
+            &*env,
+            &command_line,
+            rpi_tools::ShellExecOptions {
+                cwd: None,
+                timeout: Some(timeout_ms as f64 / 1000.0),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        if output.stdout.len() > 1024 * 1024 || output.stderr.len() > 1024 * 1024 {
+            return Err("exec output exceeds 1 MiB per stream".into());
+        }
+        Ok(
+            serde_json::json!({"stdout":output.stdout,"stderr":output.stderr,"exitCode":output.exit_code}),
+        )
+    }
+
     async fn get_capabilities(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
         if !args.as_object().is_some_and(|object| object.is_empty()) {
             return Err("GetCapabilities expects an empty object".into());
