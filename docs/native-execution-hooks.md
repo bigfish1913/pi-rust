@@ -285,6 +285,39 @@ request and the session journal. Streaming deltas, `after_response` and
 data already sent to a stream consumer. Run `scripts/native-message-end-smoke.py`
 with the CLI and plugin-stub library paths to check both edits and rejection.
 
+## agent_before_settle
+
+`register_agent_before_settle` uses the optional execution-hook ABI. A user can
+grant access with `plugin-before-settle.json` in the agent directory. The file
+contains a JSON array of up to 32 distinct absolute plugin library paths. This
+grant allows reading projected context, appending custom entries and requesting
+one additional model continuation in a run. Only grant it to trusted libraries.
+Remove a path and reload resources to revoke access. Project settings and
+existing tool, event and command grants never enable this hook.
+
+The callback runs after the attempt's messages are durable and normal retries
+have ended. Each callback receives the current `entries`, `continue`, `outcome`
+and `context` preview. The preview includes source entry IDs and types, context
+messages, the default provider projection, pending messages and `canContinue`.
+An empty response object preserves earlier decisions. A replacement can supply
+either field or both. The next handler sees the updated preview.
+
+```json
+{"action":"replace","value":{"entries":[{"type":"custom","customType":"example.state","data":{"step":2}},{"type":"custom_message","customType":"example.review","display":true,"content":"Check the remaining item."}],"continue":true}}
+```
+
+This version accepts up to 32 `custom` or `custom_message` drafts. Message
+content can be a string or unsigned text blocks. The host assigns identities
+and timestamps. An invalid draft rejects that handler's entire patch. Reserved
+host types, image blocks, context edits and compaction drafts are unsupported.
+Valid drafts are appended in order. Storage failure stops the operation and can
+leave an already committed prefix. A continuation requires runnable context,
+a completed assistant response and remaining turn budget. Cancellation,
+StopRound, tool termination and suspended operations cannot trigger a new
+provider request. A continuation may execute normal tools and produce further
+turns under the existing run budget. Run `scripts/native-before-settle-smoke.py`
+with paths to the CLI and plugin-stub library for the grant and revocation test.
+
 ## session_compact_failed
 
 `session_compact_failed` observes manual and automatic threshold failures.

@@ -3651,6 +3651,11 @@ fn activate_plugin_routes(
         {
             warnings.push(format!("warning: plugin-tool-outcomes.json: {e}"));
         }
+        if let Err(e) = load_plugin_routes(home, "plugin-tool-outcomes.json")
+            .and_then(|grants| session.activate_tool_outcomes(&grants, context.clone()))
+        {
+            warnings.push(format!("warning: plugin-tool-outcomes.json: {e}"));
+        }
         let commands = load_plugin_routes(home, "plugin-commands.json").and_then(|grants| {
             if grants.is_empty() {
                 return Ok(());
