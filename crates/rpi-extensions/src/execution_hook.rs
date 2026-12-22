@@ -193,6 +193,19 @@ pub(crate) async fn apply(
             if input.len() > 4 * 1024 * 1024 {
                 return Err("execution hook input exceeds 4 MiB".into());
             }
+            if kind == "message_end" {
+                match invoke(*handler, &input) {
+                    Ok(Decision::Continue {}) => {}
+                    Ok(Decision::Replace { value })
+                        if rpi_agent::message_end::valid_replacement(&event["message"], &value) =>
+                    {
+                        changed = true;
+                        event["message"] = value;
+                    }
+                    _ => tracing::warn!("ignored failed or invalid native message_end edit"),
+                }
+                continue;
+            }
             match invoke(*handler, &input)? {
                 Decision::Continue {} => (),
                 Decision::Block { reason } => {
@@ -225,10 +238,7 @@ pub(crate) async fn apply(
                     if !matches!(
                         (kind, &value),
                         ("before_input", Value::String(_))
-                            | (
-                                "before_tool_call" | "transform_context" | "message_end",
-                                Value::Object(_)
-                            )
+                            | ("before_tool_call" | "transform_context", Value::Object(_))
                     ) {
                         return Err(format!("unsupported replacement for {kind}"));
                     }
@@ -243,7 +253,12 @@ pub(crate) async fn apply(
         if !contributions.is_empty() {
             return Ok(Some(Value::Array(contributions)));
         }
-        Ok(changed.then(|| event["value"].take()))
+        let key = if kind == "message_end" {
+            "message"
+        } else {
+            "value"
+        };
+        Ok(changed.then(|| event[key].take()))
     });
     tokio::select! {
         biased;
@@ -320,5 +335,48 @@ mod tests {
             .await
             .unwrap_err()
             .contains("retired"));
+    }
+}
+
+#[cfg(test)]
+mod message_end_tests {
+    use super::*;
+    rpi_plugin_sdk::string_handler! { fn append(input,out,_data){
+        let mut value:Value=serde_json::from_str(input).unwrap();
+        let text=&mut value["message"]["content"][0]["text"];
+        *text=json!(format!("{}!",text.as_str().unwrap()));
+        i32::from(!out.write(json!({"action":"replace","value":value["message"]}).to_string()))
+    }}
+    rpi_plugin_sdk::string_handler! {fn forge(input,out,_data){
+        let mut value:Value=serde_json::from_str(input).unwrap();
+        value["message"]["role"]=json!("user");
+        i32::from(!out.write(json!({"action":"replace","value":value["message"]}).to_string()))
+    }}
+    #[tokio::test]
+    async fn message_end_chains_valid_edits_and_skips_role_forgery() {
+        let mut registry = crate::registry::ExtensionRegistry::new();
+        for handler in [append as BeforeAgentStartFn, forge, append] {
+            registry.execution_hooks.push((
+                "message_end".into(),
+                JsonTransformHandler {
+                    handler,
+                    plugin_free_string: rpi_plugin_sdk::callbacks::free_string,
+                    user_data: std::ptr::null_mut(),
+                },
+            ));
+        }
+        let event = json!({"message":{"kind":"assistant","role":"assistant","content":[{"type":"text","text":"hello"}]}});
+        let result = apply(
+            Arc::new(registry.snapshot()),
+            PluginKeepalive::empty(),
+            "message_end",
+            event,
+            Default::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result["role"], "assistant");
+        assert_eq!(result["content"][0]["text"], "hello!!");
     }
 }

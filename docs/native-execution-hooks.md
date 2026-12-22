@@ -270,14 +270,21 @@ an uncertain write automatically.
 
 ## message_end replacement
 
-A trusted plugin may register the `message_end` execution hook. The callback
-receives `{kind:"message_end", message:<AgentMessage>}` after the message has
-settled and before the host persists it through the settle barrier. Return
-`{}` to keep the message or `{"action":"replace","value":<AgentMessage>}` to
-replace it. The replacement must keep the same message role. Invalid JSON,
-role changes, stale registrations and cancellation fail closed and leave the
-run's identity barrier incomplete. The hook never changes tool approval,
-`isError`, output Schema validation, or message ordering.
+A trusted plugin can register `message_end` to edit unsigned text in a new
+assistant message or tool result. It receives `{kind:"message_end", message:<AgentMessage>}`.
+Return `{}` to keep the current message or `{"action":"replace","value":<AgentMessage>}`
+with the edited text. Each handler sees the preceding accepted edit. Invalid
+edits are discarded and the original operation continues. Cancellation drops
+late replies. Existing input entries and injected messages keep their own
+persistence and delivery rules.
+
+The role, block order, tool calls and arguments, provider signatures, result
+identity, details, usage, status and other metadata must remain unchanged.
+The loop uses the accepted message for `message_end`, turn history, the next
+request and the session journal. Streaming deltas, `after_response` and
+`tool_execution_end` still expose the original values. This hook cannot redact
+data already sent to a stream consumer. Run `scripts/native-message-end-smoke.py`
+with the CLI and plugin-stub library paths to check both edits and rejection.
 
 ## session_compact_failed
 

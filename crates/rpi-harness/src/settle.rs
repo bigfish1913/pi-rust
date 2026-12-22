@@ -709,21 +709,6 @@ impl SettlingEmitter {
         stream_index: usize,
         message: &AssistantMessage,
     ) {
-        let message = match self
-            .harness
-            .transform_message_end(AgentMessage::Assistant(Box::new(message.clone())))
-            .await
-        {
-            Ok(AgentMessage::Assistant(message)) => *message,
-            Ok(_) => {
-                self.fail_identity("message_end replacement changed the message role");
-                return;
-            }
-            Err(error) => {
-                self.fail_identity(error);
-                return;
-            }
-        };
         let entry = ProvisionedEntry {
             id: self.state.reserve_entry_id(index, &self.harness),
             kind: ProvisionedKind::Message {
@@ -754,7 +739,7 @@ impl SettlingEmitter {
         match entry_result {
             Ok(_) => {
                 self.state.record_commit(index, &entry_id);
-                self.state.record_tool_calls(&entry_id, &message);
+                self.state.record_tool_calls(&entry_id, message);
                 // The message is an entry now, so its frames are no longer
                 // progress. Retiring the stream is what stops a crash in a *later*
                 // turn from replaying this one and duplicating it.
@@ -851,21 +836,6 @@ impl SettlingEmitter {
     /// Commit a settled tool result under its MessageStart reservation, which
     /// reuses the ToolStarted result id when an invocation actually started.
     async fn settle_tool_result(&self, index: usize, message: &rpi_ai::types::ToolResultMessage) {
-        let message = match self
-            .harness
-            .transform_message_end(AgentMessage::ToolResult(Box::new(message.clone())))
-            .await
-        {
-            Ok(AgentMessage::ToolResult(message)) => *message,
-            Ok(_) => {
-                self.fail_identity("message_end replacement changed the message role");
-                return;
-            }
-            Err(error) => {
-                self.fail_identity(error);
-                return;
-            }
-        };
         let Some(result_entry_id) = self
             .state
             .reserved_entries

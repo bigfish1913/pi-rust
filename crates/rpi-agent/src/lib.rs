@@ -22,6 +22,7 @@ pub mod error;
 pub mod events;
 pub mod hooks;
 pub mod message;
+pub mod message_end;
 pub mod queue;
 pub mod stream_fn;
 pub mod tool_execution_scope;
