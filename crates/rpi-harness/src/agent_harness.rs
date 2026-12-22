@@ -3657,6 +3657,22 @@ impl AgentHarness {
         Ok(())
     }
 
+    /// Notify native extensions after compaction fails or is aborted.
+    pub(crate) async fn notify_compaction_failed(&self, event: serde_json::Value) {
+        let hooks = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.provider_hooks.clone());
+        let Some(hooks) = hooks.filter(|hooks| hooks.has_execution_hook("session_compact_failed"))
+        else {
+            return;
+        };
+        let _ = hooks
+            .execution_hook("session_compact_failed", event, CancellationToken::new())
+            .await;
+    }
+
     /// Apply a message_end replacement before the settle barrier persists or
     /// forwards the message. The replacement must preserve the message role.
     pub(crate) async fn transform_message_end(
@@ -6872,6 +6888,7 @@ impl AgentHarness {
                                     outcome.clone(),
                                 ));
                                 self.finish_context_writes(&run_id, None).await?;
+                                self.notify_compaction_failed(serde_json::json!({"kind":"session_compact_failed","reason":"manual","errorMessage":match &outcome { CompactionOutcome::Failed { error, .. } => error.message.clone(), _ => "compaction failed".into() },"aborted":false,"willRetry":false,"fromExtension":false})).await;
                                 return Ok(CompactionResult { run_id, outcome });
                             }
                         },
@@ -6958,6 +6975,9 @@ impl AgentHarness {
         if matches!(outcome, CompactionOutcome::Declined { .. }) {
             self.write_operation_finished(&run_id, OperationOutcome::Declined, None)
                 .await?;
+        }
+        if let CompactionOutcome::Failed { error, .. } = &outcome {
+            self.notify_compaction_failed(serde_json::json!({"kind":"session_compact_failed","reason":"manual","errorMessage":error.message,"aborted":signal.is_cancelled(),"willRetry":false,"fromExtension":false})).await;
         }
         self.stage_execution(crate::execution::ExecutionOutcome::Compact(outcome.clone()));
         self.finish_context_writes(&run_id, None).await?;

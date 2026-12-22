@@ -266,3 +266,12 @@ replace it. The replacement must keep the same message role. Invalid JSON,
 role changes, stale registrations and cancellation fail closed and leave the
 run's identity barrier incomplete. The hook never changes tool approval,
 `isError`, output Schema validation, or message ordering.
+
+## session_compact_failed
+
+The `session_compact_failed` execution hook is an observation event emitted by
+the host after a manual compaction failure. Its payload includes `reason`,
+`errorMessage`, `aborted`, `willRetry` and `fromExtension`. The callback result
+is ignored. A failed observer cannot change the compaction outcome or revive a
+cancelled operation. The event is stale-safe and uses the same registration
+lifetime and blocking callback limits as the other execution hooks.

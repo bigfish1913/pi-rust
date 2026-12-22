@@ -57,6 +57,7 @@ pub(crate) extern "C" fn register(
                 | "before_provider_request"
                 | "transform_context"
                 | "message_end"
+                | "session_compact_failed"
                 | "custom_compaction"
         ) && source_name(kind).is_none()
         {
