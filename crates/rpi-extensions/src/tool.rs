@@ -740,6 +740,7 @@ pub struct PluginToolAdapter {
     schema: Tool,
     deferred_schema: Option<Tool>,
     output_schema: Option<rpi_ai::schema::ToolOutputSchema>,
+    annotations: Option<rpi_agent::agent_tool::ToolAnnotations>,
     live_registration: Option<(Arc<crate::LiveToolTable>, i32)>,
     live_owner: Option<u64>,
     metadata: Option<rpi_agent::agent_tool::LiveToolMetadata>,
@@ -770,6 +771,7 @@ impl PluginToolAdapter {
             schema,
             deferred_schema: None,
             output_schema: None,
+            annotations: None,
             label,
             handle,
             live_registration: None,
@@ -788,17 +790,18 @@ impl PluginToolAdapter {
         keepalive: Arc<PluginKeepalive>,
     ) -> Self {
         let mut adapter = Self::new(tool.tool.clone(), tool.handle(), keepalive);
-        if let Some(output) = &tool.output_schema {
-            if matches!(tool.handle().0, ToolSource::Deferred(_)) {
-                adapter.deferred_schema = Some(tool.tool.clone());
-            }
-            let mut parameters = std::mem::take(&mut adapter.schema.parameters).into_value();
-            if let Some(parameters) = parameters.as_object_mut() {
-                parameters.remove(rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY);
-            }
-            adapter.schema.parameters = rpi_ai::types::Schema::new(parameters);
-            adapter.output_schema = Some(output.clone());
+        // Lazy lookup compares the complete registration including private keywords.
+        if matches!(tool.handle().0, ToolSource::Deferred(_)) {
+            adapter.deferred_schema = Some(tool.tool.clone());
         }
+        if let Some(fields) = adapter.schema.parameters.0.as_object_mut() {
+            fields.remove(rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY);
+            fields.remove(rpi_plugin_sdk::TOOL_ANNOTATIONS_KEY);
+            fields.remove(rpi_plugin_sdk::TOOL_SAMPLING_KEY);
+        }
+        adapter.schema.constrained_sampling = tool.contract.sampling.clone();
+        adapter.output_schema = tool.contract.output.clone();
+        adapter.annotations = tool.contract.annotations.clone();
         adapter
     }
 
@@ -899,6 +902,16 @@ impl AgentTool for PluginToolAdapter {
     }
     fn output_schema(&self) -> Option<&rpi_ai::schema::ToolOutputSchema> {
         self.output_schema.as_ref()
+    }
+    fn annotations(&self) -> Option<&rpi_agent::agent_tool::ToolAnnotations> {
+        self.annotations.as_ref()
+    }
+
+    fn preparation_owner(&self) -> Option<u64> {
+        let ToolSource::Native(functions) = self.handle.0 else {
+            return None;
+        };
+        crate::ActionBridge::resolve_handle(functions.runtime_handle?)?.live_tool_owner()
     }
 
     fn label(&self) -> &str {

@@ -110,8 +110,14 @@ impl ToolRegistrySnapshot {
                         item["promptSnippet"] = json!(meta.prompt_snippet);
                         item["promptGuidelines"] = json!(meta.prompt_guidelines);
                     }
+                    if let Some(hints) = t.tool.annotations() {
+                        item["annotations"] = json!(hints);
+                    }
                     if schemas {
                         item["parameters"] = schema.parameters.as_value().clone();
+                        if let Some(output) = t.tool.output_schema() {
+                            item["outputSchema"] = output.definition().clone();
+                        }
                     }
                     item
                 })
