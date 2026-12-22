@@ -815,17 +815,15 @@ fn build_runtime(
 /// Credential-free descriptors for the selected provider. Authentication was
 /// already checked before the common factory created its execution binding.
 pub fn available_catalog(resolved: &ResolvedModel) -> Vec<Model> {
-    let selected_api = &resolved.model.api;
     let selected_provider = &resolved.model.provider;
     let mut seen = std::collections::HashSet::new();
     resolved
         .provider
         .models()
         .iter()
-        // A provider snapshot is expected to be homogeneous, but extension
-        // and gateway providers can expose a broader catalog. The selector
-        // must only offer models the current lane can actually route to.
-        .filter(|m| m.api == *selected_api && m.provider == *selected_provider)
+        // One provider id may route models across multiple wire APIs; the
+        // selected runtime already holds only authenticated routes.
+        .filter(|m| m.provider == *selected_provider)
         .filter(|m| seen.insert((m.api.clone(), m.provider.clone(), m.id.clone())))
         .cloned()
         .collect()
