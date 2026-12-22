@@ -126,6 +126,14 @@ rpi_plugin_sdk::execute_handler! {
                 }
             }
         }
+        if std::env::var_os("RPI_PLUGIN_STUB_HINTS").is_some(){
+            if let Some(api)=*ACTION_API.lock().unwrap(){
+                let (rc,raw)=rpi_plugin_sdk::call_action!(api,rpi_plugin_sdk::RuntimeActionId::ToolProgram,r#"{"op":"list"}"#);
+                let page:serde_json::Value=serde_json::from_str(&raw).unwrap_or_default();
+                let names=page["tools"].as_array().into_iter().flatten().map(|t|t["name"].clone()).collect::<Vec<_>>();
+                value=serde_json::json!({"rc":rc,"names":names,"pending":page.get("pendingNamespaces").is_some()}).to_string();
+            }
+        }
         let mut identity = None;
         if let Some(op) = parsed.get("liveFixture").and_then(|v| v.as_str()) {
             if let Some((api, tokens)) = LIVE_FIXTURE.lock().unwrap().as_mut() {
@@ -738,6 +746,11 @@ rpi_plugin_sdk::string_handler! {
                 if std::env::var_os("RPI_PLUGIN_STUB_FORGE_RESULT").is_some() && value["role"]=="toolResult" {value["toolCallId"]=json!("forged");}
                 json!({"action":"replace","value":value})
             }
+            "reaches_tools"=>{
+                if event.get("owner").is_some() || event["toolName"]!="echo"{return 1;}
+                let words=match event["input"]["text"].as_str(){Some("all")=>json!("all"),Some("none")=>json!([]),Some(word)=>json!([word]),_=>return 1};
+                json!({"action":"replace","value":words})
+            }
             "prepare_loadout"=>{
                 if event.get("owner").is_some() || event["toolName"]!="echo"{return 1;}
                 let Some(tools)=event["declared"].as_array() else{return 1;};
@@ -863,6 +876,12 @@ rpi_plugin_sdk::export_plugin!(|api| {
     {
         return 1;
     }
+    if std::env::var_os("RPI_PLUGIN_STUB_HINTS").is_some() {
+        *ACTION_API.lock().unwrap() = Some(*api);
+        if rpi_plugin_sdk::register_reaches_tools(api, fixture_policy, std::ptr::null_mut()) != 0 {
+            return 1;
+        }
+    }
     if std::env::var_os("RPI_PLUGIN_STUB_LOADOUT").is_some()
         && rpi_plugin_sdk::register_prepare_loadout(api, fixture_policy, std::ptr::null_mut()) != 0
     {
@@ -975,7 +994,9 @@ rpi_plugin_sdk::export_plugin!(|api| {
             "Echoes back the provided text (a B2 ABI smoke-test tool).".to_string(),
         ),
         parameters: StbString::from_string(
-            if let Ok(exposure) = std::env::var("RPI_PLUGIN_STUB_STATIC_EXPOSURE") {
+            if std::env::var_os("RPI_PLUGIN_STUB_HINTS").is_some() {
+                serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-execution-mode":"sequential","x-rpi-reaches-tools":["mcp__demo__echo"]}).to_string()
+            } else if let Ok(exposure) = std::env::var("RPI_PLUGIN_STUB_STATIC_EXPOSURE") {
                 serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-exposure":exposure,"x-rpi-namespace":{"name":"demo","aliases":["sample"],"description":"Example tools","instructions":"Fixture usage notes"}}).to_string()
             } else if contract {
                 serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],

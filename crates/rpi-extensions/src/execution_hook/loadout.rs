@@ -19,6 +19,21 @@ impl ExtensionSession {
         grants: Vec<LoadoutGrant>,
         context: ToolCallContext,
     ) -> Result<(), String> {
+        self.activate_tool_route("prepare_loadout", grants, context)
+    }
+    pub fn activate_tool_discovery(
+        &self,
+        grants: Vec<LoadoutGrant>,
+        context: ToolCallContext,
+    ) -> Result<(), String> {
+        self.activate_tool_route("reaches_tools", grants, context)
+    }
+    fn activate_tool_route(
+        &self,
+        kind: &str,
+        grants: Vec<LoadoutGrant>,
+        context: ToolCallContext,
+    ) -> Result<(), String> {
         let Some(snapshot) = self.snapshot() else {
             return Ok(());
         };
@@ -46,19 +61,22 @@ impl ExtensionSession {
             if let Some(hook) = snapshot
                 .tool_hooks
                 .iter()
-                .find(|h| h.kind == "prepare_loadout" && h.owner == owner)
+                .find(|h| h.kind == kind && h.owner == owner)
             {
                 routes.push((owner, grant.tool, hook.handler));
             }
         }
-        snapshot
-            .loadout_grants
-            .set(LoadoutGrants {
-                routes,
-                context,
-                live: self.live_tools(),
-            })
-            .map_err(|_| "loadout policy already installed".into())
+        let slot = if kind == "reaches_tools" {
+            &snapshot.discovery_grants
+        } else {
+            &snapshot.loadout_grants
+        };
+        slot.set(LoadoutGrants {
+            routes,
+            context,
+            live: self.live_tools(),
+        })
+        .map_err(|_| "loadout policy already installed".into())
     }
 }
 impl LoadoutGrants {
@@ -78,6 +96,13 @@ impl LoadoutGrants {
                     && event["toolName"].as_str() == Some(name.as_str())
             })
             .map(|(_, _, h)| *h)
+    }
+    pub(super) fn bind_pending(&self) {
+        if let (Some(program), Some(table)) =
+            (rpi_agent::tool_program::current(), self.live.clone())
+        {
+            program.capture_pending_hints(Arc::new(move || table.pending_snapshot()));
+        }
     }
     pub(super) fn binding(&self) -> Option<(String, u64)> {
         self.context.event_session()

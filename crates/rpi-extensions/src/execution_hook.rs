@@ -47,6 +47,7 @@ pub(crate) extern "C" fn register(
                 | "agent_before_settle"
                 | "prepare_loadout"
                 | "message_end_input"
+                | "reaches_tools"
         ) {
             return tool_hooks::register(
                 kind,
@@ -111,6 +112,10 @@ impl RegistrySnapshot {
 
     pub fn has_execution_hook(&self, kind: &str) -> bool {
         match kind {
+            "reaches_tools" => self
+                .discovery_grants
+                .get()
+                .is_some_and(LoadoutGrants::active),
             "prepare_loadout" => self.loadout_grants.get().is_some_and(LoadoutGrants::active),
             "message_end_input" => self.input_grants.get().is_some_and(BoundaryGrants::active),
             "agent_before_settle" => self
@@ -176,6 +181,16 @@ pub(crate) async fn apply(
     if !tool_hooks::matches(&snapshot, kind, &event) {
         return Ok(None);
     }
+    if kind == "reaches_tools" {
+        let Some(grants) = snapshot
+            .discovery_grants
+            .get()
+            .filter(|g| g.handler(&event).is_some())
+        else {
+            return Ok(None);
+        };
+        grants.bind_pending();
+    }
     if kind == "prepare_loadout"
         && snapshot
             .loadout_grants
@@ -195,7 +210,12 @@ pub(crate) async fn apply(
     let slot = SLOTS
         .try_acquire()
         .map_err(|_| "execution hook capacity exhausted")?;
-    let binding = if kind == "prepare_loadout" {
+    let binding = if kind == "reaches_tools" {
+        snapshot
+            .discovery_grants
+            .get()
+            .and_then(LoadoutGrants::binding)
+    } else if kind == "prepare_loadout" {
         snapshot
             .loadout_grants
             .get()
@@ -216,6 +236,13 @@ pub(crate) async fn apply(
     let task = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let _keepalive = keepalive;
+        if kind == "reaches_tools" {
+            return snapshot
+                .discovery_grants
+                .get()
+                .ok_or("discovery unavailable")?
+                .apply(&snapshot, &worker_cancel, event, binding);
+        }
         if kind == "prepare_loadout" {
             return snapshot
                 .loadout_grants

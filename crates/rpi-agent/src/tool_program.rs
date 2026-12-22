@@ -339,7 +339,7 @@ impl ToolProgram {
                 }
                 Ok(json!({"namespace":namespace}))
             }
-            "wait_namespace" => self.wait_namespace(&args).await,
+            "wait_namespace" if self.code_entry => self.wait_namespace(&args).await,
             "read_result" => self.read_result(&args),
             "measure_result_content" => self.measure_result_content(&args),
             "release_result" => self.release_result(&args),
