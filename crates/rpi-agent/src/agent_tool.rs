@@ -139,15 +139,6 @@ impl ToolNamespace {
             .aliases
             .iter()
             .any(|alias| alias == &self.name || !seen.insert(alias))
-        if self.aliases.iter().any(|alias| alias == &self.name)
-            || self.aliases.windows(2).any(|pair| pair[0] == pair[1])
-        if self.aliases.iter().any(|alias| alias == &self.name)
-            || self
-                .aliases
-                .iter()
-                .enumerate()
-                .any(|(i, a)| self.aliases[..i].contains(a))
->>>>>>> theirs
         {
             return Err("duplicate tool namespace alias".into());
         }
@@ -187,15 +178,6 @@ impl ToolLoadout {
                             LiveToolExposure::CodeMode | LiveToolExposure::Deferred
                         ))
             })
-            .filter(|tool| !tool.hidden() && !tool.model_only())
-            .filter(|tool| {
-                active.contains(&tool.schema().name)
-                    && tool.is_current()
-                    && !tool.hidden()
-                    && !tool.model_only()
-                    && tool.exposure() != LiveToolExposure::Deferred
-            })
->>>>>>> theirs
             .cloned()
             .collect();
         let declared = tools
