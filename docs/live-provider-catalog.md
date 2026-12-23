@@ -47,8 +47,10 @@ slot is appended to the end of `PluginApi`; older hosts return
 
 A plugin may only replace catalogs for provider ids its own registration
 registered, and a declaration alone is not enough: the same plugin must have
-registered the provider implementation. The static manifest's auth policy
-(`requiresAuth`, `apiKeyEnv`) is retained; only `models` is replaced.
+registered the provider implementation. When more than one plugin registers
+routes for the same provider id, only the first implementation's plugin owns
+the shared catalog. The static manifest's auth policy (`requiresAuth`,
+`apiKeyEnv`) is retained; only `models` is replaced.
 
 ## Runtime behavior
 

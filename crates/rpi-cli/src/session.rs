@@ -1796,6 +1796,7 @@ pub async fn build_prepared(
         applied: Mutex::new(applied),
     });
     let catalog = Arc::new(std::sync::RwLock::new(catalog));
+    let models_json_cache = Arc::new(std::sync::Mutex::new(models_json_snapshot(home)));
     let provider_refresher = Arc::new(ProviderCatalogRefresher {
         extension_session: Arc::clone(&extension_session_cell),
         harness_cell: Arc::clone(&harness_cell),
@@ -1807,6 +1808,7 @@ pub async fn build_prepared(
         cwd: cwd.to_path_buf(),
         project_trusted,
         resolved_model: resolved.model.clone(),
+        models_json_cache: Arc::clone(&models_json_cache),
         runtime: runtime.clone(),
         running: tokio::sync::Mutex::new(()),
     });
@@ -1841,7 +1843,7 @@ pub async fn build_prepared(
         args: reload_args,
         home: home.clone(),
         resolved_model: resolved.model.clone(),
-        models_json_snapshot: Arc::new(std::sync::Mutex::new(models_json_snapshot(home))),
+        models_json_snapshot: Arc::clone(&models_json_cache),
         broadcast: broadcast_for_context,
         mailbox: reload_mailbox,
         ui_dialog: ui_dialog_mailbox,
@@ -1981,6 +1983,7 @@ pub(crate) struct ProviderCatalogRefresher {
     cwd: PathBuf,
     project_trusted: bool,
     resolved_model: rpi_ai::Model,
+    models_json_cache: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
     runtime: tokio::runtime::Handle,
     running: tokio::sync::Mutex<()>,
 }
@@ -2007,6 +2010,7 @@ impl ProviderCatalogRefresher {
                 args.base_url = None;
             }
         }
+        let current_models_json = models_json_snapshot(&self.home);
         let resolved = crate::provider::resolve_with_extensions_for_api(
             &self.home,
             &args,
@@ -2040,6 +2044,10 @@ impl ProviderCatalogRefresher {
             .catalog
             .write()
             .unwrap_or_else(|error| error.into_inner()) = catalog.clone();
+        *self
+            .models_json_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = current_models_json;
         Ok(catalog.len())
     }
 }
