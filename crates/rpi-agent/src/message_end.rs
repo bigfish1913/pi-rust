@@ -36,7 +36,7 @@ pub(crate) async fn apply(config: &AgentLoopConfig, message: &mut AgentMessage) 
     let Some(hooks) = config
         .provider_hooks
         .as_ref()
-        .filter(|h| h.has_execution_hook("message_end"))
+        .filter(|h| h.has_execution_hook("message_end_edit"))
     else {
         return;
     };
@@ -48,8 +48,8 @@ pub(crate) async fn apply(config: &AgentLoopConfig, message: &mut AgentMessage) 
     };
     let result = hooks
         .execution_hook(
-            "message_end",
-            json!({"kind":"message_end","message":original}),
+            "message_end_edit",
+            json!({"kind":"message_end","sessionId":config.session_id,"message":original}),
             config.signal.child_token(),
         )
         .await;
