@@ -2386,6 +2386,16 @@ pub fn register_message_end(
     register_execution_hook(api, "message_end_edit", handler, data)
 }
 
+/// Register a settlement boundary callback. Requires a separate user grant.
+/// Return a replacement object containing `entries` and/or `continue`.
+pub fn register_agent_before_settle(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "agent_before_settle", handler, data)
+}
+
 /// Register one user-granted error/usage transformer. Only fields authorized by
 /// `plugin-tool-outcomes.json` appear in `value` and may be replaced. Legacy
 /// tool-result observers and transformations receive no new authority.

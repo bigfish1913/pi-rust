@@ -8,7 +8,7 @@ use std::{ffi::c_void, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 mod boundary;
-pub(crate) use boundary::GeneratedEditGrant;
+pub(crate) use boundary::{BoundaryGrants, GeneratedEditGrant};
 mod tool_hooks;
 pub use tool_hooks::ToolOutcomeGrant;
 pub(crate) use tool_hooks::{OutcomeGrants, ToolHook};
@@ -39,7 +39,7 @@ pub(crate) extern "C" fn register(
         let kind = unsafe { kind.as_str() };
         if matches!(
             kind,
-            "prepare_arguments" | "tool_outcome" | "message_end_edit"
+            "prepare_arguments" | "tool_outcome" | "message_end_edit" | "agent_before_settle"
         ) {
             return tool_hooks::register(
                 kind,
@@ -105,6 +105,10 @@ impl RegistrySnapshot {
             "message_end_edit" => self
                 .generated_edit_grant()
                 .is_some_and(GeneratedEditGrant::active),
+            "agent_before_settle" => self
+                .boundary_grants
+                .get()
+                .is_some_and(BoundaryGrants::active),
             "prepare_arguments" => self.tool_hooks.iter().any(|h| h.kind == kind),
             "tool_outcome" => self.outcome_grants.get().is_some_and(|g| !g.is_empty()),
             _ => self
@@ -178,6 +182,11 @@ pub(crate) async fn apply(
         snapshot
             .generated_edit_grant()
             .and_then(GeneratedEditGrant::binding)
+    } else if kind == "agent_before_settle" {
+        snapshot
+            .boundary_grants
+            .get()
+            .and_then(BoundaryGrants::binding)
     } else {
         tool_hooks::binding(&snapshot, kind)
     };
@@ -188,6 +197,13 @@ pub(crate) async fn apply(
             return snapshot
                 .generated_edit_grant()
                 .ok_or("generated editor unavailable")?
+                .apply(&snapshot, &worker_cancel, event, binding);
+        }
+        if kind == "agent_before_settle" {
+            return snapshot
+                .boundary_grants
+                .get()
+                .ok_or("boundary unavailable")?
                 .apply(&snapshot, &worker_cancel, event, binding);
         }
         if matches!(kind, "prepare_arguments" | "tool_outcome") {
