@@ -2376,6 +2376,16 @@ pub fn register_prepare_arguments(
     register_execution_hook(api, "prepare_arguments", handler, data)
 }
 
+/// Register an editor for unsigned generated assistant and tool-result text.
+/// Requires plugin-generated-edits.json on hosts supporting scoped edits.
+pub fn register_message_end(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "message_end_edit", handler, data)
+}
+
 /// Register one user-granted error/usage transformer. Only fields authorized by
 /// `plugin-tool-outcomes.json` appear in `value` and may be replaced. Legacy
 /// tool-result observers and transformations receive no new authority.
