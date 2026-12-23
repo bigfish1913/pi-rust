@@ -1,6 +1,6 @@
 //! File, trust and native-extension adapters for the shared model runtime.
 use crate::{config, settings};
-use rpi_ai::{Model, ThinkingLevel};
+use rpi_ai::{Api, Model, ThinkingLevel};
 use rpi_runtime::provider::RuntimeFactories;
 pub use rpi_runtime::provider::{
     authenticated_catalog, available_catalog, ResolveError, ResolvedModel, ANTHROPIC_API_KEY_ENV,
@@ -50,6 +50,7 @@ fn resolve_with_factories(
     provider: Option<&str>,
     model: Option<&str>,
     thinking: Option<ThinkingLevel>,
+    api: Option<&Api>,
     api_key: Option<&str>,
     base_url: Option<&str>,
     settings: settings::Settings,
@@ -65,6 +66,7 @@ fn resolve_with_factories(
             provider,
             model,
             thinking,
+            api: api.cloned(),
             api_key,
             base_url,
             ..Default::default()
@@ -134,6 +136,7 @@ fn resolve_with_settings(
         cli_provider,
         cli_model,
         cli_thinking,
+        None,
         cli_api_key,
         cli_base_url,
         settings,
@@ -148,12 +151,25 @@ pub fn resolve_with_extensions(
     trusted: bool,
     session: &rpi_extensions::ExtensionSession,
 ) -> Result<ResolvedModel, ResolveError> {
+    resolve_with_extensions_for_api(home, args, cwd, trusted, session, None)
+}
+
+/// Resolve with an optional wire API disambiguator for multi-API provider ids.
+pub(crate) fn resolve_with_extensions_for_api(
+    home: &config::AgentHome,
+    args: &crate::args::Args,
+    cwd: &std::path::Path,
+    trusted: bool,
+    session: &rpi_extensions::ExtensionSession,
+    api: Option<&Api>,
+) -> Result<ResolvedModel, ResolveError> {
     let settings = home.effective_model_settings(cwd, trusted)?;
     resolve_with_factories(
         home,
         args.provider.as_deref(),
         args.model.as_deref(),
         args.thinking,
+        api,
         args.api_key.as_deref(),
         args.base_url.as_deref(),
         settings,
