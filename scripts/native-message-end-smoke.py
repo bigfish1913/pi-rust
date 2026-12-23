@@ -49,7 +49,11 @@ class Host(resource.Host):
                 self.ends.append(frame['message'])
 
 
-def exercise(args, root, server, forge):
+def exercise(args, root, server, mode):
+    forge = mode == 'forge'
+    inputs = mode in ('both', 'input')
+    generated = mode in ('both', 'forge')
+    log = root / 'generated.log'
     server.requests = []
     (root / 'workspace').mkdir()
     agent = root / 'agent'
@@ -58,7 +62,8 @@ def exercise(args, root, server, forge):
                 'apiKey': 'offline-fixture', 'models': [{'id': 'local', 'name': 'local'}]}
     (agent / 'models.json').write_text(json.dumps({'providers': {'fixture': provider}}), encoding='utf-8')
     env = dict(PATH=os.environ['PATH'], HOME=str(root), TMPDIR=str(root),
-               RPI_CODING_AGENT_DIR=str(agent), RPI_PLUGIN_STUB_MESSAGE_END='1')
+               RPI_CODING_AGENT_DIR=str(agent), RPI_PLUGIN_STUB_GENERATED_LOG=str(log),
+               RPI_PLUGIN_STUB_MESSAGE_END='1', RPI_PLUGIN_STUB_INPUT_END='1')
     if forge:
         env['RPI_PLUGIN_STUB_FORGE_RESULT'] = '1'
     sessions = root / 'sessions'
@@ -69,22 +74,61 @@ def exercise(args, root, server, forge):
     host = Host(command, root, env, timeout=20)
     try:
         host.wait(lambda msg: msg['type'] == 'ready')
+        policy = agent / 'plugin-input-edits.json'
+        output = agent / 'plugin-generated-edits.json'
+        plugin = str(args.plugin.resolve(strict=True))
+        if inputs:
+            policy.write_text(json.dumps([plugin]))
+        if generated:
+            output.write_text(json.dumps([plugin]))
+        elif mode == 'foreign':
+            output.write_text(json.dumps([str(root / 'other')]))
+        elif mode == 'invalid':
+            output.write_text(json.dumps([plugin, 'relative']))
+        if mode != 'none':
+            host.call('reload_resources')
+        if inputs:
+            host.call('queue_message', message='next', deliverAs='nextTurn')
         host.call('prompt', message='run')
         host.settlement()
+        if generated:
+            assert [json.loads(line) for line in log.read_text().splitlines()] == ['assistant', 'tool_result', 'assistant']
+            output.unlink()
+            host.call('reload_resources')
+            host.call('prompt', message='revoked')
+            host.settlement()
+            assert len(log.read_text().splitlines()) == 3
+        else:
+            assert not log.exists(), mode
+        if inputs:
+            policy.unlink()
+            host.call('reload_resources')
+            host.call('prompt', message='input revoked')
+            host.settlement()
         history = host.call('get_messages')['messages']
         host.call('stop')
         host.exit_ok()
     finally:
         host.close()
-    result = 'echo: test' if forge else 'edited echo: test'
-    expected = ['run', 'edited calling', result, 'edited finished']
+    result = 'edited echo: test' if generated and not forge else 'echo: test'
+    prompts = ['edited next', 'edited run'] if inputs else ['run']
+    calling = 'edited calling' if generated else 'calling'
+    replies = [calling, result, 'edited finished' if generated else 'finished']
+    expected = prompts + replies
+    if generated:
+        expected += ['edited revoked' if inputs else 'revoked', 'finished']
+    if inputs:
+        expected += ['input revoked', 'finished']
     assert [resource.text(m['content']) for m in history] == expected, history
-    assert [resource.text(m['content']) for m in host.ends] == expected[1:], host.ends
-    for tool in [history[2], host.ends[1]]:
+    delivery = ['edited next'] if inputs else []
+    assert [resource.text(m['content']) for m in host.ends] == delivery + replies + ['finished'] * (inputs + generated), host.ends
+    for tool in [history[len(prompts) + 1], host.ends[len(delivery) + 1]]:
         assert tool['toolCallId'] == 'original' and not tool['isError'], tool
-    _, follow_up = server.requests
+    assert len(server.requests) == 2 + inputs + generated
+    follow_up = server.requests[1]
+    assert [resource.text(m['content']) for m in server.requests[0] if m['role'] == 'user'] == prompts
     assert resource.text(follow_up[-1]['content']) == result, follow_up
-    assert resource.text(follow_up[-2]['content']) == 'edited calling', follow_up
+    assert resource.text(follow_up[-2]['content']) == calling, follow_up
     assert follow_up[-1]['tool_call_id'] == 'original'
     saved = [json.loads(line) for path in sessions.rglob('*.jsonl')
              for line in path.read_text(encoding='utf-8').splitlines() if '"type":"message"' in line]
@@ -101,10 +145,11 @@ if __name__ == '__main__':
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            for forge in (False, True):
+            for mode in ('none', 'foreign', 'invalid', 'forge'):
                 with tempfile.TemporaryDirectory() as tmp:
-                    exercise(args, Path(tmp).resolve(), server, forge)
+                    exercise(args, Path(tmp).resolve(), server, mode)
+                    print("PASS message_end", mode)
         finally:
             server.shutdown()
             thread.join(timeout=5)
-    print('PASS message_end parity and forged identity rejection')
+    print('PASS message_end parity, isolated grants, revocation and forged identity rejection')

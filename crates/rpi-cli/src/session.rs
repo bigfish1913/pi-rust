@@ -3641,6 +3641,11 @@ fn activate_plugin_routes(
         {
             warnings.push(format!("warning: plugin-usage.json: {e}"));
         }
+        if let Err(e) = load_plugin_routes(home, "plugin-generated-edits.json")
+            .and_then(|grants| session.activate_generated_edits(grants, context.clone()))
+        {
+            warnings.push(format!("warning: plugin-generated-edits.json: {e}"));
+        }
         if let Err(e) = load_plugin_routes(home, "plugin-tool-outcomes.json")
             .and_then(|grants| session.activate_tool_outcomes(&grants, context.clone()))
         {

@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 use std::{ffi::c_void, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+mod boundary;
+pub(crate) use boundary::GeneratedEditGrant;
 mod tool_hooks;
 pub use tool_hooks::ToolOutcomeGrant;
 pub(crate) use tool_hooks::{OutcomeGrants, ToolHook};
@@ -35,7 +37,10 @@ pub(crate) extern "C" fn register(
         }
         // SAFETY: registration lends a valid UTF-8 name for this call.
         let kind = unsafe { kind.as_str() };
-        if matches!(kind, "prepare_arguments" | "tool_outcome") {
+        if matches!(
+            kind,
+            "prepare_arguments" | "tool_outcome" | "message_end_edit"
+        ) {
             return tool_hooks::register(
                 kind,
                 JsonTransformHandler {
@@ -97,6 +102,9 @@ impl RegistrySnapshot {
 
     pub fn has_execution_hook(&self, kind: &str) -> bool {
         match kind {
+            "message_end_edit" => self
+                .generated_edit_grant()
+                .is_some_and(GeneratedEditGrant::active),
             "prepare_arguments" => self.tool_hooks.iter().any(|h| h.kind == kind),
             "tool_outcome" => self.outcome_grants.get().is_some_and(|g| !g.is_empty()),
             _ => self
@@ -166,10 +174,22 @@ pub(crate) async fn apply(
     let slot = SLOTS
         .try_acquire()
         .map_err(|_| "execution hook capacity exhausted")?;
-    let binding = tool_hooks::binding(&snapshot, kind);
+    let binding = if kind == "message_end_edit" {
+        snapshot
+            .generated_edit_grant()
+            .and_then(GeneratedEditGrant::binding)
+    } else {
+        tool_hooks::binding(&snapshot, kind)
+    };
     let task = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let _keepalive = keepalive;
+        if kind == "message_end_edit" {
+            return snapshot
+                .generated_edit_grant()
+                .ok_or("generated editor unavailable")?
+                .apply(&snapshot, &worker_cancel, event, binding);
+        }
         if matches!(kind, "prepare_arguments" | "tool_outcome") {
             return tool_hooks::apply(&snapshot, &worker_cancel, kind, event, binding);
         }

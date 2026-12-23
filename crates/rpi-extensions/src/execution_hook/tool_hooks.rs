@@ -9,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone)]
 pub(crate) struct ToolHook {
     pub kind: String,
-    owner: u64,
-    handler: JsonTransformHandler,
+    pub(super) owner: u64,
+    pub(super) handler: JsonTransformHandler,
 }
 
 pub(super) fn register(kind: &str, handler: JsonTransformHandler) -> i32 {
