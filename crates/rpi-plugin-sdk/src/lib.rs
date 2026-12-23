@@ -2376,6 +2376,16 @@ pub fn register_prepare_arguments(
     register_execution_hook(api, "prepare_arguments", handler, data)
 }
 
+/// Register a provider declaration callback. The host binds this callback to
+/// the granted tool and ignores changes outside the original declarations.
+pub fn register_prepare_loadout(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "prepare_loadout", handler, data)
+}
+
 /// Register an editor for unsigned generated assistant and tool-result text.
 /// Requires plugin-generated-edits.json on hosts supporting scoped edits.
 pub fn register_message_end(

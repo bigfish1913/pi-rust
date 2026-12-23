@@ -21,6 +21,7 @@ pub(crate) mod clock;
 pub mod error;
 pub mod events;
 pub mod hooks;
+mod loadout;
 pub mod message;
 pub mod message_end;
 pub mod queue;

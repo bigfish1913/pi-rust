@@ -735,6 +735,13 @@ rpi_plugin_sdk::string_handler! {
                 if std::env::var_os("RPI_PLUGIN_STUB_FORGE_RESULT").is_some() && value["role"]=="toolResult" {value["toolCallId"]=json!("forged");}
                 json!({"action":"replace","value":value})
             }
+            "prepare_loadout"=>{
+                if event.get("owner").is_some() || event["toolName"]!="echo"{return 1;}
+                let Some(tools)=event["declared"].as_array() else{return 1;};
+                if !tools.iter().any(|t|t["name"]=="echo"){return 1;}
+                let hidden=if std::env::var_os("RPI_PLUGIN_STUB_BAD_LOADOUT").is_some(){"unregistered"}else{"read"};
+                json!({"action":"replace","value":{"descriptions":{"echo":"runtime echo declaration"},"hiddenDeclarations":[hidden]}})
+            }
             "agent_before_settle"=>{
                 use std::io::Write;
                 let path=std::env::var_os("RPI_PLUGIN_STUB_BOUNDARY_LOG").unwrap();
@@ -850,6 +857,11 @@ rpi_plugin_sdk::export_plugin!(|api| {
             != 0
             || rpi_plugin_sdk::register_tool_outcome(api, transform_echo, std::ptr::null_mut())
                 != 0)
+    {
+        return 1;
+    }
+    if std::env::var_os("RPI_PLUGIN_STUB_LOADOUT").is_some()
+        && rpi_plugin_sdk::register_prepare_loadout(api, fixture_policy, std::ptr::null_mut()) != 0
     {
         return 1;
     }

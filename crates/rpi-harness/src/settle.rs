@@ -1237,6 +1237,10 @@ impl SettlingEmitter {
 }
 
 impl AgentEmitter for SettlingEmitter {
+    fn loadout_registry(&self) -> Option<(Vec<Arc<dyn rpi_agent::AgentTool>>, bool)> {
+        let snapshot = self.harness.tool_registry_snapshot().ok()?;
+        Some((snapshot.loadout.registered, snapshot.follows_registry))
+    }
     fn tool_program_observer(
         &self,
     ) -> Option<Arc<dyn rpi_agent::tool_program_observation::ToolProgramObserver>> {
