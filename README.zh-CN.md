@@ -451,7 +451,7 @@ export_plugin!(|api| {
 
 `rpi --host [area]` 在每个区域的同一个 Host 进程中运行多个独立的智能体会话。各会话共用运行时和允许共享的原生插件映像，各自拥有独立的工作区、对话和取消控制。支持交互式 TUI、stdio RPC 和 `rpi --host [area] --mini "prompt"` 单次运行。关闭客户端后，对应会话结束，Host 继续运行。
 
-`default` 区域使用普通会话存储。其他区域默认使用 agent 目录下的 `local-host-v1/area-<name>/sessions`，也可以显式指定会话目录。命名区域可设置 `maxAgents`（默认 32，范围 1–256）和 `idleTimeoutSeconds`（默认 0，关闭）。
+`default` 区域使用普通会话存储。其他区域默认使用 agent 目录下的 `local-host-v1/area-<name>/sessions`，也可以显式指定会话目录。命名区域可设置 `maxAgents`（默认 32，范围 1–256）和 `idleTimeoutSeconds`（默认 900 秒，设为 0 时关闭）。
 
 原生扩展在 Host 进程内运行，需要使用会话提供的工作目录，并在会话结束时释放资源。原生崩溃或资源泄漏可能影响同一区域的其他会话。需要进程隔离时可单独启动 `rpi`。升级后，等已有会话结束再重启对应区域的 Host，即可使用新实现。
 

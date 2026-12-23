@@ -582,7 +582,7 @@ one-shot request. Closing a client ends its session and leaves the Host running.
 The `default` area uses ordinary Session storage. Other areas use
 `local-host-v1/area-<name>/sessions` under the agent home unless an explicit
 Session directory is supplied. A named area can set `maxAgents` (default 32,
-range 1–256) and `idleTimeoutSeconds` (default 0, disabled).
+range 1–256) and `idleTimeoutSeconds` (default 900 seconds, 0 disables).
 
 Native extensions run inside the Host. They must use the session workspace and
 release resources on shutdown. A native crash or a leaked resource can affect
