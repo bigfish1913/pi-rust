@@ -1138,7 +1138,11 @@ impl ExtensionRegistry {
             {
                 continue;
             }
-            if !self.provider_manifests.contains_key(&p.provider_id) {
+            let first_for_id = !self
+                .providers
+                .iter()
+                .any(|x| x.provider_id == p.provider_id);
+            if first_for_id && !self.provider_manifests.contains_key(&p.provider_id) {
                 if let Some(manifest) = other.provider_manifests.remove(&p.provider_id) {
                     self.provider_manifests
                         .insert(p.provider_id.clone(), manifest);
@@ -1788,6 +1792,19 @@ mod provider_manifest_tests {
         let snapshot = registry.snapshot();
         assert_eq!(snapshot.providers().len(), 2);
         assert!(snapshot.providers().iter().all(|p| p.stream_fn.is_some()));
+    }
+
+    #[test]
+    fn absorb_does_not_adopt_a_manifest_for_an_existing_implementer() {
+        let mut first = ExtensionRegistry::new();
+        first.register_provider(record_for("openai-completions"));
+        let mut second = ExtensionRegistry::new();
+        assert!(second.apply_declaration_json(&declaration("package", "second")));
+        second.register_provider(record_for("anthropic-messages"));
+        first.absorb(second);
+        let snapshot = first.snapshot();
+        assert_eq!(snapshot.providers().len(), 2);
+        assert!(snapshot.provider_manifest("package").is_none());
     }
 
     #[test]
