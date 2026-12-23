@@ -6259,6 +6259,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result["models"], 2);
+        assert_eq!(
+            *context.models_json_snapshot.lock().unwrap(),
+            models_json_snapshot(&home)
+        );
         assert!(context
             .catalog
             .read()
