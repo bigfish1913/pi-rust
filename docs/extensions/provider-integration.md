@@ -252,6 +252,9 @@ factory 优先于内置 API factory，两者使用同一 `ConfiguredProvider` �
 当前 package 消失或无法重新解析时，重载失败并保留旧会话；不能静默转交给另一个协议。
 移除前先切换到其他模型。完整重载涉及多个对象，尚不保证全会话的原子代次切换。
 
+插件可在运行中通过 `update_provider_catalog` 替换自有 provider 声明的模型目录，
+无需重载扩展，详见 [Live provider catalog](../live-provider-catalog.md)。
+
 迁移旧插件时，保留已有 provider ID 与 wire model ID，补齐目录和认证声明；将供应商
 环境变量读取移交宿主，运行时改用请求参数。不要依赖公开模型的 `headers` 携带 token。
 

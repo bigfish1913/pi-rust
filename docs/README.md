@@ -17,6 +17,7 @@
 | 启动、会话与关闭事件 | [扩展生命周期](extensions/lifecycle.md) |
 | 子 agent 配置继承、权限与生命周期 | [宿主管理的子 agent](extensions/subagents.md) |
 | 发布包与本地资源快照 | [资源管理](local-resource-management.md) |
+| 运行时更新 provider 模型目录 | [Live provider catalog](live-provider-catalog.md) |
 | Native RPC 精确启动资源、工具与观测（Stage A） | [Resource selection RPC](resource-selection-rpc.md) |
 | 无头服务端与远程 TUI | [远程模式](remote/user-guide.md) |
 | Agent 与扩展调试 | [Rust 调试指南](debugging/rust-debugging.md) |
