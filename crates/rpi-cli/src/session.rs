@@ -3646,10 +3646,10 @@ fn activate_plugin_routes(
         {
             warnings.push(format!("warning: plugin-generated-edits.json: {e}"));
         }
-        if let Err(e) = load_plugin_routes(home, "plugin-tool-outcomes.json")
-            .and_then(|grants| session.activate_tool_outcomes(&grants, context.clone()))
+        if let Err(e) = load_plugin_routes(home, "plugin-before-settle.json")
+            .and_then(|grants| session.activate_before_settle(grants, context.clone()))
         {
-            warnings.push(format!("warning: plugin-tool-outcomes.json: {e}"));
+            warnings.push(format!("warning: plugin-before-settle.json: {e}"));
         }
         if let Err(e) = load_plugin_routes(home, "plugin-tool-outcomes.json")
             .and_then(|grants| session.activate_tool_outcomes(&grants, context.clone()))
