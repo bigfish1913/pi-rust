@@ -1996,7 +1996,9 @@ impl ProviderCatalogRefresher {
             .map_err(|_| "extension session lock poisoned".to_string())?
             .clone();
         let mut args = self.args.clone();
+        let mut current_api = None;
         if let Ok(current) = harness.lane("main").get_model().await {
+            current_api = Some(current.api.clone());
             args.provider = Some(current.provider.clone());
             args.model = Some(current.id);
             if current.provider != self.resolved_model.provider {
@@ -2004,12 +2006,13 @@ impl ProviderCatalogRefresher {
                 args.base_url = None;
             }
         }
-        let resolved = crate::provider::resolve_with_extensions(
+        let resolved = crate::provider::resolve_with_extensions_for_api(
             &self.home,
             &args,
             &self.cwd,
             self.project_trusted,
             &session,
+            current_api.as_ref(),
         )
         .map_err(|error| error.to_string())?;
         let models = build_models_with_extensions_for_reload(
