@@ -8,6 +8,11 @@ on:
       - 'crates/rpi-extensions/**'
       - 'crates/rpi-harness/**'
       - 'crates/rpi-cli/src/extensions_actions.rs'
+      - 'crates/rpi-cli/src/session.rs'
+      - 'examples/plugin-stub/**'
+      - 'scripts/native-before-settle-smoke.py'
+      - 'scripts/native-context-smoke.py'
+      - 'scripts/native-message-end-smoke.py'
       - 'scripts/codemode-smoke.py'
       - 'scripts/fixtures/codemode-parity/**'
       - 'docs/extensions/tool-program.md'
@@ -51,5 +56,12 @@ jobs:
         run: cargo build --locked --manifest-path scripts/fixtures/codemode-parity/Cargo.toml --target-dir target/codemode-parity-fixture
       - name: Check CLI binding
         run: cargo check --locked -p rpi-cli
+      - name: Exercise lifecycle hooks through the CLI and a native plugin
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked -p rpi-cli -p plugin-stub
+          for hook in before-settle context message-end; do
+            python3 -B "scripts/native-$hook-smoke.py" target/debug/rpi target/debug/libplugin_stub.so
+          done
       - name: Check native smoke syntax (not native qualification)
         run: python -c "import ast,pathlib; ast.parse(pathlib.Path('scripts/codemode-smoke.py').read_text(encoding='utf-8'))"
