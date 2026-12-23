@@ -182,24 +182,15 @@ fn factories_from_session(session: &rpi_extensions::ExtensionSession) -> Runtime
     if let Some(refresher) = crate::auth::PackageOAuthRefresher::new(session) {
         factories.set_oauth_refresher(Arc::new(refresher));
     }
-    if let Some(snapshot) = session.snapshot() {
+    if session.snapshot().is_some() {
         for manifest in manifests_from_session(session) {
             factories.declare(declaration(&manifest));
         }
-        for provider in rpi_extensions::PluggableProvider::from_session(
+        for (provider, api) in rpi_extensions::PluggableProvider::from_session_with_apis(
             session,
             tokio::runtime::Handle::current(),
         ) {
-            if let Some(record) = snapshot
-                .providers()
-                .iter()
-                .find(|record| record.provider_id == provider.id())
-            {
-                let api =
-                    serde_json::from_value(serde_json::Value::String(record.api_style.clone()))
-                        .expect("API strings include custom protocols");
-                factories.register(provider, api);
-            }
+            factories.register(provider, api);
         }
     }
     factories
