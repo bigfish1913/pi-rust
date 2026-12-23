@@ -961,6 +961,9 @@ impl AgentTool for PluginToolAdapter {
             "extension"
         }
     }
+    fn live_registration_token(&self) -> Option<i32> {
+        self.live_registration.as_ref().map(|(_, token)| *token)
+    }
     fn live_registration_owner(&self) -> Option<u64> {
         self.live_owner
     }

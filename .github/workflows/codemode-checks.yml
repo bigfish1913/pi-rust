@@ -26,8 +26,11 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
+      # Temporarily omit macOS because GitHub is cancelling zero-step hosted
+      # macOS jobs before assigning a runner. Restore macos-latest when the
+      # hosted macOS pool is healthy again.
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
         with:

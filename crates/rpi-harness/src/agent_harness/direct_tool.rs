@@ -19,8 +19,7 @@ impl AgentHarness {
                     && t.is_current()
                     && t.tool_source() != "search"
                     && !t.is_codemode_entry()
-                    && t.live_metadata()
-                        .is_none_or(|m| m.exposure == LiveToolExposure::Direct)
+                    && t.exposure() == LiveToolExposure::Direct
             })
             .collect())
     }
