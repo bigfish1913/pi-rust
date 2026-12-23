@@ -19,6 +19,10 @@ const MAX_COMMANDS: usize = 32;
 const MAX_PARAMETERS: usize = 16;
 const MAX_ARGUMENT_BYTES: usize = 4096;
 
+fn default_isolate_global_resources() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -35,6 +39,8 @@ struct Manifest {
 struct Agent {
     instructions: Vec<PathBuf>,
     tools: Vec<String>,
+    #[serde(default = "default_isolate_global_resources")]
+    isolate_global_resources: bool,
 }
 
 #[derive(Deserialize)]
@@ -293,6 +299,14 @@ pub(crate) struct Launch {
     _lease: crate::resource_management::Lease,
 }
 
+fn launch_resource_selection(name: &str, manifest: &Manifest) -> Value {
+    json!({"version":1,
+        "main_package":{"name":name,"scope":"global","instructions":manifest.agent.instructions},
+        "tools":{"mode":"only","names":manifest.agent.tools},
+        "isolate_global_resources":manifest.agent.isolate_global_resources
+    })
+}
+
 pub(crate) fn prepare_launch(name: &str, cwd: &Path) -> Result<Launch, String> {
     if !identifier(name) {
         return Err("invalid agent package name".into());
@@ -307,10 +321,11 @@ pub(crate) fn prepare_launch(name: &str, cwd: &Path) -> Result<Launch, String> {
     let root = contained(&packages.join(name), &packages)?;
     let (manifest, _) = Manifest::read(&root, name, Some(&record.version))?;
     let mut config = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
-    serde_json::to_writer(config.as_file_mut(), &json!({"version":1,
-        "main_package":{"name":name,"scope":"global","instructions":manifest.agent.instructions},
-        "tools":{"mode":"only","names":manifest.agent.tools}
-    })).map_err(|e| e.to_string())?;
+    serde_json::to_writer(
+        config.as_file_mut(),
+        &launch_resource_selection(name, &manifest),
+    )
+    .map_err(|e| e.to_string())?;
     let cwd = cwd.canonicalize().map_err(|e| e.to_string())?;
     let project = format!("{:x}", Sha256::digest(cwd.as_os_str().as_encoded_bytes()));
     let session_dir = home
@@ -383,5 +398,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn launch_resource_selection_defaults_to_isolating_global_resources() {
+        let manifest: Manifest = serde_json::from_value(json!({
+            "schema_version": 1,
+            "name": "fixture",
+            "version": "0.1.0",
+            "agent": {"instructions": [], "tools": []},
+        }))
+        .unwrap();
+
+        assert_eq!(
+            launch_resource_selection("fixture", &manifest)["isolate_global_resources"],
+            true
+        );
+    }
+
+    #[test]
+    fn launch_resource_selection_preserves_explicit_false() {
+        let manifest: Manifest = serde_json::from_value(json!({
+            "schema_version": 1,
+            "name": "fixture",
+            "version": "0.1.0",
+            "agent": {
+                "instructions": [],
+                "tools": [],
+                "isolate_global_resources": false,
+            },
+        }))
+        .unwrap();
+
+        assert_eq!(
+            launch_resource_selection("fixture", &manifest)["isolate_global_resources"],
+            false
+        );
     }
 }

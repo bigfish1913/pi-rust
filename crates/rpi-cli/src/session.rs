@@ -803,24 +803,43 @@ fn prepare_extensions_inner(
     let diagnostics = crate::host::cli_cleanup::PluginLoadDiagnostics::new(plugin_cleanup.clone());
     let extension_register = StartupSpan::start(Phase::ExtensionRegister);
     let extension_session = if let Some(selected) = &resource_selection {
-        let session = rpi_extensions::load_session_mixed_guarded(
-            &[],
-            &selected.extensions,
-            diagnostics.clone(),
-            Some(Arc::clone(&action_bridge)),
-            Some(resource_leases.clone()),
-        );
-        if session.loaded_paths() != selected.extensions.as_slice() {
-            let mut details = vec!["selected native extension failed to load/register".to_owned()];
-            details.extend(diagnostics.take());
-            return Err(BuildError::HarnessCreate(details.join("\n")));
+        if selected.selection.isolate_global_resources {
+            let session = rpi_extensions::load_session_mixed_guarded(
+                &[],
+                &selected.extensions,
+                diagnostics.clone(),
+                Some(Arc::clone(&action_bridge)),
+                Some(resource_leases.clone()),
+            );
+            if session.loaded_paths() != selected.extensions.as_slice() {
+                let mut details =
+                    vec!["selected native extension failed to load/register".to_owned()];
+                details.extend(diagnostics.take());
+                return Err(BuildError::HarnessCreate(details.join("\n")));
+            }
+            if session.owns_stdio() {
+                return Err(BuildError::HarnessCreate(
+                    "stdio-owning extensions are unsupported with --resource-config".into(),
+                ));
+            }
+            session
+        } else {
+            // Opted-in global resources use the normal directory loader. The
+            // selected package artifacts are passed as explicit files so they
+            // remain part of the same host-owned extension session.
+            let mut global_args = args.clone();
+            global_args.extension = selected.extensions.clone();
+            let dirs = home.global_extension_dirs();
+            load_extensions_from_dirs(
+                home,
+                &global_args,
+                &dirs,
+                Some(Arc::clone(&action_bridge)),
+                Some(resource_leases.clone()),
+                diagnostics.clone(),
+                host_plugin_images.as_ref(),
+            )
         }
-        if session.owns_stdio() {
-            return Err(BuildError::HarnessCreate(
-                "stdio-owning extensions are unsupported with --resource-config".into(),
-            ));
-        }
-        session
     } else if args.no_extensions {
         ExtensionSession::none()
     } else {
@@ -1195,14 +1214,23 @@ pub async fn build_prepared(
 
     let mut prompt_templates: Vec<rpi_harness::types::PromptTemplate> = Vec::new();
     let mut prompt_diags: Vec<rpi_harness::prompt_templates::PromptTemplateDiagnostic> = Vec::new();
-    if !args.no_prompt_templates && resource_selection.is_none() {
-        let mut dirs = resource_root_dirs(
-            home,
-            args,
-            cwd,
-            project_trusted,
-            ResourceRootKind::PromptTemplates,
-        );
+    let include_global_prompt_templates = resource_selection
+        .as_ref()
+        .is_some_and(|selected| !selected.selection.isolate_global_resources);
+    if !args.no_prompt_templates
+        && (resource_selection.is_none() || include_global_prompt_templates)
+    {
+        let mut dirs = if include_global_prompt_templates {
+            home.global_prompt_template_dirs()
+        } else {
+            resource_root_dirs(
+                home,
+                args,
+                cwd,
+                project_trusted,
+                ResourceRootKind::PromptTemplates,
+            )
+        };
         dirs.extend(discovered.prompt_paths.iter().map(PathBuf::from));
         let result = load_prompt_templates_with_precedence(&env_dyn, &dirs).await;
         prompt_templates = result.prompt_templates;

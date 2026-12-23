@@ -28,6 +28,11 @@ pub(crate) fn transition_capability() -> Value {
 }
 
 pub(crate) const MAX_CAPABILITIES_BYTES: usize = 16 * 1024;
+
+fn default_isolate_global_resources() -> bool {
+    true
+}
+
 /// Pure static profile; no environment, filesystem, provider or native loader.
 pub(crate) fn capabilities() -> Value {
     json!({"version":1,"type":"resource_capabilities","maxResponseBytes":MAX_CAPABILITIES_BYTES,
@@ -65,6 +70,8 @@ pub(crate) fn validate_public_entry(custom_type: &str, data: Option<&Value>) -> 
 pub struct ResourceSelection {
     pub version: u32,
     pub main_package: Option<MainPackage>,
+    #[serde(default = "default_isolate_global_resources")]
+    pub isolate_global_resources: bool,
     #[serde(default)]
     pub skills: Vec<PathBuf>,
     #[serde(default)]
@@ -389,6 +396,11 @@ impl ResolvedSelection {
                 root,
             });
         }
+        // Package resources remain the exact baseline. A package may opt into
+        // the user's global Skills after its own resources have been resolved.
+        if !selection.isolate_global_resources {
+            skills.extend(home.global_skill_dirs());
+        }
         // Explicit additions first: use the existing first-registration-wins loader.
         let mut additions = Vec::new();
         for skill in &selection.skills {
@@ -440,6 +452,7 @@ impl ResolvedSelection {
     pub(crate) fn host_instructions(selection: ResourceSelection) -> Result<Self, String> {
         if selection.version != 1
             || selection.main_package.is_some()
+            || !selection.isolate_global_resources
             || !selection.skills.is_empty()
             || !selection.extensions.is_empty()
             || selection.instructions.len() > 32
@@ -1014,6 +1027,7 @@ mod tests {
             r#"{"version":1,"tools":{"mode":"none","unexpected":1}}"#,
             r#"{"version":1,"tools":{"mode":"default","names":[]}}"#,
             r#"{"version":1,"main_package":{"name":"x","unexpected":1},"tools":{"mode":"none"}}"#,
+            r#"{"version":1,"isolate_global_resources":true,"isolate_global_resources":false,"tools":{"mode":"none"}}"#,
             r#"{"version":1,"version":1,"tools":{"mode":"none"}}"#,
             r#"{"version":1,"tools":{"mode":"only","names":[],"unexpected":1}}"#,
         ] {
@@ -1025,6 +1039,18 @@ mod tests {
         for path in ["../outside.md", "./instruction.md", ""] {
             assert!(relative(Path::new(path)).is_err());
         }
+        assert!(
+            serde_json::from_str::<ResourceSelection>(r#"{"version":1,"tools":{"mode":"none"}}"#)
+                .unwrap()
+                .isolate_global_resources
+        );
+        assert!(
+            !serde_json::from_str::<ResourceSelection>(
+                r#"{"version":1,"isolate_global_resources":false,"tools":{"mode":"none"}}"#
+            )
+            .unwrap()
+            .isolate_global_resources
+        );
     }
 
     #[test]
