@@ -2671,7 +2671,9 @@ where
         != current_models_json;
     let refreshed = if packaged || models_json_changed {
         let mut args = effective_args.clone();
+        let mut current_api = None;
         if let Ok(current) = harness.lane("main").get_model().await {
+            current_api = Some(current.api.clone());
             let was_package = ctx
                 .extension_session
                 .lock()
@@ -2703,12 +2705,13 @@ where
                 args.base_url = None;
             }
         }
-        match crate::provider::resolve_with_extensions(
+        match crate::provider::resolve_with_extensions_for_api(
             &ctx.home,
             &args,
             &ctx.cwd,
             ctx.project_trusted,
             &extension_session,
+            current_api.as_ref(),
         ) {
             Ok(resolved) => {
                 *ctx.models_json_snapshot
@@ -2961,7 +2964,12 @@ where
     };
     let prompt_tools = declared_prompt_names(&tools, &prompt_tools);
     let prompt_metadata = extension_tool_prompt_metadata(&extension_session);
-    let prior_reasoning_replayed = rpi_ai::model::prior_reasoning_is_replayed(&ctx.resolved_model);
+    let current_model = harness
+        .lane("main")
+        .get_model()
+        .await
+        .unwrap_or_else(|_| ctx.resolved_model.clone());
+    let prior_reasoning_replayed = rpi_ai::model::prior_reasoning_is_replayed(&current_model);
     let mut prompt_sources = PromptSources::resolve(
         &ctx.home,
         &effective_args,
