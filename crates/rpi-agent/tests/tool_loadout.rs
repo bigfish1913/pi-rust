@@ -98,6 +98,11 @@ fn loadout_separates_registered_callable_and_declared_tools() {
         ],
     );
     assert_eq!(loadout.registered.len(), 6);
+    assert_eq!(
+        loadout.get_exposure("model"),
+        Some(LiveToolExposure::ModelOnly)
+    );
+    assert_eq!(loadout.get_exposure("missing"), None);
     assert!(
         !rpi_agent::agent_tool::catalog_entry(loadout.registered[0].as_ref())
             .to_string()

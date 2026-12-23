@@ -142,6 +142,11 @@ impl AgentEvent {
 ///   Order is preserved because `try_emit` is only ever called from within a
 ///   single tool's `execute`, and `emit` is awaited between tool phases.
 pub trait AgentEmitter: Send + Sync {
+    /// Host registry for opted-in declaration projections. The boolean indicates
+    /// automatic live selection. Other emitters keep the original request.
+    fn loadout_registry(&self) -> Option<(Vec<Arc<dyn crate::AgentTool>>, bool)> {
+        None
+    }
     /// Optional native child observation; ordinary emitters remain unchanged.
     fn tool_program_observer(
         &self,

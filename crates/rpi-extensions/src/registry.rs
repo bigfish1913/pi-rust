@@ -1137,6 +1137,7 @@ impl ExtensionRegistry {
             before_provider_headers: self.before_provider_headers.clone(),
             execution_hooks: self.execution_hooks.clone(),
             tool_hooks: self.tool_hooks.clone(),
+            loadout_grants: Default::default(),
             generated_grants: Default::default(),
             boundary_grants: Default::default(),
             outcome_grants: Default::default(),
@@ -1318,6 +1319,7 @@ impl ExtensionRegistry {
 /// registry (on session swap) invalidates this snapshot too.
 pub struct RegistrySnapshot {
     pub(crate) live_commands: Arc<crate::live_commands::Table>,
+    pub(crate) loadout_grants: std::sync::OnceLock<crate::execution_hook::LoadoutGrants>,
     pub(crate) generated_grants: std::sync::OnceLock<crate::execution_hook::GeneratedEditGrant>,
     pub(crate) boundary_grants: std::sync::OnceLock<crate::execution_hook::BoundaryGrants>,
     pub(crate) outcome_grants: std::sync::OnceLock<crate::execution_hook::OutcomeGrants>,

@@ -744,6 +744,7 @@ pub struct PluginToolAdapter {
     namespace: Option<rpi_agent::agent_tool::ToolNamespace>,
     reaches_tools: Option<rpi_agent::agent_tool::ToolReachability>,
     exposure: rpi_agent::agent_tool::LiveToolExposure,
+    guidelines: Vec<String>,
     live_registration: Option<(Arc<crate::LiveToolTable>, i32)>,
     live_owner: Option<u64>,
     metadata: Option<rpi_agent::agent_tool::LiveToolMetadata>,
@@ -780,6 +781,7 @@ impl PluginToolAdapter {
             exposure: rpi_agent::agent_tool::LiveToolExposure::Direct,
             label,
             handle,
+            guidelines: Vec::new(),
             live_registration: None,
             live_owner: None,
             metadata: None,
@@ -813,6 +815,7 @@ impl PluginToolAdapter {
         adapter.annotations = tool.contract.annotations.clone();
         adapter.namespace = tool.contract.namespace.clone();
         adapter.reaches_tools = tool.contract.reaches_tools.clone();
+        adapter.guidelines = tool.prompt.prompt_guidelines.clone();
         adapter.exposure = tool.contract.exposure;
         adapter
     }
@@ -929,6 +932,9 @@ impl AgentTool for PluginToolAdapter {
         self.exposure
     }
 
+    fn prompt_guidelines(&self) -> &[String] {
+        &self.guidelines
+    }
     fn preparation_owner(&self) -> Option<u64> {
         let ToolSource::Native(functions) = self.handle.0 else {
             return None;
