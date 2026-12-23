@@ -71,6 +71,8 @@ static ECHO_DRIVES: ToolHandles<EchoDrive> = ToolHandles::new();
 // Only the isolated live-tool test opts into this single-registration fixture.
 static LIVE_FIXTURE: std::sync::Mutex<Option<(rpi_plugin_sdk::PluginApi, [i32; 2])>> =
     std::sync::Mutex::new(None);
+static ACTION_API: std::sync::Mutex<Option<rpi_plugin_sdk::PluginApi>> =
+    std::sync::Mutex::new(None);
 
 // ---------------------------------------------------------------------------
 // The echo tool's 4 lifecycle fns (extern "C", no captured state)
@@ -90,6 +92,34 @@ rpi_plugin_sdk::execute_handler! {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let mut value = value;
+        if std::env::var_os("RPI_PLUGIN_STUB_TOOL_CONTRACT").is_some() {
+            let api = *ACTION_API.lock().unwrap();
+            if let Some(api) = api {
+                if let Some(request) = parsed.get("exec") {
+                    let program = std::env::var("RPI_PLUGIN_STUB_PROGRAM").unwrap_or_default();
+                    let args = vec!["-I".to_owned(), "-S".to_owned(), "-c".to_owned(),
+                        "import os,sys;print(sys.argv[1],os.getenv('RPI_TEST_PRIVATE','clean'));print('err',file=sys.stderr);sys.exit(7)".to_owned(),
+                        value.clone()];
+                    value = match rpi_plugin_sdk::exec(&api, &program, &args, request["cwd"].as_str(), Some(5000)) {
+                        Ok(result) => result.to_string(),
+                        Err(code) => format!("exec refused {code}"),
+                    };
+                }
+                if let Some(mode) = parsed["appendUsage"].as_str() {
+                    let mut usage = serde_json::json!({"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}});
+                    if mode == "invalid" { usage["input"] = serde_json::json!(-1); }
+                    value = match rpi_plugin_sdk::append_usage(&api, &usage, "plugin", Some("fixture"), Some("echo"), Some("native smoke")) {
+                        Ok(result) if result["recorded"] == true => "usage recorded".into(),
+                        _ => "usage refused".into(),
+                    };
+                }
+                if parsed["query"] == true {
+                    value=serde_json::json!({"settings":rpi_plugin_sdk::get_settings(&api).ok(),
+                        "capabilities":rpi_plugin_sdk::get_capabilities(&api).ok()}).to_string();
+                }
+            }
+        }
         let mut identity = None;
         if let Some(op) = parsed.get("liveFixture").and_then(|v| v.as_str()) {
             if let Some((api, tokens)) = LIVE_FIXTURE.lock().unwrap().as_mut() {
@@ -739,6 +769,9 @@ rpi_plugin_sdk::string_handler! {
 }
 
 rpi_plugin_sdk::export_plugin!(|api| {
+    if std::env::var_os("RPI_PLUGIN_STUB_TOOL_CONTRACT").is_some() {
+        *ACTION_API.lock().unwrap() = Some(*api);
+    }
     if std::env::var_os("RPI_PLUGIN_STUB_PENDING_NAMESPACE").is_some() {
         let namespace = serde_json::json!({"name":"mcp__pending","aliases":["pending"],"description":"Pending fixture"});
         let result = rpi_plugin_sdk::register_pending_namespace(api, &namespace);

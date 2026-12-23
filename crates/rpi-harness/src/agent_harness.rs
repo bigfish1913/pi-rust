@@ -1653,6 +1653,138 @@ impl AgentHarness {
         self.session.storage().metadata().id
     }
 
+    /// Record independent native metering against the current lane and leaf.
+    pub async fn record_plugin_usage(
+        &self,
+        usage: Usage,
+        details: JsonValue,
+    ) -> HarnessResult<RecordUsageResult> {
+        self.record_lane_usage(usage, None, Some(details), UsageCause::Adjustment)
+            .await
+    }
+
+    async fn record_lane_usage(
+        &self,
+        usage: Usage,
+        entry_id: Option<&str>,
+        details: Option<JsonValue>,
+        cause: UsageCause,
+    ) -> HarnessResult<RecordUsageResult> {
+        // Keep the operation association and write atomic with session swaps
+        // and operation_finished. End callbacks still hold admission, but no
+        // longer own an open durable operation to associate usage with.
+        let binding = self.session.binding_id();
+        let _gate = self.message_writes.lock().await;
+        if self.session.binding_id() != binding {
+            return Err(HarnessError::agent("usage binding changed"));
+        }
+        let leaf = if cause == UsageCause::Adjustment {
+            self.session
+                .view(&self.lane)
+                .get_leaf_id()
+                .await
+                .map_err(session_to_harness_err)?
+        } else {
+            None
+        };
+        // Scope the !Send `std::sync::MutexGuard` before the `.await`.
+        let run_id = {
+            let inner = self.inner.lock().unwrap();
+            if inner.closed {
+                return Err(HarnessError::closed());
+            }
+            inner
+                .active_run
+                .as_ref()
+                .filter(|active| active.lane == self.lane && !active.finishing)
+                .map(|active| active.run_id.clone())
+        };
+        // Admission also covers preparation before operation_started is
+        // durable. Usage from that phase is a lane fact, not a run record.
+        let run_id = if let Some(run_id) = run_id {
+            self.session
+                .find_open_operations(&self.lane, None)
+                .await
+                .map_err(session_to_harness_err)?
+                .iter()
+                .any(|operation| operation.base.id == run_id)
+                .then_some(run_id)
+        } else {
+            None
+        };
+
+        let record = LaneRecord::Usage(UsageRecord {
+            base: RecordBase {
+                id: self.session.id_generator().next(),
+                seq: 0,
+                lane: self.lane.clone(),
+                timestamp: 0,
+            },
+            usage,
+            cause,
+            run_id,
+            entry_id: entry_id.map(str::to_owned).or(leaf),
+            attempt: None,
+            stop_reason: None,
+            tool_call_id: None,
+            details,
+        });
+        self.session
+            .append_record(record)
+            .await
+            .map_err(session_to_harness_err)?;
+        Ok(RecordUsageResult)
+    }
+
+    /// Apply the active tool-call policies and interactive approval gate to
+    /// an exact program request. Rewrites invalidate the original approval.
+    pub async fn approve_plugin_exec(
+        &self,
+        args: serde_json::Value,
+        signal: CancellationToken,
+    ) -> Result<(), String> {
+        let snap = self.snapshot_config().map_err(|e| e.to_string())?;
+        let call_id = self.session.id_generator().next();
+        let event = serde_json::json!({"toolName":"bash","toolCallId":call_id,"value":args,"source":"plugin"});
+        if let Some(patch) = self
+            .check_operation("before_tool_call", event, signal.clone())
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            if patch != args {
+                return Err("exec approval cannot rewrite argv".into());
+            }
+        }
+        if let Some(before) = snap.before_tool_call {
+            let Content::ToolCall(call) = Content::tool_call(call_id, "bash", args.clone()) else {
+                unreachable!()
+            };
+            let message = AssistantMessage::empty(
+                snap.model.api.clone(),
+                &snap.model.provider,
+                &snap.model.id,
+                0,
+            );
+            let context = AgentContext::default();
+            let ctx = rpi_agent::BeforeToolCallContext {
+                assistant_message: &message,
+                tool_call: &call,
+                args: &args,
+                context: &context,
+            };
+            if let Some(decision) = before(ctx, signal.clone()).await {
+                if decision.block || decision.terminate || decision.args.is_some_and(|a| a != args)
+                {
+                    return Err("exec blocked by tool approval".into());
+                }
+            }
+        }
+        if signal.is_cancelled() {
+            return Err("exec cancelled".into());
+        }
+        Ok(())
+    }
+
     /// Check a structured policy without holding the harness or write gate
     /// during foreign code. The session must still match after the await.
     pub async fn check_operation(
@@ -7256,57 +7388,8 @@ impl AgentLane for AgentHarness {
         entry_id: Option<&str>,
         details: Option<JsonValue>,
     ) -> HarnessResult<RecordUsageResult> {
-        // Keep the operation association and write atomic with session swaps
-        // and operation_finished. End callbacks still hold admission, but no
-        // longer own an open durable operation to associate usage with.
-        let _gate = self.message_writes.lock().await;
-        // Scope the !Send `std::sync::MutexGuard` before the `.await`.
-        let run_id = {
-            let inner = self.inner.lock().unwrap();
-            if inner.closed {
-                return Err(HarnessError::closed());
-            }
-            inner
-                .active_run
-                .as_ref()
-                .filter(|active| active.lane == self.lane && !active.finishing)
-                .map(|active| active.run_id.clone())
-        };
-        // Admission also covers preparation before operation_started is
-        // durable. Usage from that phase is a lane fact, not a run record.
-        let run_id = if let Some(run_id) = run_id {
-            self.session
-                .find_open_operations(&self.lane, None)
-                .await
-                .map_err(session_to_harness_err)?
-                .iter()
-                .any(|operation| operation.base.id == run_id)
-                .then_some(run_id)
-        } else {
-            None
-        };
-
-        let record = LaneRecord::Usage(UsageRecord {
-            base: RecordBase {
-                id: self.session.id_generator().next(),
-                seq: 0,
-                lane: self.lane.clone(),
-                timestamp: 0,
-            },
-            usage,
-            cause: UsageCause::Assistant,
-            run_id,
-            entry_id: entry_id.map(|s| s.to_string()),
-            attempt: None,
-            stop_reason: None,
-            tool_call_id: None,
-            details,
-        });
-        self.session
-            .append_record(record)
+        self.record_lane_usage(usage, entry_id, details, UsageCause::Assistant)
             .await
-            .map_err(session_to_harness_err)?;
-        Ok(RecordUsageResult)
     }
 
     async fn wait_for_idle(&self) -> HarnessResult<()> {

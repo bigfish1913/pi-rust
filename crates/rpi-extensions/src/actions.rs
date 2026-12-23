@@ -58,6 +58,8 @@ static PENDING_NAMESPACES: OnceLock<Mutex<HashMap<u64, HashMap<String, PendingNa
 fn pending_namespaces() -> &'static Mutex<HashMap<u64, HashMap<String, PendingNamespaceState>>> {
     PENDING_NAMESPACES.get_or_init(Mutex::default)
 }
+mod privileged;
+pub use privileged::PluginGrant;
 fn clear_pending_namespaces(owner: u64) {
     pending_namespaces()
         .lock()
@@ -1008,6 +1010,27 @@ pub trait RuntimeActionHost: Send + Sync {
         Err("context usage lookup is not configured".into())
     }
 
+    /// Append a plugin-owned usage record to the active main lane.
+    async fn append_usage(&self, _args: serde_json::Value) -> Result<serde_json::Value, String> {
+        Err("appendUsage is not supported by this host".into())
+    }
+    async fn get_settings(&self, _args: serde_json::Value) -> Result<serde_json::Value, String> {
+        Err("settings lookup is not supported by this host".into())
+    }
+    async fn get_capabilities(
+        &self,
+        _args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err("capability lookup is not supported by this host".into())
+    }
+    async fn exec(
+        &self,
+        _args: serde_json::Value,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<serde_json::Value, String> {
+        Err("host exec is not supported by this host".into())
+    }
+
     /// `GetSessionBranch` — query custom entries on the current main branch.
     /// Required: non-empty `customTypes` string array. Optional: `afterSeq`
     /// (exclusive), `limit` (positive), `order` (`oldestFirst` default or
@@ -1055,6 +1078,7 @@ pub struct ActionBridge {
     pub(crate) plugin_events: crate::plugin_events::Endpoint,
     pub(crate) commands: crate::live_commands::Endpoint,
     pub(crate) services: crate::plugin_services::Endpoint,
+    privileged: Arc<privileged::Permissions>,
     /// Some(child) only for a live host-created tool invocation.
     invocation: Option<ToolInvocation>,
     execution_context: Option<serde_json::Value>,
@@ -1180,6 +1204,7 @@ impl ActionBridge {
             plugin_events: Default::default(),
             commands: Default::default(),
             services: Default::default(),
+            privileged: self.privileged.clone(),
             plugin_identity: self.plugin_identity.clone(),
             plugin_source: self.plugin_source.clone(),
             component_owners: self.component_owners.clone(),
@@ -1258,6 +1283,7 @@ impl ActionBridge {
             plugin_events: Default::default(),
             commands: Default::default(),
             services: Default::default(),
+            privileged: Default::default(),
             plugin_identity: None,
             plugin_source: None,
             component_owners: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1304,6 +1330,7 @@ impl ActionBridge {
             plugin_events: Default::default(),
             commands: Default::default(),
             services: Default::default(),
+            privileged: Default::default(),
             plugin_identity: None,
             plugin_source: None,
             component_owners: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1336,6 +1363,7 @@ impl ActionBridge {
             plugin_events: Default::default(),
             commands: Default::default(),
             services: Default::default(),
+            privileged: Default::default(),
             plugin_identity: None,
             plugin_source: None,
             component_owners: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1371,6 +1399,7 @@ impl ActionBridge {
             plugin_events: Default::default(),
             commands: Default::default(),
             services: Default::default(),
+            privileged: Default::default(),
             plugin_identity: Some((owner, name.to_owned())),
             plugin_source: (!source.is_empty()).then(|| source.to_owned()),
             runtime: self.runtime.clone(),
@@ -1483,6 +1512,7 @@ impl ActionBridge {
     }
 
     pub(crate) fn retire_live_tools(&self) {
+        self.privileged.cancel.cancel();
         if let Some((owner, _)) = &self.plugin_identity {
             self.live_tools.retire_owner(*owner);
         }
@@ -1542,6 +1572,7 @@ impl ActionBridge {
         // Cancel captured capabilities across FFI thread hops on reload/session retirement.
         let live = self.bridges_for_owner();
         for bridge in live {
+            bridge.privileged.cancel.cancel();
             if let Some(program) = &bridge.tool_program {
                 program.cancel_all();
             }
@@ -1917,6 +1948,10 @@ async fn dispatch(
         RuntimeActionId::GetEditorText => editor_text.handle_get(args),
         RuntimeActionId::GetSessionBranch => host.get_session_branch(args).await,
         RuntimeActionId::GetContextUsage => host.get_context_usage(args).await,
+        RuntimeActionId::AppendUsage => Err("usage requires a scoped plugin bridge".into()),
+        RuntimeActionId::GetSettings => host.get_settings(args).await,
+        RuntimeActionId::GetCapabilities => host.get_capabilities(args).await,
+        RuntimeActionId::Exec => Err("exec requires a scoped plugin bridge".into()),
         RuntimeActionId::GetExecutionContext => host.get_execution_context(args).await,
         RuntimeActionId::RegisterPendingNamespace
         | RuntimeActionId::SettlePendingNamespace
@@ -2095,6 +2130,32 @@ fn run_action(
     let reload_cb = bridge.reload.clone();
     let execution_context = bridge.execution_context.clone();
     if matches!(
+        action,
+        RuntimeActionId::Exec
+            | RuntimeActionId::AppendUsage
+            | RuntimeActionId::GetSettings
+            | RuntimeActionId::GetCapabilities
+    ) {
+        let authenticated = bridge.invocation.as_ref().is_none_or(|i| {
+            !i.child
+                && !i.signal.is_cancelled()
+                && (invocation_thread
+                    || runtime_key.as_ref().and_then(serde_json::Value::as_str)
+                        == Some(i.key.as_str()))
+        });
+        if !authenticated
+            || bridge.plugin_identity.is_none()
+            || bridge.privileged.cancel.is_cancelled()
+        {
+            let _ = tx.send(Err("inactive or narrowed plugin context".into()));
+        } else {
+            let scoped = bridge.clone();
+            bridge.runtime.spawn(async move {
+                let result = scoped.privileged_action(action, args).await;
+                let _ = tx.send(result);
+            });
+        }
+    } else if matches!(
         action,
         RuntimeActionId::RegisterPendingNamespace
             | RuntimeActionId::SettlePendingNamespace
@@ -2430,8 +2491,21 @@ mod tests {
             RuntimeActionId::try_from(38),
             Ok(RuntimeActionId::GetPendingNamespaces)
         );
+        assert_eq!(
+            RuntimeActionId::try_from(39),
+            Ok(RuntimeActionId::AppendUsage)
+        );
+        assert_eq!(
+            RuntimeActionId::try_from(40),
+            Ok(RuntimeActionId::GetSettings)
+        );
+        assert_eq!(
+            RuntimeActionId::try_from(41),
+            Ok(RuntimeActionId::GetCapabilities)
+        );
+        assert_eq!(RuntimeActionId::try_from(42), Ok(RuntimeActionId::Exec));
         assert!(
-            RuntimeActionId::try_from(39).is_err(),
+            RuntimeActionId::try_from(43).is_err(),
             "host-only child-agent control remains unreachable from the plugin ABI"
         );
     }
@@ -3555,8 +3629,8 @@ mod tests {
             "the highest defined action id ({highest}) must not be rejected as unknown — \
              the trampoline ceiling is stale"
         );
-        if rc == 0 {
-            // SAFETY: success means the trampoline wrote a live host allocation.
+        if matches!(rc, 0 | 1) {
+            // SAFETY: success and host denial transfer a live host allocation.
             drop(unsafe {
                 rpi_plugin_sdk::callbacks::OwnedString::from_raw(out, Some(crate::host_free_string))
             });

@@ -1373,6 +1373,14 @@ pub enum RuntimeActionId {
     SettlePendingNamespace = 37,
     /// Read pending namespaces owned by the current plugin registration.
     GetPendingNamespaces = 38,
+    /// Append a plugin-owned usage record with `{usage, kind, provider, model, note}`.
+    AppendUsage = 39,
+    /// Read safe effective settings and session-independent host fields.
+    GetSettings = 40,
+    /// Read host/plugin capabilities without credentials or endpoints.
+    GetCapabilities = 41,
+    /// Execute a host-approved command with structured args, bounded output and timeout.
+    Exec = 42,
 }
 
 /// Error returned when a plugin passes a numeric runtime-action id that this
@@ -1431,6 +1439,10 @@ impl TryFrom<u32> for RuntimeActionId {
             36 => Ok(Self::RegisterPendingNamespace),
             37 => Ok(Self::SettlePendingNamespace),
             38 => Ok(Self::GetPendingNamespaces),
+            39 => Ok(Self::AppendUsage),
+            40 => Ok(Self::GetSettings),
+            41 => Ok(Self::GetCapabilities),
+            42 => Ok(Self::Exec),
             other => Err(UnknownRuntimeActionId(other)),
         }
     }
@@ -1482,6 +1494,10 @@ impl RuntimeActionId {
         Self::RegisterPendingNamespace,
         Self::SettlePendingNamespace,
         Self::GetPendingNamespaces,
+        Self::AppendUsage,
+        Self::GetSettings,
+        Self::GetCapabilities,
+        Self::Exec,
     ];
 
     /// The highest defined action id.
@@ -2373,6 +2389,7 @@ pub fn register_tool_outcome(
 
 /// Declare a namespace whose tools are still connecting. The declaration is
 /// owned by this plugin registration and disappears on reload.
+#[cfg(feature = "json")]
 pub fn register_pending_namespace(
     api: &PluginApi,
     namespace: &serde_json::Value,
@@ -2390,6 +2407,7 @@ pub fn register_pending_namespace(
 }
 
 /// Mark a pending namespace ready or failed.
+#[cfg(feature = "json")]
 pub fn settle_pending_namespace(
     api: &PluginApi,
     name: &str,
@@ -2411,7 +2429,72 @@ pub fn settle_pending_namespace(
     serde_json::from_str(&text).map_err(|_| -2)
 }
 
+/// Execute a command approved for this plugin installation.
+#[cfg(feature = "json")]
+pub fn exec(
+    api: &PluginApi,
+    command: &str,
+    args: &[String],
+    cwd: Option<&str>,
+    timeout_ms: Option<u64>,
+) -> Result<serde_json::Value, i32> {
+    let payload =
+        serde_json::json!({"command":command,"args":args,"cwd":cwd,"timeoutMs":timeout_ms});
+    let (rc, text) = call_action!(api, RuntimeActionId::Exec, &payload.to_string());
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+
+/// Read safe settings and capability projections.
+#[cfg(feature = "json")]
+pub fn get_settings(api: &PluginApi) -> Result<serde_json::Value, i32> {
+    let (rc, text) = call_action!(api, RuntimeActionId::GetSettings, "{}");
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+#[cfg(feature = "json")]
+pub fn get_capabilities(api: &PluginApi) -> Result<serde_json::Value, i32> {
+    let (rc, text) = call_action!(api, RuntimeActionId::GetCapabilities, "{}");
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+
+/// Append a plugin-owned usage record. The host validates the complete Usage
+/// object and stores the note/kind in the branch usage record.
+#[cfg(feature = "json")]
+pub fn append_usage(
+    api: &PluginApi,
+    usage: &serde_json::Value,
+    kind: &str,
+    provider: Option<&str>,
+    model: Option<&str>,
+    note: Option<&str>,
+) -> Result<serde_json::Value, i32> {
+    let mut payload = serde_json::json!({"usage":usage,"kind":kind});
+    if let Some(provider) = provider {
+        payload["provider"] = serde_json::Value::String(provider.into());
+    }
+    if let Some(model) = model {
+        payload["model"] = serde_json::Value::String(model.into());
+    }
+    if let Some(note) = note {
+        payload["note"] = serde_json::Value::String(note.into());
+    }
+    let (rc, text) = call_action!(api, RuntimeActionId::AppendUsage, &payload.to_string());
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+
 /// Read pending namespaces for this plugin registration.
+#[cfg(feature = "json")]
 pub fn get_pending_namespaces(api: &PluginApi) -> Result<serde_json::Value, i32> {
     let (rc, text) = call_action!(api, RuntimeActionId::GetPendingNamespaces, "{}");
     if rc != 0 {
@@ -3372,6 +3455,13 @@ mod tests {
             RuntimeActionId::IndependentRun,
             RuntimeActionId::UiNotify,
             RuntimeActionId::GetContextUsage,
+            RuntimeActionId::RegisterPendingNamespace,
+            RuntimeActionId::SettlePendingNamespace,
+            RuntimeActionId::GetPendingNamespaces,
+            RuntimeActionId::AppendUsage,
+            RuntimeActionId::GetSettings,
+            RuntimeActionId::GetCapabilities,
+            RuntimeActionId::Exec,
         ];
 
         // Stable wire ids must not depend on which proposal was merged first.
@@ -3404,7 +3494,11 @@ mod tests {
         assert_eq!(u32::from(RuntimeActionId::RegisterPendingNamespace), 36);
         assert_eq!(u32::from(RuntimeActionId::SettlePendingNamespace), 37);
         assert_eq!(u32::from(RuntimeActionId::GetPendingNamespaces), 38);
-        assert_eq!(RuntimeActionId::MAX, 38);
+        assert_eq!(u32::from(RuntimeActionId::AppendUsage), 39);
+        assert_eq!(u32::from(RuntimeActionId::GetSettings), 40);
+        assert_eq!(u32::from(RuntimeActionId::GetCapabilities), 41);
+        assert_eq!(u32::from(RuntimeActionId::Exec), 42);
+        assert_eq!(RuntimeActionId::MAX, 42);
         // One past the highest defined id is rejected (nothing is silently
         // accepted), and so is the u32 ceiling.
         let one_past_last = RuntimeActionId::MAX + 1;
@@ -3416,6 +3510,26 @@ mod tests {
             RuntimeActionId::try_from(u32::MAX),
             Err(UnknownRuntimeActionId(u32::MAX))
         );
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn new_actions_preserve_old_host_unsupported_status() {
+        extern "C" fn old_host(_: u32, _: StbStringRef, _: *mut StbString, _: *mut c_void) -> i32 {
+            2
+        }
+        let mut api = entrypoint_test_api();
+        api.runtime_action = old_host;
+        let empty = serde_json::json!({});
+        assert_eq!(get_settings(&api), Err(2));
+        assert_eq!(get_capabilities(&api), Err(2));
+        assert_eq!(
+            append_usage(&api, &empty, "plugin", None, None, None),
+            Err(2)
+        );
+        assert_eq!(exec(&api, "example", &[], None, None), Err(2));
+        assert_eq!(register_pending_namespace(&api, &empty), Err(2));
+        assert_eq!(get_pending_namespaces(&api), Err(2));
     }
 
     fn entrypoint_test_api() -> PluginApi {
