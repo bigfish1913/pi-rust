@@ -26,8 +26,11 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
+      # macOS hosted runners are temporarily disabled because GitHub is
+      # cancelling zero-step jobs before assigning a runner. Restore
+      # macos-latest here when hosted macOS scheduling is healthy again.
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
         with:

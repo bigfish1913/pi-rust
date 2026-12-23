@@ -24,6 +24,9 @@ impl AgentTool for ImageTool {
     fn annotations(&self) -> Option<&rpi_agent::agent_tool::ToolAnnotations> {
         self.0.annotations()
     }
+    fn namespace(&self) -> Option<&rpi_agent::agent_tool::ToolNamespace> {
+        self.0.namespace()
+    }
     fn preparation_owner(&self) -> Option<u64> {
         self.0.preparation_owner()
     }

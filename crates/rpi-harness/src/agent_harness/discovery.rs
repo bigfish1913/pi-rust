@@ -111,6 +111,9 @@ impl ToolRegistrySnapshot {
                     if let Some(hints) = t.tool.annotations() {
                         item["annotations"] = json!(hints);
                     }
+                    if let Some(namespace) = t.tool.namespace() {
+                        item["namespace"] = json!(namespace);
+                    }
                     if schemas {
                         item["parameters"] = schema.parameters.as_value().clone();
                         if let Some(output) = t.tool.output_schema() {

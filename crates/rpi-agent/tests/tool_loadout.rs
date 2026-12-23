@@ -1,0 +1,118 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use rpi_agent::{
+    AgentError, AgentTool, AgentToolResult, LiveToolExposure, ToolLoadout, ToolNamespace,
+};
+use rpi_ai::types::Tool;
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+struct Fixture {
+    schema: Tool,
+    namespace: Option<ToolNamespace>,
+    exposure: LiveToolExposure,
+}
+
+#[async_trait]
+impl AgentTool for Fixture {
+    fn schema(&self) -> &Tool {
+        &self.schema
+    }
+    fn namespace(&self) -> Option<&ToolNamespace> {
+        self.namespace.as_ref()
+    }
+    fn exposure(&self) -> LiveToolExposure {
+        self.exposure
+    }
+    fn label(&self) -> &str {
+        &self.schema.name
+    }
+    async fn execute(
+        &self,
+        _: &str,
+        _: serde_json::Value,
+        _: CancellationToken,
+        _: Arc<dyn Fn(AgentToolResult) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        Ok(AgentToolResult::text("ok"))
+    }
+}
+
+fn fixture(name: &str, exposure: LiveToolExposure) -> Arc<dyn AgentTool> {
+    Arc::new(Fixture {
+        schema: serde_json::from_value(json!({
+            "name": name,
+            "description": "fixture",
+            "parameters": {"type": "object"}
+        }))
+        .unwrap(),
+        namespace: Some(ToolNamespace {
+            name: "mcp__docs".into(),
+            aliases: vec!["docs".into()],
+            description: Some("Documentation tools".into()),
+            instructions: Some("Search before opening".into()),
+        }),
+        exposure,
+    })
+}
+
+#[test]
+fn namespace_validation_rejects_unsafe_or_duplicate_metadata() {
+    let valid = ToolNamespace {
+        name: "mcp__docs".into(),
+        aliases: vec!["docs".into()],
+        description: None,
+        instructions: None,
+    };
+    assert!(valid.validate().is_ok());
+    let mut invalid = valid.clone();
+    invalid.aliases = vec!["docs".into(), "other".into(), "docs".into()];
+    assert!(invalid.validate().is_err());
+    invalid.aliases = vec!["bad/name".into()];
+    assert!(invalid.validate().is_err());
+}
+
+#[test]
+fn loadout_separates_registered_callable_and_declared_tools() {
+    let tools = vec![
+        fixture("direct", LiveToolExposure::Direct),
+        fixture("inactive", LiveToolExposure::Direct),
+        fixture("later", LiveToolExposure::Deferred),
+        fixture("model", LiveToolExposure::ModelOnly),
+        fixture("code", LiveToolExposure::CodeMode),
+        fixture("hidden", LiveToolExposure::Hidden),
+    ];
+    let loadout = ToolLoadout::from_tools(
+        tools,
+        &[
+            "direct".into(),
+            "model".into(),
+            "code".into(),
+            "hidden".into(),
+        ],
+    );
+    assert_eq!(loadout.registered.len(), 6);
+    assert_eq!(
+        loadout
+            .callable
+            .iter()
+            .map(|tool| tool.schema().name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["direct", "later", "code"]
+    );
+    assert_eq!(
+        loadout
+            .declared
+            .iter()
+            .map(|tool| tool.schema().name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["direct", "model"]
+    );
+    assert_eq!(loadout.get_namespace("docs").unwrap().name, "mcp__docs");
+    assert_eq!(
+        loadout.get_namespace("mcp__docs").unwrap().aliases,
+        ["docs"]
+    );
+    assert_eq!(loadout.prompt_guidelines("direct"), Vec::<String>::new());
+}
