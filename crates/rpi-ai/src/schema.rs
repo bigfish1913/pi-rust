@@ -14,12 +14,202 @@ use crate::types::{Tool, ToolCall};
 use jsonschema::paths::PathChunk;
 use jsonschema::JSONSchema;
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 // ----------------------------------------------------------------------------
 // Schema-view helpers — a typed view over the opaque `serde_json::Value` schema
 // ----------------------------------------------------------------------------
+
+/// A compiled, self-contained schema for a tool's structured output.
+/// The definition is kept for tool catalogs. Validation never coerces values.
+#[derive(Clone, Debug)]
+pub struct ToolOutputSchema {
+    definition: Value,
+    validator: Arc<JSONSchema>,
+}
+
+impl ToolOutputSchema {
+    pub fn compile(definition: Value) -> Result<Self, AiError> {
+        if definition.to_string().len() > 64 * 1024 {
+            return Err(AiError::Schema {
+                message: "tool output schema exceeds 64 KiB".into(),
+            });
+        }
+        check_output_references(
+            &definition,
+            &definition,
+            &mut HashSet::new(),
+            &mut HashMap::new(),
+            0,
+        )
+        .map_err(|message| AiError::Schema {
+            message: message.into(),
+        })?;
+        let validator = JSONSchema::options()
+            .with_resolver(LocalOutputReferences)
+            .compile(&definition)
+            .map_err(|error| AiError::Schema {
+                message: error.to_string(),
+            })?;
+        Ok(Self {
+            definition,
+            validator: Arc::new(validator),
+        })
+    }
+
+    pub fn definition(&self) -> &Value {
+        &self.definition
+    }
+
+    pub fn is_valid(&self, output: &Value) -> bool {
+        self.validator.is_valid(output)
+    }
+}
+
+// Follow references using the root document, matching the resolver for unscoped
+// JSON Pointer references. Check schema positions only: a property named `$ref`
+// or a literal JSON value containing such a key is still ordinary data.
+fn check_output_references(
+    root: &Value,
+    schema: &Value,
+    visiting: &mut HashSet<*const Value>,
+    checked: &mut HashMap<*const Value, usize>,
+    depth: usize,
+) -> Result<usize, &'static str> {
+    const TOO_DEEP: &str = "tool output schema contains recursive or deeply nested schemas";
+    let node = std::ptr::from_ref(schema);
+    if let Some(&height) = checked.get(&node) {
+        return if depth + height < 128 {
+            Ok(height)
+        } else {
+            Err(TOO_DEEP)
+        };
+    }
+    if depth >= 128 || !visiting.insert(node) {
+        return Err(TOO_DEEP);
+    }
+    let mut height = 0;
+    if let Some(fields) = schema.as_object() {
+        let mut check = |child| -> Result<(), &'static str> {
+            height =
+                height.max(1 + check_output_references(root, child, visiting, checked, depth + 1)?);
+            Ok(())
+        };
+        if !std::ptr::eq(root, schema) && (fields.contains_key("$id") || fields.contains_key("id"))
+        {
+            return Err("tool output schemas use one document scope");
+        }
+        if let Some(reference) = fields.get("$ref") {
+            let pointer = reference
+                .as_str()
+                .and_then(|r| r.strip_prefix('#'))
+                .filter(|p| p.is_empty() || (p.starts_with('/') && !p.contains('%')))
+                .ok_or("tool output references must be local JSON Pointers")?;
+            let target = root
+                .pointer(pointer)
+                .ok_or("unresolved tool output schema reference")?;
+            check(target)?;
+        }
+        for (key, value) in fields {
+            match key.as_str() {
+                "properties" | "patternProperties" | "dependencies" | "definitions" | "$defs" => {
+                    if let Some(children) = value.as_object() {
+                        for child in children.values() {
+                            check(child)?;
+                        }
+                    }
+                }
+                "allOf" | "anyOf" | "oneOf" | "items" => {
+                    if let Some(children) = value.as_array() {
+                        for child in children {
+                            check(child)?;
+                        }
+                    } else {
+                        check(value)?;
+                    }
+                }
+                "additionalItems"
+                | "additionalProperties"
+                | "contains"
+                | "propertyNames"
+                | "not"
+                | "if"
+                | "then"
+                | "else" => check(value)?,
+                _ => {}
+            }
+        }
+    }
+    visiting.remove(&node);
+    checked.insert(node, height);
+    Ok(height)
+}
+
+struct LocalOutputReferences;
+
+impl jsonschema::SchemaResolver for LocalOutputReferences {
+    fn resolve(
+        &self,
+        _root: &Value,
+        _url: &url::Url,
+        _reference: &str,
+    ) -> Result<Arc<Value>, jsonschema::SchemaResolverError> {
+        Err(std::io::Error::other("tool output schemas cannot load external references").into())
+    }
+}
+
+#[cfg(test)]
+mod output_schema_tests {
+    use super::*;
+
+    #[test]
+    fn output_schema_checks_local_refs_and_does_not_coerce_or_interpret_literal_data() {
+        let schema = ToolOutputSchema::compile(json!({
+            "type":"object", "required":["id","$ref"],
+            "properties":{"id":{"$ref":"#/definitions/id"},"$ref":{"const":{"$ref":"literal"}}},
+            "definitions":{"id":{"type":"integer"}}
+        }))
+        .unwrap();
+        assert!(schema.is_valid(&json!({"id":7,"$ref":{"$ref":"literal"}})));
+        assert!(!schema.is_valid(&json!({"id":"7","$ref":{"$ref":"literal"}})));
+        assert!(ToolOutputSchema::compile(json!({"type":"null"}))
+            .unwrap()
+            .is_valid(&Value::Null));
+    }
+
+    #[test]
+    fn output_schema_checks_depth_even_for_previously_visited_definitions() {
+        let mut definitions = Map::new();
+        definitions.insert("000".into(), json!({"type":"integer"}));
+        for i in 1..=130 {
+            definitions.insert(
+                format!("{i:03}"),
+                json!({"$ref":format!("#/definitions/{:03}", i - 1)}),
+            );
+        }
+        let schema =
+            json!({"definitions":definitions,"properties":{"id":{"$ref":"#/definitions/130"}}});
+        assert!(ToolOutputSchema::compile(schema).is_err());
+    }
+
+    #[test]
+    fn output_schema_rejects_malformed_remote_unresolved_and_cyclic_references() {
+        for definition in [
+            Value::Null,
+            json!({"type":"integer-ish"}),
+            json!({"allOf":[{"$ref":"https://example.invalid/output.json"}]}),
+            json!({"$ref":"#/definitions/missing"}),
+            json!({"$ref":"#"}),
+            json!({"$ref":"#/definitions/a","definitions":{"a":{"allOf":[{"$ref":"#/definitions/b"}]},"b":{"$ref":"#/definitions/a"}}}),
+        ] {
+            assert!(
+                ToolOutputSchema::compile(definition.clone()).is_err(),
+                "{definition}"
+            );
+        }
+    }
+}
 
 fn schema_types(schema: &Value) -> Vec<String> {
     let Some(obj) = schema.as_object() else {

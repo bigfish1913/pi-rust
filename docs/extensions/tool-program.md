@@ -487,6 +487,34 @@ Older native hosts may ignore it. Rust callers constructing `AgentToolResult`
 or `AfterToolCallResult` with exhaustive literals must supply `structured_content`
 or use a default initializer. The C ABI layout is unchanged.
 
+### Declaring an output schema
+
+With `replace_live_tools`, put an optional `outputSchema` beside `parameters`.
+For static native tools or `register_tool_live` and `update_tool_live`, put the
+same JSON Schema under the top-level parameter keyword `x-rpi-output-schema`
+(`rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY`). A bulk definition accepts either
+form. The host strips the keyword from input schemas sent to providers, and
+reports a separate `outputSchema` in ToolProgram and Session Tool RPC catalogs.
+Rust tools can return a compiled `ToolOutputSchema` from `AgentTool::output_schema`.
+
+```json
+{"name":"query","description":"List matching IDs","parameters":{"type":"object"},"outputSchema":{"type":"object","required":["ids"],"properties":{"ids":{"type":"array","items":{"type":"integer"}}}}}
+```
+
+A tool that declares a schema must return a matching `structuredContent` on
+success. The host validates without coercion before result callbacks, then
+checks their replacement output. A callback may redact successful output by
+replacing text and omitting the structured field. An invalid successful result
+becomes a tool error and the invalid payload is discarded. The tool may have
+already performed work. Partial updates, explicitly failed calls and recorded
+results do not go through successful output validation.
+
+Schemas use the host's existing JSON Schema drafts and support self-contained,
+acyclic JSON Pointer references. Output validation never loads external schema
+files or URLs. An invalid declaration fails before a dynamic update changes the
+catalog. Older hosts do not enforce the `x-rpi-output-schema` keyword and may
+reject `outputSchema` on bulk registration.
+
 In the inline variant, `content`, `details` and boolean `terminate` are required; `usage` (nullable)
 and `addedToolNames` are optional. The envelope requires version 1 and boolean
 `isError`. Only text and image blocks are accepted, with typed text/MIME/base64

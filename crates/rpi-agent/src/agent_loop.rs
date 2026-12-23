@@ -1219,7 +1219,16 @@ async fn execute_tool_calls_parallel(
                 let execute = std::panic::AssertUnwindSafe(async move {
                     let executed =
                         execute_prepared_tool_call(&tc, &tool, &args, &cfg, &emit, &ctx, &am).await;
-                    finalize_executed_tool_call(&ctx, &am, &tc, &args, executed, &cfg).await
+                    finalize_executed_tool_call(
+                        &ctx,
+                        &am,
+                        &tc,
+                        &args,
+                        executed,
+                        &cfg,
+                        tool.output_schema(),
+                    )
+                    .await
                 })
                 .catch_unwind();
                 running.push(Box::pin(async move {
@@ -1385,6 +1394,7 @@ pub(crate) async fn run_one_tool_call(
                 &args,
                 executed,
                 config,
+                tool.output_schema(),
             )
             .await)
         }
@@ -1817,10 +1827,15 @@ async fn finalize_executed_tool_call(
     assistant_message: &AssistantMessage,
     tool_call: &ToolCall,
     args: &serde_json::Value,
-    executed: ExecutedToolCallOutcome,
+    mut executed: ExecutedToolCallOutcome,
     config: &AgentLoopConfig,
+    output_schema: Option<&rpi_ai::schema::ToolOutputSchema>,
 ) -> FinalizedToolCall {
-    finalize_tool_call(
+    if let Some(schema) = output_schema {
+        check_tool_output(schema, &mut executed.result, &mut executed.is_error, false);
+    }
+    let can_omit_after_transform = !executed.is_error;
+    let mut finalized = finalize_tool_call(
         current_context,
         assistant_message,
         tool_call,
@@ -1829,7 +1844,38 @@ async fn finalize_executed_tool_call(
         executed.is_error,
         config,
     )
-    .await
+    .await;
+    if let Some(schema) = output_schema.filter(|_| config.after_tool_call.is_some()) {
+        check_tool_output(
+            schema,
+            &mut finalized.result,
+            &mut finalized.is_error,
+            can_omit_after_transform,
+        );
+    }
+    finalized
+}
+
+fn check_tool_output(
+    schema: &rpi_ai::schema::ToolOutputSchema,
+    result: &mut AgentToolResult,
+    is_error: &mut bool,
+    allow_omitted: bool,
+) {
+    if *is_error {
+        return;
+    }
+    let error = match &result.structured_content {
+        None if !allow_omitted => "Tool succeeded without required structuredContent",
+        Some(output) if !schema.is_valid(output) => {
+            "Tool structuredContent does not match outputSchema"
+        }
+        _ => return,
+    };
+    *is_error = true;
+    result.content = vec![TextContentOrImage::text(error)];
+    result.structured_content = None;
+    result.details = serde_json::Value::Null;
 }
 
 /// Result of `execute` before `after_tool_call` overrides. Mirrors TS

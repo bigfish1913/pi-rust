@@ -370,6 +370,11 @@ pub struct StableToolSchema {
 // Host context injected into plugin tool arguments
 // ---------------------------------------------------------------------------
 
+/// Optional top-level keyword in native tool parameter schemas. Its value is
+/// the JSON Schema for `structuredContent`. Hosts with output validation remove
+/// this keyword from the model-facing parameter schema.
+pub const TOOL_OUTPUT_SCHEMA_KEY: &str = "x-rpi-output-schema";
+
 /// Reserved key the host adds to a **plugin** tool call's arguments.
 ///
 /// The model never writes this field and never sees it: the host injects it
@@ -2559,7 +2564,8 @@ pub fn update_tool_live(api: &PluginApi, token: i32, schema: LiveToolSchema<'_>)
 
 /// Publish an atomic delta. Each definition contains `name`, `description`,
 /// `parameters` (an object), and optional `defaultActive` (true), `exposure`
-/// (`direct`, `deferred` or `codemode`), `promptSnippet` and `promptGuidelines`. All new
+/// (`direct`, `deferred` or `codemode`), `promptSnippet`, `promptGuidelines`
+/// and `outputSchema`. All new
 /// entries share these callbacks. Only the supplied tokens are retired. Use an
 /// empty `remove` for bulk registration, or empty definitions for withdrawal.
 /// Errors preserve the original catalog. Older hosts return `REGISTER_TOOL_LIVE_UNSUPPORTED`.
