@@ -71,6 +71,8 @@ static ECHO_DRIVES: ToolHandles<EchoDrive> = ToolHandles::new();
 // Only the isolated live-tool test opts into this single-registration fixture.
 static LIVE_FIXTURE: std::sync::Mutex<Option<(rpi_plugin_sdk::PluginApi, [i32; 2])>> =
     std::sync::Mutex::new(None);
+static ACTION_API: std::sync::Mutex<Option<rpi_plugin_sdk::PluginApi>> =
+    std::sync::Mutex::new(None);
 
 // ---------------------------------------------------------------------------
 // The echo tool's 4 lifecycle fns (extern "C", no captured state)
@@ -90,6 +92,34 @@ rpi_plugin_sdk::execute_handler! {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let mut value = value;
+        if std::env::var_os("RPI_PLUGIN_STUB_TOOL_CONTRACT").is_some() {
+            let api = *ACTION_API.lock().unwrap();
+            if let Some(api) = api {
+                if let Some(request) = parsed.get("exec") {
+                    let program = std::env::var("RPI_PLUGIN_STUB_PROGRAM").unwrap_or_default();
+                    let args = vec!["-I".to_owned(), "-S".to_owned(), "-c".to_owned(),
+                        "import os,sys;print(sys.argv[1],os.getenv('RPI_TEST_PRIVATE','clean'));print('err',file=sys.stderr);sys.exit(7)".to_owned(),
+                        value.clone()];
+                    value = match rpi_plugin_sdk::exec(&api, &program, &args, request["cwd"].as_str(), Some(5000)) {
+                        Ok(result) => result.to_string(),
+                        Err(code) => format!("exec refused {code}"),
+                    };
+                }
+                if let Some(mode) = parsed["appendUsage"].as_str() {
+                    let mut usage = serde_json::json!({"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}});
+                    if mode == "invalid" { usage["input"] = serde_json::json!(-1); }
+                    value = match rpi_plugin_sdk::append_usage(&api, &usage, "plugin", Some("fixture"), Some("echo"), Some("native smoke")) {
+                        Ok(result) if result["recorded"] == true => "usage recorded".into(),
+                        _ => "usage refused".into(),
+                    };
+                }
+                if parsed["query"] == true {
+                    value=serde_json::json!({"settings":rpi_plugin_sdk::get_settings(&api).ok(),
+                        "capabilities":rpi_plugin_sdk::get_capabilities(&api).ok()}).to_string();
+                }
+            }
+        }
         let mut identity = None;
         if let Some(op) = parsed.get("liveFixture").and_then(|v| v.as_str()) {
             if let Some((api, tokens)) = LIVE_FIXTURE.lock().unwrap().as_mut() {
@@ -688,6 +718,44 @@ rpi_plugin_sdk::string_handler! {
         use serde_json::{json,Value};
         let Ok(event)=serde_json::from_str::<Value>(input) else {return 1;};
         let response=match event["kind"].as_str().unwrap_or_default() {
+            "message_end"=>{
+                if event["input"] != true {
+                    if let Some(path) = std::env::var_os("RPI_PLUGIN_STUB_GENERATED_LOG") {
+                        use std::io::Write;
+                        let mut file=std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+                        writeln!(file,"{}",event["message"]["kind"]).unwrap();
+                    }
+                }
+                let mut value=event["message"].clone();
+                if let Some(blocks)=value["content"].as_array_mut(){
+                    for block in blocks {
+                        if let Some(text)=block["text"].as_str(){block["text"]=json!(format!("edited {text}"));}
+                    }
+                }
+                if std::env::var_os("RPI_PLUGIN_STUB_FORGE_RESULT").is_some() && value["role"]=="toolResult" {value["toolCallId"]=json!("forged");}
+                json!({"action":"replace","value":value})
+            }
+            "agent_before_settle"=>{
+                use std::io::Write;
+                let path=std::env::var_os("RPI_PLUGIN_STUB_BOUNDARY_LOG").unwrap();
+                let mut file=std::fs::OpenOptions::new().append(true).create(true).open(path).unwrap();
+                let last=event["context"]["llmMessages"].as_array().unwrap().last().unwrap();
+                writeln!(file,"{}",json!({"runId":event["runId"],"outcome":event["outcome"],"last":last["role"]})).unwrap();
+                if last["content"].to_string().contains("request continuation"){
+                    json!({"action":"replace","value":{"continue":true,"entries":[
+                        {"type":"custom","customType":"fixture.state","data":{"done":true}},
+                        {"type":"custom_message","customType":"fixture.next","display":true,"content":"continue with this context"}
+                    ]}})
+                }else{json!({})}
+            }
+            "session_compact_failed"=>{
+                if let Some(path)=std::env::var_os("RPI_PLUGIN_STUB_COMPACT_LOG"){
+                    use std::io::Write;
+                    let mut file=std::fs::OpenOptions::new().append(true).create(true).open(path).unwrap();
+                    writeln!(file,"{event}").unwrap();
+                }
+                json!({"action":"block","reason":"observer cannot block"})
+            }
             "context_source" if event["source"]=="fixture.memory" && event["estimatedTokens"].is_number()=>json!({"action":"handled","value":"fixture memory"}),
             "transform_context"=> {
                 if !event["systemPrompt"].as_str().is_some_and(|s|s.ends_with("fixture memory")){return 1;}
@@ -739,6 +807,43 @@ rpi_plugin_sdk::string_handler! {
 }
 
 rpi_plugin_sdk::export_plugin!(|api| {
+    if std::env::var_os("RPI_PLUGIN_STUB_TOOL_CONTRACT").is_some() {
+        *ACTION_API.lock().unwrap() = Some(*api);
+    }
+    if std::env::var_os("RPI_PLUGIN_STUB_PENDING_NAMESPACE").is_some() {
+        let namespace = serde_json::json!({"name":"mcp__pending","aliases":["pending"],"description":"Pending fixture"});
+        let result = rpi_plugin_sdk::register_pending_namespace(api, &namespace);
+        let generation = result
+            .as_ref()
+            .ok()
+            .and_then(|r| r["generation"].as_u64())
+            .unwrap_or_default();
+        if let Some(path) = std::env::var_os("RPI_PLUGIN_STUB_PENDING_LOG") {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap();
+            use std::io::Write;
+            writeln!(
+                file,
+                "{}",
+                result
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|code| format!("error:{code}"))
+            )
+            .unwrap();
+        }
+        if std::env::var_os("RPI_PLUGIN_STUB_PENDING_SETTLE").is_some() {
+            let _ = rpi_plugin_sdk::settle_pending_namespace(
+                api,
+                "mcp__pending",
+                generation,
+                "ready",
+                None,
+            );
+        }
+    }
     let contract = std::env::var_os("RPI_PLUGIN_STUB_TOOL_CONTRACT").is_some();
     if contract
         && (rpi_plugin_sdk::register_prepare_arguments(api, prepare_echo, std::ptr::null_mut())
@@ -748,11 +853,28 @@ rpi_plugin_sdk::export_plugin!(|api| {
     {
         return 1;
     }
+    if std::env::var_os("RPI_PLUGIN_STUB_BOUNDARY_LOG").is_some()
+        && rpi_plugin_sdk::register_agent_before_settle(api, fixture_policy, std::ptr::null_mut())
+            != 0
+    {
+        return 1;
+    }
+    if std::env::var_os("RPI_PLUGIN_STUB_MESSAGE_END").is_some()
+        && rpi_plugin_sdk::register_message_end(api, fixture_policy, std::ptr::null_mut()) != 0
+    {
+        return 1;
+    }
     if std::env::var_os("RPI_PLUGIN_STUB_CONTEXT").is_some() {
         let data = std::ptr::null_mut();
         if rpi_plugin_sdk::register_context_source(api, "fixture.memory", fixture_policy, data) != 0
             || rpi_plugin_sdk::register_context_transform(api, fixture_policy, data) != 0
             || rpi_plugin_sdk::register_compaction_handler(api, fixture_policy, data) != 0
+            || rpi_plugin_sdk::register_execution_hook(
+                api,
+                "session_compact_failed",
+                fixture_policy,
+                data,
+            ) != 0
         {
             return 1;
         }

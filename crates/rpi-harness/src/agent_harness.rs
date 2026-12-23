@@ -31,6 +31,8 @@
 //! `RunOutcome::Suspended` (the operation stays open until `resume`). All
 //! rejections are `Result<T, HarnessError>`.
 
+mod before_settle;
+mod compaction_events;
 mod discovery;
 pub use discovery::{search_tool, SEARCH_NAME};
 use std::collections::{BTreeMap, VecDeque};
@@ -1651,6 +1653,138 @@ impl AgentHarness {
     /// introducing an await.
     pub fn session_id(&self) -> String {
         self.session.storage().metadata().id
+    }
+
+    /// Record independent native metering against the current lane and leaf.
+    pub async fn record_plugin_usage(
+        &self,
+        usage: Usage,
+        details: JsonValue,
+    ) -> HarnessResult<RecordUsageResult> {
+        self.record_lane_usage(usage, None, Some(details), UsageCause::Adjustment)
+            .await
+    }
+
+    async fn record_lane_usage(
+        &self,
+        usage: Usage,
+        entry_id: Option<&str>,
+        details: Option<JsonValue>,
+        cause: UsageCause,
+    ) -> HarnessResult<RecordUsageResult> {
+        // Keep the operation association and write atomic with session swaps
+        // and operation_finished. End callbacks still hold admission, but no
+        // longer own an open durable operation to associate usage with.
+        let binding = self.session.binding_id();
+        let _gate = self.message_writes.lock().await;
+        if self.session.binding_id() != binding {
+            return Err(HarnessError::agent("usage binding changed"));
+        }
+        let leaf = if cause == UsageCause::Adjustment {
+            self.session
+                .view(&self.lane)
+                .get_leaf_id()
+                .await
+                .map_err(session_to_harness_err)?
+        } else {
+            None
+        };
+        // Scope the !Send `std::sync::MutexGuard` before the `.await`.
+        let run_id = {
+            let inner = self.inner.lock().unwrap();
+            if inner.closed {
+                return Err(HarnessError::closed());
+            }
+            inner
+                .active_run
+                .as_ref()
+                .filter(|active| active.lane == self.lane && !active.finishing)
+                .map(|active| active.run_id.clone())
+        };
+        // Admission also covers preparation before operation_started is
+        // durable. Usage from that phase is a lane fact, not a run record.
+        let run_id = if let Some(run_id) = run_id {
+            self.session
+                .find_open_operations(&self.lane, None)
+                .await
+                .map_err(session_to_harness_err)?
+                .iter()
+                .any(|operation| operation.base.id == run_id)
+                .then_some(run_id)
+        } else {
+            None
+        };
+
+        let record = LaneRecord::Usage(UsageRecord {
+            base: RecordBase {
+                id: self.session.id_generator().next(),
+                seq: 0,
+                lane: self.lane.clone(),
+                timestamp: 0,
+            },
+            usage,
+            cause,
+            run_id,
+            entry_id: entry_id.map(str::to_owned).or(leaf),
+            attempt: None,
+            stop_reason: None,
+            tool_call_id: None,
+            details,
+        });
+        self.session
+            .append_record(record)
+            .await
+            .map_err(session_to_harness_err)?;
+        Ok(RecordUsageResult)
+    }
+
+    /// Apply the active tool-call policies and interactive approval gate to
+    /// an exact program request. Rewrites invalidate the original approval.
+    pub async fn approve_plugin_exec(
+        &self,
+        args: serde_json::Value,
+        signal: CancellationToken,
+    ) -> Result<(), String> {
+        let snap = self.snapshot_config().map_err(|e| e.to_string())?;
+        let call_id = self.session.id_generator().next();
+        let event = serde_json::json!({"toolName":"bash","toolCallId":call_id,"value":args,"source":"plugin"});
+        if let Some(patch) = self
+            .check_operation("before_tool_call", event, signal.clone())
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            if patch != args {
+                return Err("exec approval cannot rewrite argv".into());
+            }
+        }
+        if let Some(before) = snap.before_tool_call {
+            let Content::ToolCall(call) = Content::tool_call(call_id, "bash", args.clone()) else {
+                unreachable!()
+            };
+            let message = AssistantMessage::empty(
+                snap.model.api.clone(),
+                &snap.model.provider,
+                &snap.model.id,
+                0,
+            );
+            let context = AgentContext::default();
+            let ctx = rpi_agent::BeforeToolCallContext {
+                assistant_message: &message,
+                tool_call: &call,
+                args: &args,
+                context: &context,
+            };
+            if let Some(decision) = before(ctx, signal.clone()).await {
+                if decision.block || decision.terminate || decision.args.is_some_and(|a| a != args)
+                {
+                    return Err("exec blocked by tool approval".into());
+                }
+            }
+        }
+        if signal.is_cancelled() {
+            return Err("exec cancelled".into());
+        }
+        Ok(())
     }
 
     /// Check a structured policy without holding the harness or write gate
@@ -5910,7 +6044,16 @@ impl AgentHarness {
                 self.validate_native_durable_current().await?;
                 let path = self.branch_path_oldest_first(Some("compaction")).await?;
                 let mut compaction_applied = false;
-                if let Ok(Some(prep)) = prepare_compaction(&path, snap.compaction) {
+                if let Ok(Some(prep)) = self
+                    .prepare_summary(
+                        &run_id,
+                        CompactionReason::Threshold,
+                        &path,
+                        snap.compaction,
+                        &signal,
+                    )
+                    .await
+                {
                     let compaction_provider = Self::resolve_provider(&snap.models, &snap.model)
                         .or_else(|_| {
                             // Fall back to first provider if the model's
@@ -5920,6 +6063,16 @@ impl AgentHarness {
                                 .cloned()
                                 .ok_or_else(|| HarnessError::agent("No provider for compaction"))
                         });
+                    if let Err(error) = &compaction_provider {
+                        self.compaction_failed(
+                            &run_id,
+                            CompactionReason::Threshold,
+                            signal.is_cancelled(),
+                            false,
+                            &error.to_string(),
+                        )
+                        .await;
+                    }
                     if let Ok(provider) = compaction_provider {
                         let llm_opts = CompactionLlmOptions {
                             provider,
@@ -5939,12 +6092,17 @@ impl AgentHarness {
                             let _progress = crate::events::CompactionProgressGuard::new(
                                 &self.bus, &self.lane, false,
                             );
-                            self.compact_prepared(&run_id, false, &prep, &llm_opts)
-                                .await
+                            self.compact_prepared(
+                                &run_id,
+                                CompactionReason::Threshold,
+                                &prep,
+                                &llm_opts,
+                            )
+                            .await
                         } {
                             Ok(result) => {
                                 let _ = self
-                                    .persist_compaction_entry(
+                                    .commit_summary(
                                         &run_id,
                                         &result,
                                         // The pre-run check fires when the context
@@ -5956,7 +6114,8 @@ impl AgentHarness {
                                     .await?;
                                 compaction_applied = true;
                             }
-                            Err(e) => {
+                            Err(failure) => {
+                                let e = failure.error;
                                 let mut outcome = HarnessRunOutcome::Failed {
                                     leaf_id: String::new(),
                                     error: OperationError {
@@ -6047,29 +6206,18 @@ impl AgentHarness {
         // being true ends the run at the turn boundary.
         //
         let stop_round_flag = Arc::clone(&self.stop_round);
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let budget_enabled = run_budget.lock().unwrap().is_enabled();
-        let should_stop_after_turn: Option<rpi_agent::ShouldStopAfterTurn> = if budget_enabled {
-            let budget = Arc::clone(&run_budget);
+        let should_stop_after_turn: Option<rpi_agent::ShouldStopAfterTurn> = {
+            let budget = run_budget.clone();
+            let stopped = stopped.clone();
             Some(Arc::new(
                 move |_ctx: ShouldStopAfterTurnContext<'_>| -> BoxFuture<'static, bool> {
-                    let budget = Arc::clone(&budget);
-                    let flag = Arc::clone(&stop_round_flag);
-                    Box::pin(async move {
-                        // The user's "stop after this round" wins and is
-                        // **one-shot**: consume the flag, or the next prompt
-                        // would stop immediately too.
-                        let requested = flag.swap(false, std::sync::atomic::Ordering::SeqCst);
-                        requested || budget.lock().unwrap().observe_turn().is_some()
-                    })
-                },
-            ))
-        } else {
-            // No turn ceiling, but the hook must still exist — without it
-            // `StopRound` has nowhere to take effect.
-            Some(Arc::new(
-                move |_ctx: ShouldStopAfterTurnContext<'_>| -> BoxFuture<'static, bool> {
-                    let flag = Arc::clone(&stop_round_flag);
-                    Box::pin(async move { flag.swap(false, std::sync::atomic::Ordering::SeqCst) })
+                    let requested = stop_round_flag.swap(false, Ordering::SeqCst);
+                    let stop = requested
+                        || (budget_enabled && budget.lock().unwrap().observe_turn().is_some());
+                    stopped.store(stop, Ordering::SeqCst);
+                    Box::pin(async move { stop })
                 },
             ))
         };
@@ -6219,16 +6367,15 @@ impl AgentHarness {
                                 base: crate::session::types::EntryBase { entry_type: "message".into(), id: format!("runtime-{i}"), seq: i as u64 + 1, parent_id: None, timestamp: i as i64 },
                                 message: message.clone(), terminate: None,
                             })).collect();
-                            let prep = match prepare_compaction(&entries, settings) { Ok(Some(p)) => p, _ => return None };
+                            let prep = harness.prepare_summary(&compaction_run_id,CompactionReason::Threshold,&entries,settings,&compaction_signal).await.ok()??;
                             let opts = CompactionLlmOptions { provider, model: model.clone(), api_key: None, signal: compaction_signal.clone(), thinking_level: None, retry: None, custom_instructions: None, stream_options };
                             let result = {
                                 let _progress = crate::events::CompactionProgressGuard::new(&harness.bus, &harness.lane, false);
-                                match harness.extension_summary(&compaction_run_id,false,&prep,&opts).await {
-                                    Ok(Some(result)) => result,
-                                    Ok(None) => compact(&prep,&opts).await.ok()?,
-                                    Err(error) => {
-                                        if !compaction_signal.is_cancelled() {
-                                            rejection.lock().unwrap().get_or_insert(error.message);
+                                match harness.compact_prepared(&compaction_run_id,CompactionReason::Threshold,&prep,&opts).await {
+                                    Ok(summary) => summary,
+                                    Err(failure) => {
+                                        if failure.rejected && !compaction_signal.is_cancelled() {
+                                            rejection.lock().unwrap().get_or_insert(failure.error.message);
                                             compaction_signal.cancel();
                                         }
                                         return None;
@@ -6237,7 +6384,8 @@ impl AgentHarness {
                             };
                             // Mid-loop compaction fires because the turn pushed the
                             // context over the threshold.
-                            if harness.persist_compaction_entry(&compaction_run_id, &result, CompactionReason::Threshold).await.is_err() { return None; }
+                            if harness.commit_summary(&compaction_run_id, &result, CompactionReason::Threshold).await.is_err() { return None; }
+                            let result=result.result;
                             cut.store(new_messages_len, Ordering::Release);
                             let mut messages = Vec::with_capacity(result.retained_tail.len() + 1);
                             messages.push(create_context_compaction_summary(&result.summary, result.tokens_before, 0, result.retained_tail.len()));
@@ -6392,6 +6540,11 @@ impl AgentHarness {
             self.clone(),
             signal.clone(),
         ));
+        let has_boundary = snap
+            .provider_hooks
+            .as_ref()
+            .is_some_and(|h| h.has_execution_hook("agent_before_settle"));
+        let mut boundary_continued = false;
         let result = loop {
             // An attempt owns its history. A retry reloads the durable branch
             // below, so retaining a deep copy of these messages is unnecessary.
@@ -6400,7 +6553,7 @@ impl AgentHarness {
                 messages: std::mem::take(&mut agent_context.messages),
                 tools: agent_context.tools.clone(),
             };
-            if retry_attempt > 0 {
+            if retry_attempt > 0 || boundary_continued {
                 if let Some(run) = &discovery {
                     run.restore(&mut attempt_context);
                 }
@@ -6456,6 +6609,52 @@ impl AgentHarness {
                 // so retrying would run them a second time. One attempt only.
                 || from_assistant
             {
+                if has_boundary
+                    && !signal.is_cancelled()
+                    && !stopped.load(Ordering::SeqCst)
+                    && context_write_error.lock().unwrap().is_none()
+                {
+                    if let Ok(messages) = &attempt_result {
+                        let last = messages.iter().rev().find_map(AgentMessage::as_assistant);
+                        if let Some(message) =
+                            last.filter(|m| m.stop_reason != StopReason::Deferred)
+                        {
+                            let outcome = match message.stop_reason {
+                                StopReason::Error => "error",
+                                StopReason::Aborted => "aborted",
+                                _ => "completed",
+                            };
+                            let start = post_compaction_cut
+                                .load(Ordering::Acquire)
+                                .min(messages.len());
+                            self.persist_new_messages(&messages[start..], start, &settle_state)
+                                .await?;
+                            settle_state
+                                .release_pending_agent_end(frame_recorder.as_ref())
+                                .await;
+                            let allow_continue = !from_assistant
+                                && !boundary_continued
+                                && message.stop_reason == StopReason::Stop
+                                && matches!(messages.last(), Some(AgentMessage::Assistant(_)));
+                            if let Some(context) = self
+                                .before_settle(
+                                    &run_id,
+                                    &build_opts,
+                                    outcome,
+                                    &signal,
+                                    allow_continue,
+                                )
+                                .await?
+                            {
+                                boundary_continued = true;
+                                settle_state.set_attempt(retry_attempt);
+                                post_compaction_cut.store(0, Ordering::Release);
+                                agent_context.messages = context;
+                                continue;
+                            }
+                        }
+                    }
+                }
                 break attempt_result;
             }
 
@@ -6692,41 +6891,21 @@ impl AgentHarness {
         Ok(())
     }
 
-    async fn compact_prepared(
-        &self,
-        run_id: &str,
-        manual: bool,
-        prep: &crate::compaction::CompactionPreparation,
-        opts: &CompactionLlmOptions,
-    ) -> Result<crate::compaction::CompactResult, crate::compaction::CompactionError> {
-        match self.extension_summary(run_id, manual, prep, opts).await? {
-            Some(result) => Ok(result),
-            None => compact(prep, opts).await,
-        }
-    }
-
     async fn extension_summary(
         &self,
         run_id: &str,
-        manual: bool,
+        reason: CompactionReason,
         prep: &crate::compaction::CompactionPreparation,
         opts: &CompactionLlmOptions,
     ) -> Result<Option<crate::compaction::CompactResult>, crate::compaction::CompactionError> {
         use crate::compaction::{serialize_conversation, CompactionError};
-        if !manual {
-            let event =
-                serde_json::json!({"runId":run_id,"reason":"threshold","customInstructions":null});
-            self.check_operation("before_compact", event, opts.signal.clone())
-                .await
-                .map_err(|e| CompactionError::summarization_failed(e.to_string()))?;
-        }
         let hooks = self.inner.lock().unwrap().provider_hooks.clone();
         if hooks.is_some_and(|h| h.has_execution_hook("custom_compaction")) {
             let render = |messages: &[AgentMessage]| {
                 serialize_conversation(&harness_convert_to_llm(messages.to_vec()))
             };
             let event = serde_json::json!({
-                "runId":run_id,"reason":if manual{"manual"}else{"threshold"},
+                "runId":run_id,"reason":reason,
                 "tokensBefore":prep.tokens_before,"retainedCount":prep.retained_tail.len(),
                 "reserveTokens":prep.settings.reserve_tokens,"keepRecentTokens":prep.settings.keep_recent_tokens,
                 "customInstructions":opts.custom_instructions,"previousSummary":prep.previous_summary,
@@ -6767,8 +6946,20 @@ impl AgentHarness {
         let event = serde_json::json!({
             "runId": run_id, "reason": "manual", "customInstructions": custom_instructions
         });
-        self.check_operation("before_compact", event, signal.clone())
-            .await?;
+        if let Err(error) = self
+            .check_operation("before_compact", event, signal.clone())
+            .await
+        {
+            self.compaction_failed(
+                &run_id,
+                CompactionReason::Manual,
+                signal.is_cancelled(),
+                false,
+                &error.to_string(),
+            )
+            .await;
+            return Err(error);
+        }
         let recovery_tools = self.recovery_tools();
         self.mark_execution_recovery();
         // `true`: a run starting here retries through its own retry loop, so a
@@ -6813,7 +7004,16 @@ impl AgentHarness {
                 leaf_id: source_leaf.unwrap_or_default(),
             }
         } else {
-            match prepare_compaction(&path, snap.compaction) {
+            match self
+                .prepare_summary(
+                    &run_id,
+                    CompactionReason::Manual,
+                    &path,
+                    snap.compaction,
+                    &signal,
+                )
+                .await
+            {
                 Ok(None) => CompactionOutcome::Declined {
                     leaf_id: source_leaf.unwrap_or_default(),
                 },
@@ -6833,6 +7033,14 @@ impl AgentHarness {
                                     Some(err.clone()),
                                 )
                                 .await?;
+                                self.compaction_failed(
+                                    &run_id,
+                                    CompactionReason::Manual,
+                                    signal.is_cancelled(),
+                                    false,
+                                    &err.message,
+                                )
+                                .await;
                                 let outcome = CompactionOutcome::Failed {
                                     leaf_id: source_leaf.unwrap_or_default(),
                                     error: err,
@@ -6863,11 +7071,12 @@ impl AgentHarness {
                         let _progress = crate::events::CompactionProgressGuard::new(
                             &self.bus, &self.lane, true,
                         );
-                        self.compact_prepared(&run_id, true, &prep, &llm_opts).await
+                        self.compact_prepared(&run_id, CompactionReason::Manual, &prep, &llm_opts)
+                            .await
                     } {
                         Ok(result) => {
                             let entry = self
-                                .persist_compaction_entry(
+                                .commit_summary(
                                     &run_id,
                                     &result,
                                     // `/compact` and the compaction command run when
@@ -6887,7 +7096,8 @@ impl AgentHarness {
                                 entry,
                             }
                         }
-                        Err(e) => {
+                        Err(failure) => {
+                            let e = failure.error;
                             let err = OperationError {
                                 code: "compaction_failed".into(),
                                 message: e.message.clone(),
@@ -7256,57 +7466,8 @@ impl AgentLane for AgentHarness {
         entry_id: Option<&str>,
         details: Option<JsonValue>,
     ) -> HarnessResult<RecordUsageResult> {
-        // Keep the operation association and write atomic with session swaps
-        // and operation_finished. End callbacks still hold admission, but no
-        // longer own an open durable operation to associate usage with.
-        let _gate = self.message_writes.lock().await;
-        // Scope the !Send `std::sync::MutexGuard` before the `.await`.
-        let run_id = {
-            let inner = self.inner.lock().unwrap();
-            if inner.closed {
-                return Err(HarnessError::closed());
-            }
-            inner
-                .active_run
-                .as_ref()
-                .filter(|active| active.lane == self.lane && !active.finishing)
-                .map(|active| active.run_id.clone())
-        };
-        // Admission also covers preparation before operation_started is
-        // durable. Usage from that phase is a lane fact, not a run record.
-        let run_id = if let Some(run_id) = run_id {
-            self.session
-                .find_open_operations(&self.lane, None)
-                .await
-                .map_err(session_to_harness_err)?
-                .iter()
-                .any(|operation| operation.base.id == run_id)
-                .then_some(run_id)
-        } else {
-            None
-        };
-
-        let record = LaneRecord::Usage(UsageRecord {
-            base: RecordBase {
-                id: self.session.id_generator().next(),
-                seq: 0,
-                lane: self.lane.clone(),
-                timestamp: 0,
-            },
-            usage,
-            cause: UsageCause::Assistant,
-            run_id,
-            entry_id: entry_id.map(|s| s.to_string()),
-            attempt: None,
-            stop_reason: None,
-            tool_call_id: None,
-            details,
-        });
-        self.session
-            .append_record(record)
+        self.record_lane_usage(usage, entry_id, details, UsageCause::Assistant)
             .await
-            .map_err(session_to_harness_err)?;
-        Ok(RecordUsageResult)
     }
 
     async fn wait_for_idle(&self) -> HarnessResult<()> {

@@ -90,6 +90,8 @@ pub const BASH_PATH_ENV: &str = "RPI_BASH_PATH";
 /// How the command is fed to the shell. Mirrors `commandTransport`.
 #[derive(Clone, Copy, Debug)]
 enum CommandTransport {
+    /// Program and complete argv, with no shell or script argument.
+    Direct,
     /// Append the command as the last argv element (`bash -c <cmd>`).
     Argv,
     /// Pipe the command to the shell's stdin (`bash -s`).
@@ -1597,6 +1599,45 @@ async fn drain_shell_pipe(
 }
 
 impl OsExecutionEnv {
+    /// Execute an absolute, pre-approved program directly. Reuse the normal
+    /// process group/job, deadline, cancellation, and bounded pipe transport.
+    pub async fn exec_program_streamed(
+        &self,
+        program: PathBuf,
+        args: Vec<String>,
+        timeout: std::time::Duration,
+        cancel: &CancellationToken,
+        output: tokio::sync::mpsc::Sender<(bool, String)>,
+    ) -> Result<i32, ExecutionError> {
+        if !program.is_absolute() {
+            return Err(ExecutionError::new(
+                ExecutionErrorCode::SpawnError,
+                "expected an absolute program path",
+            ));
+        }
+        let config = ShellConfig {
+            shell: program,
+            args,
+            transport: CommandTransport::Direct,
+        };
+        let options = ShellExecOptions {
+            inherit_env: false,
+            cancel: Some(cancel),
+            timeout: Some(timeout.as_secs_f64()),
+            ..Default::default()
+        };
+        self.exec_configured(
+            "",
+            options,
+            Streamed::Tagged(&output),
+            config,
+            Some(timeout),
+            self.cwd.clone(),
+        )
+        .await
+        .map(|o| o.exit_code)
+    }
+
     async fn exec_inner(
         &self,
         command: &str,
@@ -1691,7 +1732,11 @@ impl OsExecutionEnv {
                 }
             }
         }
-        if let Some(base) = &self.shell_env {
+        if let Some(base) = self
+            .shell_env
+            .as_ref()
+            .filter(|_| !matches!(shell_cfg.transport, CommandTransport::Direct))
+        {
             for (k, v) in base {
                 cmd.env(k, v);
             }
@@ -1718,6 +1763,9 @@ impl OsExecutionEnv {
 
         cmd.args(&shell_cfg.args);
         match shell_cfg.transport {
+            CommandTransport::Direct => {
+                cmd.stdin(std::process::Stdio::null());
+            }
             CommandTransport::Argv => {
                 // Commands given as arguments have no input. Provide EOF from
                 // spawn, even while another thread is launching a process.
@@ -1901,7 +1949,13 @@ impl OsExecutionEnv {
         if cancel.map(|t| t.is_cancelled()).unwrap_or(false) {
             return Err(ExecutionError::aborted());
         }
-        let exit_code = status.code().unwrap_or(0);
+        let exit_code = status.code().unwrap_or({
+            if matches!(shell_cfg.transport, CommandTransport::Direct) {
+                -1
+            } else {
+                0
+            }
+        });
         Ok(ShellOutput {
             stdout: stdout_buf,
             stderr: stderr_buf,

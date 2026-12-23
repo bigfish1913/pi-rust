@@ -202,8 +202,8 @@ as `exposure`. The host keeps this value outside the provider input schema.
 
 `direct` keeps the ordinary behavior. `deferred` is discovered through
 `tool_search` after a successful search. `codemode` is callable only by a
-trusted top-level CodeMode program. `model-only` appears in the provider tool
-list but a model tool call is rejected. `hidden` stays registered for trusted
+trusted top-level CodeMode program. `model-only` accepts direct model calls
+while active and excludes nested and controller tool calls. `hidden` stays registered for trusted
 host integrations and is omitted from provider, search, and model execution
 paths. None of these modes grants access or bypasses approval.
 
@@ -221,5 +221,154 @@ includes the public `reachesTools` field in catalogs.
 A CodeMode entry without a declaration keeps the existing all-tools behavior.
 A declared list narrows only nested ToolProgram admission. It does not grant
 permissions, activate a tool, bypass approvals, or override session and live
-tool revocation. Hidden and model-only tools remain unavailable. Names are
-matched exactly and the declaration is limited to 256 names of 200 bytes each.
+tool revocation. Hidden and model-only tools remain unavailable. Nested programs inherit the intersection of their own and ancestor limits.
+Names match exactly, with at most 256 names of 200 bytes each. This native
+restriction is separate from input-dependent discovery hints in TypeScript Pi.
+
+## Pending namespaces
+
+Before asynchronous discovery, call `register_pending_namespace(api, &namespace)`
+and keep the returned `generation` with that attempt. Publish the tools as one
+live batch with the same `namespace` metadata and names of the form
+`<namespace>__<tool>`. Then call
+`settle_pending_namespace(api, name, generation, "ready", None)`. Use `"failed"`
+on errors or cancellation. The host discards diagnostic text. A second settlement,
+a missing generation or a stale attempt fails. The registration action
+`get_pending_namespaces` returns that registration's connecting entries only.
+Actions 36 through 38 are optional and keep the existing C ABI layout.
+
+A top-level CodeMode invocation following the live registry can see other
+publishers' pending namespaces from the same session in ToolProgram `list`.
+Only namespaces still missing from its initial catalog qualify. Explicit selections,
+exact resource profiles, nested programs and restricted name lists stay fixed.
+Listings omit instructions. `describe_namespace` resolves an unambiguous name or
+alias against the effective catalog and returns the full namespace on demand.
+
+`wait_namespace` takes `name`, `generation` and `timeoutMs` (1 to 5000, default
+2000). The status is `ready`, `failed`, `retired` or `timeout`. A successful wait
+can add default-active direct or CodeMode children to this invocation. The host
+matches the original owner and publication tokens against current selection,
+keeps the original binding of any existing name and rechecks admission on start.
+The same execution journal, image processing, validation, approval and cancellation
+apply. Waiting never starts a child. Refresh `list` after a successful wait.
+
+## Plugin usage records
+
+A plugin may append a host-owned usage record with
+`rpi_plugin_sdk::append_usage`. The host validates the complete `Usage` object,
+then stores a branch-scoped usage record with the supplied `kind`, optional
+provider/model and note. The record does not start a run, change the transcript,
+or alter the current assistant usage.
+
+
+Supply `kind` (1–64 bytes), a complete `Usage`, and optional `provider`, `model`
+and `note` strings of at most 1024 bytes each. Counters are nonnegative and
+limited to `u32::MAX`. Reasoning tokens and one-hour writes are subsets of
+output and cache writes. Costs must be finite and nonnegative. Do not retry
+an uncertain write automatically.
+
+## message_end replacement
+
+A trusted plugin can register `message_end` to edit unsigned text in a new
+assistant message or tool result. It receives `{kind:"message_end", message:<AgentMessage>}`.
+Return `{}` to keep the current message or `{"action":"replace","value":<AgentMessage>}`
+with the edited text. Each handler sees the preceding accepted edit. Invalid
+edits are discarded and the original operation continues. Cancellation drops
+late replies. Existing input entries and injected messages keep their own
+persistence and delivery rules.
+
+The role, block order, tool calls and arguments, provider signatures, result
+identity, details, usage, status and other metadata must remain unchanged.
+The loop uses the accepted message for `message_end`, turn history, the next
+request and the session journal. Streaming deltas, `after_response` and
+`tool_execution_end` still expose the original values. This hook cannot redact
+data already sent to a stream consumer. Run `scripts/native-message-end-smoke.py`
+with the CLI and plugin-stub library paths to check both edits and rejection.
+
+## agent_before_settle
+
+`register_agent_before_settle` uses the optional execution-hook ABI. A user can
+grant access with `plugin-before-settle.json` in the agent directory. The file
+contains a JSON array of up to 32 distinct absolute plugin library paths. This
+grant allows reading projected context, appending custom entries and requesting
+one additional model continuation in a run. Only grant it to trusted libraries.
+Remove a path and reload resources to revoke access. Project settings and
+existing tool, event and command grants never enable this hook.
+
+The callback runs after the attempt's messages are durable and normal retries
+have ended. Each callback receives the current `entries`, `continue`, `outcome`
+and `context` preview. The preview includes source entry IDs and types, context
+messages, the default provider projection, pending messages and `canContinue`.
+An empty response object preserves earlier decisions. A replacement can supply
+either field or both. The next handler sees the updated preview.
+
+```json
+{"action":"replace","value":{"entries":[{"type":"custom","customType":"example.state","data":{"step":2}},{"type":"custom_message","customType":"example.review","display":true,"content":"Check the remaining item."}],"continue":true}}
+```
+
+This version accepts up to 32 `custom` or `custom_message` drafts. Message
+content can be a string or unsigned text blocks. The host assigns identities
+and timestamps. An invalid draft rejects that handler's entire patch. Reserved
+host types, image blocks, context edits and compaction drafts are unsupported.
+Valid drafts are appended in order. Storage failure stops the operation and can
+leave an already committed prefix. A continuation requires runnable context,
+a completed assistant response and remaining turn budget. Cancellation,
+StopRound, tool termination and suspended operations cannot trigger a new
+provider request. A continuation may execute normal tools and produce further
+turns under the existing run budget. Run `scripts/native-before-settle-smoke.py`
+with paths to the CLI and plugin-stub library for the grant and revocation test.
+
+## session_compact_failed
+
+`session_compact_failed` observes manual and automatic threshold failures.
+The event carries `runId`, `sessionId`, `lane`, `reason`, `aborted`, `willRetry`
+and `fromExtension`. Non-abort failures include `errorMessage` capped at 4096
+characters. Provider aborts are recognized even when the run token is still
+active. A rejected custom summary sets `fromExtension`. Successful and declined
+compactions produce no failure event. Observer decisions are ignored.
+
+Current manual and threshold paths set `willRetry` to false. The stored
+`overflow` reason is reserved for a separate overflow recovery path.
+
+## Effective settings and capabilities
+
+With the SDK's `json` feature, `get_settings(api)` returns the active model,
+thinking level, tools, effective compaction settings, project resource and
+startup approval state, and session mode flags. The response omits raw CLI
+flags, provider credentials, headers, endpoints and storage directories.
+`get_capabilities(api)` reports the supported action IDs, model modalities and
+limits, and the current registration's `execGranted` and `appendUsageGranted`.
+Action availability alone grants no access. Older hosts return status 2 for
+unknown action IDs.
+
+## Host exec
+
+`rpi_plugin_sdk::exec` requires an explicit grant in `plugin-exec.json` in the
+user agent directory. Use canonical absolute paths for both the loaded plugin
+and the executable. The action accepts the same absolute executable path.
+
+```json
+[{"plugin":"/opt/rpi/plugins/libexample.so","commands":["/usr/bin/printf"]}]
+```
+
+The host passes an argument vector directly to the program, without shell
+interpolation or inherited process environment. The working directory defaults
+to the workspace. Relative paths resolve inside it. The host checks the resolved
+directory again after the Bash tool policy and approval gate. Windows requires
+an `.exe`. Granting an interpreter or a general-purpose tool can allow arbitrary
+commands. A cwd restriction does not sandbox filesystem access. Only install
+trusted native libraries and protect the authorized executable paths.
+
+Requests accept at most 128 arguments of 4096 bytes each. Execution has a
+30-second default deadline, up to 120 seconds. Each output stream has a 1 MiB
+limit. Cancellation and overflow terminate the child through the normal host
+process cleanup path. Nonzero exits return `stdout`, `stderr`, `code`,
+`exitCode` and `killed`. Timeouts and cancellation report errors. Effects of a
+started command can survive failure.
+
+Both permission files are user-only regular files of at most 64 KiB with up to
+128 grants. Reload resources to apply changes or revoke a grant. A malformed
+policy leaves its channel disabled in the new generation. Exact and shared
+Host sessions do not activate these grants. The SDK keeps the existing C ABI
+layout. The new actions use IDs 39 through 42.
+

@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 use std::{ffi::c_void, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+mod boundary;
+pub(crate) use boundary::{BoundaryGrants, GeneratedEditGrant};
 mod tool_hooks;
 pub use tool_hooks::ToolOutcomeGrant;
 pub(crate) use tool_hooks::{OutcomeGrants, ToolHook};
@@ -35,7 +37,10 @@ pub(crate) extern "C" fn register(
         }
         // SAFETY: registration lends a valid UTF-8 name for this call.
         let kind = unsafe { kind.as_str() };
-        if matches!(kind, "prepare_arguments" | "tool_outcome") {
+        if matches!(
+            kind,
+            "prepare_arguments" | "tool_outcome" | "message_end_edit" | "agent_before_settle"
+        ) {
             return tool_hooks::register(
                 kind,
                 JsonTransformHandler {
@@ -56,6 +61,7 @@ pub(crate) extern "C" fn register(
                 | "before_compact"
                 | "before_provider_request"
                 | "transform_context"
+                | "session_compact_failed"
                 | "custom_compaction"
         ) && source_name(kind).is_none()
         {
@@ -97,6 +103,13 @@ impl RegistrySnapshot {
 
     pub fn has_execution_hook(&self, kind: &str) -> bool {
         match kind {
+            "message_end_edit" => self
+                .generated_edit_grant()
+                .is_some_and(GeneratedEditGrant::active),
+            "agent_before_settle" => self
+                .boundary_grants
+                .get()
+                .is_some_and(BoundaryGrants::active),
             "prepare_arguments" => self.tool_hooks.iter().any(|h| h.kind == kind),
             "tool_outcome" => self.outcome_grants.get().is_some_and(|g| !g.is_empty()),
             _ => self
@@ -166,10 +179,34 @@ pub(crate) async fn apply(
     let slot = SLOTS
         .try_acquire()
         .map_err(|_| "execution hook capacity exhausted")?;
-    let binding = tool_hooks::binding(&snapshot, kind);
+    let binding = if kind == "message_end_edit" {
+        snapshot
+            .generated_edit_grant()
+            .and_then(GeneratedEditGrant::binding)
+    } else if kind == "agent_before_settle" {
+        snapshot
+            .boundary_grants
+            .get()
+            .and_then(BoundaryGrants::binding)
+    } else {
+        tool_hooks::binding(&snapshot, kind)
+    };
     let task = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let _keepalive = keepalive;
+        if kind == "message_end_edit" {
+            return snapshot
+                .generated_edit_grant()
+                .ok_or("generated editor unavailable")?
+                .apply(&snapshot, &worker_cancel, event, binding);
+        }
+        if kind == "agent_before_settle" {
+            return snapshot
+                .boundary_grants
+                .get()
+                .ok_or("boundary unavailable")?
+                .apply(&snapshot, &worker_cancel, event, binding);
+        }
         if matches!(kind, "prepare_arguments" | "tool_outcome") {
             return tool_hooks::apply(&snapshot, &worker_cancel, kind, event, binding);
         }
@@ -190,6 +227,24 @@ pub(crate) async fn apply(
             let input = event.to_string();
             if input.len() > 4 * 1024 * 1024 {
                 return Err("execution hook input exceeds 4 MiB".into());
+            }
+            if kind == "session_compact_failed" {
+                // An observer failure must not suppress subsequent observers.
+                let _ = invoke(*handler, &input);
+                continue;
+            }
+            if kind == "message_end" {
+                match invoke(*handler, &input) {
+                    Ok(Decision::Continue {}) => {}
+                    Ok(Decision::Replace { value })
+                        if rpi_agent::message_end::valid_replacement(&event["message"], &value) =>
+                    {
+                        changed = true;
+                        event["message"] = value;
+                    }
+                    _ => tracing::warn!("ignored failed or invalid native message_end edit"),
+                }
+                continue;
             }
             match invoke(*handler, &input)? {
                 Decision::Continue {} => (),
@@ -238,7 +293,12 @@ pub(crate) async fn apply(
         if !contributions.is_empty() {
             return Ok(Some(Value::Array(contributions)));
         }
-        Ok(changed.then(|| event["value"].take()))
+        let key = if kind == "message_end" {
+            "message"
+        } else {
+            "value"
+        };
+        Ok(changed.then(|| event[key].take()))
     });
     tokio::select! {
         biased;
@@ -315,5 +375,48 @@ mod tests {
             .await
             .unwrap_err()
             .contains("retired"));
+    }
+}
+
+#[cfg(test)]
+mod message_end_tests {
+    use super::*;
+    rpi_plugin_sdk::string_handler! { fn append(input,out,_data){
+        let mut value:Value=serde_json::from_str(input).unwrap();
+        let text=&mut value["message"]["content"][0]["text"];
+        *text=json!(format!("{}!",text.as_str().unwrap()));
+        i32::from(!out.write(json!({"action":"replace","value":value["message"]}).to_string()))
+    }}
+    rpi_plugin_sdk::string_handler! {fn forge(input,out,_data){
+        let mut value:Value=serde_json::from_str(input).unwrap();
+        value["message"]["role"]=json!("user");
+        i32::from(!out.write(json!({"action":"replace","value":value["message"]}).to_string()))
+    }}
+    #[tokio::test]
+    async fn message_end_chains_valid_edits_and_skips_role_forgery() {
+        let mut registry = crate::registry::ExtensionRegistry::new();
+        for handler in [append as BeforeAgentStartFn, forge, append] {
+            registry.execution_hooks.push((
+                "message_end".into(),
+                JsonTransformHandler {
+                    handler,
+                    plugin_free_string: rpi_plugin_sdk::callbacks::free_string,
+                    user_data: std::ptr::null_mut(),
+                },
+            ));
+        }
+        let event = json!({"message":{"kind":"assistant","role":"assistant","content":[{"type":"text","text":"hello"}]}});
+        let result = apply(
+            Arc::new(registry.snapshot()),
+            PluginKeepalive::empty(),
+            "message_end",
+            event,
+            Default::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result["role"], "assistant");
+        assert_eq!(result["content"][0]["text"], "hello!!");
     }
 }

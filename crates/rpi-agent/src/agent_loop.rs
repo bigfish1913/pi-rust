@@ -371,7 +371,7 @@ async fn run_loop(
             if !tool_calls.is_empty() {
                 let batch = if matches!(message.stop_reason, StopReason::Length) {
                     // Truncate-fail invariant: Length → fail ALL without executing.
-                    fail_tool_calls_from_truncated_message(&tool_calls, emit).await?
+                    fail_tool_calls_from_truncated_message(&tool_calls, config, emit).await?
                 } else {
                     execute_tool_calls(current_context, &message, &tool_calls, config, emit).await?
                 };
@@ -852,46 +852,10 @@ async fn stream_assistant_response(
                 }
             }
             AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. } => {
-                let final_message = response.result().await.map_err(|_| {
-                    AgentError::Provider(
-                        "assistant-message event stream ended without a terminal event".into(),
-                    )
-                })?;
-                let am = AgentMessage::Assistant(Box::new(final_message.clone()));
-                if added_partial {
-                    if let Some(last) = context.messages.last_mut() {
-                        *last = am.clone();
-                    }
-                } else {
-                    context.messages.push(am.clone());
-                    diagnostics
-                        .emit_agent_event(
-                            emit,
-                            AgentEvent::MessageStart {
-                                message_id: None,
-                                message: am.clone(),
-                            },
-                        )
-                        .await;
-                }
-                if let Some(hooks) = &config.provider_hooks {
-                    hooks
-                        .after_response_async(&config.model, &final_message)
-                        .await;
-                }
-                diagnostics
-                    .emit_agent_event(
-                        emit,
-                        AgentEvent::MessageEnd {
-                            message_id: None,
-                            message: am,
-                        },
-                    )
-                    .await;
                 if let Some(started) = event_started {
                     diagnostics.fold_ns += AssistantRequestDiagnostics::elapsed_ns(started);
                 }
-                return Ok(final_message);
+                break;
             }
         }
         if let Some(started) = event_started {
@@ -899,12 +863,17 @@ async fn stream_assistant_response(
         }
     }
 
-    // Stream ended without a terminal event — finalize from result() (TS has the
-    // same fallback).
+    // Both terminal events and streams with only a retained result settle here.
     let final_message = response.result().await.map_err(|_| {
         AgentError::Provider("assistant-message event stream ended without a terminal event".into())
     })?;
-    let am = AgentMessage::Assistant(Box::new(final_message.clone()));
+    if let Some(hooks) = &config.provider_hooks {
+        hooks
+            .after_response_async(&config.model, &final_message)
+            .await;
+    }
+    let mut am = AgentMessage::Assistant(Box::new(final_message));
+    crate::message_end::apply(config, &mut am).await;
     if added_partial {
         if let Some(last) = context.messages.last_mut() {
             *last = am.clone();
@@ -921,21 +890,16 @@ async fn stream_assistant_response(
             )
             .await;
     }
-    if let Some(hooks) = &config.provider_hooks {
-        hooks
-            .after_response_async(&config.model, &final_message)
-            .await;
-    }
     diagnostics
         .emit_agent_event(
             emit,
             AgentEvent::MessageEnd {
                 message_id: None,
-                message: am,
+                message: am.clone(),
             },
         )
         .await;
-    Ok(final_message)
+    Ok(am.into_assistant().expect("final assistant role"))
 }
 
 // ----------------------------------------------------------------------------
@@ -947,6 +911,7 @@ async fn stream_assistant_response(
 /// reservations, even if one of its calls would be rejected independently.
 async fn reject_ambiguous_tool_batch(
     tool_calls: &[ToolCall],
+    config: &AgentLoopConfig,
     emit: &Arc<dyn AgentEmitter>,
 ) -> Option<ExecutedToolBatch> {
     let mut ids = std::collections::BTreeSet::new();
@@ -964,7 +929,7 @@ async fn reject_ambiguous_tool_batch(
         };
         emit_tool_execution_end(emit, &finalized).await;
         let result = create_tool_result_message(call, &finalized.result, true);
-        emit_tool_result_message(emit, &result).await;
+        let result = emit_tool_result_message(emit, config, result).await;
         messages.push(result);
     }
     Some(ExecutedToolBatch {
@@ -979,9 +944,10 @@ async fn reject_ambiguous_tool_batch(
 /// but is *not* executed.
 async fn fail_tool_calls_from_truncated_message(
     tool_calls: &[ToolCall],
+    config: &AgentLoopConfig,
     emit: &Arc<dyn AgentEmitter>,
 ) -> Result<ExecutedToolBatch, AgentError> {
-    if let Some(rejected) = reject_ambiguous_tool_batch(tool_calls, emit).await {
+    if let Some(rejected) = reject_ambiguous_tool_batch(tool_calls, config, emit).await {
         return Ok(rejected);
     }
     let mut messages: Vec<ToolResultMessage> = Vec::new();
@@ -1011,7 +977,7 @@ async fn fail_tool_calls_from_truncated_message(
         )
         .await;
         let trm = create_tool_result_message(tool_call, &result, true);
-        emit_tool_result_message(emit, &trm).await;
+        let trm = emit_tool_result_message(emit, config, trm).await;
         messages.push(trm);
     }
     Ok(ExecutedToolBatch {
@@ -1034,7 +1000,7 @@ async fn execute_tool_calls(
     config: &AgentLoopConfig,
     emit: &Arc<dyn AgentEmitter>,
 ) -> Result<ExecutedToolBatch, AgentError> {
-    if let Some(rejected) = reject_ambiguous_tool_batch(tool_calls, emit).await {
+    if let Some(rejected) = reject_ambiguous_tool_batch(tool_calls, config, emit).await {
         return Ok(rejected);
     }
     let has_sequential = tool_calls.iter().any(|tc| {
@@ -1081,7 +1047,7 @@ async fn execute_tool_calls_sequential(
             .await;
             emit_tool_execution_end(emit, &finalized).await;
             let trm = create_tool_result_message(tool_call, &finalized.result, true);
-            emit_tool_result_message(emit, &trm).await;
+            let trm = emit_tool_result_message(emit, config, trm).await;
             messages.push(trm);
             finalized_calls.push(finalized);
             continue;
@@ -1109,7 +1075,7 @@ async fn execute_tool_calls_sequential(
         emit_tool_execution_end(emit, &finalized).await;
         let trm =
             create_tool_result_message(&finalized.tool_call, &finalized.result, finalized.is_error);
-        emit_tool_result_message(emit, &trm).await;
+        let trm = emit_tool_result_message(emit, config, trm).await;
         finalized_calls.push(finalized);
         messages.push(trm);
 
@@ -1272,7 +1238,7 @@ async fn execute_tool_calls_parallel(
         let finalized = slot.expect("every tool call finalized");
         let trm =
             create_tool_result_message(&finalized.tool_call, &finalized.result, finalized.is_error);
-        emit_tool_result_message(emit, &trm).await;
+        let trm = emit_tool_result_message(emit, config, trm).await;
         messages.push(trm);
         finalized_calls.push(finalized);
     }
@@ -1463,8 +1429,7 @@ async fn prepare_tool_call(
         .find(|t| {
             t.schema().name == tool_call.name
                 && !t.hidden()
-                && !t.model_only()
-                && (!t.codemode_only() || program.is_some_and(|p| p.permits(t.as_ref())))
+                && program.map_or_else(|| !t.codemode_only(), |p| p.permits(t.as_ref()))
         })
         .cloned();
     let tool = match tool {
@@ -2071,8 +2036,13 @@ async fn emit_tool_execution_end(emit: &Arc<dyn AgentEmitter>, finalized: &Final
 
 /// Emit `message_start` + `message_end` for a tool-result message. Tool-result
 /// messages fire AFTER all `tool_execution_end`s, in source/ordinal order.
-async fn emit_tool_result_message(emit: &Arc<dyn AgentEmitter>, trm: &ToolResultMessage) {
-    let am = AgentMessage::ToolResult(Box::new(trm.clone()));
+async fn emit_tool_result_message(
+    emit: &Arc<dyn AgentEmitter>,
+    config: &AgentLoopConfig,
+    trm: ToolResultMessage,
+) -> ToolResultMessage {
+    let mut am = AgentMessage::ToolResult(Box::new(trm));
+    crate::message_end::apply(config, &mut am).await;
     emit_event(
         emit,
         AgentEvent::MessageStart {
@@ -2085,10 +2055,14 @@ async fn emit_tool_result_message(emit: &Arc<dyn AgentEmitter>, trm: &ToolResult
         emit,
         AgentEvent::MessageEnd {
             message_id: None,
-            message: am,
+            message: am.clone(),
         },
     )
     .await;
+    let AgentMessage::ToolResult(message) = am else {
+        unreachable!()
+    };
+    *message
 }
 
 /// Drain steering messages (empty vec if no hook).
