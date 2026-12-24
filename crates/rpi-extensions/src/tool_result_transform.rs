@@ -239,6 +239,9 @@ impl AgentTool for TransformedTool {
     fn is_codemode_entry(&self) -> bool {
         self.tool.is_codemode_entry()
     }
+    fn renderer(&self) -> Option<&rpi_agent::presentation::ToolRenderer> {
+        self.tool.renderer()
+    }
     fn prompt_snippet(&self) -> Option<&str> {
         self.tool.prompt_snippet()
     }

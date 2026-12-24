@@ -737,6 +737,7 @@ fn with_host_context(params: Value, context_json: Value) -> Value {
 /// is `Arc`-shared with every other adapter built from the same session, so the
 /// last drop — which can only happen once the harness's tool vec drops — unloads.
 pub struct PluginToolAdapter {
+    renderer: Option<rpi_agent::presentation::ToolRenderer>,
     execution_mode: ToolExecutionMode,
     prompt: crate::ToolPromptMetadata,
     default_active: bool,
@@ -778,6 +779,11 @@ impl PluginToolAdapter {
     ) -> Self {
         // Lazy lookup must still compare the full registration, including host keywords.
         let deferred_schema = matches!(handle.0, ToolSource::Deferred(_)).then(|| schema.clone());
+        // Only a validated registration can supply a presentation. Strip the
+        // private declaration even when a raw adapter is built without one.
+        if let Some(fields) = schema.parameters.0.as_object_mut() {
+            fields.remove(rpi_plugin_sdk::TOOL_RENDERER_KEY);
+        }
         let mode = schema
             .parameters
             .0
@@ -793,6 +799,7 @@ impl PluginToolAdapter {
         Self {
             schema,
             deferred_schema,
+            renderer: None,
             execution_mode,
             prompt: Default::default(),
             default_active: true,
@@ -822,6 +829,7 @@ impl PluginToolAdapter {
         if let Some(mode) = tool.contract.execution_mode {
             adapter.execution_mode = mode;
         }
+        adapter.renderer = tool.contract.renderer.clone();
         adapter.prompt = tool.prompt.clone();
         if let Some(fields) = adapter.schema.parameters.0.as_object_mut() {
             fields.remove(rpi_plugin_sdk::TOOL_DEFAULT_ACTIVE_KEY);
@@ -1003,6 +1011,9 @@ impl AgentTool for PluginToolAdapter {
         self.live_source.as_deref()
     }
 
+    fn renderer(&self) -> Option<&rpi_agent::presentation::ToolRenderer> {
+        self.renderer.as_ref()
+    }
     fn prompt_snippet(&self) -> Option<&str> {
         match &self.metadata {
             Some(meta) => meta.prompt_snippet.as_deref(),

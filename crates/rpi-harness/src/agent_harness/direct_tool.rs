@@ -143,6 +143,9 @@ impl AgentTool for DirectBinding {
     fn preparation_owner(&self) -> Option<u64> {
         self.inner.preparation_owner()
     }
+    fn renderer(&self) -> Option<&rpi_agent::presentation::ToolRenderer> {
+        self.inner.renderer()
+    }
     fn prompt_snippet(&self) -> Option<&str> {
         self.inner.prompt_snippet()
     }

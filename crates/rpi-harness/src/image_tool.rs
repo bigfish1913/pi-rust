@@ -30,6 +30,9 @@ impl AgentTool for ImageTool {
     fn preparation_owner(&self) -> Option<u64> {
         self.0.preparation_owner()
     }
+    fn renderer(&self) -> Option<&rpi_agent::presentation::ToolRenderer> {
+        self.0.renderer()
+    }
     fn prompt_snippet(&self) -> Option<&str> {
         self.0.prompt_snippet()
     }

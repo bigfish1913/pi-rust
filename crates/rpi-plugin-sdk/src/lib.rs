@@ -376,6 +376,8 @@ pub struct StableToolSchema {
 pub const TOOL_OUTPUT_SCHEMA_KEY: &str = "x-rpi-output-schema";
 /// Optional unverified MCP-style boolean hints. No hint grants permission.
 pub const TOOL_ANNOTATIONS_KEY: &str = "x-rpi-annotations";
+/// Optional data-only call and result presentation for RPC clients.
+pub const TOOL_RENDERER_KEY: &str = "x-rpi-renderer";
 /// Host scheduling hint. Accepted values are `sequential` and `parallel`.
 pub const TOOL_EXECUTION_MODE_KEY: &str = "x-rpi-execution-mode";
 /// Boolean registration preference, independent of tool exposure and grants.
@@ -2597,7 +2599,7 @@ pub fn update_tool_live(api: &PluginApi, token: i32, schema: LiveToolSchema<'_>)
 /// Publish an atomic delta. Each definition contains `name`, `description`,
 /// `parameters` (an object), and optional `defaultActive` (true), `exposure`
 /// (`direct`, `model-only`, `deferred`, `codemode` or `hidden`), `executionMode`,
-/// `promptSnippet`, `promptGuidelines`, `namespace`,
+/// `promptSnippet`, `promptGuidelines`, `namespace`, `renderer`,
 /// `outputSchema`, `annotations` and `constrainedSampling`. All new
 /// entries share these callbacks. Only the supplied tokens are retired. Use an
 /// empty `remove` for bulk registration, or empty definitions for withdrawal.

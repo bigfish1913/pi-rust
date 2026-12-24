@@ -31,6 +31,9 @@ impl rpi_agent::AgentTool for ChildTool {
     fn preparation_owner(&self) -> Option<u64> {
         self.tool.preparation_owner()
     }
+    fn renderer(&self) -> Option<&rpi_agent::presentation::ToolRenderer> {
+        self.tool.renderer()
+    }
     fn prompt_snippet(&self) -> Option<&str> {
         self.tool.prompt_snippet()
     }

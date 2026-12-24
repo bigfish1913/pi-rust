@@ -962,7 +962,7 @@ async fn reject_ambiguous_tool_batch(
             ),
             is_error: true,
         };
-        emit_tool_execution_end(emit, &finalized).await;
+        emit_tool_execution_end(emit, None, &finalized).await;
         let result = create_tool_result_message(call, &finalized.result, true);
         emit_tool_result_message(emit, &result).await;
         messages.push(result);
@@ -1079,22 +1079,14 @@ async fn execute_tool_calls_sequential(
                 config,
             )
             .await;
-            emit_tool_execution_end(emit, &finalized).await;
+            emit_tool_execution_end(emit, Some(current_context), &finalized).await;
             let trm = create_tool_result_message(tool_call, &finalized.result, true);
             emit_tool_result_message(emit, &trm).await;
             messages.push(trm);
             finalized_calls.push(finalized);
             continue;
         }
-        emit_event(
-            emit,
-            AgentEvent::ToolExecutionStart {
-                tool_call_id: tool_call.id.clone(),
-                tool_name: tool_call.name.clone(),
-                args: tool_call.arguments.clone(),
-            },
-        )
-        .await;
+        emit_tool_execution_start(emit, current_context, tool_call).await;
 
         let finalized = run_one_tool_call(
             current_context,
@@ -1106,7 +1098,7 @@ async fn execute_tool_calls_sequential(
         )
         .await?;
 
-        emit_tool_execution_end(emit, &finalized).await;
+        emit_tool_execution_end(emit, Some(current_context), &finalized).await;
         let trm =
             create_tool_result_message(&finalized.tool_call, &finalized.result, finalized.is_error);
         emit_tool_result_message(emit, &trm).await;
@@ -1162,15 +1154,7 @@ async fn execute_tool_calls_parallel(
                     run_result_hooks: true,
                 };
             }
-            emit_event(
-                emit,
-                AgentEvent::ToolExecutionStart {
-                    tool_call_id: tool_call.id.clone(),
-                    tool_name: tool_call.name.clone(),
-                    args: tool_call.arguments.clone(),
-                },
-            )
-            .await;
+            emit_tool_execution_start(emit, current_context, tool_call).await;
             prepare_tool_call(current_context, assistant_message, tool_call, config, None).await
         };
         // Preparation remains sequential, but ready peers must keep running
@@ -1200,7 +1184,7 @@ async fn execute_tool_calls_parallel(
                     }
                 };
                 drive_tool_calls_while(
-                    emit_tool_execution_end(emit, &finalized),
+                    emit_tool_execution_end(emit, Some(current_context), &finalized),
                     &mut running,
                     &mut completed,
                 )
@@ -1257,7 +1241,7 @@ async fn execute_tool_calls_parallel(
             break;
         };
         drive_tool_calls_while(
-            emit_tool_execution_end(emit, &finalized),
+            emit_tool_execution_end(emit, Some(current_context), &finalized),
             &mut running,
             &mut completed,
         )
@@ -1789,6 +1773,7 @@ async fn execute_prepared_tool_call(
     let on_update: Arc<dyn Fn(crate::types::ToolResultPartial) + Send + Sync> = {
         let gate = Arc::clone(&accepting_updates);
         let update_signal = child_token.clone();
+        let binding = crate::presentation::binding(tool);
         Arc::new(move |partial: crate::types::ToolResultPartial| {
             if !gate.load(Ordering::SeqCst) || update_signal.is_cancelled() {
                 return;
@@ -1804,7 +1789,7 @@ async fn execute_prepared_tool_call(
             // awaits (it's an `Arc<dyn Fn>`, not an async). Late-update
             // suppression + ordering: update events interleave correctly because
             // they share the collector's mutex / the broadcast's channel.
-            emit_clone.try_emit(ev);
+            crate::presentation::CURRENT.sync_scope(binding.clone(), || emit_clone.try_emit(ev));
         })
     };
 
@@ -2063,10 +2048,54 @@ fn create_tool_result_message(
     }
 }
 
-/// Emit `tool_execution_end` for a finalized call.
-async fn emit_tool_execution_end(emit: &Arc<dyn AgentEmitter>, finalized: &FinalizedToolCall) {
-    emit_event(
+// Only use the immutable, effective context of this batch. In particular,
+// deferred tools are absent until a successful search has unlocked them.
+async fn emit_tool_event(
+    emit: &Arc<dyn AgentEmitter>,
+    context: Option<&AgentContext>,
+    call: &ToolCall,
+    event: AgentEvent,
+) {
+    let binding = context
+        .filter(|_| call.recorded.is_none() && invalid_tool_call_reason(call).is_none())
+        .and_then(|ctx| {
+            ctx.tools
+                .iter()
+                .find(|t| t.schema().name == call.name && !t.hidden() && !t.codemode_only())
+        })
+        .and_then(crate::presentation::binding);
+    crate::presentation::CURRENT
+        .scope(binding, emit_event(emit, event))
+        .await;
+}
+
+async fn emit_tool_execution_start(
+    emit: &Arc<dyn AgentEmitter>,
+    context: &AgentContext,
+    call: &ToolCall,
+) {
+    emit_tool_event(
         emit,
+        Some(context),
+        call,
+        AgentEvent::ToolExecutionStart {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            args: call.arguments.clone(),
+        },
+    )
+    .await;
+}
+
+async fn emit_tool_execution_end(
+    emit: &Arc<dyn AgentEmitter>,
+    context: Option<&AgentContext>,
+    finalized: &FinalizedToolCall,
+) {
+    emit_tool_event(
+        emit,
+        context,
+        &finalized.tool_call,
         AgentEvent::ToolExecutionEnd {
             tool_call_id: finalized.tool_call.id.clone(),
             tool_name: finalized.tool_call.name.clone(),

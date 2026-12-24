@@ -51,6 +51,17 @@ impl AgentTool for ShellTool {
     fn schema(&self) -> &Tool {
         &self.schema
     }
+    fn renderer(&self) -> Option<&rpi_agent::presentation::ToolRenderer> {
+        static RENDERER: std::sync::OnceLock<rpi_agent::presentation::ToolRenderer> =
+            std::sync::OnceLock::new();
+        Some(RENDERER.get_or_init(|| {
+            rpi_agent::presentation::ToolRenderer::parse(&serde_json::json!({
+                "renderCall":{"label":"Local input","fields":["command"]},
+                "renderResult":{"label":"Local result"}
+            }))
+            .unwrap()
+        }))
+    }
     fn label(&self) -> &str {
         "Shell"
     }
@@ -409,4 +420,63 @@ async fn after_tool_call_never_sees_a_recorded_call() {
         .find(|r| r.tool_call_id == "recorded")
         .unwrap();
     assert_eq!(text_of(recorded), "recorded output");
+}
+
+#[tokio::test]
+async fn recorded_calls_do_not_borrow_a_same_named_local_renderer() {
+    use rpi_agent::{AgentEmitter, AgentEvent, ToolExecutionMode};
+    #[derive(Default)]
+    struct Observer(Mutex<Vec<(String, String)>>);
+    impl AgentEmitter for Observer {
+        fn emit(&self, event: AgentEvent) -> futures::future::BoxFuture<'static, ()> {
+            if let Some(hint) = rpi_agent::presentation::current_projection(&event) {
+                let id = match &event {
+                    AgentEvent::ToolExecutionStart { tool_call_id, .. }
+                    | AgentEvent::ToolExecutionEnd { tool_call_id, .. } => tool_call_id,
+                    _ => panic!("unexpected presentation event"),
+                };
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((id.clone(), hint["slot"].as_str().unwrap().to_owned()));
+            }
+            Box::pin(async {})
+        }
+    }
+    for mode in [ToolExecutionMode::Parallel, ToolExecutionMode::Sequential] {
+        let (tool, executions) = ShellTool::new();
+        let mut context = AgentContext::default();
+        context.tools.push(Arc::new(tool));
+        let observer = Arc::new(Observer::default());
+        let mut config = base_config();
+        config.tool_execution = mode;
+        let script = mock_stream_fn(vec![
+            assistant_with(vec![
+                streamed_call(
+                    "recorded",
+                    "prior",
+                    Some(worker_recording("saved", false, None)),
+                ),
+                streamed_call("live", "current", None),
+            ]),
+            common::assistant_text("done", StopReason::Stop),
+        ]);
+        rpi_agent::run_agent_loop(
+            vec![user_message("run")],
+            context,
+            config,
+            observer.clone(),
+            script,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*executions.lock().unwrap(), 1);
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            [
+                ("live".into(), "call".into()),
+                ("live".into(), "result".into())
+            ]
+        );
+    }
 }

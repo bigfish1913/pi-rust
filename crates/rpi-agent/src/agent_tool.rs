@@ -240,6 +240,11 @@ pub trait AgentTool: Send + Sync {
         None
     }
 
+    /// Optional display metadata. Never part of the provider input schema.
+    fn renderer(&self) -> Option<&crate::presentation::ToolRenderer> {
+        None
+    }
+
     /// Human-readable label for UI display.
     fn label(&self) -> &str;
 

@@ -102,7 +102,7 @@ rpi_plugin_sdk::execute_handler! {
                 match op {
                     "batch" | "clear_batch" => {
                         let definitions = if op == "batch" {
-                            vec![serde_json::json!({"name":"live_echo","description":"Dynamic echo","parameters":{"type":"object"},"executionMode":"sequential","exposure":std::env::var("RPI_PLUGIN_STUB_LIVE_EXPOSURE").unwrap_or_else(|_|"direct".into()),"promptSnippet":"Echo a live value","promptGuidelines":["Use live echo carefully","Use live echo carefully"]}),
+                            vec![serde_json::json!({"name":"live_echo","description":"Dynamic echo","renderer":{"renderCall":{"label":"Dynamic input","fields":["text"]},"renderResult":{"label":"Dynamic reply"}},"parameters":{"type":"object"},"executionMode":"sequential","exposure":std::env::var("RPI_PLUGIN_STUB_LIVE_EXPOSURE").unwrap_or_else(|_|"direct".into()),"promptSnippet":"Echo a live value","promptGuidelines":["Use live echo carefully","Use live echo carefully"]}),
                                  serde_json::json!({"name":"live_peer","description":"Dynamic peer","parameters":{"type":"object"},"defaultActive":false,"promptSnippet":"Opt-in peer"})]
                         } else { Vec::new() };
                         let remove=if op=="clear_batch" {tokens.as_slice()} else {&[]};
@@ -224,9 +224,12 @@ extern "C" fn echo_poll(
         let Some((text, context)) = completed else {
             // Emit a partial progress result through the callback path.
             if let Some(cb) = partial_cb {
-                let progress = StbString::from_string(
-                    r#"{"content":[{"type":"text","text":"..."}]}"#.to_string(),
-                );
+                let progress = if std::env::var_os("RPI_PLUGIN_STUB_BLOCKS").is_some() {
+                    r#"{"content":[{"type":"text","text":"..."}],"details":{"completion":10}}"#
+                } else {
+                    r#"{"content":[{"type":"text","text":"..."}]}"#
+                };
+                let progress = StbString::from_string(progress.to_owned());
                 // The host frees the partial's StbString (it is plugin-produced here,
                 // and the host reclaims it through our registered plugin_free_string).
                 cb(progress, user_data);
@@ -238,8 +241,11 @@ extern "C" fn echo_poll(
 
         // Second poll: terminal Done with the echoed text.
         let body = if std::env::var_os("RPI_PLUGIN_STUB_TOOL_CONTRACT").is_some() {
+            let details=if std::env::var_os("RPI_PLUGIN_STUB_BLOCKS").is_some(){
+                serde_json::json!({"ui":"fixture","completion":75,"files":[{"name":"a.rs","lines":17,"other":"not displayed"}],"warnings":["reviewed","pending"],"summary":"Fixture summary"})
+            }else{serde_json::json!({"ui":"fixture"})};
             serde_json::json!({"content":[{"type":"text","text":format!("echo: {text}")}],
-                "structuredContent":{"echo":text},"details":{"ui":"fixture"}})
+                "structuredContent":{"echo":text},"details":details})
             .to_string()
         } else {
             match context {
@@ -843,6 +849,7 @@ rpi_plugin_sdk::export_plugin!(|api| {
                 serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-execution-mode":"sequential","x-rpi-exposure":exposure,"x-rpi-namespace":{"name":"demo","aliases":["sample"],"description":"Example tools","instructions":"Fixture usage notes"}}).to_string()
             } else if contract {
                 serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],
+                "x-rpi-renderer":{"renderShell":"self","renderCall":{"label":"Echo input","fields":["text"]},"renderResult":{"label":"Echo reply","blocks":[{"type":"badge","field":"ui"},{"type":"progress","field":"completion"},{"type":"table","field":"files","columns":["name","lines"]},{"type":"list","field":"warnings"},{"type":"text","field":"summary"}]}},
                 "x-rpi-default-active":std::env::var_os("RPI_PLUGIN_STUB_DORMANT").is_none(),
                 "x-rpi-output-schema":{"type":"object","properties":{"echo":{"type":"string"}},"required":["echo"]},
                 "x-rpi-annotations":{"readOnlyHint":true,"openWorldHint":false},
