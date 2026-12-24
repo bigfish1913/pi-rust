@@ -22,6 +22,7 @@ pub mod error;
 pub mod events;
 pub mod hooks;
 pub mod message;
+pub mod presentation;
 pub mod queue;
 pub mod stream_fn;
 pub mod tool_execution_scope;
@@ -37,7 +38,7 @@ pub use agent_loop::{
     run_agent_loop_from_assistant, run_agent_loop_from_assistant_with_stream,
     run_agent_loop_with_stream, LoopOutcome, NewMessages,
 };
-pub use agent_tool::AgentTool;
+pub use agent_tool::{AgentTool, LiveToolExposure, ToolLoadout, ToolNamespace};
 pub use error::AgentError;
 pub use events::{AgentEmitter, AgentEvent, CollectorEmitter};
 pub use hooks::{

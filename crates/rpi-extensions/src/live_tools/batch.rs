@@ -13,6 +13,18 @@ struct Definition {
     name: String,
     description: String,
     parameters: serde_json::Value,
+    #[serde(default, deserialize_with = "read_field")]
+    execution_mode: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "read_field")]
+    output_schema: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "read_field")]
+    renderer: Option<serde_json::Value>,
+    #[serde(default)]
+    namespace: Option<rpi_agent::agent_tool::ToolNamespace>,
+    #[serde(default, deserialize_with = "read_field")]
+    annotations: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "read_field")]
+    constrained_sampling: Option<serde_json::Value>,
     #[serde(default = "enabled")]
     default_active: bool,
     #[serde(default)]
@@ -22,6 +34,12 @@ struct Definition {
     #[serde(default)]
     prompt_guidelines: Vec<String>,
 }
+fn read_field<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
+}
+
 fn enabled() -> bool {
     true
 }
@@ -55,7 +73,7 @@ impl LiveToolTable {
         }
         let mut incoming = Vec::with_capacity(batch.tools.len());
         let mut bytes = 0;
-        for def in batch.tools {
+        for mut def in batch.tools {
             if def.name.trim().is_empty()
                 || def.name.len() > 128
                 || !def.parameters.is_object()
@@ -74,6 +92,35 @@ impl LiveToolTable {
                 prompt_snippet: prompt.prompt_snippet.clone(),
                 prompt_guidelines: prompt.prompt_guidelines.clone(),
             };
+            let parameters = def
+                .parameters
+                .as_object_mut()
+                .expect("validated parameters object");
+            // Batch exposure belongs to the definition. Reject conflicting sources.
+            if parameters.contains_key("x-rpi-exposure")
+                || parameters.contains_key(rpi_plugin_sdk::TOOL_DEFAULT_ACTIVE_KEY)
+            {
+                return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+            }
+            for (key, value) in [
+                (rpi_plugin_sdk::TOOL_RENDERER_KEY, def.renderer),
+                (rpi_plugin_sdk::TOOL_EXECUTION_MODE_KEY, def.execution_mode),
+                (rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY, def.output_schema),
+                (
+                    "x-rpi-namespace",
+                    def.namespace.map(|namespace| {
+                        serde_json::to_value(namespace).expect("namespace serializes")
+                    }),
+                ),
+                (rpi_plugin_sdk::TOOL_ANNOTATIONS_KEY, def.annotations),
+                (rpi_plugin_sdk::TOOL_SAMPLING_KEY, def.constrained_sampling),
+            ] {
+                if let Some(value) = value {
+                    if parameters.insert(key.into(), value).is_some() {
+                        return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+                    }
+                }
+            }
             let tool = Tool {
                 name: def.name,
                 description: def.description,
@@ -85,7 +132,11 @@ impl LiveToolTable {
                 return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
             }
             bytes += size;
-            let mut tool = ExtensionTool::new(tool, handle);
+            let Ok(mut tool) = ExtensionTool::try_new(tool, handle) else {
+                return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+            };
+            tool.contract.default_active = Some(metadata.default_active);
+            tool.contract.exposure = metadata.exposure;
             tool.prompt = prompt;
             incoming.push(LiveToolEntry {
                 token: 0,

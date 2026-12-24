@@ -55,6 +55,18 @@ pub fn nested_parent() -> Option<NestedParent> {
 pub fn current() -> Option<Arc<ToolProgram>> {
     CURRENT.try_with(Clone::clone).ok()
 }
+/// Only a model-only registration selected at the root can use this entry.
+/// Direct controllers can only select direct tools.
+pub fn is_model_only_invocation(name: &str) -> bool {
+    CURRENT
+        .try_with(|program| {
+            program.model_only_root
+                && program.ancestors.len() == 1
+                && program.ancestors[0] == name
+                && !program.signal.is_cancelled()
+        })
+        .unwrap_or(false)
+}
 /// True only inside the selected native child of a host-recognized CodeMode entry.
 /// An ordinary program calling CodeMode cannot delegate this privilege.
 pub fn is_codemode_child(name: &str) -> bool {
@@ -101,6 +113,7 @@ pub struct ToolProgram {
     tree_active: Arc<Semaphore>,
     result_bytes: Arc<Semaphore>,
     ordered: bool,
+    model_only_root: bool,
     code_entry: bool,
     code_child: bool,
     terminated: AtomicBool,
@@ -167,6 +180,7 @@ impl ToolProgram {
                 .unwrap_or_else(|| Arc::new(Semaphore::new(results::TREE_BYTES))),
             // Only a top-level, host-recognized entry gets the code-only tools.
             // A nested program (even another CodeMode invocation) cannot inherit them.
+            model_only_root: previous.is_none() && selected.model_only(),
             code_entry: previous.is_none() && selected.is_codemode_entry(),
             code_child: previous.as_ref().is_some_and(|parent| parent.code_entry)
                 && selected.codemode_only(),
@@ -190,7 +204,10 @@ impl ToolProgram {
         })
     }
     pub(crate) fn permits(&self, tool: &dyn crate::AgentTool) -> bool {
-        !tool.codemode_only() || (self.code_entry && tool.is_current())
+        tool.is_current()
+            && !tool.hidden()
+            && !tool.model_only()
+            && (!tool.codemode_only() || self.code_entry)
     }
     /// Effective names, including this tool, for the existing names-only action.
     pub fn active_tool_names(&self) -> Vec<String> {
@@ -238,7 +255,7 @@ impl ToolProgram {
     async fn handle_inner(self: &Arc<Self>, args: Value) -> Result<Value, String> {
         bounded(&args)?;
         let op = args["op"].as_str().ok_or("op is required")?;
-        if matches!(op, "list" | "start")
+        if matches!(op, "list" | "start" | "describe_namespace")
             && (self.signal.is_cancelled() || self.terminated.load(Ordering::SeqCst))
         {
             return Err("parent invocation is no longer active".into());
@@ -259,13 +276,39 @@ impl ToolProgram {
                     return Err("tool catalog exceeds 4096 entries".into());
                 }
                 // Bound the complete catalog as well as each page.
-                let all:Vec<_> = tools.iter().map(|t|json!({"name":t.schema().name,"description":t.schema().description,"parameters":t.schema().parameters})).collect();
+                let all: Vec<_> = tools
+                    .iter()
+                    .map(|tool| {
+                        let mut entry = crate::agent_tool::catalog_entry(tool.as_ref());
+                        if !tool.prompt_guidelines().is_empty() {
+                            entry["promptGuidelines"] = json!(tool.prompt_guidelines());
+                        }
+                        entry
+                    })
+                    .collect();
                 bounded(&json!(all))?;
                 let end = offset.saturating_add(limit).min(all.len());
                 let page = all.get(offset..end).unwrap_or(&[]);
                 Ok(
                     json!({"protocolVersion":1,"capabilities":{"resultEnvelope":1,"hostAccounting":1,"parentProgress":1,"losslessValues":1,"resultReferences":1,"contentAttachments":1},"tools":page,"nextOffset":if end<all.len(){Some(end)}else{None}}),
                 )
+            }
+            "describe_namespace" => {
+                let name = args["name"].as_str().ok_or("missing namespace")?;
+                let context = &self.context;
+                let mut matches = context
+                    .tools
+                    .iter()
+                    .filter(|t| {
+                        self.permits(t.as_ref()) && !self.ancestors.contains(&t.schema().name)
+                    })
+                    .filter_map(|t| t.namespace())
+                    .filter(|ns| ns.matches(name));
+                let namespace = matches.next().ok_or("namespace unavailable")?;
+                if matches.any(|other| other != namespace) {
+                    return Err("ambiguous namespace".into());
+                }
+                Ok(json!({"namespace":namespace}))
             }
             "read_result" => self.read_result(&args),
             "measure_result_content" => self.measure_result_content(&args),

@@ -737,7 +737,17 @@ fn with_host_context(params: Value, context_json: Value) -> Value {
 /// is `Arc`-shared with every other adapter built from the same session, so the
 /// last drop — which can only happen once the harness's tool vec drops — unloads.
 pub struct PluginToolAdapter {
+    renderer: Option<rpi_agent::presentation::ToolRenderer>,
+    execution_mode: ToolExecutionMode,
+    prompt: crate::ToolPromptMetadata,
+    default_active: bool,
+    requested: bool,
     schema: Tool,
+    deferred_schema: Option<Tool>,
+    output_schema: Option<rpi_ai::schema::ToolOutputSchema>,
+    annotations: Option<rpi_agent::agent_tool::ToolAnnotations>,
+    namespace: Option<rpi_agent::agent_tool::ToolNamespace>,
+    exposure: rpi_agent::agent_tool::LiveToolExposure,
     live_registration: Option<(Arc<crate::LiveToolTable>, i32)>,
     live_owner: Option<u64>,
     metadata: Option<rpi_agent::agent_tool::LiveToolMetadata>,
@@ -762,10 +772,42 @@ impl PluginToolAdapter {
     /// Build an adapter from the registered schema + handle + the session's
     /// keepalive. `label` defaults to the tool name. The keepalive clone keeps
     /// the owning cdylib mapped for the adapter's lifetime.
-    pub fn new(schema: Tool, handle: PluginToolHandle, keepalive: Arc<PluginKeepalive>) -> Self {
+    pub fn new(
+        mut schema: Tool,
+        handle: PluginToolHandle,
+        keepalive: Arc<PluginKeepalive>,
+    ) -> Self {
+        // Lazy lookup must still compare the full registration, including host keywords.
+        let deferred_schema = matches!(handle.0, ToolSource::Deferred(_)).then(|| schema.clone());
+        // Only a validated registration can supply a presentation. Strip the
+        // private declaration even when a raw adapter is built without one.
+        if let Some(fields) = schema.parameters.0.as_object_mut() {
+            fields.remove(rpi_plugin_sdk::TOOL_RENDERER_KEY);
+        }
+        let mode = schema
+            .parameters
+            .0
+            .as_object_mut()
+            .and_then(|fields| fields.remove(rpi_plugin_sdk::TOOL_EXECUTION_MODE_KEY));
+        // Raw SDK callers can construct an adapter without an ExtensionTool.
+        let execution_mode = if mode.as_ref().and_then(Value::as_str) == Some("sequential") {
+            ToolExecutionMode::Sequential
+        } else {
+            ToolExecutionMode::Parallel
+        };
         let label = schema.name.clone();
         Self {
             schema,
+            deferred_schema,
+            renderer: None,
+            execution_mode,
+            prompt: Default::default(),
+            default_active: true,
+            requested: false,
+            output_schema: None,
+            annotations: None,
+            namespace: None,
+            exposure: rpi_agent::agent_tool::LiveToolExposure::Direct,
             label,
             handle,
             live_registration: None,
@@ -777,6 +819,42 @@ impl PluginToolAdapter {
         }
     }
 
+    /// Build from a registration checked by the host, hiding its output schema
+    /// from provider input schemas while retaining the deferred lookup identity.
+    pub fn from_registration(
+        tool: &crate::registry::ExtensionTool,
+        keepalive: Arc<PluginKeepalive>,
+    ) -> Self {
+        let mut adapter = Self::new(tool.tool.clone(), tool.handle(), keepalive);
+        if let Some(mode) = tool.contract.execution_mode {
+            adapter.execution_mode = mode;
+        }
+        adapter.renderer = tool.contract.renderer.clone();
+        adapter.prompt = tool.prompt.clone();
+        if let Some(fields) = adapter.schema.parameters.0.as_object_mut() {
+            fields.remove(rpi_plugin_sdk::TOOL_DEFAULT_ACTIVE_KEY);
+            fields.remove(rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY);
+            fields.remove(rpi_plugin_sdk::TOOL_ANNOTATIONS_KEY);
+            fields.remove(rpi_plugin_sdk::TOOL_SAMPLING_KEY);
+            fields.remove("x-rpi-exposure");
+            fields.remove("x-rpi-namespace");
+        }
+        adapter.schema.constrained_sampling = tool.contract.sampling.clone();
+        adapter.output_schema = tool.contract.output.clone();
+        adapter.annotations = tool.contract.annotations.clone();
+        adapter.namespace = tool.contract.namespace.clone();
+        adapter.default_active = tool.contract.default_active.unwrap_or(true);
+        adapter.exposure = tool.contract.exposure;
+        adapter
+    }
+
+    /// Explicit user settings may opt a dormant tool into the initial selection.
+    /// Host access checks still apply to its registration and each invocation.
+    pub fn with_requested_tools(mut self, names: &[String]) -> Self {
+        self.requested = names.contains(&self.schema.name);
+        self
+    }
+
     /// Bind a live adapter to its registration for admission of future calls.
     pub fn with_live_registration(mut self, table: Arc<crate::LiveToolTable>, token: i32) -> Self {
         // Keep the identity available after unregister, without taking the
@@ -784,6 +862,8 @@ impl PluginToolAdapter {
         if let Some((owner, metadata, source)) = table.identity(token) {
             self.live_source = source;
             self.live_owner = Some(owner);
+            self.default_active = metadata.default_active;
+            self.exposure = metadata.exposure;
             self.metadata = Some(metadata);
         }
         self.live_registration = Some((table, token));
@@ -872,11 +952,36 @@ impl AgentTool for PluginToolAdapter {
     fn schema(&self) -> &Tool {
         &self.schema
     }
+    fn output_schema(&self) -> Option<&rpi_ai::schema::ToolOutputSchema> {
+        self.output_schema.as_ref()
+    }
+    fn annotations(&self) -> Option<&rpi_agent::agent_tool::ToolAnnotations> {
+        self.annotations.as_ref()
+    }
+    fn namespace(&self) -> Option<&rpi_agent::agent_tool::ToolNamespace> {
+        self.namespace.as_ref()
+    }
+    fn exposure(&self) -> rpi_agent::agent_tool::LiveToolExposure {
+        self.exposure
+    }
+
+    fn preparation_owner(&self) -> Option<u64> {
+        let ToolSource::Native(functions) = self.handle.0 else {
+            return None;
+        };
+        crate::ActionBridge::resolve_handle(functions.runtime_handle?)?.live_tool_owner()
+    }
 
     fn label(&self) -> &str {
         &self.label
     }
 
+    fn default_active(&self) -> bool {
+        self.default_active
+    }
+    fn selected_by_default(&self) -> bool {
+        self.default_active || self.requested
+    }
     fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
         self.metadata.as_ref()
     }
@@ -906,13 +1011,23 @@ impl AgentTool for PluginToolAdapter {
         self.live_source.as_deref()
     }
 
-    fn execution_mode(&self) -> ToolExecutionMode {
-        // A JSON Schema extension keyword works with old SDK raw registration.
-        if self.schema.parameters.as_value()["x-rpi-execution-mode"] == "sequential" {
-            ToolExecutionMode::Sequential
-        } else {
-            ToolExecutionMode::Parallel
+    fn renderer(&self) -> Option<&rpi_agent::presentation::ToolRenderer> {
+        self.renderer.as_ref()
+    }
+    fn prompt_snippet(&self) -> Option<&str> {
+        match &self.metadata {
+            Some(meta) => meta.prompt_snippet.as_deref(),
+            None => self.prompt.prompt_snippet.as_deref(),
         }
+    }
+    fn prompt_guidelines(&self) -> &[String] {
+        match &self.metadata {
+            Some(meta) => &meta.prompt_guidelines,
+            None => &self.prompt.prompt_guidelines,
+        }
+    }
+    fn execution_mode(&self) -> ToolExecutionMode {
+        self.execution_mode
     }
 
     async fn execute(
@@ -922,6 +1037,14 @@ impl AgentTool for PluginToolAdapter {
         signal: CancellationToken,
         on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
     ) -> Result<AgentToolResult, AgentError> {
+        if self.hidden()
+            || (self.model_only()
+                && !rpi_agent::tool_program::is_model_only_invocation(&self.schema.name))
+        {
+            return Err(AgentError::State(
+                "tool is unavailable for this invocation".into(),
+            ));
+        }
         if self.codemode_only() && !rpi_agent::tool_program::is_codemode_child(&self.schema.name) {
             return Err(AgentError::State(
                 "tool requires a CodeMode invocation".into(),
@@ -951,7 +1074,8 @@ impl AgentTool for PluginToolAdapter {
         let functions = match self.handle.0 {
             ToolSource::Native(functions) => functions,
             ToolSource::Deferred(index) => {
-                let loading = self.keepalive.resolve_tool(index, &self.schema);
+                let schema = self.deferred_schema.as_ref().unwrap_or(&self.schema);
+                let loading = self.keepalive.resolve_tool(index, schema);
                 tokio::select! {
                     biased;
                     _ = signal.cancelled() => return Err(AgentError::Abort),
@@ -1374,12 +1498,18 @@ mod tests {
 
     #[test]
     fn tool_program_sequential_metadata_supports_old_raw_schema() {
-        let mut adapter = echo_adapter();
+        let adapter = echo_adapter();
         assert_eq!(adapter.execution_mode(), ToolExecutionMode::Parallel);
-        adapter.schema.parameters = rpi_ai::types::Schema::new(serde_json::json!({
+        let mut schema = adapter.schema.clone();
+        schema.parameters = rpi_ai::types::Schema::new(serde_json::json!({
             "type": "object", "x-rpi-execution-mode": "sequential"
         }));
+        let adapter = PluginToolAdapter::new(schema, stub_handle(), PluginKeepalive::empty());
         assert_eq!(adapter.execution_mode(), ToolExecutionMode::Sequential);
+        assert_eq!(
+            adapter.schema.parameters.as_value(),
+            &serde_json::json!({"type":"object"})
+        );
     }
 
     struct BindingHost;

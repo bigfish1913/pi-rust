@@ -950,6 +950,78 @@ impl RuntimeActionHost for HarnessActionHost {
         Ok(serde_json::json!({ "entryId": id }))
     }
 
+    async fn get_settings(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        if !args.as_object().is_some_and(|object| object.is_empty()) {
+            return Err("GetSettings expects an empty object".into());
+        }
+        let harness = self.harness()?;
+        let binding = harness.session().binding_id();
+        let config = harness.compaction_settings();
+        // Keep this query allowlisted and independent of the tool catalog.
+        let mut result = serde_json::json!({"cacheRetention":harness.cache_retention()});
+        result["compaction"] = serde_json::json!({"enabled":config.enabled,"reserveTokens":config.reserve_tokens,"keepRecentTokens":config.keep_recent_tokens});
+        result["projectResourcesAllowed"] =
+            self.tool_context.to_json().unwrap_or_default()["projectResourcesAllowed"].clone();
+        result["projectStartupApproved"] = serde_json::json!(
+            result["projectResourcesAllowed"] == true
+                && self
+                    .project_startup_approved
+                    .load(std::sync::atomic::Ordering::Acquire)
+        );
+        result["nativeDurable"] = self.native_durable.into();
+        result["ephemeralSessionsOnly"] = self.ephemeral_sessions_only.into();
+        if binding != harness.session().binding_id() {
+            return Err("session changed during settings lookup".into());
+        }
+        Ok(result)
+    }
+
+    async fn get_capabilities(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        if !args.as_object().is_some_and(|object| object.is_empty()) {
+            return Err("GetCapabilities expects an empty object".into());
+        }
+        let harness = self.harness()?;
+        let binding = harness.session().binding_id();
+        let model = harness
+            .lane("main")
+            .get_model()
+            .await
+            .map_err(|e| e.to_string())?;
+        let registry = self.registry_snapshot();
+        let native = registry
+            .as_ref()
+            .filter(|s| s.is_active())
+            .and_then(|snapshot| {
+                let transport = snapshot
+                    .providers()
+                    .iter()
+                    .find(|p| p.provider_id == model.provider)?;
+                let manifest = snapshot.provider_manifest(&model.provider);
+                Some(serde_json::json!({
+                    "streaming":transport.stream_fn.is_some(),
+                    "declaredModels":manifest.map_or(0,|m|m.models.len()),
+                    "oauth":snapshot.oauth_provider(&model.provider).is_some(),
+                }))
+            });
+        if binding != harness.session().binding_id()
+            || registry.as_ref().is_some_and(|r| !r.is_active())
+        {
+            return Err("session or registry changed during capability lookup".into());
+        }
+        Ok(serde_json::json!({
+            "runtimeActions": rpi_plugin_sdk::RuntimeActionId::ALL.iter().map(|id| u32::from(*id)).collect::<Vec<_>>(),
+            "toolProgram": true, "sessionToolsVersion": 1,
+            "provider": {
+                "id": model.provider, "model": model.id, "api": model.api,
+                "input": model.input, "reasoning": model.reasoning, "maxTokens": model.max_tokens,
+                "contextWindow": model.context_window, "supportedThinkingLevels": model.supported_thinking_levels(),
+                "cache": model.cache_capabilities(harness.cache_retention()), "nativeRegistration": native,
+            },
+            "liveTools": registry.as_ref().is_some_and(|snapshot|snapshot.is_active()) && !harness.has_exact_resources(),
+            "extensionEvents": true,
+        }))
+    }
+
     async fn get_context_usage(
         &self,
         args: serde_json::Value,
@@ -1018,9 +1090,16 @@ impl RuntimeActionHost for HarnessActionHost {
                 .harness()?
                 .tool_registry_snapshot()
                 .map_err(|e| e.to_string())?;
-            return Ok(
-                serde_json::json!({"tools":registry.selected, "catalog":registry.catalog(args["liveOnly"]==true,args["includeSchemas"]==true)}),
-            );
+            return Ok(serde_json::json!({
+                "tools": registry.selected,
+                "effectiveActiveTools": registry.effective,
+                "toolRevision": registry.revision,
+                "selectableTools": registry.selectable_names(),
+                "followsRegistry": registry.follows_registry,
+                "toolsEditable": !registry.exact,
+                "catalog": registry.catalog(args["liveOnly"] == true, args["includeSchemas"] == true),
+                "loadout": registry.loadout_names()
+            }));
         }
         let lane = self.harness()?.lane("main");
         let tools = lane.get_active_tools().await.map_err(|e| e.to_string())?;
@@ -1029,9 +1108,8 @@ impl RuntimeActionHost for HarnessActionHost {
 
     async fn set_active_tools(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
         let tools = arg_str_array(&args, "tools")?;
-        let lane = self.harness()?.lane("main");
-        lane.set_active_tools(tools)
-            .await
+        self.harness()?
+            .apply_tool_selection(tools, crate::modes::expected_tool_revision(&args)?)
             .map_err(|e| e.to_string())?;
         Ok(serde_json::Value::Null)
     }

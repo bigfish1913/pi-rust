@@ -370,6 +370,22 @@ pub struct StableToolSchema {
 // Host context injected into plugin tool arguments
 // ---------------------------------------------------------------------------
 
+/// Optional top-level keyword in native tool parameter schemas. Its value is
+/// the JSON Schema for `structuredContent`. Hosts with output validation remove
+/// this keyword from the model-facing parameter schema.
+pub const TOOL_OUTPUT_SCHEMA_KEY: &str = "x-rpi-output-schema";
+/// Optional unverified MCP-style boolean hints. No hint grants permission.
+pub const TOOL_ANNOTATIONS_KEY: &str = "x-rpi-annotations";
+/// Optional data-only call and result presentation for RPC clients.
+pub const TOOL_RENDERER_KEY: &str = "x-rpi-renderer";
+/// Host scheduling hint. Accepted values are `sequential` and `parallel`.
+pub const TOOL_EXECUTION_MODE_KEY: &str = "x-rpi-execution-mode";
+/// Boolean registration preference, independent of tool exposure and grants.
+/// False keeps a tool dormant until the host explicitly selects it.
+pub const TOOL_DEFAULT_ACTIVE_KEY: &str = "x-rpi-default-active";
+/// Optional provider sampling request. `false` is equivalent to omission.
+pub const TOOL_SAMPLING_KEY: &str = "x-rpi-constrained-sampling";
+
 /// Reserved key the host adds to a **plugin** tool call's arguments.
 ///
 /// The model never writes this field and never sees it: the host injects it
@@ -1358,6 +1374,10 @@ pub enum RuntimeActionId {
     /// Read the current main session context estimate, window and compaction
     /// settings. Accepts `{}`. No messages, credentials or control handles.
     GetContextUsage = 35,
+    /// Read the effective non-secret session settings. Takes an empty object.
+    GetSettings = 40,
+    /// Read the active model and protocol capabilities. Takes an empty object.
+    GetCapabilities = 41,
 }
 
 /// Error returned when a plugin passes a numeric runtime-action id that this
@@ -1413,6 +1433,8 @@ impl TryFrom<u32> for RuntimeActionId {
             33 => Ok(Self::IndependentRun),
             34 => Ok(Self::UiNotify),
             35 => Ok(Self::GetContextUsage),
+            40 => Ok(Self::GetSettings),
+            41 => Ok(Self::GetCapabilities),
             other => Err(UnknownRuntimeActionId(other)),
         }
     }
@@ -1461,6 +1483,8 @@ impl RuntimeActionId {
         Self::IndependentRun,
         Self::UiNotify,
         Self::GetContextUsage,
+        Self::GetSettings,
+        Self::GetCapabilities,
     ];
 
     /// The highest defined action id.
@@ -1480,6 +1504,25 @@ impl RuntimeActionId {
         }
         max
     };
+}
+
+/// Read the current session settings projection. Older hosts return status 2.
+#[cfg(feature = "json")]
+pub fn get_settings(api: &PluginApi) -> Result<serde_json::Value, i32> {
+    let (rc, text) = call_action!(api, RuntimeActionId::GetSettings, "{}");
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+/// Read protocol and live registration metadata without credentials or endpoints.
+#[cfg(feature = "json")]
+pub fn get_capabilities(api: &PluginApi) -> Result<serde_json::Value, i32> {
+    let (rc, text) = call_action!(api, RuntimeActionId::GetCapabilities, "{}");
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
 }
 
 impl From<RuntimeActionId> for u32 {
@@ -2327,6 +2370,29 @@ pub fn register_execution_hook(
     })
 }
 
+/// Register one argument preparer for this plugin instance's own tools. Receives
+/// `toolName`, `toolCallId` and raw arguments in `value`. Return `{}` to keep,
+/// `{"action":"replace","value":{...}}` to rewrite, or `block` to reject.
+/// The resulting arguments still pass through validation and approval.
+pub fn register_prepare_arguments(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "prepare_arguments", handler, data)
+}
+
+/// Register one user-granted error/usage transformer. Only fields authorized by
+/// `plugin-tool-outcomes.json` appear in `value` and may be replaced. Legacy
+/// tool-result observers and transformations receive no new authority.
+pub fn register_tool_outcome(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "tool_outcome", handler, data)
+}
+
 /// Supply request-local system text from a named context source. The callback
 /// can continue without contributing or return `{"action":"handled","value":"..."}`.
 /// Use `GetContextUsage` to inspect the active source inventory.
@@ -2559,7 +2625,9 @@ pub fn update_tool_live(api: &PluginApi, token: i32, schema: LiveToolSchema<'_>)
 
 /// Publish an atomic delta. Each definition contains `name`, `description`,
 /// `parameters` (an object), and optional `defaultActive` (true), `exposure`
-/// (`direct`, `deferred` or `codemode`), `promptSnippet` and `promptGuidelines`. All new
+/// (`direct`, `model-only`, `deferred`, `codemode` or `hidden`), `executionMode`,
+/// `promptSnippet`, `promptGuidelines`, `namespace`, `renderer`,
+/// `outputSchema`, `annotations` and `constrainedSampling`. All new
 /// entries share these callbacks. Only the supplied tokens are retired. Use an
 /// empty `remove` for bulk registration, or empty definitions for withdrawal.
 /// Errors preserve the original catalog. Older hosts return `REGISTER_TOOL_LIVE_UNSUPPORTED`.
@@ -3278,6 +3346,8 @@ mod tests {
             RuntimeActionId::IndependentRun,
             RuntimeActionId::UiNotify,
             RuntimeActionId::GetContextUsage,
+            RuntimeActionId::GetSettings,
+            RuntimeActionId::GetCapabilities,
         ];
 
         // Stable wire ids must not depend on which proposal was merged first.
@@ -3307,7 +3377,15 @@ mod tests {
         assert_eq!(u32::from(RuntimeActionId::IndependentRun), 33);
         assert_eq!(u32::from(RuntimeActionId::UiNotify), 34);
         assert_eq!(u32::from(RuntimeActionId::GetContextUsage), 35);
-        assert_eq!(RuntimeActionId::MAX, 35);
+        for reserved in 36..=39 {
+            assert_eq!(
+                RuntimeActionId::try_from(reserved),
+                Err(UnknownRuntimeActionId(reserved))
+            );
+        }
+        assert_eq!(u32::from(RuntimeActionId::GetSettings), 40);
+        assert_eq!(u32::from(RuntimeActionId::GetCapabilities), 41);
+        assert_eq!(RuntimeActionId::MAX, 41);
         // One past the highest defined id is rejected (nothing is silently
         // accepted), and so is the u32 ceiling.
         let one_past_last = RuntimeActionId::MAX + 1;
@@ -3319,6 +3397,18 @@ mod tests {
             RuntimeActionId::try_from(u32::MAX),
             Err(UnknownRuntimeActionId(u32::MAX))
         );
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn cache_queries_preserve_old_host_unsupported_status() {
+        extern "C" fn old_host(_: u32, _: StbStringRef, _: *mut StbString, _: *mut c_void) -> i32 {
+            2
+        }
+        let mut api = entrypoint_test_api();
+        api.runtime_action = old_host;
+        assert_eq!(get_settings(&api), Err(2));
+        assert_eq!(get_capabilities(&api), Err(2));
     }
 
     fn entrypoint_test_api() -> PluginApi {

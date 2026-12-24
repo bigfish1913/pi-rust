@@ -19,6 +19,42 @@ impl rpi_agent::AgentTool for ChildTool {
     fn schema(&self) -> &rpi_ai::types::Tool {
         self.tool.schema()
     }
+    fn output_schema(&self) -> Option<&rpi_ai::schema::ToolOutputSchema> {
+        self.tool.output_schema()
+    }
+    fn annotations(&self) -> Option<&rpi_agent::agent_tool::ToolAnnotations> {
+        self.tool.annotations()
+    }
+    fn namespace(&self) -> Option<&rpi_agent::agent_tool::ToolNamespace> {
+        self.tool.namespace()
+    }
+    fn preparation_owner(&self) -> Option<u64> {
+        self.tool.preparation_owner()
+    }
+    fn renderer(&self) -> Option<&rpi_agent::presentation::ToolRenderer> {
+        self.tool.renderer()
+    }
+    fn prompt_snippet(&self) -> Option<&str> {
+        self.tool.prompt_snippet()
+    }
+    fn prompt_guidelines(&self) -> &[String] {
+        self.tool.prompt_guidelines()
+    }
+    fn exposure(&self) -> rpi_agent::agent_tool::LiveToolExposure {
+        self.tool.exposure()
+    }
+    fn model_only(&self) -> bool {
+        self.tool.model_only()
+    }
+    fn hidden(&self) -> bool {
+        self.tool.hidden()
+    }
+    fn default_active(&self) -> bool {
+        self.tool.default_active()
+    }
+    fn selected_by_default(&self) -> bool {
+        self.tool.selected_by_default()
+    }
     fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
         self.tool.live_metadata()
     }

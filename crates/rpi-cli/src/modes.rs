@@ -850,19 +850,22 @@ where
             loop {
                 let received = tokio::select! {
                     _ = stop.cancelled() => {
-                        while let Ok(event) = execution_events.try_recv() {
-                            crate::rpc::execution::forward(&out, event, correlated_execution).await;
+                        while let Ok((event, presentation)) = execution_events.try_recv_with_presentation() {
+                            crate::rpc::execution::forward(&out, event, correlated_execution, presentation).await;
                         }
                         break;
                     }
-                    event = execution_events.recv() => event,
+                    event = execution_events.recv_with_presentation() => event,
                 };
-                let Some(event) = received else { break };
+                let Some((event, presentation)) = received else {
+                    break;
+                };
                 if reset_cache.swap(false, std::sync::atomic::Ordering::AcqRel) {
                     cache.reset();
                 }
                 let miss = crate::rpc::execution::cache_miss(&mut cache, &event);
-                crate::rpc::execution::forward(&out, event, correlated_execution).await;
+                crate::rpc::execution::forward(&out, event, correlated_execution, presentation)
+                    .await;
                 if let Some(miss) = miss {
                     write_line(&out, &miss).await;
                 }
@@ -1212,6 +1215,9 @@ where
                     &mut model_catalog,
                 )
                 .await;
+                if let Some(ui) = &extension_ui {
+                    ui.reload_finished();
+                }
                 eprintln!("[rpi] reload: {}", outcome.summary);
                 for detail in outcome.details {
                     eprintln!("[rpi] reload: {detail}");
@@ -2310,6 +2316,9 @@ where
                             (controller_selected_tools || !external_names.is_empty()).then_some(external_names.as_slice()),
                             &mut oauth_snapshot, &mut model_catalog,
                         ).await;
+                        if let Some(ui) = &extension_ui {
+                            ui.reload_finished();
+                        }
                         Ok(serde_json::json!({"summary":outcome.summary,
                             "details":outcome.details,"hadWarnings":outcome.had_warnings,
                             "hadErrors":outcome.had_errors}))
@@ -2497,7 +2506,7 @@ where
             "set_thinking_level" => rpc_set_thinking_level(&lane, &msg).await,
             "get_available_tools" => rpc_get_available_tools(harness, &msg),
             "set_active_tools" => {
-                let result = rpc_set_active_tools(&lane, &msg).await;
+                let result = rpc_set_active_tools(harness, &msg);
                 controller_selected_tools |= result.is_ok();
                 result
             }
@@ -4232,11 +4241,12 @@ fn rpc_get_available_tools(
     let catalog = (args["includeMetadata"] == true)
         .then(|| registry.catalog(args["liveOnly"] == true, args["includeSchemas"] == true));
     let editable = !registry.exact;
-    let effective = registry.effective;
+    let loadout = registry.loadout_names();
+    let effective = &registry.effective;
     let active = if editable {
-        registry.selected
+        &registry.selected
     } else {
-        effective.clone()
+        effective
     };
     let tools = registry
         .tools
@@ -4247,7 +4257,11 @@ fn rpc_get_available_tools(
         "tools": tools,
         "activeTools": active,
         "effectiveActiveTools": effective,
-        "toolsEditable": editable
+        "toolRevision": registry.revision,
+        "followsRegistry": registry.follows_registry,
+        "selectableTools": registry.selectable_names(),
+        "toolsEditable": editable,
+        "loadout": loadout
     });
     if let Some(catalog) = catalog {
         response["catalog"] = catalog;
@@ -4351,8 +4365,17 @@ pub(crate) async fn rpc_set_thinking_level(
     Ok(serde_json::json!({"thinkingLevel": level}))
 }
 
-async fn rpc_set_active_tools(
-    lane: &Arc<dyn AgentLane>,
+pub(crate) fn expected_tool_revision(msg: &serde_json::Value) -> Result<Option<&str>, String> {
+    msg.get("expectedToolRevision")
+        .map(|v| {
+            v.as_str()
+                .ok_or_else(|| "expectedToolRevision must be a string".to_owned())
+        })
+        .transpose()
+}
+
+fn rpc_set_active_tools(
+    harness: &AgentHarness,
     msg: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let tools = msg
@@ -4368,8 +4391,8 @@ async fn rpc_set_active_tools(
                 .collect::<Result<Vec<_>, _>>()
         })
         .ok_or("set_active_tools requires a `tools` array")??;
-    lane.set_active_tools(tools.clone())
-        .await
+    harness
+        .apply_tool_selection(tools.clone(), expected_tool_revision(msg)?)
         .map_err(|e| e.to_string())?;
     Ok(serde_json::json!({"activeTools": tools}))
 }
@@ -4703,6 +4726,10 @@ mod tests {
 
     impl ReloadRpc {
         async fn start() -> Self {
+            Self::start_with_skills(false).await
+        }
+
+        async fn start_with_skills(skills: bool) -> Self {
             let temp = tempfile::tempdir().unwrap();
             let agent = temp.path().join("agent");
             std::fs::create_dir(&agent).unwrap();
@@ -4711,7 +4738,7 @@ mod tests {
                 trust_override: Some(false),
                 no_session: true,
                 no_extensions: true,
-                no_skills: true,
+                no_skills: !skills,
                 no_prompt_templates: true,
                 no_context_files: true,
                 ..crate::args::Args::default()
@@ -4843,6 +4870,57 @@ mod tests {
             "plugin reload stayed pending while controller tools were configured"
         );
         rpc.assert_controller_tool_kept(4).await;
+        rpc.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_client_without_a_shell_refreshes_skills_after_a_plugin_reload() {
+        let changes = |output: &RpcOutput| {
+            output
+                .messages()
+                .iter()
+                .filter(|m| m["type"] == "extension_commands_changed")
+                .count()
+        };
+        let mut rpc = ReloadRpc::start_with_skills(true).await;
+        let configured = rpc
+            .command(
+                1,
+                serde_json::json!({"type": "configure_extension_ui", "commandChanges": true}),
+            )
+            .await;
+        assert_eq!(configured["data"]["commandChanges"], true, "{configured}");
+        let mut seen = 0;
+        let skill = rpc._temp.path().join("agent/skills/added");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: added\ndescription: Added while running\n---\nBody\n",
+        )
+        .unwrap();
+        assert_eq!(rpc.mailbox.signal(), Ok(()));
+        // Query only in response to an event, as a client would. This session
+        // has no plugins, so only the finished reload can report the change.
+        let refreshed = async {
+            for id in 2.. {
+                while changes(&rpc.output) == seen {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                seen = changes(&rpc.output);
+                let page = rpc
+                    .command(
+                        id,
+                        serde_json::json!({"type": "get_context_inventory", "group": "skills", "name": "added"}),
+                    )
+                    .await;
+                if page["data"].to_string().contains("Added while running") {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), refreshed)
+            .await
+            .expect("a command change must follow the installed skills");
         rpc.finish().await;
     }
 

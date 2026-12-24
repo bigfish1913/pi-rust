@@ -18,8 +18,44 @@ impl AgentTool for ImageTool {
     fn schema(&self) -> &Tool {
         self.0.schema()
     }
+    fn output_schema(&self) -> Option<&rpi_ai::schema::ToolOutputSchema> {
+        self.0.output_schema()
+    }
+    fn annotations(&self) -> Option<&rpi_agent::agent_tool::ToolAnnotations> {
+        self.0.annotations()
+    }
+    fn namespace(&self) -> Option<&rpi_agent::agent_tool::ToolNamespace> {
+        self.0.namespace()
+    }
+    fn preparation_owner(&self) -> Option<u64> {
+        self.0.preparation_owner()
+    }
+    fn renderer(&self) -> Option<&rpi_agent::presentation::ToolRenderer> {
+        self.0.renderer()
+    }
+    fn prompt_snippet(&self) -> Option<&str> {
+        self.0.prompt_snippet()
+    }
+    fn prompt_guidelines(&self) -> &[String] {
+        self.0.prompt_guidelines()
+    }
+    fn exposure(&self) -> rpi_agent::agent_tool::LiveToolExposure {
+        self.0.exposure()
+    }
+    fn model_only(&self) -> bool {
+        self.0.model_only()
+    }
+    fn hidden(&self) -> bool {
+        self.0.hidden()
+    }
     fn is_codemode_entry(&self) -> bool {
         self.0.is_codemode_entry()
+    }
+    fn default_active(&self) -> bool {
+        self.0.default_active()
+    }
+    fn selected_by_default(&self) -> bool {
+        self.0.selected_by_default()
     }
     fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
         self.0.live_metadata()

@@ -784,6 +784,8 @@ pub struct LiveSelectionContinuation {
 
 /// Registry and selection observed under the same lock as live refresh.
 pub struct ToolRegistrySnapshot {
+    /// Opaque identity of this registry, selection and session binding.
+    pub revision: String,
     /// Installed tools in registry order.
     pub tools: Vec<HarnessTool>,
     /// Requested names, including temporary absences and the legacy all sentinel.
@@ -794,6 +796,8 @@ pub struct ToolRegistrySnapshot {
     pub exact: bool,
     /// Follows the default registry, including a materialized list of all tools.
     pub follows_registry: bool,
+    /// Unified registered/callable/declared projection for controllers and clients.
+    pub loadout: rpi_agent::ToolLoadout,
 }
 
 /// Shared mutable state. Cloned out (field-by-field) at the start of each
@@ -813,6 +817,7 @@ struct HarnessInner {
     // The CLI materializes its initial all-tools default. An explicit lane
     // selection, even one naming every current tool, freezes that list.
     follow_tool_registry: bool,
+    tool_revision: uuid::Uuid,
     // Retain the original owner while an explicitly selected name is absent.
     selected_live_owners: BTreeMap<String, u64>,
     // Explicit live selections carried across a full reload re-pin only to a
@@ -891,6 +896,7 @@ impl HarnessInner {
             .filter(|name| {
                 self.tools.iter().any(|t| {
                     t.tool.schema().name == **name
+                        && !t.tool.hidden()
                         && !self.pending_live_selections.contains_key(*name)
                         && (self.follow_tool_registry
                             || t.tool.live_registration_owner()
@@ -912,7 +918,48 @@ impl HarnessInner {
             .collect()
     }
 
+    fn apply_tool_selection(
+        &mut self,
+        names: Vec<String>,
+        expected: Option<&str>,
+    ) -> HarnessResult<()> {
+        if self.closed {
+            return Err(HarnessError::closed());
+        }
+        if self.exact_resources {
+            return Err(HarnessError::io(
+                "set_active_tools unsupported with exact resources; changes require a new session and restart",
+            ));
+        }
+        if let Some(expected) = expected {
+            if expected != self.tool_revision.to_string() {
+                return Err(HarnessError::io(
+                    "tool selection changed; refresh the tool list",
+                ));
+            }
+            if names.iter().any(|name| {
+                !self
+                    .tools
+                    .iter()
+                    .any(|tool| tool.tool.schema().name == *name && tool.tool.is_current())
+            }) {
+                return Err(HarnessError::io("tool unavailable; refresh the tool list"));
+            }
+        }
+        // Never filter a hidden-only request down to the legacy empty/all sentinel.
+        if self
+            .tools
+            .iter()
+            .any(|t| t.tool.hidden() && names.contains(&t.tool.schema().name))
+        {
+            return Err(HarnessError::io("hidden tools cannot be activated"));
+        }
+        self.select_tools(names, false);
+        Ok(())
+    }
+
     fn select_tools(&mut self, names: Vec<String>, follow: bool) {
+        self.tool_revision = uuid::Uuid::now_v7();
         self.selected_live_owners = Self::live_owners(&self.tools, &names);
         self.pending_live_selections.clear();
         self.active_tool_names = names;
@@ -1352,6 +1399,7 @@ impl AgentHarness {
             skill_execution_env: None,
             model: options.model,
             thinking_level: options.thinking_level,
+            tool_revision: uuid::Uuid::now_v7(),
             follow_tool_registry: options.active_tool_names.is_empty(),
             selected_live_owners: HarnessInner::live_owners(
                 &options.tools,
@@ -1516,6 +1564,16 @@ impl AgentHarness {
             // A run with no resume data is the chain's origin.
             _ => (started.base.id.clone(), 0),
         }
+    }
+
+    /// Current non-secret cache preference for this session.
+    pub fn cache_retention(&self) -> rpi_ai::CacheRetention {
+        self.inner
+            .lock()
+            .unwrap()
+            .stream_options
+            .cache_retention
+            .unwrap_or_default()
     }
 
     /// The compaction budget in force for the currently active model, so a
@@ -2948,6 +3006,7 @@ impl AgentHarness {
     /// The caller replaces the fresh default token with its admitted run token.
     fn deferred_stream_options(&self, snap: &ConfigSnapshot) -> rpi_ai::SimpleStreamOptions {
         rpi_ai::SimpleStreamOptions {
+            cache_retention: snap.stream_options.cache_retention.unwrap_or_default(),
             timeout: snap.stream_options.timeout,
             stream_idle_timeout: snap.stream_options.stream_idle_timeout,
             session_id: None,
@@ -2984,6 +3043,7 @@ impl AgentHarness {
         if inner.exact_resources {
             return Err(HarnessError::io("exact resources are sealed"));
         }
+        inner.tool_revision = uuid::Uuid::now_v7();
         inner.follow_tool_registry = follow || inner.active_tool_names.is_empty();
         if follow && !inner.active_tool_names.is_empty() {
             inner.active_tool_names = discovery::defaults(&inner.tools);
@@ -2998,20 +3058,44 @@ impl AgentHarness {
             return Err(HarnessError::closed());
         }
         let names = inner.effective_tool_names();
-        let effective = inner
-            .tools
+        let registered = inner.tools.iter().map(|t| Arc::clone(&t.tool)).collect();
+        let mut loadout = rpi_agent::ToolLoadout::from_tools(registered, &names);
+        let effective: Vec<_> = loadout
+            .registered
             .iter()
-            .map(|t| &t.tool.schema().name)
+            .map(|t| &t.schema().name)
             .filter(|name| names.contains(name))
             .cloned()
             .collect();
+        // Discovery removes the host search helper when it has no candidates.
+        if !loadout.registered.iter().any(|t| {
+            t.exposure() == rpi_agent::LiveToolExposure::Deferred
+                && effective.contains(&t.schema().name)
+        }) {
+            loadout.declared.retain(|t| t.tool_source() != "search");
+        }
         Ok(ToolRegistrySnapshot {
+            revision: inner.tool_revision.to_string(),
             tools: inner.tools.clone(),
             selected: inner.active_tool_names.clone(),
             effective,
             exact: inner.exact_resources,
             follows_registry: !inner.exact_resources && inner.follow_tool_registry,
+            loadout,
         })
+    }
+
+    /// Check the optional snapshot revision and pin live owners in one critical section.
+    /// Legacy callers can omit the revision and request names that are currently absent.
+    pub fn apply_tool_selection(
+        &self,
+        names: Vec<String>,
+        expected: Option<&str>,
+    ) -> HarnessResult<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .apply_tool_selection(names, expected)
     }
 
     /// Seal the host's exact startup selection. Empty means no tools. Resource
@@ -3122,9 +3206,7 @@ impl AgentHarness {
             active.extend(
                 tools
                     .iter()
-                    .filter(|t| {
-                        eligible(t) && t.tool.live_metadata().is_none_or(|m| m.default_active)
-                    })
+                    .filter(|t| eligible(t) && !t.tool.hidden() && t.tool.default_active())
                     .map(|t| t.tool.schema().name.clone()),
             );
             inner.selected_live_owners = HarnessInner::live_owners(&tools, &active);
@@ -3162,6 +3244,7 @@ impl AgentHarness {
         // Leave explicit lists intact, including temporarily absent names.
         // snapshot_config intersects them with the registry. Pruning the last
         // selected name here would turn a denial into legacy empty-means-all.
+        inner.tool_revision = uuid::Uuid::now_v7();
         if inner.follow_tool_registry && !inner.active_tool_names.is_empty() {
             inner.active_tool_names = discovery::defaults(&tools);
         }
@@ -3308,6 +3391,7 @@ impl AgentHarness {
                 .remove(&tool.tool.schema().name);
         }
         let retired = std::mem::replace(&mut inner.tools, tools);
+        inner.tool_revision = uuid::Uuid::now_v7();
         inner.active_tool_names = active.clone();
         inner.client_prompt_append = prompt_append;
         drop(inner);
@@ -3523,6 +3607,7 @@ impl AgentHarness {
             scope.cancel();
             *scope = CancellationToken::new();
         }
+        inner.tool_revision = uuid::Uuid::now_v7();
         self.session.rebind_to(&target);
         Ok(())
     }
@@ -4130,7 +4215,11 @@ impl AgentHarness {
     }
 
     fn has_tool_policy(hooks: Option<&dyn rpi_ai::ProviderHooks>) -> bool {
-        hooks.is_some_and(|hooks| hooks.has_execution_hook("before_tool_call"))
+        hooks.is_some_and(|hooks| {
+            ["before_tool_call", "prepare_arguments", "tool_outcome"]
+                .iter()
+                .any(|kind| hooks.has_execution_hook(kind))
+        })
     }
 
     /// Startup repair must never bypass a host authorization hook or wait for
@@ -7401,17 +7490,7 @@ impl AgentLane for AgentHarness {
     }
 
     async fn set_active_tools(&self, names: Vec<String>) -> HarnessResult<()> {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.closed {
-            return Err(HarnessError::closed());
-        }
-        if inner.exact_resources {
-            return Err(HarnessError::io(
-                "set_active_tools unsupported with exact resources; changes require a new session and restart",
-            ));
-        }
-        inner.select_tools(names, false);
-        Ok(())
+        self.inner.lock().unwrap().apply_tool_selection(names, None)
     }
 
     fn session_view(&self) -> Arc<dyn SessionTree> {
@@ -7765,17 +7844,7 @@ impl AgentLane for LaneHandle {
     }
 
     async fn set_active_tools(&self, names: Vec<String>) -> HarnessResult<()> {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.closed {
-            return Err(HarnessError::closed());
-        }
-        if inner.exact_resources {
-            return Err(HarnessError::io(
-                "set_active_tools unsupported with exact resources; changes require a new session and restart",
-            ));
-        }
-        inner.select_tools(names, false);
-        Ok(())
+        self.inner.lock().unwrap().apply_tool_selection(names, None)
     }
 
     fn session_view(&self) -> Arc<dyn SessionTree> {

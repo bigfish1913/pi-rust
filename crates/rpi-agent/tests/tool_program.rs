@@ -2582,3 +2582,92 @@ async fn code_only_tools_require_the_recognized_root_and_each_childs_approval() 
     assert_eq!(approvals.load(Ordering::SeqCst), 2);
     assert_eq!(count.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn namespace_queries_and_nested_calls_use_the_same_visible_tools() {
+    use rpi_agent::{LiveToolExposure, ToolNamespace};
+    struct Grouped(Tool, ToolNamespace, LiveToolExposure);
+    #[async_trait::async_trait]
+    impl AgentTool for Grouped {
+        fn schema(&self) -> &Tool {
+            &self.0
+        }
+        fn namespace(&self) -> Option<&ToolNamespace> {
+            Some(&self.1)
+        }
+        fn exposure(&self) -> LiveToolExposure {
+            self.2
+        }
+        fn prompt_guidelines(&self) -> &[String] {
+            &self.1.aliases
+        }
+        fn label(&self) -> &str {
+            &self.0.name
+        }
+        async fn execute(
+            &self,
+            _: &str,
+            _: Value,
+            _: CancellationToken,
+            _: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+        ) -> Result<AgentToolResult, AgentError> {
+            panic!("unexpected call")
+        }
+    }
+    let grouped = |name: &str, exposure| -> Arc<dyn AgentTool> {
+        Arc::new(Grouped(
+            schema(name),
+            ToolNamespace {
+                name: format!("ns_{name}"),
+                aliases: vec!["shared".into(), format!("alias_{name}")],
+                instructions: Some(format!("notes for {name}")),
+                ..Default::default()
+            },
+            exposure,
+        ))
+    };
+    let parent = Program {
+        schema: schema("codemode"),
+        mode: ToolExecutionMode::Sequential,
+        body: Arc::new(|p| {
+            Box::pin(async move {
+                let describe =
+                    |name: &str| p.handle(json!({"op":"describe_namespace","name":name}));
+                assert_eq!(describe("shared").await.unwrap_err(), "ambiguous namespace");
+                let via_alias = describe("alias_one").await.unwrap();
+                assert_eq!(via_alias, describe("ns_one").await.unwrap());
+                assert_eq!(via_alias["namespace"]["instructions"], "notes for one");
+                let list = p.handle(json!({"op":"list"})).await.unwrap();
+                assert_eq!(list["tools"].as_array().unwrap().len(), 2);
+                assert!(!list.to_string().contains("notes for"));
+                assert_eq!(
+                    list["tools"][0]["promptGuidelines"],
+                    json!(["shared", "alias_one"])
+                );
+                assert_eq!(
+                    list["tools"][1]["promptGuidelines"],
+                    json!(["shared", "alias_two"])
+                );
+                for name in ["model", "hidden"] {
+                    assert!(!p.active_tool_names().contains(&name.to_owned()));
+                    assert!(describe(&format!("alias_{name}")).await.is_err());
+                    assert!(p
+                        .handle(json!({"op":"start","name":name,"arguments":{"value":"test"}}))
+                        .await
+                        .is_err());
+                }
+            })
+        }),
+    };
+    run_tools(
+        vec![
+            Arc::new(CodeEntry(parent)),
+            grouped("one", LiveToolExposure::Direct),
+            grouped("two", LiveToolExposure::CodeMode),
+            grouped("model", LiveToolExposure::ModelOnly),
+            grouped("hidden", LiveToolExposure::Hidden),
+        ],
+        common::base_config(),
+    )
+    .await;
+}

@@ -203,6 +203,60 @@ impl AgentTool for TransformedTool {
     fn schema(&self) -> &Tool {
         self.tool.schema()
     }
+    fn output_schema(&self) -> Option<&rpi_ai::schema::ToolOutputSchema> {
+        self.tool.output_schema()
+    }
+    fn annotations(&self) -> Option<&rpi_agent::agent_tool::ToolAnnotations> {
+        self.tool.annotations()
+    }
+    fn namespace(&self) -> Option<&rpi_agent::agent_tool::ToolNamespace> {
+        self.tool.namespace()
+    }
+    fn preparation_owner(&self) -> Option<u64> {
+        self.tool.preparation_owner()
+    }
+    fn is_current(&self) -> bool {
+        self.tool.is_current()
+    }
+    fn default_active(&self) -> bool {
+        self.tool.default_active()
+    }
+    fn selected_by_default(&self) -> bool {
+        self.tool.selected_by_default()
+    }
+    fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
+        self.tool.live_metadata()
+    }
+    fn live_registration_owner(&self) -> Option<u64> {
+        self.tool.live_registration_owner()
+    }
+    fn live_registration_source(&self) -> Option<&str> {
+        self.tool.live_registration_source()
+    }
+    fn tool_source(&self) -> &'static str {
+        self.tool.tool_source()
+    }
+    fn is_codemode_entry(&self) -> bool {
+        self.tool.is_codemode_entry()
+    }
+    fn renderer(&self) -> Option<&rpi_agent::presentation::ToolRenderer> {
+        self.tool.renderer()
+    }
+    fn prompt_snippet(&self) -> Option<&str> {
+        self.tool.prompt_snippet()
+    }
+    fn prompt_guidelines(&self) -> &[String] {
+        self.tool.prompt_guidelines()
+    }
+    fn exposure(&self) -> rpi_agent::agent_tool::LiveToolExposure {
+        self.tool.exposure()
+    }
+    fn model_only(&self) -> bool {
+        self.tool.model_only()
+    }
+    fn hidden(&self) -> bool {
+        self.tool.hidden()
+    }
     fn label(&self) -> &str {
         self.tool.label()
     }
