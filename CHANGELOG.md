@@ -23,6 +23,7 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 ### Added
 
 - Native extensions can register, update and remove tools at runtime, update command catalogs, and use explicitly authorized events, services and execution hooks ([#705](https://github.com/bigfish1913/pi-rust/pull/705), [#706](https://github.com/bigfish1913/pi-rust/pull/706), [#721](https://github.com/bigfish1913/pi-rust/pull/721)).
+- Inspect registered, callable and model-declared tools separately. Native tools can set exposure policies and use namespace aliases for CodeMode lookup ([#789](https://github.com/bigfish1913/pi-rust/pull/789)).
 - Carry structured tool output through native hooks and ToolProgram calls. Validate declared output schemas on successful results and recheck transformed values ([#732](https://github.com/bigfish1913/pi-rust/pull/732), [#786](https://github.com/bigfish1913/pi-rust/pull/786)).
 - Allow approved per-session provider header changes. Scope argument preparation to the registering extension and require explicit grants for changes to error classification or metering ([#715](https://github.com/bigfish1913/pi-rust/pull/715), [#787](https://github.com/bigfish1913/pi-rust/pull/787)).
 - Guard extension message delivery with an expected session ID to prevent delayed notifications from reaching a different session ([#697](https://github.com/bigfish1913/pi-rust/pull/697)).

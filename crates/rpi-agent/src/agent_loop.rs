@@ -748,7 +748,7 @@ async fn stream_assistant_response(
         tools: context
             .tools
             .iter()
-            .filter(|t| !t.codemode_only())
+            .filter(|t| t.is_current() && !t.codemode_only() && !t.hidden())
             .map(|t| t.schema().clone())
             .collect(),
     };
@@ -1309,6 +1309,14 @@ pub async fn run_direct_tool(
     call: ToolCall,
     config: &AgentLoopConfig,
 ) -> Result<(AgentToolResult, bool), AgentError> {
+    if tool.exposure() != crate::LiveToolExposure::Direct
+        || tool.is_codemode_entry()
+        || !tool.is_current()
+    {
+        return Err(AgentError::State(
+            "tool is unavailable for direct execution".into(),
+        ));
+    }
     let mut message = AssistantMessage::empty(
         config.model.api.clone(),
         &config.model.provider,
@@ -1462,7 +1470,9 @@ async fn prepare_tool_call(
         .iter()
         .find(|t| {
             t.schema().name == tool_call.name
-                && (!t.codemode_only() || program.is_some_and(|p| p.permits(t.as_ref())))
+                && t.is_current()
+                && !t.hidden()
+                && program.map_or_else(|| !t.codemode_only(), |p| p.permits(t.as_ref()))
         })
         .cloned();
     let tool = match tool {

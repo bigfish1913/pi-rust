@@ -24,8 +24,20 @@ impl AgentTool for ImageTool {
     fn annotations(&self) -> Option<&rpi_agent::agent_tool::ToolAnnotations> {
         self.0.annotations()
     }
+    fn namespace(&self) -> Option<&rpi_agent::agent_tool::ToolNamespace> {
+        self.0.namespace()
+    }
     fn preparation_owner(&self) -> Option<u64> {
         self.0.preparation_owner()
+    }
+    fn exposure(&self) -> rpi_agent::agent_tool::LiveToolExposure {
+        self.0.exposure()
+    }
+    fn model_only(&self) -> bool {
+        self.0.model_only()
+    }
+    fn hidden(&self) -> bool {
+        self.0.hidden()
     }
     fn is_codemode_entry(&self) -> bool {
         self.0.is_codemode_entry()

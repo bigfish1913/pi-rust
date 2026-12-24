@@ -28,6 +28,10 @@ pub enum LiveToolExposure {
     Direct,
     Deferred,
     CodeMode,
+    #[serde(rename = "model-only")]
+    ModelOnly,
+    #[serde(rename = "hidden")]
+    Hidden,
 }
 
 /// Host-owned registration metadata, kept outside provider parameter schemas.
@@ -64,6 +68,141 @@ pub struct ToolAnnotations {
     pub open_world_hint: Option<bool>,
 }
 
+/// A group of related tools. Namespace metadata is descriptive and never grants access.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolNamespace {
+    pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+}
+
+impl ToolNamespace {
+    pub fn matches(&self, name: &str) -> bool {
+        self.name == name || self.aliases.iter().any(|a| a == name)
+    }
+    pub fn listing(&self) -> serde_json::Value {
+        let mut value = serde_json::json!({"name":self.name,"aliases":self.aliases});
+        if let Some(description) = &self.description {
+            value["description"] = description.clone().into();
+        }
+        value
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.is_empty()
+            || self.name.len() > 96
+            || !self
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err("invalid tool namespace name".into());
+        }
+        if self.aliases.len() > 16
+            || self.aliases.iter().any(|alias| {
+                alias.is_empty()
+                    || alias.len() > 96
+                    || !alias
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+        {
+            return Err("invalid tool namespace alias".into());
+        }
+        if self.aliases.iter().any(|alias| alias == &self.name)
+            || self
+                .aliases
+                .iter()
+                .enumerate()
+                .any(|(i, a)| self.aliases[..i].contains(a))
+        {
+            return Err("duplicate tool namespace alias".into());
+        }
+        if self
+            .description
+            .as_ref()
+            .is_some_and(|value| value.len() > 1024)
+            || self
+                .instructions
+                .as_ref()
+                .is_some_and(|value| value.len() > 8192)
+        {
+            return Err("tool namespace text exceeds its limit".into());
+        }
+        Ok(())
+    }
+}
+
+/// The effective tool view used by provider declarations and controller catalogs.
+#[derive(Clone, Default)]
+pub struct ToolLoadout {
+    pub registered: Vec<Arc<dyn AgentTool>>,
+    /// Pi's composition catalog. Inclusion never grants invocation rights.
+    pub callable: Vec<Arc<dyn AgentTool>>,
+    /// Initial provider declarations, before run-scoped discovery.
+    pub declared: Vec<Arc<dyn AgentTool>>,
+}
+
+impl ToolLoadout {
+    pub fn from_tools(mut tools: Vec<Arc<dyn AgentTool>>, active: &[String]) -> Self {
+        tools.retain(|tool| tool.is_current());
+        let active: std::collections::HashSet<_> = active.iter().collect();
+        let callable = tools
+            .iter()
+            .filter(|tool| match tool.exposure() {
+                LiveToolExposure::Direct => active.contains(&tool.schema().name),
+                LiveToolExposure::CodeMode | LiveToolExposure::Deferred => true,
+                LiveToolExposure::ModelOnly | LiveToolExposure::Hidden => false,
+            })
+            .cloned()
+            .collect();
+        let declared = tools
+            .iter()
+            .filter(|tool| {
+                active.contains(&tool.schema().name)
+                    && matches!(
+                        tool.exposure(),
+                        LiveToolExposure::Direct | LiveToolExposure::ModelOnly
+                    )
+            })
+            .cloned()
+            .collect();
+        Self {
+            registered: tools,
+            callable,
+            declared,
+        }
+    }
+
+    pub fn get_exposure(&self, name: &str) -> Option<LiveToolExposure> {
+        self.registered
+            .iter()
+            .find(|tool| tool.schema().name == name)
+            .map(|tool| tool.exposure())
+    }
+
+    /// Resolve the group of a registered tool by its tool name.
+    pub fn get_namespace(&self, name: &str) -> Option<&ToolNamespace> {
+        self.registered
+            .iter()
+            .find(|tool| tool.schema().name == name)
+            .and_then(|tool| tool.namespace())
+    }
+
+    pub fn prompt_guidelines(&self, name: &str) -> Vec<String> {
+        self.registered
+            .iter()
+            .find(|tool| tool.schema().name == name)
+            .and_then(|tool| tool.live_metadata())
+            .map(|metadata| metadata.prompt_guidelines.clone())
+            .unwrap_or_default()
+    }
+}
+
 /// Shared public projection for bounded catalogs. Never copy registration handles.
 pub fn catalog_entry(tool: &dyn AgentTool) -> serde_json::Value {
     let schema = tool.schema();
@@ -73,6 +212,9 @@ pub fn catalog_entry(tool: &dyn AgentTool) -> serde_json::Value {
     }
     if let Some(hints) = tool.annotations() {
         entry["annotations"] = serde_json::json!(hints);
+    }
+    if let Some(namespace) = tool.namespace() {
+        entry["namespace"] = namespace.listing();
     }
     entry
 }
@@ -93,6 +235,9 @@ pub trait AgentTool: Send + Sync {
     }
 
     fn annotations(&self) -> Option<&ToolAnnotations> {
+        None
+    }
+    fn namespace(&self) -> Option<&ToolNamespace> {
         None
     }
 
@@ -119,9 +264,18 @@ pub trait AgentTool: Send + Sync {
     fn is_codemode_entry(&self) -> bool {
         false
     }
-    fn codemode_only(&self) -> bool {
+    fn exposure(&self) -> LiveToolExposure {
         self.live_metadata()
-            .is_some_and(|m| m.exposure == LiveToolExposure::CodeMode)
+            .map_or(LiveToolExposure::Direct, |m| m.exposure)
+    }
+    fn codemode_only(&self) -> bool {
+        self.exposure() == LiveToolExposure::CodeMode
+    }
+    fn model_only(&self) -> bool {
+        self.exposure() == LiveToolExposure::ModelOnly
+    }
+    fn hidden(&self) -> bool {
+        self.exposure() == LiveToolExposure::Hidden
     }
     fn is_current(&self) -> bool {
         true

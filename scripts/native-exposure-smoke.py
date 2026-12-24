@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Verify native exposure at actual provider, plugin driver and Session Tool boundaries."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+import uuid
+
+spec = importlib.util.spec_from_file_location('resource_smoke', Path(__file__).with_name('resource-smoke.py'))
+resource = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(resource)
+
+
+class Provider(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        self.server.requests.append(request)
+        if self.server.plan:
+            name, args = self.server.plan.pop(0)
+            delta = {'role': 'assistant', 'tool_calls': [{'index': 0, 'id': str(uuid.uuid4()), 'type': 'function',
+                     'function': {'name': name, 'arguments': json.dumps(args)}}]}
+            reason = 'tool_calls'
+        else:
+            delta, reason = {'role': 'assistant', 'content': 'done'}, 'stop'
+        frame = {'id': 'fixture', 'object': 'chat.completion.chunk', 'model': 'local',
+                 'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]}
+        data = ('data: ' + json.dumps(frame) + '\n\ndata: [DONE]\n\n').encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def exercise(args, server, root, exposure, live):
+    (root / 'workspace').mkdir()
+    agent = root / 'agent'
+    agent.mkdir()
+    provider = {'api': 'openai-completions', 'baseUrl': f'http://127.0.0.1:{server.server_port}/v1',
+                'apiKey': 'fixture', 'models': [{'id': 'local', 'name': 'local'}]}
+    (agent / 'models.json').write_text(json.dumps({'providers': {'fixture': provider}}))
+    log = root / 'executions'
+    env = dict(PATH=os.environ['PATH'], HOME=str(root), TMPDIR=str(root), RPI_CODING_AGENT_DIR=str(agent),
+               RPI_PLUGIN_STUB_ECHO_LOG=str(log), RPI_PLUGIN_STUB_LAZY_TOOLS='0')
+    if live:
+        env.update(RPI_PLUGIN_STUB_LIVE_FIXTURE='1', RPI_PLUGIN_STUB_LIVE_EXPOSURE=exposure)
+    else:
+        env['RPI_PLUGIN_STUB_STATIC_EXPOSURE'] = exposure
+    name = 'live_echo' if live else 'echo'
+    command = [str(args.runtime.resolve(strict=True)), '--mode', 'rpc', '--no-session', '--no-approve',
+               '--no-context-files', '--no-skills', '--no-prompt-templates', '--local-only', '--extension',
+               str(args.plugin.resolve(strict=True)), '--provider', 'fixture', '--model', 'local']
+    if args.codemode:
+        command += ['--extension', str(args.codemode.resolve(strict=True))]
+    host = resource.Host(command, root, env, timeout=20)
+
+    def run(*plan):
+        server.requests, server.plan = [], list(plan)
+        host.call('prompt', message='verify exposure')
+        host.settlement()
+        assert len(server.requests) == len(plan) + 1
+        return [{t['function']['name'] for t in r.get('tools', [])} for r in server.requests]
+
+    try:
+        host.wait(lambda frame: frame['type'] == 'ready')
+        if live:
+            tool, = host.call('list_session_tools', names=['echo'])['tools']
+            host.call('call_session_tool', name='echo', schemaId=tool['schemaId'], callId=str(uuid.uuid4()),
+                      arguments={'text': 'register', 'liveFixture': 'batch'})
+            deadline = time.monotonic() + 5
+            while name not in host.call('get_available_tools')['loadout']['registered']:
+                assert time.monotonic() < deadline, exposure
+                time.sleep(.05)
+            log.unlink()
+        state = host.call('get_available_tools', includeMetadata=True)
+        assert name in state['loadout']['registered']
+        assert (name in state['loadout']['callable']) == (exposure in ('direct', 'codemode', 'deferred'))
+        entry, = [t for t in state['catalog'] if t['name'] == name]
+        assert entry['exposure'] == exposure and 'instructions' not in entry.get('namespace', {})
+        assert (name in state['effectiveActiveTools']) == (exposure != 'hidden'), state
+        assert (name in state['loadout']['declared']) == (exposure in ('direct', 'model-only'))
+        assert bool(host.call('list_session_tools', names=[name])['tools']) == (exposure == 'direct')
+        if exposure == 'hidden':
+            host.send({'type': 'set_active_tools', 'id': 'hidden', 'tools': [name]})
+            assert not host.wait(lambda frame: frame.get('id') == 'hidden')['success']
+            assert host.call('get_available_tools')['effectiveActiveTools'] == state['effectiveActiveTools']
+        target = (name, {'text': 'one'})
+        initial, _ = run(target)
+        declared = exposure in ('direct', 'model-only')
+        assert (name in initial) == declared, (name, exposure, initial)
+        assert 'x-rpi-exposure' not in json.dumps(server.requests[0].get('tools', []))
+        assert 'Fixture usage notes' not in json.dumps(server.requests[0])
+        assert log.exists() == declared, (exposure, server.requests[-1]['messages'][-1])
+        if exposure == 'deferred':
+            search = {'query': name, 'limit': 1}
+            if not live:
+                _, after = run(('tool_search', dict(search, namespace='foreign')))
+                assert name not in after
+                search.update(namespace='sample', query='text')
+            before, after, _ = run(('tool_search', search), target)
+            assert 'tool_search' in before and name not in before and name in after
+            assert log.read_text().splitlines() == ['echo']
+        if args.codemode:
+            run(('codemode', {'action': 'list', 'limit': 128}))
+            listed = json.loads(server.requests[-1]['messages'][-1]['content'])['tools']
+            assert not any(t['name'] == 'tool_search' for t in listed)
+            allowed = exposure in ('direct', 'codemode')
+            assert any(t['name'] == name for t in listed) == allowed
+            assert 'Fixture usage notes' not in json.dumps(listed)
+            if allowed and not live:
+                run(('codemode', {'code': "return tools.describeNamespace('sample').instructions"}))
+                result = json.loads(server.requests[-1]['messages'][-1]['content'])
+                assert result['result'] == 'Fixture usage notes', result
+            prior = log.read_bytes() if log.exists() else b''
+            run(('codemode', {'code': f"const r = await tools.call('{name}', {{text:'nested'}}); return r.content[0].text"}))
+            result = json.loads(server.requests[-1]['messages'][-1]['content'])
+            assert result['status'] == ('completed' if allowed else 'error'), result
+            current = log.read_bytes() if log.exists() else b''
+            assert current == prior + (b'echo\n' if allowed else b''), (exposure, result)
+        if exposure == 'deferred':
+            host.call('set_active_tools', tools=['tool_search'])
+            state = host.call('get_available_tools')
+            assert 'tool_search' not in state['loadout']['declared']
+            assert name in state['loadout']['callable']
+            initial, = run()
+            assert 'tool_search' not in initial and name not in initial
+        host.call('stop')
+        host.exit_ok()
+    finally:
+        host.close()
+    print('PASS', 'live' if live else 'static', exposure)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('runtime', type=Path)
+    parser.add_argument('plugin', type=Path)
+    parser.add_argument('--codemode', type=Path)
+    args = parser.parse_args()
+    with ThreadingHTTPServer(('127.0.0.1', 0), Provider) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for live in (False, True):
+                for exposure in ('model-only', 'hidden', 'direct', 'deferred', 'codemode'):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        exercise(args, server, Path(tmp).resolve(), exposure, live)
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)

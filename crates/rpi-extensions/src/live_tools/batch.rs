@@ -15,6 +15,8 @@ struct Definition {
     parameters: serde_json::Value,
     #[serde(default, deserialize_with = "read_field")]
     output_schema: Option<serde_json::Value>,
+    #[serde(default)]
+    namespace: Option<rpi_agent::agent_tool::ToolNamespace>,
     #[serde(default, deserialize_with = "read_field")]
     annotations: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "read_field")]
@@ -90,8 +92,18 @@ impl LiveToolTable {
                 .parameters
                 .as_object_mut()
                 .expect("validated parameters object");
+            // Batch exposure belongs to the definition. Reject conflicting sources.
+            if parameters.contains_key("x-rpi-exposure") {
+                return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+            }
             for (key, value) in [
                 (rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY, def.output_schema),
+                (
+                    "x-rpi-namespace",
+                    def.namespace.map(|namespace| {
+                        serde_json::to_value(namespace).expect("namespace serializes")
+                    }),
+                ),
                 (rpi_plugin_sdk::TOOL_ANNOTATIONS_KEY, def.annotations),
                 (rpi_plugin_sdk::TOOL_SAMPLING_KEY, def.constrained_sampling),
             ] {
@@ -115,6 +127,7 @@ impl LiveToolTable {
             let Ok(mut tool) = ExtensionTool::try_new(tool, handle) else {
                 return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
             };
+            tool.contract.exposure = metadata.exposure;
             tool.prompt = prompt;
             incoming.push(LiveToolEntry {
                 token: 0,

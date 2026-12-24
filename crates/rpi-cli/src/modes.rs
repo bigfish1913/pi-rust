@@ -4232,6 +4232,7 @@ fn rpc_get_available_tools(
     let catalog = (args["includeMetadata"] == true)
         .then(|| registry.catalog(args["liveOnly"] == true, args["includeSchemas"] == true));
     let editable = !registry.exact;
+    let loadout = registry.loadout_names();
     let effective = registry.effective;
     let active = if editable {
         registry.selected
@@ -4247,7 +4248,8 @@ fn rpc_get_available_tools(
         "tools": tools,
         "activeTools": active,
         "effectiveActiveTools": effective,
-        "toolsEditable": editable
+        "toolsEditable": editable,
+        "loadout": loadout
     });
     if let Some(catalog) = catalog {
         response["catalog"] = catalog;
