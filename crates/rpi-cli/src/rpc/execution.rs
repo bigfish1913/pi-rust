@@ -77,6 +77,19 @@ pub(crate) fn cache_miss(
 pub(crate) async fn forward(out: &RpcWriter, event: ExecutionEvent, correlated: bool) {
     match event {
         ExecutionEvent::SessionProgress(event) => write_agent_event(out, &event).await,
+        ExecutionEvent::CompactionProgress {
+            identity,
+            run_id,
+            manual,
+            active,
+        } => {
+            let mut value = json!({"type":"compaction_progress", "lane":identity.lane,
+                "runId":run_id, "manual":manual, "active":active});
+            if correlated {
+                attach(&mut value, &identity);
+            }
+            write_line(out, &value).await;
+        }
         ExecutionEvent::Started { identity } => {
             if !correlated {
                 return;

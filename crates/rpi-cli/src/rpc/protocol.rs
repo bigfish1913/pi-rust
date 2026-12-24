@@ -402,6 +402,7 @@ impl<'de> serde::Deserialize<'de> for PromptPayload {
 pub(crate) const MAX_CLIENT_PROMPT_BYTES: usize = 8192;
 
 pub const SUPPORTED_EVENTS: &[&str] = &[
+    "compaction_progress",
     "extension_ui_request",
     "session_entry_committed",
     "external_tool_request",
