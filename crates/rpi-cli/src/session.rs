@@ -1542,6 +1542,10 @@ pub async fn build_prepared(
         ),
         require_native_durable: args.native_durable,
         stream_options: AgentHarnessStreamOptions {
+            cache_retention: saved_settings
+                .cache_retention
+                .clone()
+                .and_then(|value| serde_json::from_value(value).ok()),
             timeout: args.timeout,
             stream_idle_timeout: args.stream_idle_timeout.or_else(|| {
                 saved_settings

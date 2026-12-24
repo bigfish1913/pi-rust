@@ -1374,6 +1374,10 @@ pub enum RuntimeActionId {
     /// Read the current main session context estimate, window and compaction
     /// settings. Accepts `{}`. No messages, credentials or control handles.
     GetContextUsage = 35,
+    /// Read the effective non-secret session settings. Takes an empty object.
+    GetSettings = 40,
+    /// Read the active model and protocol capabilities. Takes an empty object.
+    GetCapabilities = 41,
 }
 
 /// Error returned when a plugin passes a numeric runtime-action id that this
@@ -1429,6 +1433,8 @@ impl TryFrom<u32> for RuntimeActionId {
             33 => Ok(Self::IndependentRun),
             34 => Ok(Self::UiNotify),
             35 => Ok(Self::GetContextUsage),
+            40 => Ok(Self::GetSettings),
+            41 => Ok(Self::GetCapabilities),
             other => Err(UnknownRuntimeActionId(other)),
         }
     }
@@ -1477,6 +1483,8 @@ impl RuntimeActionId {
         Self::IndependentRun,
         Self::UiNotify,
         Self::GetContextUsage,
+        Self::GetSettings,
+        Self::GetCapabilities,
     ];
 
     /// The highest defined action id.
@@ -1496,6 +1504,25 @@ impl RuntimeActionId {
         }
         max
     };
+}
+
+/// Read the current session settings projection. Older hosts return status 2.
+#[cfg(feature = "json")]
+pub fn get_settings(api: &PluginApi) -> Result<serde_json::Value, i32> {
+    let (rc, text) = call_action!(api, RuntimeActionId::GetSettings, "{}");
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+/// Read protocol and live registration metadata without credentials or endpoints.
+#[cfg(feature = "json")]
+pub fn get_capabilities(api: &PluginApi) -> Result<serde_json::Value, i32> {
+    let (rc, text) = call_action!(api, RuntimeActionId::GetCapabilities, "{}");
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
 }
 
 impl From<RuntimeActionId> for u32 {
@@ -3319,6 +3346,8 @@ mod tests {
             RuntimeActionId::IndependentRun,
             RuntimeActionId::UiNotify,
             RuntimeActionId::GetContextUsage,
+            RuntimeActionId::GetSettings,
+            RuntimeActionId::GetCapabilities,
         ];
 
         // Stable wire ids must not depend on which proposal was merged first.
@@ -3348,7 +3377,15 @@ mod tests {
         assert_eq!(u32::from(RuntimeActionId::IndependentRun), 33);
         assert_eq!(u32::from(RuntimeActionId::UiNotify), 34);
         assert_eq!(u32::from(RuntimeActionId::GetContextUsage), 35);
-        assert_eq!(RuntimeActionId::MAX, 35);
+        for reserved in 36..=39 {
+            assert_eq!(
+                RuntimeActionId::try_from(reserved),
+                Err(UnknownRuntimeActionId(reserved))
+            );
+        }
+        assert_eq!(u32::from(RuntimeActionId::GetSettings), 40);
+        assert_eq!(u32::from(RuntimeActionId::GetCapabilities), 41);
+        assert_eq!(RuntimeActionId::MAX, 41);
         // One past the highest defined id is rejected (nothing is silently
         // accepted), and so is the u32 ceiling.
         let one_past_last = RuntimeActionId::MAX + 1;
@@ -3360,6 +3397,18 @@ mod tests {
             RuntimeActionId::try_from(u32::MAX),
             Err(UnknownRuntimeActionId(u32::MAX))
         );
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn cache_queries_preserve_old_host_unsupported_status() {
+        extern "C" fn old_host(_: u32, _: StbStringRef, _: *mut StbString, _: *mut c_void) -> i32 {
+            2
+        }
+        let mut api = entrypoint_test_api();
+        api.runtime_action = old_host;
+        assert_eq!(get_settings(&api), Err(2));
+        assert_eq!(get_capabilities(&api), Err(2));
     }
 
     fn entrypoint_test_api() -> PluginApi {

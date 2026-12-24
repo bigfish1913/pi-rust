@@ -1566,6 +1566,16 @@ impl AgentHarness {
         }
     }
 
+    /// Current non-secret cache preference for this session.
+    pub fn cache_retention(&self) -> rpi_ai::CacheRetention {
+        self.inner
+            .lock()
+            .unwrap()
+            .stream_options
+            .cache_retention
+            .unwrap_or_default()
+    }
+
     /// The compaction budget in force for the currently active model, so a
     /// client can show how close the context is to the threshold without
     /// duplicating the defaults or per-model overrides.
@@ -2996,6 +3006,7 @@ impl AgentHarness {
     /// The caller replaces the fresh default token with its admitted run token.
     fn deferred_stream_options(&self, snap: &ConfigSnapshot) -> rpi_ai::SimpleStreamOptions {
         rpi_ai::SimpleStreamOptions {
+            cache_retention: snap.stream_options.cache_retention.unwrap_or_default(),
             timeout: snap.stream_options.timeout,
             stream_idle_timeout: snap.stream_options.stream_idle_timeout,
             session_id: None,

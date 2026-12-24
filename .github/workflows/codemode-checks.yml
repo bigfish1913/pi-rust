@@ -3,6 +3,9 @@ name: Native tool program checks
 on:
   pull_request:
     paths:
+      - 'crates/rpi-ai/src/cache.rs'
+      - 'crates/rpi-ai/src/providers/openai_*.rs'
+      - 'crates/rpi-cli/src/settings.rs'
       - 'crates/rpi-agent/**'
       - 'crates/rpi-plugin-sdk/**'
       - 'crates/rpi-extensions/**'

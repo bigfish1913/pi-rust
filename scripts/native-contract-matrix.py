@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-CASES = ('tool-contract', 'exposure', 'context', 'tool-presentation')
+CASES = ('tool-contract', 'exposure', 'context', 'tool-presentation', 'cache-controls')
 
 
 def main():
