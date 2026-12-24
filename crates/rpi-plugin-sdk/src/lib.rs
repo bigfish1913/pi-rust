@@ -2717,7 +2717,8 @@ pub const UPDATE_PROVIDER_CATALOG_UNAVAILABLE: i32 = -5;
 /// Replace the model catalog for an existing provider id at runtime.
 ///
 /// The models JSON is an array in the same shape as `declare.providers[].models`.
-/// The host validates every model's `provider` equals `provider_id`, keeps the
+/// The host validates every model's `provider` equals `provider_id` and its
+/// `api` matches one of the provider's registered wire API styles, keeps the
 /// registration's auth policy, and triggers a catalog-only refresh. Returns `0`
 /// on success or a negative [`UPDATE_PROVIDER_CATALOG_UNSUPPORTED`],
 /// [`UPDATE_PROVIDER_CATALOG_INVALID`], [`UPDATE_PROVIDER_CATALOG_UNKNOWN_PROVIDER`],

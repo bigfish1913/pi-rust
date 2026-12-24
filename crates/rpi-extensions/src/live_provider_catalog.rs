@@ -5,7 +5,7 @@ use rpi_plugin_sdk::{
     UPDATE_PROVIDER_CATALOG_CAPACITY, UPDATE_PROVIDER_CATALOG_INVALID,
     UPDATE_PROVIDER_CATALOG_UNAVAILABLE, UPDATE_PROVIDER_CATALOG_UNKNOWN_PROVIDER,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -19,6 +19,7 @@ struct State {
     retained: HashSet<u64>,
     owners: BTreeMap<String, u64>,
     static_manifests: BTreeMap<String, ProviderManifest>,
+    registered_apis: BTreeMap<String, BTreeSet<String>>,
     entries: BTreeMap<String, (u64, ProviderManifest)>,
 }
 
@@ -45,6 +46,7 @@ impl LiveProviderCatalogTable {
                 retained: HashSet::new(),
                 owners: BTreeMap::new(),
                 static_manifests: BTreeMap::new(),
+                registered_apis: BTreeMap::new(),
                 entries: BTreeMap::new(),
             }),
             enabled: AtomicBool::new(true),
@@ -63,6 +65,18 @@ impl LiveProviderCatalogTable {
             return;
         }
         inner.static_manifests = snapshot.provider_manifests_map().clone();
+        inner.registered_apis.clear();
+        for provider in snapshot.providers() {
+            inner
+                .registered_apis
+                .entry(provider.provider_id.clone())
+                .or_default()
+                .insert(
+                    crate::provider::api_from_style(&provider.api_style)
+                        .as_str()
+                        .to_owned(),
+                );
+        }
         inner.retained = owners.values().copied().collect();
         inner.owners = owners;
         inner.active = Some(snapshot.active_flag().clone());
@@ -133,6 +147,14 @@ impl LiveProviderCatalogTable {
             } else {
                 UPDATE_PROVIDER_CATALOG_UNKNOWN_PROVIDER
             };
+        }
+        if models.iter().any(|model| {
+            !inner
+                .registered_apis
+                .get(provider_id)
+                .is_some_and(|apis| apis.contains(model.api.as_str()))
+        }) {
+            return UPDATE_PROVIDER_CATALOG_INVALID;
         }
         let mut manifest = inner
             .static_manifests
@@ -253,6 +275,18 @@ mod tests {
         .unwrap();
         assert_eq!(
             table.update(7, "acme", wrong.as_bytes()),
+            UPDATE_PROVIDER_CATALOG_INVALID
+        );
+        let wrong_api = serde_json::to_string(&[Model::new(
+            "x",
+            "x",
+            rpi_ai::Api::OpenaiCompletions,
+            "acme",
+            "https://example",
+        )])
+        .unwrap();
+        assert_eq!(
+            table.update(7, "acme", wrong_api.as_bytes()),
             UPDATE_PROVIDER_CATALOG_INVALID
         );
         table.retire_owner(7);

@@ -1018,7 +1018,7 @@ fn error_message(record: &RegisteredProvider, message: &str) -> AssistantMessage
 /// Decode the registration's `api_style` into an [`Api`](rpi_ai::types::Api).
 /// Mirrors `Api`'s own `Deserialize` (including the `Other(..)` fallback) without
 /// needing a throwaway serde pass.
-fn api_from_style(style: &str) -> rpi_ai::types::Api {
+pub(crate) fn api_from_style(style: &str) -> rpi_ai::types::Api {
     serde_json::from_value::<rpi_ai::types::Api>(serde_json::Value::String(style.to_string()))
         .unwrap_or_else(|_| rpi_ai::types::Api::Other(style.to_string()))
 }

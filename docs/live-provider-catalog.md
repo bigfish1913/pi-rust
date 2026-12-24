@@ -40,7 +40,7 @@ slot is appended to the end of `PluginApi`; older hosts return
 | --- | --- |
 | `0` | The catalog was accepted and the host refresh was scheduled. |
 | `UPDATE_PROVIDER_CATALOG_UNSUPPORTED` | The host predates the appended ABI slot. |
-| `UPDATE_PROVIDER_CATALOG_INVALID` | Blank or oversized provider id, unparseable models JSON, empty model id, or a model whose `provider` differs from `provider_id`. |
+| `UPDATE_PROVIDER_CATALOG_INVALID` | Blank or oversized provider id, unparseable models JSON, empty model id, a model whose `provider` differs from `provider_id`, or a model whose `api` is not one of the provider's registered wire API styles. |
 | `UPDATE_PROVIDER_CATALOG_UNKNOWN_PROVIDER` | The provider id is not registered by this plugin. |
 | `UPDATE_PROVIDER_CATALOG_CAPACITY` | More than 2048 models or more than 4 MiB of JSON. |
 | `UPDATE_PROVIDER_CATALOG_UNAVAILABLE` | The plugin binding was disabled, retired, or belongs to another owner. |
