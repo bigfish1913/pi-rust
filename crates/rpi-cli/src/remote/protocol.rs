@@ -109,6 +109,13 @@ pub enum RemoteEvent {
         /// Convenience mirror of the appended text for text/thinking deltas.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delta: Option<String>,
+        /// Cumulative provider-reported output tokens for this stream, when available.
+        #[serde(
+            rename = "outputTokens",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        output_tokens: Option<u64>,
     },
     ToolExecutionStart {
         #[serde(rename = "toolCallId")]
@@ -216,23 +223,29 @@ impl RemoteEvent {
                 message,
                 assistant_message_event,
             } => {
-                let (content_index, delta) = match assistant_message_event.as_ref() {
+                let (content_index, delta, output_tokens) = match assistant_message_event.as_ref() {
                     AssistantMessageEvent::TextDelta {
                         content_index,
                         delta,
-                        ..
+                        partial,
                     }
                     | AssistantMessageEvent::ThinkingDelta {
                         content_index,
                         delta,
-                        ..
+                        partial,
                     }
                     | AssistantMessageEvent::ToolCallDelta {
                         content_index,
                         delta,
-                        ..
-                    } => (Some(*content_index as u64), Some(delta.clone())),
-                    _ => (None, None),
+                        partial,
+                    } => (
+                        Some(*content_index as u64),
+                        Some(delta.clone()),
+                        u64::try_from(partial.usage.output)
+                            .ok()
+                            .filter(|tokens| *tokens > 0),
+                    ),
+                    _ => (None, None, None),
                 };
                 RemoteEvent::MessageUpdate {
                     message_id: message_id.clone(),
@@ -244,6 +257,7 @@ impl RemoteEvent {
                     event_type: assistant_message_event.type_tag().to_string(),
                     content_index,
                     delta,
+                    output_tokens,
                 }
             }
             AgentEvent::ToolExecutionStart {
@@ -646,6 +660,7 @@ mod tests {
                 event_type: "text_delta".into(),
                 content_index: Some(0),
                 delta: Some("hi".into()),
+                output_tokens: None,
             },
             RemoteEvent::ToolExecutionEnd {
                 tool_call_id: "c1".into(),
