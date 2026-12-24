@@ -143,6 +143,15 @@ impl AgentTool for DirectBinding {
     fn preparation_owner(&self) -> Option<u64> {
         self.inner.preparation_owner()
     }
+    fn prompt_snippet(&self) -> Option<&str> {
+        self.inner.prompt_snippet()
+    }
+    fn prompt_guidelines(&self) -> &[String] {
+        self.inner.prompt_guidelines()
+    }
+    fn execution_mode(&self) -> rpi_agent::ToolExecutionMode {
+        self.inner.execution_mode()
+    }
     fn exposure(&self) -> rpi_agent::agent_tool::LiveToolExposure {
         self.inner.exposure()
     }

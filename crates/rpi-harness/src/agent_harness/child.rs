@@ -31,6 +31,12 @@ impl rpi_agent::AgentTool for ChildTool {
     fn preparation_owner(&self) -> Option<u64> {
         self.tool.preparation_owner()
     }
+    fn prompt_snippet(&self) -> Option<&str> {
+        self.tool.prompt_snippet()
+    }
+    fn prompt_guidelines(&self) -> &[String] {
+        self.tool.prompt_guidelines()
+    }
     fn exposure(&self) -> rpi_agent::agent_tool::LiveToolExposure {
         self.tool.exposure()
     }

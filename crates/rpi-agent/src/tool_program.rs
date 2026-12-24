@@ -278,7 +278,13 @@ impl ToolProgram {
                 // Bound the complete catalog as well as each page.
                 let all: Vec<_> = tools
                     .iter()
-                    .map(|tool| crate::agent_tool::catalog_entry(tool.as_ref()))
+                    .map(|tool| {
+                        let mut entry = crate::agent_tool::catalog_entry(tool.as_ref());
+                        if !tool.prompt_guidelines().is_empty() {
+                            entry["promptGuidelines"] = json!(tool.prompt_guidelines());
+                        }
+                        entry
+                    })
                     .collect();
                 bounded(&json!(all))?;
                 let end = offset.saturating_add(limit).min(all.len());

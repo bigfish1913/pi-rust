@@ -118,16 +118,24 @@ impl ToolRegistrySnapshot {
                         "name": schema.name,
                         "description": schema.description,
                         "source": t.tool.tool_source(),
+                        "executionMode": match t.tool.execution_mode() {
+                            rpi_agent::ToolExecutionMode::Sequential => "sequential",
+                            rpi_agent::ToolExecutionMode::Parallel => "parallel",
+                        },
                         "active": active,
                         "defaultActive": !t.tool.hidden() && t.tool.default_active(),
                         "exposure": t.tool.exposure(),
                         "codeModeCallable": active && t.tool.codemode_only() && code_enabled && t.tool.is_current(),
                         "searchable": active && deferred(t) && search_enabled,
                     });
-                    if let Some(meta) = meta {
+                    if meta.is_some() {
                         item["ownerId"] = json!(t.tool.live_registration_owner());
-                        item["promptSnippet"] = json!(meta.prompt_snippet);
-                        item["promptGuidelines"] = json!(meta.prompt_guidelines);
+                    }
+                    if meta.is_some() || t.tool.prompt_snippet().is_some() {
+                        item["promptSnippet"] = json!(t.tool.prompt_snippet());
+                    }
+                    if meta.is_some() || !t.tool.prompt_guidelines().is_empty() {
+                        item["promptGuidelines"] = json!(t.tool.prompt_guidelines());
                     }
                     if let Some(hints) = t.tool.annotations() {
                         item["annotations"] = json!(hints);

@@ -102,7 +102,7 @@ rpi_plugin_sdk::execute_handler! {
                 match op {
                     "batch" | "clear_batch" => {
                         let definitions = if op == "batch" {
-                            vec![serde_json::json!({"name":"live_echo","description":"Dynamic echo","parameters":{"type":"object"},"exposure":std::env::var("RPI_PLUGIN_STUB_LIVE_EXPOSURE").unwrap_or_else(|_|"direct".into()),"promptSnippet":"Echo a live value","promptGuidelines":["Use live echo carefully","Use live echo carefully"]}),
+                            vec![serde_json::json!({"name":"live_echo","description":"Dynamic echo","parameters":{"type":"object"},"executionMode":"sequential","exposure":std::env::var("RPI_PLUGIN_STUB_LIVE_EXPOSURE").unwrap_or_else(|_|"direct".into()),"promptSnippet":"Echo a live value","promptGuidelines":["Use live echo carefully","Use live echo carefully"]}),
                                  serde_json::json!({"name":"live_peer","description":"Dynamic peer","parameters":{"type":"object"},"defaultActive":false,"promptSnippet":"Opt-in peer"})]
                         } else { Vec::new() };
                         let remove=if op=="clear_batch" {tokens.as_slice()} else {&[]};
@@ -138,6 +138,23 @@ rpi_plugin_sdk::execute_handler! {
                     }
                     "unregister" => {
                         rpi_plugin_sdk::unregister_tool_live(api, tokens[0]);
+                    }
+                    "list_guidelines" => {
+                        let mut raw = StbString::empty();
+                        let rc = (api.runtime_action)(rpi_plugin_sdk::RuntimeActionId::ToolProgram.into(),
+                            StbStringRef::from_str(r#"{"op":"list","limit":128}"#), &mut raw, api.user_data);
+                        // SAFETY: runtime_action transfers its owned buffer with the host deallocator.
+                        let output = unsafe { rpi_plugin_sdk::callbacks::OwnedString::from_raw(raw, Some(api.free_string)) };
+                        if rc != 0 { return std::ptr::null_mut(); }
+                        let Ok(catalog) = serde_json::from_str::<serde_json::Value>(&output.as_str_lossy()) else {
+                            return std::ptr::null_mut();
+                        };
+                        let Some(tools) = catalog["tools"].as_array() else { return std::ptr::null_mut(); };
+                        let guidelines = tools.iter().find(|t| t["name"] == "live_echo")
+                            .map(|tool| &tool["promptGuidelines"]);
+                        return ECHO_DRIVES.insert(EchoDrive {
+                            text: serde_json::json!(guidelines).to_string(), context: None, polls: 0,
+                        });
                     }
                     "context_usage" => {
                         let mut raw=StbString::empty();
@@ -823,7 +840,7 @@ rpi_plugin_sdk::export_plugin!(|api| {
             if !contract && std::env::var_os("RPI_PLUGIN_STUB_DORMANT").is_some() {
                 serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-default-active":false}).to_string()
             } else if let Ok(exposure) = std::env::var("RPI_PLUGIN_STUB_STATIC_EXPOSURE") {
-                serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-exposure":exposure,"x-rpi-namespace":{"name":"demo","aliases":["sample"],"description":"Example tools","instructions":"Fixture usage notes"}}).to_string()
+                serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-execution-mode":"sequential","x-rpi-exposure":exposure,"x-rpi-namespace":{"name":"demo","aliases":["sample"],"description":"Example tools","instructions":"Fixture usage notes"}}).to_string()
             } else if contract {
                 serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],
                 "x-rpi-default-active":std::env::var_os("RPI_PLUGIN_STUB_DORMANT").is_none(),

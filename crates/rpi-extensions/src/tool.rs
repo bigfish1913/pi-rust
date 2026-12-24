@@ -737,6 +737,8 @@ fn with_host_context(params: Value, context_json: Value) -> Value {
 /// is `Arc`-shared with every other adapter built from the same session, so the
 /// last drop — which can only happen once the harness's tool vec drops — unloads.
 pub struct PluginToolAdapter {
+    execution_mode: ToolExecutionMode,
+    prompt: crate::ToolPromptMetadata,
     default_active: bool,
     requested: bool,
     schema: Tool,
@@ -769,11 +771,30 @@ impl PluginToolAdapter {
     /// Build an adapter from the registered schema + handle + the session's
     /// keepalive. `label` defaults to the tool name. The keepalive clone keeps
     /// the owning cdylib mapped for the adapter's lifetime.
-    pub fn new(schema: Tool, handle: PluginToolHandle, keepalive: Arc<PluginKeepalive>) -> Self {
+    pub fn new(
+        mut schema: Tool,
+        handle: PluginToolHandle,
+        keepalive: Arc<PluginKeepalive>,
+    ) -> Self {
+        // Lazy lookup must still compare the full registration, including host keywords.
+        let deferred_schema = matches!(handle.0, ToolSource::Deferred(_)).then(|| schema.clone());
+        let mode = schema
+            .parameters
+            .0
+            .as_object_mut()
+            .and_then(|fields| fields.remove(rpi_plugin_sdk::TOOL_EXECUTION_MODE_KEY));
+        // Raw SDK callers can construct an adapter without an ExtensionTool.
+        let execution_mode = if mode.as_ref().and_then(Value::as_str) == Some("sequential") {
+            ToolExecutionMode::Sequential
+        } else {
+            ToolExecutionMode::Parallel
+        };
         let label = schema.name.clone();
         Self {
             schema,
-            deferred_schema: None,
+            deferred_schema,
+            execution_mode,
+            prompt: Default::default(),
             default_active: true,
             requested: false,
             output_schema: None,
@@ -798,10 +819,10 @@ impl PluginToolAdapter {
         keepalive: Arc<PluginKeepalive>,
     ) -> Self {
         let mut adapter = Self::new(tool.tool.clone(), tool.handle(), keepalive);
-        // Lazy lookup compares the complete registration including private keywords.
-        if matches!(tool.handle().0, ToolSource::Deferred(_)) {
-            adapter.deferred_schema = Some(tool.tool.clone());
+        if let Some(mode) = tool.contract.execution_mode {
+            adapter.execution_mode = mode;
         }
+        adapter.prompt = tool.prompt.clone();
         if let Some(fields) = adapter.schema.parameters.0.as_object_mut() {
             fields.remove(rpi_plugin_sdk::TOOL_DEFAULT_ACTIVE_KEY);
             fields.remove(rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY);
@@ -982,13 +1003,20 @@ impl AgentTool for PluginToolAdapter {
         self.live_source.as_deref()
     }
 
-    fn execution_mode(&self) -> ToolExecutionMode {
-        // A JSON Schema extension keyword works with old SDK raw registration.
-        if self.schema.parameters.as_value()["x-rpi-execution-mode"] == "sequential" {
-            ToolExecutionMode::Sequential
-        } else {
-            ToolExecutionMode::Parallel
+    fn prompt_snippet(&self) -> Option<&str> {
+        match &self.metadata {
+            Some(meta) => meta.prompt_snippet.as_deref(),
+            None => self.prompt.prompt_snippet.as_deref(),
         }
+    }
+    fn prompt_guidelines(&self) -> &[String] {
+        match &self.metadata {
+            Some(meta) => &meta.prompt_guidelines,
+            None => &self.prompt.prompt_guidelines,
+        }
+    }
+    fn execution_mode(&self) -> ToolExecutionMode {
+        self.execution_mode
     }
 
     async fn execute(
@@ -1459,12 +1487,18 @@ mod tests {
 
     #[test]
     fn tool_program_sequential_metadata_supports_old_raw_schema() {
-        let mut adapter = echo_adapter();
+        let adapter = echo_adapter();
         assert_eq!(adapter.execution_mode(), ToolExecutionMode::Parallel);
-        adapter.schema.parameters = rpi_ai::types::Schema::new(serde_json::json!({
+        let mut schema = adapter.schema.clone();
+        schema.parameters = rpi_ai::types::Schema::new(serde_json::json!({
             "type": "object", "x-rpi-execution-mode": "sequential"
         }));
+        let adapter = PluginToolAdapter::new(schema, stub_handle(), PluginKeepalive::empty());
         assert_eq!(adapter.execution_mode(), ToolExecutionMode::Sequential);
+        assert_eq!(
+            adapter.schema.parameters.as_value(),
+            &serde_json::json!({"type":"object"})
+        );
     }
 
     struct BindingHost;

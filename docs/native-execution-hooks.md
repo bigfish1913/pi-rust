@@ -236,6 +236,19 @@ accepts either the group name or an alias.
 Run `python3 scripts/native-exposure-smoke.py <rpi> <plugin-stub> --codemode <codemode>`
 to check static and live registrations with a local model fixture.
 
+### Scheduling and prompt metadata
+
+Set `x-rpi-execution-mode` in a static or single live tool's parameter schema,
+or `executionMode` on a live batch definition. The values are `sequential`
+and `parallel` (default). An update to a single live tool that omits the mode
+keeps its existing schedule. A sequential call serializes the model's batch.
+A per-tool hint cannot override a session-wide sequential policy.
+
+The host reports `executionMode`, `promptSnippet` and `promptGuidelines` in
+the metadata catalog. These are separate from provider input parameters.
+A ToolProgram list includes nonempty guidelines only for tools visible to
+that invocation. Namespace instructions still require an explicit lookup.
+
 ### Editing the active selection
 
 RPC `get_available_tools` returns `selectableTools`, `effectiveActiveTools`,

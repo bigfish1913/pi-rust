@@ -89,6 +89,10 @@ def exercise(args, server, root, exposure, live, selection=None):
         host.call('prompt', message='verify exposure')
         host.settlement()
         assert len(server.requests) == len(plan) + 1
+        for request in server.requests:
+            definitions = json.dumps(request.get('tools', []))
+            for field in ('x-rpi-execution-mode', 'executionMode', 'promptSnippet', 'promptGuidelines'):
+                assert field not in definitions, field
         return [{t['function']['name'] for t in r.get('tools', [])} for r in server.requests]
 
     try:
@@ -152,6 +156,9 @@ def exercise(args, server, root, exposure, live, selection=None):
         assert (name in state['loadout']['callable']) == (exposure in ('direct', 'codemode', 'deferred'))
         entry, = [t for t in state['catalog'] if t['name'] == name]
         assert entry['exposure'] == exposure and 'instructions' not in entry.get('namespace', {})
+        assert entry['executionMode'] == 'sequential' and 'x-rpi-execution-mode' not in entry['parameters']
+        assert entry['promptSnippet'] == ('Echo a live value' if live else 'Echo the supplied text')
+        assert entry['promptGuidelines'] == (['Use live echo carefully'] if live else ['Use echo only when an echo is requested'])
         assert (name in state['effectiveActiveTools']) == (exposure != 'hidden'), state
         assert (name in state['loadout']['declared']) == (exposure in ('direct', 'model-only'))
         assert bool(host.call('list_session_tools', names=[name])['tools']) == (exposure == 'direct')
@@ -192,6 +199,12 @@ def exercise(args, server, root, exposure, live, selection=None):
             assert result['status'] == ('completed' if allowed else 'error'), result
             current = log.read_bytes() if log.exists() else b''
             assert current == prior + (b'echo\n' if allowed else b''), (exposure, result)
+        if live:
+            # Ask the host from inside a normal native tool, without CodeMode privileges.
+            run(('echo', {'text': 'catalog', 'liveFixture': 'list_guidelines'}))
+            result = server.requests[-1]['messages'][-1]['content']
+            assert result.startswith('echo: '), result
+            assert json.loads(result[6:]) == (['Use live echo carefully'] if exposure == 'direct' else None), result
         if exposure == 'deferred':
             host.call('set_active_tools', tools=['tool_search'])
             state = host.call('get_available_tools')
