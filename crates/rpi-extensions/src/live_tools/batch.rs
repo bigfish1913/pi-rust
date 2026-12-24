@@ -13,8 +13,12 @@ struct Definition {
     name: String,
     description: String,
     parameters: serde_json::Value,
-    #[serde(default, deserialize_with = "read_output_schema")]
+    #[serde(default, deserialize_with = "read_field")]
     output_schema: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "read_field")]
+    annotations: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "read_field")]
+    constrained_sampling: Option<serde_json::Value>,
     #[serde(default = "enabled")]
     default_active: bool,
     #[serde(default)]
@@ -24,7 +28,7 @@ struct Definition {
     #[serde(default)]
     prompt_guidelines: Vec<String>,
 }
-fn read_output_schema<'de, D: serde::Deserializer<'de>>(
+fn read_field<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<serde_json::Value>, D::Error> {
     serde_json::Value::deserialize(d).map(Some)
@@ -82,16 +86,19 @@ impl LiveToolTable {
                 prompt_snippet: prompt.prompt_snippet.clone(),
                 prompt_guidelines: prompt.prompt_guidelines.clone(),
             };
-            if let Some(output) = def.output_schema {
-                let parameters = def
-                    .parameters
-                    .as_object_mut()
-                    .expect("validated parameters object");
-                if parameters
-                    .insert(rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY.into(), output)
-                    .is_some()
-                {
-                    return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+            let parameters = def
+                .parameters
+                .as_object_mut()
+                .expect("validated parameters object");
+            for (key, value) in [
+                (rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY, def.output_schema),
+                (rpi_plugin_sdk::TOOL_ANNOTATIONS_KEY, def.annotations),
+                (rpi_plugin_sdk::TOOL_SAMPLING_KEY, def.constrained_sampling),
+            ] {
+                if let Some(value) = value {
+                    if parameters.insert(key.into(), value).is_some() {
+                        return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+                    }
                 }
             }
             let tool = Tool {

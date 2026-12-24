@@ -214,16 +214,22 @@ extern "C" fn echo_poll(
         };
 
         // Second poll: terminal Done with the echoed text.
-        let body = match context {
-            Some(context) => serde_json::json!({
-                "content":[{"type":"text","text":format!("echo: {text}")}],
-                "details":{"context":context}
-            })
-            .to_string(),
-            None => format!(
-                r#"{{"content":[{{"type":"text","text":"echo: {}"}}]}}"#,
-                escape_json_string(&text)
-            ),
+        let body = if std::env::var_os("RPI_PLUGIN_STUB_TOOL_CONTRACT").is_some() {
+            serde_json::json!({"content":[{"type":"text","text":format!("echo: {text}")}],
+                "structuredContent":{"echo":text},"details":{"ui":"fixture"}})
+            .to_string()
+        } else {
+            match context {
+                Some(context) => serde_json::json!({
+                    "content":[{"type":"text","text":format!("echo: {text}")}],
+                    "details":{"context":context}
+                })
+                .to_string(),
+                None => format!(
+                    r#"{{"content":[{{"type":"text","text":"echo: {}"}}]}}"#,
+                    escape_json_string(&text)
+                ),
+            }
         };
         StepResult::done(StbString::from_string(body))
     })
@@ -708,7 +714,40 @@ rpi_plugin_sdk::string_handler! {
 // The SDK macro exports the unified `rpi_plugin_register` symbol and applies
 // the version/null checks before running our registration body. Return 0 on
 // success; nonzero means the host logs and skips this plugin.
+// The optional contract fixture uses the same lifecycle as the ordinary echo tool.
+rpi_plugin_sdk::string_handler! {
+    fn prepare_echo(input, out, _data) {
+        let event: serde_json::Value = serde_json::from_str(input).unwrap();
+        let reply = if let Some(text) = event["value"].get("legacyText") {
+            serde_json::json!({"action":"replace","value":{"text":text}})
+        } else {serde_json::json!({})};
+        i32::from(!out.write(reply.to_string()))
+    }
+}
+
+rpi_plugin_sdk::string_handler! {
+    fn transform_echo(input, out, _data) {
+        let event: serde_json::Value = serde_json::from_str(input).unwrap();
+        let mut patch = serde_json::json!({});
+        if event["value"].get("isError").is_some() {patch["isError"] = serde_json::json!(true);}
+        if event["value"].get("usage").is_some() {
+            patch["usage"] = serde_json::json!({"input":4,"output":3,"cacheRead":0,"cacheWrite":0,"totalTokens":7,
+                "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}});
+        }
+        i32::from(!out.write(serde_json::json!({"action":"replace","value":patch}).to_string()))
+    }
+}
+
 rpi_plugin_sdk::export_plugin!(|api| {
+    let contract = std::env::var_os("RPI_PLUGIN_STUB_TOOL_CONTRACT").is_some();
+    if contract
+        && (rpi_plugin_sdk::register_prepare_arguments(api, prepare_echo, std::ptr::null_mut())
+            != 0
+            || rpi_plugin_sdk::register_tool_outcome(api, transform_echo, std::ptr::null_mut())
+                != 0)
+    {
+        return 1;
+    }
     if std::env::var_os("RPI_PLUGIN_STUB_CONTEXT").is_some() {
         let data = std::ptr::null_mut();
         if rpi_plugin_sdk::register_context_source(api, "fixture.memory", fixture_policy, data) != 0
@@ -774,10 +813,14 @@ rpi_plugin_sdk::export_plugin!(|api| {
         description: StbString::from_string(
             "Echoes back the provided text (a B2 ABI smoke-test tool).".to_string(),
         ),
-        parameters: StbString::from_string(
-            r#"{"type":"object","properties":{"text":{"type":"string","description":"The text to echo back."}},"required":["text"]}"#
-                    .to_string(),
-        ),
+        parameters: StbString::from_string(if contract {
+            serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],
+                "x-rpi-output-schema":{"type":"object","properties":{"echo":{"type":"string"}},"required":["echo"]},
+                "x-rpi-annotations":{"readOnlyHint":true,"openWorldHint":false},
+                "x-rpi-constrained-sampling":{"type":"json_schema","strict":"prefer"}}).to_string()
+        } else {
+            r#"{"type":"object","properties":{"text":{"type":"string","description":"The text to echo back."}},"required":["text"]}"#.to_string()
+        }),
     });
     let schema_ptr = &*schema as *const StableToolSchema;
 

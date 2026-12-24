@@ -21,6 +21,12 @@ impl AgentTool for ImageTool {
     fn output_schema(&self) -> Option<&rpi_ai::schema::ToolOutputSchema> {
         self.0.output_schema()
     }
+    fn annotations(&self) -> Option<&rpi_agent::agent_tool::ToolAnnotations> {
+        self.0.annotations()
+    }
+    fn preparation_owner(&self) -> Option<u64> {
+        self.0.preparation_owner()
+    }
     fn is_codemode_entry(&self) -> bool {
         self.0.is_codemode_entry()
     }

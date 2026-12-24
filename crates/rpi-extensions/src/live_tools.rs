@@ -335,7 +335,7 @@ impl LiveToolTable {
         if bytes > MAX_LIVE_TOOL_SCHEMA_BYTES || !tool.parameters.as_value().is_object() {
             return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
         }
-        let Ok(output_schema) = ExtensionTool::compile_output_schema(&tool) else {
+        let Ok(contract) = crate::registry::ToolContract::parse(&tool) else {
             return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
         };
         let next = {
@@ -367,7 +367,7 @@ impl LiveToolTable {
             };
             let entry = &mut inner.entries[index];
             entry.tool.tool = tool;
-            entry.tool.output_schema = output_schema;
+            entry.tool.contract = contract;
             entry.bytes = bytes;
             entry.token = next;
             inner.bytes = total;
@@ -765,6 +765,67 @@ pub(crate) mod tests {
             adapter.output_schema().unwrap().definition(),
             &json!({"type":"string"})
         );
+    }
+
+    #[test]
+    fn annotations_and_sampling_stay_with_each_valid_registration() {
+        use rpi_agent::AgentTool;
+        use serde_json::json;
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("static")), [7]);
+        let publish = |remove: &[i32], hints: serde_json::Value, sampling: serde_json::Value| {
+            table.replace_batch(
+                7,
+                json!({"remove":remove,"tools":[{
+                    "name":"query","description":"fixture","parameters":{"type":"object"},
+                    "annotations":hints,"constrainedSampling":sampling
+                }]})
+                .to_string()
+                .as_bytes(),
+                handle(),
+            )
+        };
+        let hints = json!({"readOnlyHint":false, "destructiveHint":true});
+        let config = json!({"type":"json_schema","strict":"prefer"});
+        let first = publish(&[], hints.clone(), config.clone());
+        assert!(first > 0);
+        let revision = table.revision();
+        for (bad_hints, bad_config) in [
+            (json!({"readOnlyHint":null}), json!(false)),
+            (json!({"grant":true}), json!(false)),
+            (json!({}), json!(true)),
+            (json!({}), json!({"type":"grammar","variants":{}})),
+            (
+                json!({}),
+                json!({"type":"json_schema","strict":"require","extra":0}),
+            ),
+        ] {
+            assert_eq!(
+                publish(&[first], bad_hints, bad_config),
+                REGISTER_TOOL_LIVE_INVALID_SCHEMA
+            );
+        }
+        assert_eq!(table.revision(), revision);
+        let adapter = || {
+            crate::PluginToolAdapter::from_registration(
+                &table.entries()[0].tool,
+                crate::PluginKeepalive::empty(),
+            )
+        };
+        let before = adapter();
+        assert_eq!(json!(before.annotations()), hints);
+        assert_eq!(json!(before.schema().constrained_sampling), config);
+        assert_eq!(
+            before.schema().parameters.as_value(),
+            &json!({"type":"object"})
+        );
+        let next = publish(&[first], json!({}), json!(false));
+        assert!(next > 0 && !table.admits(first));
+        assert!(adapter().schema().constrained_sampling.is_none());
+        assert_eq!(json!(adapter().annotations()), json!({}));
+        let grammar = json!({"type":"grammar","variants":{"openai_regex":"[ab]+"}});
+        assert!(publish(&[next], json!({}), grammar.clone()) > 0);
+        assert_eq!(json!(adapter().schema().constrained_sampling), grammar);
     }
 
     #[test]
