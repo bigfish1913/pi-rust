@@ -210,6 +210,61 @@ async fn awaited_message_boundaries_backpressure_without_consuming_release_capac
 }
 
 #[tokio::test]
+async fn compaction_stop_keeps_its_slot_when_the_queue_is_full() {
+    let failed = CancellationToken::new();
+    let (observer, mut events) = ExecutionObserver::channel(4, failed.clone());
+    let lease = ExecutionLease::new(observer.clone(), "main");
+    let span = observer
+        .compaction_started(lease.identity.clone(), "run".into(), true)
+        .await;
+    assert!(span.is_some());
+    // No progress budget is left: partials are dropped, the stop is not.
+    observer.publish(ExecutionEvent::SessionProgress(tool_partial()));
+    assert_eq!(observer.dropped_progress(), 1);
+    drop(span);
+    lease.release("run".into(), false);
+    let mut seen = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        seen.push(match event {
+            ExecutionEvent::Started { .. } => "started",
+            ExecutionEvent::CompactionProgress { active: true, .. } => "compacting",
+            ExecutionEvent::CompactionProgress { active: false, .. } => "compacted",
+            ExecutionEvent::Released { .. } => "released",
+            _ => "other",
+        });
+    }
+    assert_eq!(seen, ["started", "compacting", "compacted", "released"]);
+    assert!(!failed.is_cancelled());
+}
+
+#[tokio::test]
+async fn compaction_start_waits_for_a_slow_reader_and_stops_on_reader_loss() {
+    let failed = CancellationToken::new();
+    let (observer, mut events) = ExecutionObserver::channel(3, failed.clone());
+    let identity = ExecutionIdentity {
+        execution_id: "execution".into(),
+        request_id: None,
+        lane: "main".into(),
+    };
+    let mut start = Box::pin(observer.compaction_started(identity.clone(), "run".into(), false));
+    assert!(futures::poll!(&mut start).is_pending());
+    assert!(!failed.is_cancelled());
+    assert!(events.recv().await.is_some());
+    let span = tokio::time::timeout(Duration::from_secs(1), start)
+        .await
+        .unwrap();
+    assert!(span.is_some());
+    let mut blocked = Box::pin(observer.compaction_started(identity, "run".into(), false));
+    assert!(futures::poll!(&mut blocked).is_pending());
+    drop(events);
+    assert!(tokio::time::timeout(Duration::from_secs(1), blocked)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(failed.is_cancelled());
+}
+
+#[tokio::test]
 async fn reader_loss_unblocks_an_awaited_progress_budget() {
     let failed = CancellationToken::new();
     let (observer, events) = ExecutionObserver::channel(3, failed.clone());

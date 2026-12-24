@@ -326,6 +326,78 @@ async fn production_stop_run_fences_compaction_before_admission() {
     stop(&mut client, task).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compaction_progress_is_paired_and_precedes_settlement() {
+    for (fails, correlated) in [(false, true), (true, true), (false, false)] {
+        let script = FauxScript::new();
+        let mut summary = faux_assistant_message("## Goal\nSummary", rpi_ai::StopReason::Stop);
+        if fails {
+            summary.stop_reason = rpi_ai::StopReason::Error;
+            summary.error_message = Some("summary failed".into());
+        }
+        script.set_responses(vec![FauxStep::message(summary)]);
+        let provider = FauxProvider::new(script);
+        let harness = AgentHarness::create(rpi_harness::types::AgentHarnessOptions {
+            model: provider.default_model().clone(),
+            models: vec![provider],
+            compaction: rpi_harness::types::CompactionSettings {
+                enabled: false,
+                reserve_tokens: 100,
+                keep_recent_tokens: 20,
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        for n in 0..12 {
+            harness
+                .append_message(
+                    rpi_ai::UserMessage::new(format!("turn {n}: {}", "words ".repeat(40)), n)
+                        .into(),
+                )
+                .await
+                .unwrap();
+        }
+        let (mut client, output, task) = super::tests::start_test_rpc_with_execution(
+            harness,
+            rpi_extensions::UiDialogMailbox::new(),
+            None,
+            correlated,
+        );
+        send(&mut client, json!({"type":"compact", "id":"compact"})).await;
+        let settled = output.wait_for(|m| m["type"] == "agent_settled").await;
+        assert_eq!(
+            settled["outcome"],
+            if fails { "failed" } else { "compacted" },
+            "{settled}"
+        );
+        let messages = output.messages();
+        let progress: Vec<_> = messages
+            .iter()
+            .filter(|m| m["type"] == "compaction_progress")
+            .collect();
+        assert_eq!(progress.len(), 2, "{messages:?}");
+        for (event, active) in progress.iter().zip([true, false]) {
+            assert_eq!(event["active"], active);
+            assert_eq!(event["manual"], true);
+            assert_eq!(event["lane"], "main");
+            assert_eq!(event["runId"], settled["runId"]);
+            if correlated {
+                assert_eq!(event["requestId"], "compact");
+                assert!(event["executionId"].is_string());
+            } else {
+                assert!(event.get("requestId").is_none());
+            }
+        }
+        let position = |kind: &str| messages.iter().rposition(|m| m["type"] == kind);
+        assert!(position("compaction_progress") < position("agent_settled"));
+        if correlated {
+            assert!(position("compaction_progress") < position("execution_released"));
+        }
+        stop(&mut client, task).await;
+    }
+}
+
 async fn pending_read_harness(turns: usize) -> (AgentHarness, Arc<FauxProvider>) {
     let router = Arc::new(rpi_tools::file_io::FileIORouter::new());
     let env = Arc::new(rpi_tools::InMemoryExecutionEnv::new());
