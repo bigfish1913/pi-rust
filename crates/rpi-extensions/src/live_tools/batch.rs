@@ -14,6 +14,8 @@ struct Definition {
     description: String,
     parameters: serde_json::Value,
     #[serde(default, deserialize_with = "read_field")]
+    execution_mode: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "read_field")]
     output_schema: Option<serde_json::Value>,
     #[serde(default)]
     namespace: Option<rpi_agent::agent_tool::ToolNamespace>,
@@ -99,6 +101,7 @@ impl LiveToolTable {
                 return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
             }
             for (key, value) in [
+                (rpi_plugin_sdk::TOOL_EXECUTION_MODE_KEY, def.execution_mode),
                 (rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY, def.output_schema),
                 (
                     "x-rpi-namespace",

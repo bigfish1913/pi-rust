@@ -239,6 +239,12 @@ impl AgentTool for TransformedTool {
     fn is_codemode_entry(&self) -> bool {
         self.tool.is_codemode_entry()
     }
+    fn prompt_snippet(&self) -> Option<&str> {
+        self.tool.prompt_snippet()
+    }
+    fn prompt_guidelines(&self) -> &[String] {
+        self.tool.prompt_guidelines()
+    }
     fn exposure(&self) -> rpi_agent::agent_tool::LiveToolExposure {
         self.tool.exposure()
     }

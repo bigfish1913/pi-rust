@@ -30,6 +30,12 @@ impl AgentTool for ImageTool {
     fn preparation_owner(&self) -> Option<u64> {
         self.0.preparation_owner()
     }
+    fn prompt_snippet(&self) -> Option<&str> {
+        self.0.prompt_snippet()
+    }
+    fn prompt_guidelines(&self) -> &[String] {
+        self.0.prompt_guidelines()
+    }
     fn exposure(&self) -> rpi_agent::agent_tool::LiveToolExposure {
         self.0.exposure()
     }

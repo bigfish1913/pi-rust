@@ -130,6 +130,14 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                 .find(|tool| tool.tool.schema().name == "echo")
                 .unwrap();
             assert!(echo.tool.schema().description.contains("Echoes back"));
+            let registry = harness.tool_registry_snapshot().unwrap();
+            assert_eq!(registry.loadout.prompt_guidelines("echo"), [rule]);
+            let catalog = registry.catalog(false, true);
+            let item = catalog.as_array().unwrap().iter().find(|t| t["name"] == "echo").unwrap();
+            assert_eq!(item["promptSnippet"], "Echo the supplied text");
+            assert_eq!(item["promptGuidelines"], serde_json::json!([rule]));
+            assert_eq!(item["executionMode"], "parallel");
+            drop(registry);
             if std::env::var_os("RPI_PLUGIN_STUB_POLICY").is_some() {
                 use serde_json::json;
                 for (text, error, expected) in [
@@ -207,20 +215,30 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                     "batch registrations carry the same source proof as individual registrations"
                 );
                 let snapshot = harness.tool_registry_snapshot().unwrap();
-                assert_eq!(snapshot.effective, ["echo", "live_echo"]);
+                assert_eq!(snapshot.effective, ["echo", "live_echo", "live_peer"]);
                 assert_eq!(
                     harness.lane("main").get_active_tools().await.unwrap(),
-                    ["echo", "live_echo"]
+                    ["echo", "live_echo", "live_peer"]
                 );
                 let catalog = snapshot.catalog(true, false);
                 assert_eq!(catalog.as_array().unwrap().len(), 2);
                 assert_eq!(catalog[1]["defaultActive"], false);
-                assert_eq!(catalog[1]["active"], false);
+                // --tools explicitly opts the peer in without changing its default.
+                assert_eq!(catalog[1]["active"], true);
+                assert_eq!(catalog[0]["executionMode"], "sequential");
+                assert_eq!(catalog[1]["executionMode"], "parallel");
+                assert_eq!(registered.execution_mode(), rpi_agent::ToolExecutionMode::Sequential);
+                assert_eq!(snapshot.loadout.prompt_guidelines("live_echo"), ["Use live echo carefully"]);
                 assert!(catalog[1].get("parameters").is_none());
                 let live_prompt = harness.get_system_prompt().await.unwrap().unwrap();
                 assert!(live_prompt.contains("Echo a live value"));
                 assert_eq!(live_prompt.matches("Use live echo carefully").count(), 1);
-                assert!(!live_prompt.contains("Opt-in peer"));
+                assert!(live_prompt.contains("Opt-in peer"));
+                harness.lane("main").set_active_tools(vec!["echo".into(), "live_echo".into()]).await.unwrap();
+                let filtered = harness.tool_registry_snapshot().unwrap();
+                assert_eq!(filtered.effective, ["echo", "live_echo"]);
+                assert_eq!(filtered.catalog(true, false)[1]["active"], false);
+                assert!(!harness.get_system_prompt().await.unwrap().unwrap().contains("Opt-in peer"));
                 harness
                     .lane("main")
                     .set_active_tools(vec!["live_peer".into()])

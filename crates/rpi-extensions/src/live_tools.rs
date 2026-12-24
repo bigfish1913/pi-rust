@@ -381,6 +381,10 @@ impl LiveToolTable {
                 .unwrap_or(entry.metadata.default_active);
             contract.default_active = Some(active);
             entry.metadata.default_active = active;
+            // A schema-only replacement must not relax sequential scheduling.
+            contract.execution_mode = contract
+                .execution_mode
+                .or(entry.tool.contract.execution_mode);
             entry.tool.tool = tool;
             entry.tool.contract = contract;
             entry.bytes = bytes;
@@ -877,6 +881,20 @@ pub(crate) mod tests {
             .remove("x-rpi-exposure");
         a["defaultActive"] = json!(false);
         a["exposure"] = json!("deferred");
+        for mode in [json!(null), json!("invalid"), json!(true)] {
+            a["executionMode"] = mode;
+            assert_eq!(
+                replace(7, &[], json!([a])),
+                REGISTER_TOOL_LIVE_INVALID_SCHEMA
+            );
+        }
+        a["executionMode"] = json!("sequential");
+        a["parameters"]["x-rpi-execution-mode"] = json!("parallel");
+        assert_eq!(
+            replace(7, &[], json!([a])),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        a["parameters"] = json!({"type":"object"});
         a["promptSnippet"] = json!("  test   prompt ");
         a["promptGuidelines"] = json!([" rule ", "rule"]);
         let first = replace(7, &[], json!([a, def("two")]));
@@ -1050,6 +1068,44 @@ pub(crate) mod tests {
         assert!(!table.admits(next));
         assert_eq!(table.identity(last).unwrap().1.exposure, ModelOnly);
         assert_eq!(table.tools()[0].exposure(), ModelOnly);
+    }
+
+    #[test]
+    fn live_scheduling_is_validated_and_survives_schema_only_updates() {
+        use rpi_agent::{AgentTool, ToolExecutionMode};
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("anchor")), [7]);
+        let definition = |mode: &str| {
+            let mut t = tool("scheduled");
+            t.parameters.0[rpi_plugin_sdk::TOOL_EXECUTION_MODE_KEY] = mode.into();
+            t
+        };
+        let mode = || {
+            let adapter = crate::PluginToolAdapter::from_registration(
+                &table.tools()[0],
+                crate::PluginKeepalive::empty(),
+            );
+            assert!(adapter
+                .schema()
+                .parameters
+                .as_value()
+                .get(rpi_plugin_sdk::TOOL_EXECUTION_MODE_KEY)
+                .is_none());
+            adapter.execution_mode()
+        };
+        let first = table.register(7, definition("sequential"), handle());
+        assert!(first > 0);
+        assert_eq!(mode(), ToolExecutionMode::Sequential);
+        assert_eq!(
+            table.update(7, first, definition("bad")),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        assert!(table.admits(first));
+        let next = table.update(7, first, tool("scheduled"));
+        assert!(next > first && !table.admits(first));
+        assert_eq!(mode(), ToolExecutionMode::Sequential);
+        assert!(table.update(7, next, definition("parallel")) > next);
+        assert_eq!(mode(), ToolExecutionMode::Parallel);
     }
 
     #[test]

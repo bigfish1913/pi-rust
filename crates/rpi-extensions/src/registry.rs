@@ -95,6 +95,7 @@ pub struct ExtensionTool {
 
 #[derive(Default, Clone)]
 pub(crate) struct ToolContract {
+    pub execution_mode: Option<rpi_agent::ToolExecutionMode>,
     pub default_active: Option<bool>,
     pub output: Option<rpi_ai::schema::ToolOutputSchema>,
     pub annotations: Option<rpi_agent::agent_tool::ToolAnnotations>,
@@ -138,6 +139,14 @@ impl ToolContract {
                 Ok(namespace)
             })
             .transpose()?;
+        let execution_mode = parameters
+            .get(rpi_plugin_sdk::TOOL_EXECUTION_MODE_KEY)
+            .map(|mode| match mode.as_str() {
+                Some("sequential") => Ok(rpi_agent::ToolExecutionMode::Sequential),
+                Some("parallel") => Ok(rpi_agent::ToolExecutionMode::Parallel),
+                _ => Err(invalid()),
+            })
+            .transpose()?;
         let default_active = parameters
             .get(rpi_plugin_sdk::TOOL_DEFAULT_ACTIVE_KEY)
             .map(|v| v.as_bool().ok_or_else(invalid))
@@ -163,6 +172,7 @@ impl ToolContract {
             }
         };
         Ok(Self {
+            execution_mode,
             default_active,
             output,
             annotations,

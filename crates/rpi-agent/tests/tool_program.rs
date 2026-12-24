@@ -2598,6 +2598,9 @@ async fn namespace_queries_and_nested_calls_use_the_same_visible_tools() {
         fn exposure(&self) -> LiveToolExposure {
             self.2
         }
+        fn prompt_guidelines(&self) -> &[String] {
+            &self.1.aliases
+        }
         fn label(&self) -> &str {
             &self.0.name
         }
@@ -2637,6 +2640,14 @@ async fn namespace_queries_and_nested_calls_use_the_same_visible_tools() {
                 let list = p.handle(json!({"op":"list"})).await.unwrap();
                 assert_eq!(list["tools"].as_array().unwrap().len(), 2);
                 assert!(!list.to_string().contains("notes for"));
+                assert_eq!(
+                    list["tools"][0]["promptGuidelines"],
+                    json!(["shared", "alias_one"])
+                );
+                assert_eq!(
+                    list["tools"][1]["promptGuidelines"],
+                    json!(["shared", "alias_two"])
+                );
                 for name in ["model", "hidden"] {
                     assert!(!p.active_tool_names().contains(&name.to_owned()));
                     assert!(describe(&format!("alias_{name}")).await.is_err());
