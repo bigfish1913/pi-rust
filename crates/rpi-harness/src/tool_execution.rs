@@ -47,6 +47,12 @@ impl AgentTool for ToolExecutionBarrier {
     fn is_codemode_entry(&self) -> bool {
         self.tool.is_codemode_entry()
     }
+    fn default_active(&self) -> bool {
+        self.tool.default_active()
+    }
+    fn selected_by_default(&self) -> bool {
+        self.tool.selected_by_default()
+    }
     fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
         self.tool.live_metadata()
     }

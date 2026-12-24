@@ -40,7 +40,7 @@ class Provider(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def exercise(args, server, root, exposure, live):
+def exercise(args, server, root, exposure, live, selection=None):
     (root / 'workspace').mkdir()
     agent = root / 'agent'
     agent.mkdir()
@@ -58,7 +58,29 @@ def exercise(args, server, root, exposure, live):
     command = [str(args.runtime.resolve(strict=True)), '--mode', 'rpc', '--no-session', '--no-approve',
                '--no-context-files', '--no-skills', '--no-prompt-templates', '--local-only', '--extension',
                str(args.plugin.resolve(strict=True)), '--provider', 'fixture', '--model', 'local']
-    if args.codemode:
+    if selection:
+        if not live:
+            env['RPI_PLUGIN_STUB_DORMANT'] = '1'
+        else:
+            name = 'live_peer'
+        if selection == 'explicit':
+            command += ['--tools', 'echo,read' + (',live_peer' if live else '')]
+        if selection in ('settings', 'excluded'):
+            (agent / 'settings.json').write_text(json.dumps({'defaultTools': ['read', name]}))
+        if selection == 'excluded':
+            command += ['--exclude-tools', name]
+    exact = selection and selection.startswith('exact-')
+    if exact:
+        # Exact resources take precedence over ordinary saved user defaults.
+        (agent / 'settings.json').write_text(json.dumps({'defaultTools': ['echo']}))
+        policy = {'mode': selection.removeprefix('exact-')}
+        if policy['mode'] == 'only':
+            policy['names'] = ['echo']
+        config = root / 'resources.json'
+        config.write_text(json.dumps({'version': 1, 'extensions': [str(args.plugin.resolve())], 'tools': policy}))
+        command = [str(args.runtime.resolve()), '--mode', 'rpc', '--provider', 'fixture', '--model', 'local',
+                   '--resource-config', str(config), '--session-id', 'activation']
+    elif args.codemode:
         command += ['--extension', str(args.codemode.resolve(strict=True))]
     host = resource.Host(command, root, env, timeout=20)
 
@@ -76,11 +98,56 @@ def exercise(args, server, root, exposure, live):
             host.call('call_session_tool', name='echo', schemaId=tool['schemaId'], callId=str(uuid.uuid4()),
                       arguments={'text': 'register', 'liveFixture': 'batch'})
             deadline = time.monotonic() + 5
-            while name not in host.call('get_available_tools')['loadout']['registered']:
+            while not any(t.startswith('live_') for t in host.call('get_available_tools')['loadout']['registered']):
                 assert time.monotonic() < deadline, exposure
                 time.sleep(.05)
             log.unlink()
-        state = host.call('get_available_tools', includeMetadata=True)
+        state = host.call('get_available_tools', includeMetadata=True, includeSchemas=True)
+        if selection:
+            def verify(enabled):
+                state = host.call('get_available_tools', includeMetadata=True, includeSchemas=True)
+                assert (name in state['loadout']['registered']) == (selection != 'excluded'), state
+                if selection != 'excluded':
+                    item, = [t for t in state['catalog'] if t['name'] == name]
+                    assert item['defaultActive'] is False, item
+                    assert 'x-rpi-default-active' not in item['parameters']
+                for view in ('declared', 'callable'):
+                    assert (name in state['loadout'][view]) == enabled, state
+                assert bool(host.call('list_session_tools', names=[name])['tools']) == enabled
+                initial, _ = run((name, {'text': 'opt-in'}))
+                assert (name in initial) == enabled, (selection, initial)
+                assert log.exists() == enabled, (name, selection, server.requests[-1]['messages'][-1])
+                if log.exists():
+                    log.unlink()
+            if exact:
+                assert state['toolsEditable'] is False
+                host.send({'type': 'set_active_tools', 'id': 'sealed', 'tools': [name],
+                           'expectedToolRevision': state['toolRevision']})
+                assert not host.wait(lambda frame: frame.get('id') == 'sealed')['success']
+            verify(selection in ('explicit', 'settings', 'exact-only'))
+            if selection == 'dormant':
+                revision = host.call('get_available_tools')['toolRevision']
+                host.call('set_active_tools', tools=[name], expectedToolRevision=revision)
+                current = host.call('get_available_tools')
+                assert current['toolRevision'] != revision and not current['followsRegistry']
+                for index, invalid in enumerate((revision, None, 42)):
+                    ident = f'stale-{index}'
+                    host.send({'type': 'set_active_tools', 'id': ident, 'tools': [],
+                               'expectedToolRevision': invalid})
+                    assert not host.wait(lambda frame: frame.get('id') == ident)['success']
+                    assert host.call('get_available_tools')['toolRevision'] == current['toolRevision']
+                verify(True)
+                if not live:
+                    host.call('reload_resources')
+                    assert host.call('get_available_tools')['toolRevision'] != current['toolRevision']
+                    verify(True)
+                host.call('set_active_tools', tools=[])
+                verify(False)
+            host.call('stop')
+            host.exit_ok()
+            print('PASS defaultActive', name, selection)
+            return
+        assert (name in state['selectableTools']) == (exposure != 'hidden')
         assert name in state['loadout']['registered']
         assert (name in state['loadout']['callable']) == (exposure in ('direct', 'codemode', 'deferred'))
         entry, = [t for t in state['catalog'] if t['name'] == name]
@@ -149,7 +216,13 @@ if __name__ == '__main__':
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
+            for selection in ('exact-default', 'exact-only', 'exact-none'):
+                with tempfile.TemporaryDirectory() as tmp:
+                    exercise(args, server, Path(tmp).resolve(), 'direct', False, selection)
             for live in (False, True):
+                for selection in ('dormant', 'explicit', 'settings', 'excluded'):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        exercise(args, server, Path(tmp).resolve(), 'direct', live, selection)
                 for exposure in ('model-only', 'hidden', 'direct', 'deferred', 'codemode'):
                     with tempfile.TemporaryDirectory() as tmp:
                         exercise(args, server, Path(tmp).resolve(), exposure, live)

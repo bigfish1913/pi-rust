@@ -737,6 +737,8 @@ fn with_host_context(params: Value, context_json: Value) -> Value {
 /// is `Arc`-shared with every other adapter built from the same session, so the
 /// last drop — which can only happen once the harness's tool vec drops — unloads.
 pub struct PluginToolAdapter {
+    default_active: bool,
+    requested: bool,
     schema: Tool,
     deferred_schema: Option<Tool>,
     output_schema: Option<rpi_ai::schema::ToolOutputSchema>,
@@ -772,6 +774,8 @@ impl PluginToolAdapter {
         Self {
             schema,
             deferred_schema: None,
+            default_active: true,
+            requested: false,
             output_schema: None,
             annotations: None,
             namespace: None,
@@ -799,6 +803,7 @@ impl PluginToolAdapter {
             adapter.deferred_schema = Some(tool.tool.clone());
         }
         if let Some(fields) = adapter.schema.parameters.0.as_object_mut() {
+            fields.remove(rpi_plugin_sdk::TOOL_DEFAULT_ACTIVE_KEY);
             fields.remove(rpi_plugin_sdk::TOOL_OUTPUT_SCHEMA_KEY);
             fields.remove(rpi_plugin_sdk::TOOL_ANNOTATIONS_KEY);
             fields.remove(rpi_plugin_sdk::TOOL_SAMPLING_KEY);
@@ -809,8 +814,16 @@ impl PluginToolAdapter {
         adapter.output_schema = tool.contract.output.clone();
         adapter.annotations = tool.contract.annotations.clone();
         adapter.namespace = tool.contract.namespace.clone();
+        adapter.default_active = tool.contract.default_active.unwrap_or(true);
         adapter.exposure = tool.contract.exposure;
         adapter
+    }
+
+    /// Explicit user settings may opt a dormant tool into the initial selection.
+    /// Host access checks still apply to its registration and each invocation.
+    pub fn with_requested_tools(mut self, names: &[String]) -> Self {
+        self.requested = names.contains(&self.schema.name);
+        self
     }
 
     /// Bind a live adapter to its registration for admission of future calls.
@@ -820,6 +833,7 @@ impl PluginToolAdapter {
         if let Some((owner, metadata, source)) = table.identity(token) {
             self.live_source = source;
             self.live_owner = Some(owner);
+            self.default_active = metadata.default_active;
             self.exposure = metadata.exposure;
             self.metadata = Some(metadata);
         }
@@ -933,6 +947,12 @@ impl AgentTool for PluginToolAdapter {
         &self.label
     }
 
+    fn default_active(&self) -> bool {
+        self.default_active
+    }
+    fn selected_by_default(&self) -> bool {
+        self.default_active || self.requested
+    }
     fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
         self.metadata.as_ref()
     }

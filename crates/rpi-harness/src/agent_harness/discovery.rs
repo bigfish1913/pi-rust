@@ -19,7 +19,7 @@ pub(super) fn deferred(t: &HarnessTool) -> bool {
 pub(super) fn defaults(tools: &[HarnessTool]) -> Vec<String> {
     tools
         .iter()
-        .filter(|t| !t.tool.hidden() && t.tool.live_metadata().is_none_or(|m| m.default_active))
+        .filter(|t| !t.tool.hidden() && t.tool.selected_by_default())
         .map(|t| t.tool.schema().name.clone())
         .collect()
 }
@@ -76,6 +76,16 @@ impl AgentHarness {
 }
 
 impl ToolRegistrySnapshot {
+    /// Show inactive entries without offering hidden or retired registrations.
+    pub fn selectable_names(&self) -> Vec<&str> {
+        self.loadout
+            .registered
+            .iter()
+            .filter(|tool| !tool.hidden())
+            .map(|tool| tool.schema().name.as_str())
+            .collect()
+    }
+
     /// Names only. This projection carries no grants or registration handles.
     pub fn loadout_names(&self) -> Value {
         let names = |tools: &[Arc<dyn AgentTool>]| {
@@ -109,7 +119,7 @@ impl ToolRegistrySnapshot {
                         "description": schema.description,
                         "source": t.tool.tool_source(),
                         "active": active,
-                        "defaultActive": !t.tool.hidden() && meta.is_none_or(|m| m.default_active),
+                        "defaultActive": !t.tool.hidden() && t.tool.default_active(),
                         "exposure": t.tool.exposure(),
                         "codeModeCallable": active && t.tool.codemode_only() && code_enabled && t.tool.is_current(),
                         "searchable": active && deferred(t) && search_enabled,

@@ -95,6 +95,7 @@ pub struct ExtensionTool {
 
 #[derive(Default, Clone)]
 pub(crate) struct ToolContract {
+    pub default_active: Option<bool>,
     pub output: Option<rpi_ai::schema::ToolOutputSchema>,
     pub annotations: Option<rpi_agent::agent_tool::ToolAnnotations>,
     pub sampling: Option<rpi_ai::types::ConstrainedSamplingConfig>,
@@ -137,6 +138,10 @@ impl ToolContract {
                 Ok(namespace)
             })
             .transpose()?;
+        let default_active = parameters
+            .get(rpi_plugin_sdk::TOOL_DEFAULT_ACTIVE_KEY)
+            .map(|v| v.as_bool().ok_or_else(invalid))
+            .transpose()?;
         let exposure = parameters
             .get("x-rpi-exposure")
             .cloned()
@@ -158,6 +163,7 @@ impl ToolContract {
             }
         };
         Ok(Self {
+            default_active,
             output,
             annotations,
             sampling,

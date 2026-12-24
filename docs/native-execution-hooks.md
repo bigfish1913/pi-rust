@@ -202,6 +202,13 @@ providers. A single live update that omits exposure keeps the previous mode.
 Batch definitions set `exposure` and `namespace` at the top level. An embedded
 `x-rpi-exposure` in batch parameters rejects the whole batch.
 
+Static and single live registrations accept a boolean `x-rpi-default-active`
+(default `true`). A single live update that omits it keeps the previous value.
+Live batches use `defaultActive` on the definition. A dormant tool remains in the
+registry. Explicit `--tools`, user `defaultTools` or an active tool selection can
+opt it in. Exclusions, hidden exposure, resource policies and approvals still
+apply. The provider input schema omits this preference.
+
 | Exposure | Initial model declaration | Execution when active |
 | --- | --- | --- |
 | `direct` (default) | Yes | Model, nested tools and eligible Session Tools |
@@ -228,3 +235,18 @@ accepts either the group name or an alias.
 
 Run `python3 scripts/native-exposure-smoke.py <rpi> <plugin-stub> --codemode <codemode>`
 to check static and live registrations with a local model fixture.
+
+### Editing the active selection
+
+RPC `get_available_tools` returns `selectableTools`, `effectiveActiveTools`,
+`toolsEditable`, `followsRegistry` and an opaque `toolRevision`. Use the effective
+list for checked rows. An inactive or missing tool can still appear in the raw
+`activeTools` request. An empty request restores the default selection.
+
+Send the revision as `expectedToolRevision` with `set_active_tools`. The host
+checks it while pinning the current registrations. Reload, replacement, session
+switch and selection changes invalidate the revision. Refresh on rejection and
+let the user review the updated list before trying again. Native `GetActiveTools`
+with `includeMetadata` and `SetActiveTools` support the same revision. Older
+clients may omit it and keep the previous name-based behavior. The revision is
+not an authorization grant.

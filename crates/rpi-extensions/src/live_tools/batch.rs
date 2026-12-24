@@ -93,7 +93,9 @@ impl LiveToolTable {
                 .as_object_mut()
                 .expect("validated parameters object");
             // Batch exposure belongs to the definition. Reject conflicting sources.
-            if parameters.contains_key("x-rpi-exposure") {
+            if parameters.contains_key("x-rpi-exposure")
+                || parameters.contains_key(rpi_plugin_sdk::TOOL_DEFAULT_ACTIVE_KEY)
+            {
                 return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
             }
             for (key, value) in [
@@ -127,6 +129,7 @@ impl LiveToolTable {
             let Ok(mut tool) = ExtensionTool::try_new(tool, handle) else {
                 return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
             };
+            tool.contract.default_active = Some(metadata.default_active);
             tool.contract.exposure = metadata.exposure;
             tool.prompt = prompt;
             incoming.push(LiveToolEntry {

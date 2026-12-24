@@ -320,6 +320,7 @@ impl LiveToolTable {
                 source: source.map(str::to_owned),
                 metadata: LiveToolMetadata {
                     exposure: definition.exposure(),
+                    default_active: definition.contract.default_active.unwrap_or(true),
                     ..Default::default()
                 },
                 tool: definition,
@@ -374,6 +375,12 @@ impl LiveToolTable {
                 contract.exposure = entry.metadata.exposure;
             }
             entry.metadata.exposure = contract.exposure;
+            // Keep the registration and its published metadata in sync on schema-only updates.
+            let active = contract
+                .default_active
+                .unwrap_or(entry.metadata.default_active);
+            contract.default_active = Some(active);
+            entry.metadata.default_active = active;
             entry.tool.tool = tool;
             entry.tool.contract = contract;
             entry.bytes = bytes;
@@ -1043,6 +1050,35 @@ pub(crate) mod tests {
         assert!(!table.admits(next));
         assert_eq!(table.identity(last).unwrap().1.exposure, ModelOnly);
         assert_eq!(table.tools()[0].exposure(), ModelOnly);
+    }
+
+    #[test]
+    fn single_registration_preserves_dormancy_and_rejects_non_boolean_defaults() {
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("anchor")), [7]);
+        let definition = |v: serde_json::Value| {
+            let mut t = tool("opt_in");
+            t.parameters = rpi_ai::types::Schema::new(
+                serde_json::json!({"type":"object","x-rpi-default-active":v}),
+            );
+            t
+        };
+        for invalid in [
+            serde_json::json!(null),
+            serde_json::json!("false"),
+            serde_json::json!(0),
+        ] {
+            assert_eq!(
+                table.register(7, definition(invalid), handle()),
+                REGISTER_TOOL_LIVE_INVALID_SCHEMA
+            );
+        }
+        let first = table.register(7, definition(false.into()), handle());
+        assert!(first > 0 && !table.entries()[0].metadata.default_active);
+        let next = table.update(7, first, tool("opt_in"));
+        assert!(next > first && !table.entries()[0].metadata.default_active);
+        assert!(table.update(7, next, definition(true.into())) > next);
+        assert!(table.entries()[0].metadata.default_active);
     }
 
     #[test]
