@@ -46,8 +46,32 @@ def exercise(runtime, plugin, root):
             assert rejected['isError'] and not rejected['text'].startswith('echo: '), rejected
 
         probe(False)
-        policy.write_text(json.dumps([{'plugin': str(plugin), 'tool': 'echo', 'isError': True}]), encoding='utf-8')
-        host.call('reload_resources')
+        grant = {'plugin': str(plugin), 'tool': 'echo', 'isError': True}
+
+        def reload_with(*grants):
+            policy.write_text(json.dumps(grants), encoding='utf-8')
+            host.call('reload_resources')
+
+        reload_with(grant)
+        probe(True)
+        # Keep the literal traversal. Resolving this value before writing the
+        # policy would silently turn the negative test into a real grant.
+        alias = plugin.parent / '..' / plugin.parent.name / plugin.name
+        reload_with(dict(grant, plugin=str(alias)))
+        probe(False)
+        reload_with(dict(grant, tool='other'))
+        probe(False)
+        duplicate = grant
+        if os.name == 'nt':
+            path = str(plugin)
+            verbatim = '\\\\?\\UNC\\' + path[2:] if path.startswith('\\\\') else '\\\\?\\' + path
+            duplicate = dict(grant, plugin=verbatim)
+            reload_with(duplicate)
+            probe(True)
+        # A duplicate policy must fail closed even across Windows spellings.
+        reload_with(grant, duplicate)
+        probe(False)
+        reload_with(grant)
         probe(True)
         policy.unlink()
         host.call('reload_resources')
@@ -65,4 +89,4 @@ if __name__ == '__main__':
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         exercise(args.runtime.resolve(strict=True), args.plugin.resolve(strict=True), Path(temp).resolve())
-    print('PASS native annotations, preparation, revalidation, outcome grant and revocation')
+    print('PASS native annotations, preparation, revalidation, outcome grant, alias rejection, duplicate rejection and revocation')

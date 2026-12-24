@@ -180,6 +180,14 @@ Grant each field independently. A malformed or duplicate policy disables this
 channel in the replacement generation. The limits are 128 grants and 64 KiB.
 Shared Host and exact resource sessions do not enable this policy.
 
+On Windows, a canonical drive or UNC path may use its ordinary spelling
+(`C:\plugins\meter.dll` or `\\server\share\meter.dll`) or its verbatim spelling
+(`\\?\C:\plugins\meter.dll` or `\\?\UNC\server\share\meter.dll`). Use the
+same case and backslashes as the loaded path and escape backslashes in JSON.
+Two spellings of the same path and tool count as a duplicate. The host compares
+these paths against the loaded registration without opening the policy path
+or resolving aliases.
+
 The callback receives `kind`, `toolName`, `toolCallId` and only the granted
 fields under `value`. A missing original usage is represented as `null`. Return
 `{}` to continue or `{"action":"replace","value":{"isError":true}}` to patch.
