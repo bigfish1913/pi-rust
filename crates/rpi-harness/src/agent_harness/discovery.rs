@@ -13,15 +13,13 @@ pub fn search_tool() -> HarnessTool {
 }
 
 pub(super) fn deferred(t: &HarnessTool) -> bool {
-    t.tool
-        .live_metadata()
-        .is_some_and(|m| m.exposure == LiveToolExposure::Deferred)
+    t.tool.exposure() == LiveToolExposure::Deferred
 }
 
 pub(super) fn defaults(tools: &[HarnessTool]) -> Vec<String> {
     tools
         .iter()
-        .filter(|t| t.tool.live_metadata().is_none_or(|m| m.default_active))
+        .filter(|t| !t.tool.hidden() && t.tool.live_metadata().is_none_or(|m| m.default_active))
         .map(|t| t.tool.schema().name.clone())
         .collect()
 }
@@ -34,7 +32,7 @@ pub(super) fn append_prompt<'a>(base: &mut String, tools: impl Iterator<Item = &
         let Some(meta) = t.tool.live_metadata() else {
             continue;
         };
-        if t.tool.codemode_only() || !t.tool.is_current() {
+        if t.tool.hidden() || t.tool.codemode_only() || !t.tool.is_current() {
             continue;
         }
         let snippet = meta
@@ -78,6 +76,17 @@ impl AgentHarness {
 }
 
 impl ToolRegistrySnapshot {
+    /// Names only. This projection carries no grants or registration handles.
+    pub fn loadout_names(&self) -> Value {
+        let names = |tools: &[Arc<dyn AgentTool>]| {
+            tools
+                .iter()
+                .map(|tool| tool.schema().name.clone())
+                .collect::<Vec<_>>()
+        };
+        json!({"registered": names(&self.loadout.registered), "callable": names(&self.loadout.callable), "declared": names(&self.loadout.declared)})
+    }
+
     /// Optional metadata for trusted controllers. Keep schemas out of routine picker responses.
     pub fn catalog(&self, live_only: bool, schemas: bool) -> Value {
         let code_enabled = self
@@ -100,8 +109,8 @@ impl ToolRegistrySnapshot {
                         "description": schema.description,
                         "source": t.tool.tool_source(),
                         "active": active,
-                        "defaultActive": meta.is_none_or(|m| m.default_active),
-                        "exposure": meta.map(|m|m.exposure).unwrap_or_default(),
+                        "defaultActive": !t.tool.hidden() && meta.is_none_or(|m| m.default_active),
+                        "exposure": t.tool.exposure(),
                         "codeModeCallable": active && t.tool.codemode_only() && code_enabled && t.tool.is_current(),
                         "searchable": active && deferred(t) && search_enabled,
                     });
@@ -112,6 +121,9 @@ impl ToolRegistrySnapshot {
                     }
                     if let Some(hints) = t.tool.annotations() {
                         item["annotations"] = json!(hints);
+                    }
+                    if let Some(namespace) = t.tool.namespace() {
+                        item["namespace"] = namespace.listing();
                     }
                     if schemas {
                         item["parameters"] = schema.parameters.as_value().clone();
@@ -137,6 +149,7 @@ impl Search {
             "type": "object", "required": ["query"], "additionalProperties": false,
             "properties": {
                 "query": {"type":"string", "minLength":1, "maxLength":200},
+                "namespace":{"type":"string","minLength":1,"maxLength":96},
                 "limit": {"type":"integer", "minimum":1, "maximum":8}
             }
         });
@@ -160,6 +173,9 @@ impl AgentTool for Search {
     fn label(&self) -> &str {
         "Tool search"
     }
+    fn exposure(&self) -> LiveToolExposure {
+        LiveToolExposure::ModelOnly
+    }
     fn tool_source(&self) -> &'static str {
         "search"
     }
@@ -182,6 +198,7 @@ impl AgentTool for Search {
             .filter(|s| !s.is_empty() && s.chars().count() <= 200)
             .ok_or_else(|| AgentError::tool("expected a nonblank search query"))?
             .to_lowercase();
+        let namespace = params["namespace"].as_str();
         let limit = params["limit"].as_u64().unwrap_or(5).clamp(1, 8) as usize;
         let mut matches = self
             .candidates
@@ -189,13 +206,34 @@ impl AgentTool for Search {
             .filter(|t| t.tool.is_current())
             .filter_map(|t| {
                 let s = t.tool.schema();
+                let group = t.tool.namespace();
+                if namespace.is_some_and(|wanted| !group.is_some_and(|ns| ns.matches(wanted))) {
+                    return None;
+                }
                 let name = s.name.to_lowercase();
                 let rank = if name == query {
                     0
                 } else if name.contains(&query) {
                     1
                 } else {
-                    let text = format!("{name} {}", s.description.to_lowercase());
+                    let mut text = format!("{name} {}", s.description.to_lowercase());
+                    if let Some(ns) = group.filter(|_| namespace.is_none()) {
+                        text.push_str(
+                            &format!(
+                                " {} {} {}",
+                                ns.name,
+                                ns.aliases.join(" "),
+                                ns.description.as_deref().unwrap_or("")
+                            )
+                            .to_lowercase(),
+                        );
+                    }
+                    if let Some(properties) = s.parameters.as_value()["properties"].as_object() {
+                        for key in properties.keys() {
+                            text.push(' ');
+                            text.push_str(&key.to_lowercase());
+                        }
+                    }
                     if !query.split_whitespace().all(|word| text.contains(word)) {
                         return None;
                     }

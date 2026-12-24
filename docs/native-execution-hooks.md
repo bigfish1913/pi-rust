@@ -193,3 +193,38 @@ cancellation and infrastructure failures cannot be reclassified here.
 Run `python3 scripts/native-tool-contract-smoke.py <rpi> <plugin-stub>` with
 local builds to exercise preparation, validation, grant activation and revocation
 in a temporary agent directory.
+
+## Exposure and namespaces
+
+Static and single live registrations use `x-rpi-exposure` and `x-rpi-namespace`
+in the parameter schema. The host removes both keys before sending schemas to
+providers. A single live update that omits exposure keeps the previous mode.
+Batch definitions set `exposure` and `namespace` at the top level. An embedded
+`x-rpi-exposure` in batch parameters rejects the whole batch.
+
+| Exposure | Initial model declaration | Execution when active |
+| --- | --- | --- |
+| `direct` (default) | Yes | Model, nested tools and eligible Session Tools |
+| `model-only` | Yes | Top-level model call only |
+| `deferred` | No | After a successful `tool_search` in the same run |
+| `codemode` | No | Child of a host-recognized top-level CodeMode entry |
+| `hidden` | No | Cannot be activated or called |
+
+`get_available_tools` and the extended active-tools action return a `loadout`
+with three arrays of names. `registered` includes all current registrations.
+`callable` follows Pi's composition catalog and includes active direct tools
+and all registered deferred and CodeMode tools. `declared` describes the
+initial model request before discovery. The catalog grants no access. Real
+calls still require an active binding, the appropriate entry point, current
+registration, resource policy and approval. Session Tools exclude the CodeMode
+entry and the model-only search helper.
+
+`ToolLoadout::get_namespace(tool_name)` resolves a tool's group. A namespace
+has a `name`, optional `aliases`, `description` and `instructions`. Catalogs
+omit instructions. CodeMode can request them by name or alias through
+`tools.describeNamespace(name)` for tools visible to that invocation.
+Conflicting matches fail. The optional `namespace` filter on `tool_search`
+accepts either the group name or an alias.
+
+Run `python3 scripts/native-exposure-smoke.py <rpi> <plugin-stub> --codemode <codemode>`
+to check static and live registrations with a local model fixture.

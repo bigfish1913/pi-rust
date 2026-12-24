@@ -318,8 +318,11 @@ impl LiveToolTable {
                 token,
                 owner,
                 source: source.map(str::to_owned),
+                metadata: LiveToolMetadata {
+                    exposure: definition.exposure(),
+                    ..Default::default()
+                },
                 tool: definition,
-                metadata: LiveToolMetadata::default(),
                 bytes,
             });
             self.revision.fetch_add(1, Ordering::AcqRel);
@@ -335,7 +338,7 @@ impl LiveToolTable {
         if bytes > MAX_LIVE_TOOL_SCHEMA_BYTES || !tool.parameters.as_value().is_object() {
             return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
         }
-        let Ok(contract) = crate::registry::ToolContract::parse(&tool) else {
+        let Ok(mut contract) = crate::registry::ToolContract::parse(&tool) else {
             return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
         };
         let next = {
@@ -366,6 +369,11 @@ impl LiveToolTable {
                 return REGISTER_TOOL_LIVE_CAPACITY;
             };
             let entry = &mut inner.entries[index];
+            // A schema-only update must not turn a restricted live tool into a direct tool.
+            if tool.parameters.as_value().get("x-rpi-exposure").is_none() {
+                contract.exposure = entry.metadata.exposure;
+            }
+            entry.metadata.exposure = contract.exposure;
             entry.tool.tool = tool;
             entry.tool.contract = contract;
             entry.bytes = bytes;
@@ -850,6 +858,16 @@ pub(crate) mod tests {
         let def =
             |name: &str| json!({"name":name,"description":"demo","parameters":{"type":"object"}});
         let mut a = def("one");
+        a["namespace"] = json!({"name":"demo","aliases":["sample"]});
+        a["parameters"]["x-rpi-exposure"] = json!("hidden");
+        assert_eq!(
+            replace(7, &[], json!([a])),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        a["parameters"]
+            .as_object_mut()
+            .unwrap()
+            .remove("x-rpi-exposure");
         a["defaultActive"] = json!(false);
         a["exposure"] = json!("deferred");
         a["promptSnippet"] = json!("  test   prompt ");
@@ -858,6 +876,17 @@ pub(crate) mod tests {
         assert!(first > 0);
         let entries = table.entries();
         assert_eq!(entries[1].token, first + 1);
+        assert!(entries[0]
+            .tool
+            .contract
+            .namespace
+            .as_ref()
+            .unwrap()
+            .matches("sample"));
+        assert_eq!(
+            entries[0].tool.exposure(),
+            rpi_agent::LiveToolExposure::Deferred
+        );
         let meta = &entries[0].metadata;
         assert_eq!(
             meta.exposure,
@@ -988,6 +1017,32 @@ pub(crate) mod tests {
         assert_eq!(changes.load(Ordering::SeqCst), 2);
         assert!(table.entries().is_empty());
         assert_eq!(table.unregister(7, token), REGISTER_TOOL_LIVE_UNKNOWN_TOKEN);
+    }
+
+    #[test]
+    fn live_exposure_survives_schema_updates_and_retires_old_bindings() {
+        use rpi_agent::LiveToolExposure::{Hidden, ModelOnly};
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("static")), [7]);
+        let mut definition = tool("private");
+        definition.parameters.0["x-rpi-exposure"] = serde_json::json!("hidden");
+        let first = table.register(7, definition.clone(), handle());
+        assert_eq!(table.identity(first).unwrap().1.exposure, Hidden);
+        let next = table.update(7, first, tool("private"));
+        assert!(!table.admits(first));
+        assert_eq!(table.identity(next).unwrap().1.exposure, Hidden);
+        assert_eq!(table.tools()[0].exposure(), Hidden);
+        definition.parameters.0["x-rpi-exposure"] = serde_json::json!("invalid");
+        assert_eq!(
+            table.update(7, next, definition.clone()),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        assert!(table.admits(next));
+        definition.parameters.0["x-rpi-exposure"] = serde_json::json!("model-only");
+        let last = table.update(7, next, definition);
+        assert!(!table.admits(next));
+        assert_eq!(table.identity(last).unwrap().1.exposure, ModelOnly);
+        assert_eq!(table.tools()[0].exposure(), ModelOnly);
     }
 
     #[test]

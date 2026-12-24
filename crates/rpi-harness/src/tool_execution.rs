@@ -29,8 +29,20 @@ impl AgentTool for ToolExecutionBarrier {
     fn annotations(&self) -> Option<&rpi_agent::agent_tool::ToolAnnotations> {
         self.tool.annotations()
     }
+    fn namespace(&self) -> Option<&rpi_agent::agent_tool::ToolNamespace> {
+        self.tool.namespace()
+    }
     fn preparation_owner(&self) -> Option<u64> {
         self.tool.preparation_owner()
+    }
+    fn exposure(&self) -> rpi_agent::agent_tool::LiveToolExposure {
+        self.tool.exposure()
+    }
+    fn model_only(&self) -> bool {
+        self.tool.model_only()
+    }
+    fn hidden(&self) -> bool {
+        self.tool.hidden()
     }
     fn is_codemode_entry(&self) -> bool {
         self.tool.is_codemode_entry()

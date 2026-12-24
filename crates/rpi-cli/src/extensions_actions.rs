@@ -1018,9 +1018,11 @@ impl RuntimeActionHost for HarnessActionHost {
                 .harness()?
                 .tool_registry_snapshot()
                 .map_err(|e| e.to_string())?;
-            return Ok(
-                serde_json::json!({"tools":registry.selected, "catalog":registry.catalog(args["liveOnly"]==true,args["includeSchemas"]==true)}),
-            );
+            return Ok(serde_json::json!({
+                "tools": registry.selected,
+                "catalog": registry.catalog(args["liveOnly"] == true, args["includeSchemas"] == true),
+                "loadout": registry.loadout_names()
+            }));
         }
         let lane = self.harness()?.lane("main");
         let tools = lane.get_active_tools().await.map_err(|e| e.to_string())?;

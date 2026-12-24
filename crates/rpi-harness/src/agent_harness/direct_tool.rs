@@ -19,8 +19,7 @@ impl AgentHarness {
                     && t.is_current()
                     && t.tool_source() != "search"
                     && !t.is_codemode_entry()
-                    && t.live_metadata()
-                        .is_none_or(|m| m.exposure == LiveToolExposure::Direct)
+                    && t.exposure() == LiveToolExposure::Direct
             })
             .collect())
     }
@@ -138,8 +137,20 @@ impl AgentTool for DirectBinding {
     fn annotations(&self) -> Option<&rpi_agent::agent_tool::ToolAnnotations> {
         self.inner.annotations()
     }
+    fn namespace(&self) -> Option<&rpi_agent::agent_tool::ToolNamespace> {
+        self.inner.namespace()
+    }
     fn preparation_owner(&self) -> Option<u64> {
         self.inner.preparation_owner()
+    }
+    fn exposure(&self) -> rpi_agent::agent_tool::LiveToolExposure {
+        self.inner.exposure()
+    }
+    fn model_only(&self) -> bool {
+        self.inner.model_only()
+    }
+    fn hidden(&self) -> bool {
+        self.inner.hidden()
     }
     fn label(&self) -> &str {
         self.inner.label()

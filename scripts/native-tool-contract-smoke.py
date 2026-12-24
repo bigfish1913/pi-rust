@@ -34,6 +34,8 @@ def exercise(runtime, plugin, root):
             entry, = host.call('list_session_tools', names=['echo'])['tools']
             assert entry['annotations'] == {'readOnlyHint': True, 'openWorldHint': False}
             assert entry['outputSchema']['required'] == ['echo']
+            assert entry['namespace']['name'] == 'mcp__fixture'
+            assert entry['namespace']['aliases'] == ['fixture']
             assert not any(key.startswith('x-rpi-') for key in entry['parameters'])
             def call(args):
                 return host.call('call_session_tool', name='echo', callId=str(uuid.uuid4()),
