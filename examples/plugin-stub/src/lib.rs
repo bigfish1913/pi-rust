@@ -156,6 +156,14 @@ rpi_plugin_sdk::execute_handler! {
                             text: serde_json::json!(guidelines).to_string(), context: None, polls: 0,
                         });
                     }
+                    "cache_controls" => {
+                        let settings = rpi_plugin_sdk::get_settings(api);
+                        let capabilities = rpi_plugin_sdk::get_capabilities(api);
+                        return ECHO_DRIVES.insert(EchoDrive {
+                            text: serde_json::json!({"settings":settings.ok(),"capabilities":capabilities.ok()}).to_string(),
+                            context: None, polls: 0,
+                        });
+                    }
                     "context_usage" => {
                         let mut raw=StbString::empty();
                         let rc=(api.runtime_action)(rpi_plugin_sdk::RuntimeActionId::GetContextUsage.into(),StbStringRef::from_str("{}"),&mut raw,api.user_data);

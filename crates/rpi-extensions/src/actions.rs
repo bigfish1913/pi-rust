@@ -956,6 +956,17 @@ pub trait RuntimeActionHost: Send + Sync {
         Err("child observations are not supported by this host".into())
     }
 
+    /// Only non-secret effective values. Embedders opt in explicitly.
+    async fn get_settings(&self, _args: serde_json::Value) -> Result<serde_json::Value, String> {
+        Err("settings lookup is not configured".into())
+    }
+    async fn get_capabilities(
+        &self,
+        _args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err("capability lookup is not configured".into())
+    }
+
     /// Aggregate context usage only. Embedders must opt in explicitly.
     async fn get_context_usage(
         &self,
@@ -1781,6 +1792,9 @@ async fn dispatch(
         RuntimeActionId::GetEditorText => editor_text.handle_get(args),
         RuntimeActionId::GetSessionBranch => host.get_session_branch(args).await,
         RuntimeActionId::GetContextUsage => host.get_context_usage(args).await,
+        RuntimeActionId::GetSettings | RuntimeActionId::GetCapabilities => {
+            Err("a live plugin registration is required".into())
+        }
         RuntimeActionId::GetExecutionContext => host.get_execution_context(args).await,
         RuntimeActionId::ToolProgram => Err("ToolProgram requires a live invocation bridge".into()),
         RuntimeActionId::IndependentRun => Err("IndependentRun requires a plugin bridge".into()),
@@ -1925,10 +1939,16 @@ fn run_action(
         return 1;
     }
 
-    // Parse args. An empty/invalid JSON blob collapses to `{}` — getters ignore
-    // args; setters that require a field surface a clear error string.
+    // Preserve legacy empty-argument handling for existing actions. New
+    // settings queries accept only a JSON object and an optional runtime key.
+    let settings_query = matches!(
+        action,
+        RuntimeActionId::GetSettings | RuntimeActionId::GetCapabilities
+    );
     let args_str = unsafe { args_json.as_str() };
-    let mut args: serde_json::Value = if args_str.is_empty() {
+    let mut args: serde_json::Value = if settings_query {
+        serde_json::from_str(args_str).unwrap_or(serde_json::Value::Null)
+    } else if args_str.is_empty() {
         serde_json::Value::Object(serde_json::Map::new())
     } else {
         serde_json::from_str(args_str)
@@ -1953,7 +1973,41 @@ fn run_action(
     let editor_text = bridge.editor_text.clone();
     let reload_cb = bridge.reload.clone();
     let execution_context = bridge.execution_context.clone();
-    if action == RuntimeActionId::StdioLifecycle {
+    if settings_query {
+        let authenticated = bridge.invocation.as_ref().is_none_or(|invocation| {
+            !invocation.child
+                && (invocation_thread
+                    || runtime_key.as_ref().and_then(serde_json::Value::as_str)
+                        == Some(invocation.key.as_str()))
+        });
+        let scoped = bridge.clone();
+        let current = move || {
+            scoped.is_active()
+                && scoped
+                    .invocation
+                    .as_ref()
+                    .is_none_or(|i| !i.signal.is_cancelled())
+        };
+        if !authenticated || bridge.plugin_identity.is_none() || !current() {
+            let _ = tx.send(Err("inactive or narrowed plugin context".into()));
+        } else if !args.as_object().is_some_and(|obj| obj.is_empty()) {
+            let _ = tx.send(Err(
+                "settings and capability queries expect an empty object".into(),
+            ));
+        } else {
+            bridge.runtime.spawn(async move {
+                let result = match action {
+                    RuntimeActionId::GetSettings => host.get_settings(args).await,
+                    _ => host.get_capabilities(args).await,
+                };
+                let _ = tx.send(if current() {
+                    result
+                } else {
+                    Err("plugin retired during lookup".into())
+                });
+            });
+        }
+    } else if action == RuntimeActionId::StdioLifecycle {
         let result = bridge.stdio.handle(
             bridge.plugin_identity.as_ref().map_or(0, |(id, _)| *id),
             args,
@@ -2270,8 +2324,18 @@ mod tests {
             RuntimeActionId::try_from(35),
             Ok(RuntimeActionId::GetContextUsage)
         );
+        // Read-only settings and model metadata expose no child control.
+        assert_eq!(
+            RuntimeActionId::try_from(40),
+            Ok(RuntimeActionId::GetSettings)
+        );
+        assert_eq!(
+            RuntimeActionId::try_from(41),
+            Ok(RuntimeActionId::GetCapabilities)
+        );
         assert!(
-            RuntimeActionId::try_from(36).is_err(),
+            (36..=39).all(|id| RuntimeActionId::try_from(id).is_err())
+                && RuntimeActionId::try_from(42).is_err(),
             "a new RuntimeActionId was added: re-verify that host-only child-agent control \
              (un-owner-scoped roster/stop) is still unreachable from the plugin ABI"
         );
