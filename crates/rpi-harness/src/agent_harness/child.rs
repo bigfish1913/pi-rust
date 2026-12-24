@@ -40,6 +40,12 @@ impl rpi_agent::AgentTool for ChildTool {
     fn hidden(&self) -> bool {
         self.tool.hidden()
     }
+    fn default_active(&self) -> bool {
+        self.tool.default_active()
+    }
+    fn selected_by_default(&self) -> bool {
+        self.tool.selected_by_default()
+    }
     fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
         self.tool.live_metadata()
     }

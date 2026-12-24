@@ -218,6 +218,12 @@ impl AgentTool for TransformedTool {
     fn is_current(&self) -> bool {
         self.tool.is_current()
     }
+    fn default_active(&self) -> bool {
+        self.tool.default_active()
+    }
+    fn selected_by_default(&self) -> bool {
+        self.tool.selected_by_default()
+    }
     fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
         self.tool.live_metadata()
     }

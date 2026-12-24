@@ -376,6 +376,9 @@ pub struct StableToolSchema {
 pub const TOOL_OUTPUT_SCHEMA_KEY: &str = "x-rpi-output-schema";
 /// Optional unverified MCP-style boolean hints. No hint grants permission.
 pub const TOOL_ANNOTATIONS_KEY: &str = "x-rpi-annotations";
+/// Boolean registration preference, independent of tool exposure and grants.
+/// False keeps a tool dormant until the host explicitly selects it.
+pub const TOOL_DEFAULT_ACTIVE_KEY: &str = "x-rpi-default-active";
 /// Optional provider sampling request. `false` is equivalent to omission.
 pub const TOOL_SAMPLING_KEY: &str = "x-rpi-constrained-sampling";
 

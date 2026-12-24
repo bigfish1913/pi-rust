@@ -42,6 +42,12 @@ impl AgentTool for ImageTool {
     fn is_codemode_entry(&self) -> bool {
         self.0.is_codemode_entry()
     }
+    fn default_active(&self) -> bool {
+        self.0.default_active()
+    }
+    fn selected_by_default(&self) -> bool {
+        self.0.selected_by_default()
+    }
     fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
         self.0.live_metadata()
     }

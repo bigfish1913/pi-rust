@@ -820,10 +820,13 @@ rpi_plugin_sdk::export_plugin!(|api| {
             "Echoes back the provided text (a B2 ABI smoke-test tool).".to_string(),
         ),
         parameters: StbString::from_string(
-            if let Ok(exposure) = std::env::var("RPI_PLUGIN_STUB_STATIC_EXPOSURE") {
+            if !contract && std::env::var_os("RPI_PLUGIN_STUB_DORMANT").is_some() {
+                serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-default-active":false}).to_string()
+            } else if let Ok(exposure) = std::env::var("RPI_PLUGIN_STUB_STATIC_EXPOSURE") {
                 serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-exposure":exposure,"x-rpi-namespace":{"name":"demo","aliases":["sample"],"description":"Example tools","instructions":"Fixture usage notes"}}).to_string()
             } else if contract {
                 serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],
+                "x-rpi-default-active":std::env::var_os("RPI_PLUGIN_STUB_DORMANT").is_none(),
                 "x-rpi-output-schema":{"type":"object","properties":{"echo":{"type":"string"}},"required":["echo"]},
                 "x-rpi-annotations":{"readOnlyHint":true,"openWorldHint":false},
                 "x-rpi-constrained-sampling":{"type":"json_schema","strict":"prefer"},
