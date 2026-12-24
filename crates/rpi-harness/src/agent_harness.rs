@@ -794,6 +794,8 @@ pub struct ToolRegistrySnapshot {
     pub exact: bool,
     /// Follows the default registry, including a materialized list of all tools.
     pub follows_registry: bool,
+    /// Unified registered/callable/declared projection for controllers and clients.
+    pub loadout: rpi_agent::ToolLoadout,
 }
 
 /// Shared mutable state. Cloned out (field-by-field) at the start of each
@@ -891,6 +893,7 @@ impl HarnessInner {
             .filter(|name| {
                 self.tools.iter().any(|t| {
                     t.tool.schema().name == **name
+                        && !t.tool.hidden()
                         && !self.pending_live_selections.contains_key(*name)
                         && (self.follow_tool_registry
                             || t.tool.live_registration_owner()
@@ -910,6 +913,19 @@ impl HarnessInner {
                 names.contains(name).then(|| (name.clone(), owner))
             })
             .collect()
+    }
+
+    fn select_visible_tools(&mut self, names: Vec<String>) -> HarnessResult<()> {
+        // Never filter a hidden-only request down to the legacy empty/all sentinel.
+        if self
+            .tools
+            .iter()
+            .any(|t| t.tool.hidden() && names.contains(&t.tool.schema().name))
+        {
+            return Err(HarnessError::io("hidden tools cannot be activated"));
+        }
+        self.select_tools(names, false);
+        Ok(())
     }
 
     fn select_tools(&mut self, names: Vec<String>, follow: bool) {
@@ -2998,19 +3014,29 @@ impl AgentHarness {
             return Err(HarnessError::closed());
         }
         let names = inner.effective_tool_names();
-        let effective = inner
-            .tools
+        let registered = inner.tools.iter().map(|t| Arc::clone(&t.tool)).collect();
+        let mut loadout = rpi_agent::ToolLoadout::from_tools(registered, &names);
+        let effective: Vec<_> = loadout
+            .registered
             .iter()
-            .map(|t| &t.tool.schema().name)
+            .map(|t| &t.schema().name)
             .filter(|name| names.contains(name))
             .cloned()
             .collect();
+        // Discovery removes the host search helper when it has no candidates.
+        if !loadout.registered.iter().any(|t| {
+            t.exposure() == rpi_agent::LiveToolExposure::Deferred
+                && effective.contains(&t.schema().name)
+        }) {
+            loadout.declared.retain(|t| t.tool_source() != "search");
+        }
         Ok(ToolRegistrySnapshot {
             tools: inner.tools.clone(),
             selected: inner.active_tool_names.clone(),
             effective,
             exact: inner.exact_resources,
             follows_registry: !inner.exact_resources && inner.follow_tool_registry,
+            loadout,
         })
     }
 
@@ -3123,7 +3149,9 @@ impl AgentHarness {
                 tools
                     .iter()
                     .filter(|t| {
-                        eligible(t) && t.tool.live_metadata().is_none_or(|m| m.default_active)
+                        eligible(t)
+                            && !t.tool.hidden()
+                            && t.tool.live_metadata().is_none_or(|m| m.default_active)
                     })
                     .map(|t| t.tool.schema().name.clone()),
             );
@@ -7414,8 +7442,7 @@ impl AgentLane for AgentHarness {
                 "set_active_tools unsupported with exact resources; changes require a new session and restart",
             ));
         }
-        inner.select_tools(names, false);
-        Ok(())
+        inner.select_visible_tools(names)
     }
 
     fn session_view(&self) -> Arc<dyn SessionTree> {
@@ -7778,8 +7805,7 @@ impl AgentLane for LaneHandle {
                 "set_active_tools unsupported with exact resources; changes require a new session and restart",
             ));
         }
-        inner.select_tools(names, false);
-        Ok(())
+        inner.select_visible_tools(names)
     }
 
     fn session_view(&self) -> Arc<dyn SessionTree> {

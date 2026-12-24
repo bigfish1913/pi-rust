@@ -1151,6 +1151,7 @@ pub async fn build_prepared(
     let prompt_resources = StartupSpan::start(Phase::PromptResources);
     let prior_reasoning_replayed = rpi_ai::model::prior_reasoning_is_replayed(&resolved.model);
     let prompt_metadata = extension_tool_prompt_metadata(&extension_session);
+    let prompt_tools = declared_prompt_names(&tools, &active);
     let mut prompt_sources = PromptSources::resolve(
         home,
         args,
@@ -1161,7 +1162,7 @@ pub async fn build_prepared(
             default_system_prompt_with_tool_prompts(
                 &cwd_str,
                 prior_reasoning_replayed,
-                &active,
+                &prompt_tools,
                 &prompt_metadata,
             )
         },
@@ -2886,6 +2887,7 @@ where
             .map(|tool| tool.tool.schema().name.clone())
             .collect(),
     };
+    let prompt_tools = declared_prompt_names(&tools, &prompt_tools);
     let prompt_metadata = extension_tool_prompt_metadata(&extension_session);
     let prior_reasoning_replayed = rpi_ai::model::prior_reasoning_is_replayed(&ctx.resolved_model);
     let mut prompt_sources = PromptSources::resolve(
@@ -3740,6 +3742,16 @@ fn merge_extension_tools(
             None => tools.push(harness_tool),
         }
     }
+    let search = rpi_harness::agent_harness::SEARCH_NAME;
+    if !args.no_builtin_tools
+        && tool_name_allowed(search, args)
+        && !tools.iter().any(|t| t.tool.schema().name == search)
+        && tools
+            .iter()
+            .any(|t| t.tool.exposure() == rpi_agent::LiveToolExposure::Deferred)
+    {
+        tools.push(rpi_harness::agent_harness::search_tool());
+    }
     if !allow_live {
         return None;
     }
@@ -3792,11 +3804,17 @@ fn live_extension_tools(
     if !args.no_builtin_tools
         && tool_name_allowed(search, args)
         && !seen.contains(search)
-        && tools.iter().any(|t| {
-            t.tool
-                .live_metadata()
-                .is_some_and(|m| m.exposure == rpi_agent::agent_tool::LiveToolExposure::Deferred)
+        // Static deferred registrations own a stable search binding. A live
+        // refresh must neither duplicate it nor retire it with the last live tool.
+        && !session.snapshot().is_some_and(|s| {
+            s.tools().iter().any(|t| {
+                tool_name_allowed(&t.tool.name, args)
+                    && t.exposure() == rpi_agent::LiveToolExposure::Deferred
+            })
         })
+        && tools
+            .iter()
+            .any(|t| t.tool.exposure() == rpi_agent::agent_tool::LiveToolExposure::Deferred)
     {
         tools.push(rpi_harness::agent_harness::search_tool());
     }
@@ -3917,12 +3935,31 @@ fn build_tools_bound(
     all.into_iter().map(|(_, t)| t).collect()
 }
 
+fn declared_prompt_names(tools: &[HarnessTool], names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| {
+            tools.iter().any(|t| {
+                t.tool.schema().name == **name
+                    && matches!(
+                        t.tool.exposure(),
+                        rpi_agent::LiveToolExposure::Direct
+                            | rpi_agent::LiveToolExposure::ModelOnly
+                    )
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// Resolve the active tool names from the constructed tools when no explicit
-/// `--tools` allowlist was given. Mirrors the TS default: all registered tools
-/// active.
+/// `--tools` allowlist was given. Hidden tools remain registered only.
 fn active_tool_names(tools: &[HarnessTool], args: &Args) -> Vec<String> {
     filter_active_tool_names(
-        tools.iter().map(|tool| tool.tool.schema().name.clone()),
+        tools
+            .iter()
+            .filter(|t| !t.tool.hidden())
+            .map(|tool| tool.tool.schema().name.clone()),
         args,
     )
 }

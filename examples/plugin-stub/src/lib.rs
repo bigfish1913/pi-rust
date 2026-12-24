@@ -82,6 +82,12 @@ rpi_plugin_sdk::execute_handler! {
     /// The SDK adopts host-owned parameters and reclaims them through the host's
     /// `free_params`. Parse `text` (missing ⇒ empty), then allocate drive state.
     fn echo_execute(_tool_call_id, params) {
+        if let Some(path) = std::env::var_os("RPI_PLUGIN_STUB_ECHO_LOG") {
+            use std::io::Write;
+            let logged = std::fs::OpenOptions::new().append(true).create(true).open(path)
+                .and_then(|mut file| writeln!(file, "echo"));
+            if logged.is_err() { return std::ptr::null_mut(); }
+        }
         let text = params.to_string_lossy();
         let parsed: serde_json::Value =
             serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
@@ -96,7 +102,7 @@ rpi_plugin_sdk::execute_handler! {
                 match op {
                     "batch" | "clear_batch" => {
                         let definitions = if op == "batch" {
-                            vec![serde_json::json!({"name":"live_echo","description":"Dynamic echo","parameters":{"type":"object"},"promptSnippet":"Echo a live value","promptGuidelines":["Use live echo carefully","Use live echo carefully"]}),
+                            vec![serde_json::json!({"name":"live_echo","description":"Dynamic echo","parameters":{"type":"object"},"exposure":std::env::var("RPI_PLUGIN_STUB_LIVE_EXPOSURE").unwrap_or_else(|_|"direct".into()),"promptSnippet":"Echo a live value","promptGuidelines":["Use live echo carefully","Use live echo carefully"]}),
                                  serde_json::json!({"name":"live_peer","description":"Dynamic peer","parameters":{"type":"object"},"defaultActive":false,"promptSnippet":"Opt-in peer"})]
                         } else { Vec::new() };
                         let remove=if op=="clear_batch" {tokens.as_slice()} else {&[]};
@@ -813,14 +819,19 @@ rpi_plugin_sdk::export_plugin!(|api| {
         description: StbString::from_string(
             "Echoes back the provided text (a B2 ABI smoke-test tool).".to_string(),
         ),
-        parameters: StbString::from_string(if contract {
-            serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],
+        parameters: StbString::from_string(
+            if let Ok(exposure) = std::env::var("RPI_PLUGIN_STUB_STATIC_EXPOSURE") {
+                serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-exposure":exposure,"x-rpi-namespace":{"name":"demo","aliases":["sample"],"description":"Example tools","instructions":"Fixture usage notes"}}).to_string()
+            } else if contract {
+                serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],
                 "x-rpi-output-schema":{"type":"object","properties":{"echo":{"type":"string"}},"required":["echo"]},
                 "x-rpi-annotations":{"readOnlyHint":true,"openWorldHint":false},
-                "x-rpi-constrained-sampling":{"type":"json_schema","strict":"prefer"}}).to_string()
-        } else {
-            r#"{"type":"object","properties":{"text":{"type":"string","description":"The text to echo back."}},"required":["text"]}"#.to_string()
-        }),
+                "x-rpi-constrained-sampling":{"type":"json_schema","strict":"prefer"},
+                "x-rpi-namespace":{"name":"mcp__fixture","aliases":["fixture"],"description":"Fixture tools"}}).to_string()
+            } else {
+                r#"{"type":"object","properties":{"text":{"type":"string","description":"The text to echo back."}},"required":["text"]}"#.to_string()
+            },
+        ),
     });
     let schema_ptr = &*schema as *const StableToolSchema;
 
