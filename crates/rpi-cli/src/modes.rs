@@ -850,19 +850,22 @@ where
             loop {
                 let received = tokio::select! {
                     _ = stop.cancelled() => {
-                        while let Ok(event) = execution_events.try_recv() {
-                            crate::rpc::execution::forward(&out, event, correlated_execution).await;
+                        while let Ok((event, presentation)) = execution_events.try_recv_with_presentation() {
+                            crate::rpc::execution::forward(&out, event, correlated_execution, presentation).await;
                         }
                         break;
                     }
-                    event = execution_events.recv() => event,
+                    event = execution_events.recv_with_presentation() => event,
                 };
-                let Some(event) = received else { break };
+                let Some((event, presentation)) = received else {
+                    break;
+                };
                 if reset_cache.swap(false, std::sync::atomic::Ordering::AcqRel) {
                     cache.reset();
                 }
                 let miss = crate::rpc::execution::cache_miss(&mut cache, &event);
-                crate::rpc::execution::forward(&out, event, correlated_execution).await;
+                crate::rpc::execution::forward(&out, event, correlated_execution, presentation)
+                    .await;
                 if let Some(miss) = miss {
                     write_line(&out, &miss).await;
                 }

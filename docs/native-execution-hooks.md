@@ -271,3 +271,61 @@ let the user review the updated list before trying again. Native `GetActiveTools
 with `includeMetadata` and `SetActiveTools` support the same revision. Older
 clients may omit it and keep the previous name-based behavior. The revision is
 not an authorization grant.
+
+## Declarative tool presentation
+
+A tool registration may include `x-rpi-renderer` in its parameter schema.
+Use the `renderer` field on a live batch definition. Supply at least one section.
+
+```json
+{
+  "renderShell": "self",
+  "renderCall": {"label": "Open document", "fields": ["name"]},
+  "renderResult": {"label": "Document opened", "fields": ["pages"]}
+}
+```
+
+`renderCall` selects top-level argument fields. `renderResult` selects fields
+from partial and final result `details`. Choose up to four non-sensitive fields
+per section. The host projects strings, numbers and booleans only, removes
+control characters and limits strings to 160 characters. Labels have a 96-byte
+limit. Unknown keys and invalid fields reject the registration. `renderShell`
+defaults to `default` (name first). `self` puts the section first and retains
+the actual tool name. Clients own the error indicator, raw content and controls.
+
+Live RPC execution events carry an optional `toolPresentation` object with
+`version: 1`, `slot`, `shell`, `label` and `fields`. The host checks the original
+registration before projecting. Calls recorded upstream and injected messages
+receive no local presentation. The provider schema, durable messages and
+approval payloads stay unchanged. Older clients and reopened history use
+the ordinary tool card. Run `scripts/native-tool-presentation-smoke.py` with
+the CLI and plugin-stub library to verify static and live tools in both RPC modes.
+
+`renderResult.blocks` can additionally project text, badges, progress, lists
+and tables from the same result `details`. For example, a registration can use
+
+```json
+{
+  "renderResult": {
+    "label": "File review",
+    "blocks": [
+      {"type": "badge", "field": "phase"},
+      {"type": "progress", "field": "percent"},
+      {"type": "text", "field": "summary"},
+      {"type": "list", "field": "warnings"},
+      {"type": "table", "field": "files", "columns": ["name", "lines"]}
+    ]
+  }
+}
+```
+
+Progress must be an integer from 0 to 100. A list selects scalar values and a
+table selects named scalar columns from an array of records. Each declaration
+supports up to six blocks, six columns and twelve rows per block. The host
+omits malformed or oversized blocks and limits the combined block payload to
+16 KiB. Clients should display text literally and keep original results and
+errors accessible. These display blocks cannot trigger client actions.
+
+Rust consumers can opt into `ExecutionReceiver::recv_with_presentation` and
+`try_recv_with_presentation` to receive the event and its optional metadata.
+The original receiver methods and `ExecutionEvent` variants are unchanged.

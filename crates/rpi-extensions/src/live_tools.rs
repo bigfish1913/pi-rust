@@ -1071,6 +1071,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn invalid_renderer_cannot_replace_or_attach_to_a_live_registration() {
+        use serde_json::json;
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("anchor")), [7]);
+        let publish = |remove: &[i32],
+                       parameters: serde_json::Value,
+                       renderer: serde_json::Value| {
+            let batch = json!({"remove":remove, "tools":[{"name":"report", "description":"report", "parameters":parameters, "renderer":renderer}]});
+            table.replace_batch(7, batch.to_string().as_bytes(), handle())
+        };
+        let valid = json!({"renderCall":{"label":"Report"}});
+        let token = publish(&[], json!({"type":"object"}), valid.clone());
+        assert!(token > 0);
+        let revision = table.revision();
+        for invalid in [
+            json!(null),
+            json!({"renderCall":{"label":"Report", "command":"untrusted"}}),
+        ] {
+            assert_eq!(
+                publish(&[token], json!({"type":"object"}), invalid),
+                REGISTER_TOOL_LIVE_INVALID_SCHEMA
+            );
+        }
+        assert_eq!(
+            publish(
+                &[token],
+                json!({"type":"object","x-rpi-renderer":valid}),
+                valid
+            ),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        assert_eq!(revision, table.revision());
+        assert!(table.admits(token));
+        let next = table.update(7, token, tool("report"));
+        assert!(next > token && !table.admits(token));
+        assert!(table.tools()[0].contract.renderer.is_none());
+    }
+
+    #[test]
     fn live_scheduling_is_validated_and_survives_schema_only_updates() {
         use rpi_agent::{AgentTool, ToolExecutionMode};
         let table = LiveToolTable::new();
