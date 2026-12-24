@@ -525,8 +525,9 @@ fn has_terminal_provider_code(error: &serde_json::Value) -> bool {
     })
 }
 
-fn wrapped_provider_error_json(text: &str) -> Option<serde_json::Value> {
-    // The envelope locates the JSON; its bracketed status is not a retry signal.
+/// Classify a gateway's `[provider/model] [status]: payload` envelope, or return
+/// `None` when `text` is not one.
+fn wrapped_provider_error_is_terminal(text: &str) -> Option<bool> {
     let (tag, rest) = text.strip_prefix('[')?.split_once("] [")?;
     let (provider, model) = tag.split_once('/')?;
     if provider.is_empty()
@@ -540,7 +541,16 @@ fn wrapped_provider_error_json(text: &str) -> Option<serde_json::Value> {
     }
     let (status, payload) = rest.split_once("]:")?;
     status.parse::<u16>().ok()?;
-    provider_error_json(payload)
+    // In the exact provider/model form, 401 and 403 are the upstream's own auth
+    // status, so they are terminal without a code. Any other status, or a model
+    // name with more segments, needs a terminal code in the payload.
+    let auth_status = !model.contains('/') && matches!(status, "401" | "403");
+    Some(
+        auth_status
+            || provider_error_json(payload)
+                .as_ref()
+                .is_some_and(has_terminal_provider_code),
+    )
 }
 
 fn is_terminal_provider_error(message: &str) -> bool {
@@ -576,9 +586,7 @@ fn is_terminal_provider_error(message: &str) -> bool {
         })
         .and_then(serde_json::Value::as_str)
         .unwrap_or(body);
-    wrapped_provider_error_json(inner)
-        .as_ref()
-        .is_some_and(has_terminal_provider_code)
+    wrapped_provider_error_is_terminal(inner).unwrap_or(false)
 }
 
 /// Classify provider HTTP statuses and typed SSE body read failures. Use
@@ -1330,9 +1338,45 @@ mod tests {
                 true,
             ),
             (
+                r#"http error 503: {"error":{"message":"[provider/model] [401]: upstream error"}}"#,
+                false,
+            ),
+            (
                 r#"http error 503: {"error":{"message":"[provider/model] [403]: upstream error"}}"#,
+                false,
+            ),
+            (
+                "http error 529: [provider/model] [401]: upstream error (reset after 40s)",
+                false,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[provider/model] [429]: upstream error"}}"#,
                 true,
             ),
+            (
+                r#"http error 503: {"error":{"message":"[provider/model] [503]: upstream error"}}"#,
+                true,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[provider/model] [529]: upstream error"}}"#,
+                true,
+            ),
+            (
+                "http error 503: [provider/vendor/model] [401]: upstream error",
+                true,
+            ),
+            ("http error 503: [worker] [401]: job failed", true),
+            ("http error 503: [/model] [401]: upstream error", true),
+            ("http error 503: [provider/] [401]: upstream error", true),
+            (
+                "http error 503: [provider/model name] [401]: upstream error",
+                true,
+            ),
+            (
+                "http error 503: unavailable; [provider/model] [401]: upstream error",
+                true,
+            ),
+            ("http error 503: [provider/model] [403] later", true),
             (
                 r#"http error 503: {"error":{"message":"[provider/model] [404]: model_not_found in diagnostics"}}"#,
                 true,
