@@ -1744,6 +1744,13 @@ impl AgentHarness {
         self.inner.lock().unwrap().compaction_model_overrides = overrides;
     }
 
+    /// Change the base compaction settings at runtime (`settings.json`
+    /// `compaction`). Per-model overrides still take precedence when resolving
+    /// the effective budget for the active model.
+    pub fn set_compaction_settings(&self, settings: crate::types::CompactionSettings) {
+        self.inner.lock().unwrap().compaction = settings;
+    }
+
     /// The run recovery repaired and that is waiting to be continued, if any.
     pub fn pending_resume(&self) -> Option<PendingResume> {
         self.inner

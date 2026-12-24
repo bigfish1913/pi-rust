@@ -1112,6 +1112,12 @@ where
             .unwrap()
             .remove("executionLifecycle");
     }
+    ready["compactionSettings"] = serde_json::json!({
+        "enabled": harness.compaction_settings().enabled,
+        "reserveTokens": harness.compaction_settings().reserve_tokens,
+        "keepRecentTokens": harness.compaction_settings().keep_recent_tokens,
+        "changes": "live-and-persisted"
+    });
     ready["durable"] =
         crate::native_durable::experimental_epoch::capabilities_for(harness, native_durable);
     ready["resourceState"] = serde_json::json!({
@@ -2527,6 +2533,21 @@ where
                 let result = rpc_set_active_tools(harness, &msg);
                 controller_selected_tools |= result.is_ok();
                 result
+            }
+            "set_compaction_settings" => {
+                if run_active.load(std::sync::atomic::Ordering::Acquire) {
+                    Err("cannot change compaction settings while a run or prompt validation is active".into())
+                } else {
+                    rpc_set_compaction_settings(harness, &msg)
+                }
+            }
+            "get_compaction_settings" => {
+                let settings = harness.compaction_settings();
+                Ok(serde_json::json!({
+                    "enabled": settings.enabled,
+                    "reserveTokens": settings.reserve_tokens,
+                    "keepRecentTokens": settings.keep_recent_tokens,
+                }))
             }
             "ping" => Ok(serde_json::json!({"pong": true})),
             other => Err(format!("unknown command type: {other}")),
@@ -4361,6 +4382,48 @@ pub(crate) async fn rpc_set_thinking_level(
         .await
         .map_err(|e| e.to_string())?;
     Ok(serde_json::json!({"thinkingLevel": level}))
+}
+
+/// Update auto-compaction settings live in the harness and persist them to
+/// `~/.rpi/agent/settings.json`. `reserveTokens` is the number of tokens kept
+/// free in the model context window; compaction triggers when usage exceeds
+/// `window - reserveTokens`. `keepRecentTokens` is the recent tail retained
+/// after a compaction summary.
+pub(crate) fn rpc_set_compaction_settings(
+    harness: &AgentHarness,
+    msg: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let enabled = msg
+        .get("enabled")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or("set_compaction_settings requires `enabled` (boolean)")?;
+    let reserve_tokens = msg
+        .get("reserveTokens")
+        .map(|value| {
+            value
+                .as_i64()
+                .filter(|&tokens| tokens >= 0)
+                .ok_or("reserveTokens must be a non-negative integer")
+        })
+        .transpose()?;
+    let keep_recent_tokens = msg
+        .get("keepRecentTokens")
+        .map(|value| {
+            value
+                .as_i64()
+                .filter(|&tokens| tokens >= 0)
+                .ok_or("keepRecentTokens must be a non-negative integer")
+        })
+        .transpose()?;
+    let mut settings = crate::settings::load_settings().map_err(|e| e.to_string())?;
+    let resolved =
+        settings.update_compaction_settings(enabled, reserve_tokens, keep_recent_tokens)?;
+    harness.set_compaction_settings(resolved);
+    Ok(serde_json::json!({
+        "enabled": resolved.enabled,
+        "reserveTokens": resolved.reserve_tokens,
+        "keepRecentTokens": resolved.keep_recent_tokens,
+    }))
 }
 
 pub(crate) fn expected_tool_revision(msg: &serde_json::Value) -> Result<Option<&str>, String> {
@@ -6530,6 +6593,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(task.await.unwrap(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_compaction_settings_change_is_live_and_persisted() {
+        use tokio::io::AsyncWriteExt;
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let prev = std::env::var_os(crate::config::CONFIG_DIR_ENV);
+        std::env::set_var(crate::config::CONFIG_DIR_ENV, tmp.path());
+        let (harness, _) = rpc_test_harness("unused", 0.0).await;
+        let (mut client, output, task) =
+            start_test_rpc(harness, rpi_extensions::UiDialogMailbox::new());
+        client
+            .write_all(
+                b"{\"type\":\"set_compaction_settings\",\"id\":1,\"enabled\":false,\"reserveTokens\":24000,\"keepRecentTokens\":12000}\n",
+            )
+            .await
+            .unwrap();
+        let response = output.wait_for(|message| message["id"] == 1).await;
+        assert_eq!(response["success"], true, "{response}");
+        assert_eq!(response["data"]["enabled"], false);
+        assert_eq!(response["data"]["reserveTokens"], 24_000);
+        assert_eq!(response["data"]["keepRecentTokens"], 12_000);
+        let persisted: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted["compaction"]["enabled"], false);
+        assert_eq!(persisted["compaction"]["reserveTokens"], 24_000);
+        client
+            .write_all(b"{\"type\":\"get_compaction_settings\",\"id\":2}\n")
+            .await
+            .unwrap();
+        let response = output.wait_for(|message| message["id"] == 2).await;
+        assert_eq!(response["data"]["reserveTokens"], 24_000);
+        assert_eq!(response["data"]["enabled"], false);
+        client
+            .write_all(b"{\"type\":\"stop\",\"id\":3}\n")
+            .await
+            .unwrap();
+        assert_eq!(task.await.unwrap(), 0);
+        match prev {
+            Some(value) => std::env::set_var(crate::config::CONFIG_DIR_ENV, value),
+            None => std::env::remove_var(crate::config::CONFIG_DIR_ENV),
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -328,6 +328,62 @@ impl Settings {
         settings
     }
 
+    /// Merge a live compaction-settings change into `~/.rpi/agent/settings.json`,
+    /// preserving unknown fields, and return the resulting effective settings.
+    /// `reserve_tokens` is the auto-compaction threshold measured as tokens left
+    /// unused in the model context window; `keep_recent_tokens` is the tail kept
+    /// after a summary. Both must be non-negative.
+    pub fn update_compaction_settings(
+        &mut self,
+        enabled: bool,
+        reserve_tokens: Option<i64>,
+        keep_recent_tokens: Option<i64>,
+    ) -> Result<rpi_harness::types::CompactionSettings, String> {
+        if reserve_tokens.is_some_and(|tokens| tokens < 0)
+            || keep_recent_tokens.is_some_and(|tokens| tokens < 0)
+        {
+            return Err("compaction token limits must be non-negative".into());
+        }
+        let path = config::settings_path().map_err(|e| e.to_string())?;
+        let mut raw = match std::fs::read_to_string(&path) {
+            Ok(text) => parse_settings_value(&text).map_err(|e| e.to_string())?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                serde_json::Value::Object(Default::default())
+            }
+            Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+        };
+        let obj = raw
+            .as_object_mut()
+            .ok_or("settings.json is not an object")?;
+        let compaction = obj
+            .entry("compaction")
+            .or_insert_with(|| serde_json::Value::Object(Default::default()));
+        let compaction = compaction
+            .as_object_mut()
+            .ok_or("settings.json compaction field is not an object")?;
+        compaction.insert("enabled".into(), serde_json::Value::Bool(enabled));
+        if let Some(tokens) = reserve_tokens {
+            compaction.insert("reserveTokens".into(), serde_json::Value::from(tokens));
+        }
+        if let Some(tokens) = keep_recent_tokens {
+            compaction.insert("keepRecentTokens".into(), serde_json::Value::from(tokens));
+        }
+        let existing = self.compaction.get_or_insert_with(CompactionSettingsJson::default);
+        existing.enabled = Some(enabled);
+        if let Some(tokens) = reserve_tokens {
+            existing.reserve_tokens = Some(tokens);
+        }
+        if let Some(tokens) = keep_recent_tokens {
+            existing.keep_recent_tokens = Some(tokens);
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let text = serde_json::to_string_pretty(&raw).map_err(|e| e.to_string())?;
+        config::atomic_write(&path, text.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(self.compaction_settings())
+    }
+
     /// Per-model compaction overrides parsed from `compaction.modelOverrides`,
     /// keyed by exact `"provider/modelId"` strings.
     ///
@@ -1148,6 +1204,46 @@ mod scoped_tests {
             Some("http://127.0.0.1:8888")
         );
         assert_eq!(Settings::default().http_proxy, None);
+    }
+
+    #[test]
+    fn update_compaction_settings_preserves_unknown_fields_and_rejects_negatives() {
+        let (_tmp, _guard) = with_temp_env();
+        let path = config::settings_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{
+                "lastChangelogVersion": "1.0.0",
+                "compaction": { "modelOverrides": { "openai/gpt-5": { "reserveTokens": 4000 } } }
+            }"#,
+        )
+        .unwrap();
+
+        let mut settings = load_settings().unwrap();
+        let resolved = settings
+            .update_compaction_settings(false, Some(24_000), Some(12_000))
+            .unwrap();
+        assert!(!resolved.enabled);
+        assert_eq!(resolved.reserve_tokens, 24_000);
+        assert_eq!(resolved.keep_recent_tokens, 12_000);
+        assert_eq!(load_settings().unwrap().compaction_settings(), resolved);
+        assert_eq!(
+            load_settings().unwrap().compaction_model_overrides().len(),
+            1
+        );
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["lastChangelogVersion"], "1.0.0");
+        assert!(raw["compaction"]["modelOverrides"].is_object());
+
+        assert!(settings
+            .update_compaction_settings(true, Some(-1), None)
+            .is_err());
+        assert!(settings
+            .update_compaction_settings(true, None, Some(-1))
+            .is_err());
+        assert_eq!(load_settings().unwrap().compaction_settings(), resolved);
     }
 
     #[test]
