@@ -1142,7 +1142,7 @@ impl ExtensionRegistry {
         }
         RegistrySnapshot {
             live_commands: Default::default(),
-            live_provider_catalogs: std::sync::OnceLock::new(),
+            live_provider_catalogs: std::sync::RwLock::new(Vec::new()),
             tools: self.tools.clone(),
             commands: self.commands.clone(),
             flags: self.flags.clone(),
@@ -1340,7 +1340,7 @@ pub struct RegistrySnapshot {
     pub(crate) live_commands: Arc<crate::live_commands::Table>,
     pub(crate) outcome_grants: std::sync::OnceLock<crate::execution_hook::OutcomeGrants>,
     live_provider_catalogs:
-        std::sync::OnceLock<Arc<crate::live_provider_catalog::LiveProviderCatalogTable>>,
+        std::sync::RwLock<Vec<Arc<crate::live_provider_catalog::LiveProviderCatalogTable>>>,
     tools: Vec<ExtensionTool>,
     commands: Vec<RegisteredCommand>,
     flags: Vec<RegisteredFlag>,
@@ -1506,12 +1506,19 @@ impl RegistrySnapshot {
         &self,
         table: Arc<crate::live_provider_catalog::LiveProviderCatalogTable>,
     ) {
-        let _ = self.live_provider_catalogs.set(table);
+        self.live_provider_catalogs
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(table);
     }
 
     /// Effective manifest after applying any owner-published live catalog.
     pub fn effective_provider_manifest(&self, id: &str) -> Option<ProviderManifest> {
-        if let Some(table) = self.live_provider_catalogs.get() {
+        let tables = self
+            .live_provider_catalogs
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        for table in tables.iter() {
             if let Some(manifest) = table.manifest(id) {
                 return Some(manifest);
             }
