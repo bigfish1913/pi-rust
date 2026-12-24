@@ -3,6 +3,68 @@ use rpi_ai::providers::faux::{FauxProvider, FauxScript};
 use rpi_harness::types::AgentHarnessOptions;
 use serde_json::json;
 
+#[tokio::test]
+async fn combined_model_and_thinking_request_applies_both_or_neither() {
+    let provider = FauxProvider::new(FauxScript::new());
+    let mut original = provider.default_model().clone();
+    original.id = "original".into();
+    original.reasoning = true;
+    let mut candidate = original.clone();
+    candidate.id = "candidate".into();
+    candidate.supported_thinking_levels = Some(vec![ThinkingLevel::parse("turbo").unwrap()]);
+    let harness = AgentHarness::create(AgentHarnessOptions {
+        model: original.clone(),
+        models: vec![provider],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let (host, cell) = HarnessActionHost::new_empty(
+        vec![original, candidate],
+        std::env::temp_dir(),
+        Handle::current(),
+        BTreeMap::new(),
+        rpi_extensions::ToolCallContext::default(),
+    );
+    HarnessActionHost::set_harness(&cell, Arc::new(harness.clone()));
+    let lane = harness.lane("main");
+    lane.set_thinking_level(ThinkingLevel::Low).await.unwrap();
+
+    for (request, expected) in [
+        (
+            json!({"model": "missing", "level": "low"}),
+            "not in catalog",
+        ),
+        // Supported by the current model, not by the requested one.
+        (
+            json!({"model": "candidate", "level": "high"}),
+            "unsupported",
+        ),
+        (
+            json!({"model": "candidate", "level": "two words"}),
+            "invalid",
+        ),
+        (json!({"model": "candidate"}), "`level`"),
+        (json!({"level": "low"}), "`model`"),
+    ] {
+        let error = host
+            .set_model(json!({ "modelAndThinking": request }))
+            .await
+            .unwrap_err();
+        assert!(error.contains(expected), "{request}: {error}");
+        assert_eq!(lane.get_model().await.unwrap().id, "original");
+        assert_eq!(lane.get_thinking_level().await.unwrap(), ThinkingLevel::Low);
+    }
+
+    let result = host
+        .set_model(json!({"modelAndThinking": {"model": "candidate", "level": "turbo"}}))
+        .await
+        .unwrap();
+    assert_eq!(result["model"], "candidate");
+    assert_eq!(lane.get_model().await.unwrap().id, "candidate");
+    assert_eq!(lane.get_thinking_level().await.unwrap().as_str(), "turbo");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_reverse_bindings_fail_closed_but_still_reclaim_their_children() {
     let (host, cell) = HarnessActionHost::new_empty(
