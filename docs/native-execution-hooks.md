@@ -374,3 +374,19 @@ They override any values for those fields in the model's sampling parameters.
 These preferences control request hints. A remote service determines actual
 retention and cache hits. `scripts/native-cache-controls-smoke.py` checks the
 read-only plugin projection and the outbound shapes with three loopback APIs.
+
+## Context overflow recovery
+
+The host classifies explicit provider capacity errors and compatible `length`
+or silent context overflow responses separately from rate limits, quota and
+extension policy failures. When compaction is enabled and the completed
+assistant has no pending tool calls, the host persists the failed assistant
+attempt, writes one durable compaction entry, rebuilds the branch context and
+retries the provider request once. The failed response is excluded from the
+retry context. A second overflow ends the run without another retry.
+
+The recovery is bound to the current session generation and leaf. A reload,
+cancellation, concurrent write or durable validation failure stops recovery.
+Tool batches are never replayed by this path. A response with unfinished tool
+calls is left to the ordinary failure and recovery machinery. `none` or a
+non-capacity provider error does not trigger this recovery.

@@ -32,6 +32,7 @@
 //! rejections are `Result<T, HarnessError>`.
 
 mod discovery;
+mod overflow;
 pub use discovery::{search_tool, SEARCH_NAME};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5958,6 +5959,7 @@ impl AgentHarness {
             return Ok(RunResult { run_id, outcome });
         }
 
+        let compacted_this_run = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Pre-run compaction evaluation. Build the same context that the run
         // will use, but retain it when no compaction is needed. The old path
         // loaded and projected the complete branch here and then rebuilt it
@@ -6031,6 +6033,7 @@ impl AgentHarness {
                                     )
                                     .await?;
                                 compaction_applied = true;
+                                compacted_this_run.store(true, Ordering::Release);
                             }
                             Err(e) => {
                                 let mut outcome = HarnessRunOutcome::Failed {
@@ -6152,6 +6155,7 @@ impl AgentHarness {
 
         let retry_policy = snap.retry.clone();
         let mut retry_attempt = 0u32;
+        let mut overflow_retried = false;
         // Commit-on-settle: persist an assistant message carrying tool calls as
         // soon as it is final, so the tools it calls can be recorded before they
         // run (`tool_started` requires the assistant entry to exist).
@@ -6262,6 +6266,7 @@ impl AgentHarness {
                     .cloned();
                 let compaction_signal = signal.clone();
                 let compaction_run_id = run_id.clone();
+                let compacted = Arc::clone(&compacted_this_run);
                 let compaction_error = Arc::clone(&context_write_error);
                 let rejection = Arc::clone(&summary_rejection);
                 if enabled && model.context_window > 0 && provider.is_some() {
@@ -6280,6 +6285,7 @@ impl AgentHarness {
                         let compaction_run_id = compaction_run_id.clone();
                         let compaction_error = Arc::clone(&compaction_error);
                         let rejection=Arc::clone(&rejection);
+                        let compacted = Arc::clone(&compacted);
                         let context = ctx.context.clone();
                         let new_messages_len = ctx.new_messages.len();
                         Box::pin(async move {
@@ -6315,6 +6321,7 @@ impl AgentHarness {
                             // context over the threshold.
                             if harness.persist_compaction_entry(&compaction_run_id, &result, CompactionReason::Threshold).await.is_err() { return None; }
                             cut.store(new_messages_len, Ordering::Release);
+                            compacted.store(true, Ordering::Release);
                             let mut messages = Vec::with_capacity(result.retained_tail.len() + 1);
                             messages.push(create_context_compaction_summary(&result.summary, result.tokens_before, 0, result.retained_tail.len()));
                             messages.extend(result.retained_tail);
@@ -6505,6 +6512,54 @@ impl AgentHarness {
             self.close_active_prompt_attempt(&run_id).await;
             if let Some(error) = settle_state.identity_error() {
                 return Err(HarnessError::io(error));
+            }
+            if snap.compaction.enabled
+                && !from_assistant
+                && !signal.is_cancelled()
+                && !overflow_retried
+            {
+                if let Ok(messages) = &attempt_result {
+                    if let Some(AgentMessage::Assistant(assistant)) = messages.last() {
+                        let has_tool_call = assistant
+                            .content
+                            .iter()
+                            .any(|b| matches!(b, Content::ToolCall(_)));
+                        let can_recover =
+                            rpi_ai::overflow::needs_compaction(assistant, &snap.model)
+                                && !has_tool_call
+                                && (assistant.stop_reason != StopReason::Stop
+                                    || !compacted_this_run.load(Ordering::Acquire));
+                        if can_recover {
+                            let cut = post_compaction_cut
+                                .load(Ordering::Acquire)
+                                .min(messages.len());
+                            self.persist_new_messages(&messages[cut..], cut, &settle_state)
+                                .await?;
+                            settle_state
+                                .release_pending_agent_end(frame_recorder.as_ref())
+                                .await;
+                            if let Some(id) =
+                                settle_state.entry_at(messages.len().saturating_sub(1))
+                            {
+                                if self.recover_overflow(&run_id, &id, &signal).await? {
+                                    overflow_retried = true;
+                                    settle_state.set_attempt(retry_attempt);
+                                    post_compaction_cut.store(0, Ordering::Release);
+                                    agent_context.messages =
+                                        if build_opts.entry_transforms.is_empty()
+                                            && build_opts.entry_projectors.is_empty()
+                                        {
+                                            self.branch_context_default().await?.messages
+                                        } else {
+                                            let path = self.branch_path_oldest_first(None).await?;
+                                            build_session_context_owned(path, &build_opts).messages
+                                        };
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let retry_error = attempt_result
                 .as_ref()
