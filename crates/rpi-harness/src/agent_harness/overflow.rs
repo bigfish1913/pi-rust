@@ -23,7 +23,13 @@ impl AgentHarness {
         {
             return Ok(false);
         }
-        path.pop();
+        if last
+            .message
+            .as_assistant()
+            .is_some_and(|assistant| assistant.stop_reason != StopReason::Stop)
+        {
+            path.pop();
+        }
         let Ok(Some(prep)) = prepare_compaction(&path, snap.compaction) else {
             return Ok(false);
         };

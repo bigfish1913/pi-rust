@@ -6542,6 +6542,9 @@ impl AgentHarness {
                                 settle_state.entry_at(messages.len().saturating_sub(1))
                             {
                                 if self.recover_overflow(&run_id, &id, &signal).await? {
+                                    if assistant.stop_reason == StopReason::Stop {
+                                        break attempt_result;
+                                    }
                                     overflow_retried = true;
                                     settle_state.set_attempt(retry_attempt);
                                     post_compaction_cut.store(0, Ordering::Release);
