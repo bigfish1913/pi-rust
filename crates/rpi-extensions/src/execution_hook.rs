@@ -7,6 +7,10 @@ use serde_json::{json, Value};
 use std::{ffi::c_void, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+mod tool_hooks;
+pub use tool_hooks::ToolOutcomeGrant;
+pub(crate) use tool_hooks::{InputEditGrants, OutcomeGrants, ToolHook};
+
 fn source_name(kind: &str) -> Option<&str> {
     kind.strip_prefix("context_source:").filter(|s| {
         !s.is_empty()
@@ -31,6 +35,19 @@ pub(crate) extern "C" fn register(
         }
         // SAFETY: registration lends a valid UTF-8 name for this call.
         let kind = unsafe { kind.as_str() };
+        if matches!(
+            kind,
+            "prepare_arguments" | "tool_outcome" | "message_end_input"
+        ) {
+            return tool_hooks::register(
+                kind,
+                JsonTransformHandler {
+                    handler,
+                    plugin_free_string,
+                    user_data,
+                },
+            );
+        }
         if !matches!(
             kind,
             "before_input"
@@ -82,9 +99,15 @@ impl RegistrySnapshot {
     }
 
     pub fn has_execution_hook(&self, kind: &str) -> bool {
-        self.execution_hooks
-            .iter()
-            .any(|(name, _)| matches_kind(name, kind))
+        match kind {
+            "prepare_arguments" => self.tool_hooks.iter().any(|h| h.kind == kind),
+            "tool_outcome" => self.outcome_grants.get().is_some_and(|g| !g.is_empty()),
+            "message_end_input" => self.input_edit_grants.get().is_some_and(|g| !g.is_empty()),
+            _ => self
+                .execution_hooks
+                .iter()
+                .any(|(name, _)| matches_kind(name, kind)),
+        }
     }
 }
 
@@ -134,6 +157,9 @@ pub(crate) async fn apply(
     if !event.is_object() {
         return Err("invalid operation payload".into());
     }
+    if !tool_hooks::matches(&snapshot, kind, &event) {
+        return Ok(None);
+    }
     event["kind"] = json!(kind);
     let cancel = signal.child_token();
     let worker_cancel = cancel.clone();
@@ -144,9 +170,16 @@ pub(crate) async fn apply(
     let slot = SLOTS
         .try_acquire()
         .map_err(|_| "execution hook capacity exhausted")?;
+    let binding = tool_hooks::binding(&snapshot, kind);
     let task = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let _keepalive = keepalive;
+        if matches!(
+            kind,
+            "prepare_arguments" | "tool_outcome" | "message_end_input"
+        ) {
+            return tool_hooks::apply(&snapshot, &worker_cancel, kind, event, binding);
+        }
         let mut changed = false;
         let mut contributions = Vec::new();
         let mut total = 0usize;

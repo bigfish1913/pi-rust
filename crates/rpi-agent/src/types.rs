@@ -41,6 +41,9 @@ pub enum QueueMode {
 #[serde(rename_all = "camelCase")]
 pub struct AgentToolResult {
     pub content: Vec<TextContentOrImage>,
+    /// Machine-readable output. Omission and an explicit JSON null are distinct.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured_content: Option<serde_json::Value>,
     pub details: serde_json::Value,
     pub usage: Option<Usage>,
     pub added_tool_names: Vec<String>,
@@ -70,6 +73,7 @@ impl AgentToolResult {
     pub fn text(message: impl Into<String>) -> Self {
         Self {
             content: vec![TextContentOrImage::text(message)],
+            structured_content: None,
             details: serde_json::Value::Null,
             usage: None,
             added_tool_names: Vec::new(),
@@ -129,6 +133,8 @@ pub struct BeforeToolCallResult {
 #[derive(Debug, Clone, Default)]
 pub struct AfterToolCallResult {
     pub content: Option<Vec<TextContentOrImage>>,
+    /// Replacing content clears the previous output unless this is also supplied.
+    pub structured_content: Option<serde_json::Value>,
     pub details: Option<serde_json::Value>,
     pub is_error: Option<bool>,
     pub usage: Option<Usage>,
@@ -344,6 +350,7 @@ mod result_codec_tests {
                 data: "AAEC+/==".into(),
                 mime_type: "image/png".into(),
             })],
+            structured_content: Some(serde_json::Value::Null),
             details: details.clone(),
             usage: Some(usage),
             added_tool_names: vec!["read".into(), "read".into(), "写".into()],
@@ -353,7 +360,7 @@ mod result_codec_tests {
             serde_json::to_value(&result).unwrap(),
             json!({
                 "content":[{"type":"image", "data":"AAEC+/==", "mimeType":"image/png"}],
-                "details":details,
+                "structuredContent":null, "details":details,
                 "usage":{"input":7,"output":3,"cacheRead":2,"cacheWrite":4,
                     "cacheWrite1h":1,"reasoning":2,"totalTokens":16,
                     "cost":{"input":0.5,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.75}},

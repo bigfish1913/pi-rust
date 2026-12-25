@@ -341,6 +341,10 @@ fn agent_tool_result_to_json(result: &rpi_agent::types::AgentToolResult) -> Stri
         }
     }
     txt.push(']');
+    if let Some(output) = &result.structured_content {
+        txt.push_str(",\"structuredContent\":");
+        txt.push_str(&output.to_string());
+    }
     txt.push_str(",\"details\":");
     txt.push_str(&serde_json::to_string(&result.details).unwrap_or_else(|_| "null".into()));
     txt.push_str(",\"terminate\":");

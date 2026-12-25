@@ -109,6 +109,13 @@ pub enum RemoteEvent {
         /// Convenience mirror of the appended text for text/thinking deltas.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delta: Option<String>,
+        /// Cumulative provider-reported output tokens for this stream, when available.
+        #[serde(
+            rename = "outputTokens",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        output_tokens: Option<u64>,
     },
     ToolExecutionStart {
         #[serde(rename = "toolCallId")]
@@ -216,23 +223,29 @@ impl RemoteEvent {
                 message,
                 assistant_message_event,
             } => {
-                let (content_index, delta) = match assistant_message_event.as_ref() {
+                let (content_index, delta, output_tokens) = match assistant_message_event.as_ref() {
                     AssistantMessageEvent::TextDelta {
                         content_index,
                         delta,
-                        ..
+                        partial,
                     }
                     | AssistantMessageEvent::ThinkingDelta {
                         content_index,
                         delta,
-                        ..
+                        partial,
                     }
                     | AssistantMessageEvent::ToolCallDelta {
                         content_index,
                         delta,
-                        ..
-                    } => (Some(*content_index as u64), Some(delta.clone())),
-                    _ => (None, None),
+                        partial,
+                    } => (
+                        Some(*content_index as u64),
+                        Some(delta.clone()),
+                        u64::try_from(partial.usage.output)
+                            .ok()
+                            .filter(|tokens| *tokens > 0),
+                    ),
+                    _ => (None, None, None),
                 };
                 RemoteEvent::MessageUpdate {
                     message_id: message_id.clone(),
@@ -244,6 +257,7 @@ impl RemoteEvent {
                     event_type: assistant_message_event.type_tag().to_string(),
                     content_index,
                     delta,
+                    output_tokens,
                 }
             }
             AgentEvent::ToolExecutionStart {
@@ -437,6 +451,7 @@ mod tests {
             ],
             details: serde_json::json!({"runtimeKey":"business", "runtimeHandle":{"id":7},
                 "__rpi":{"owner":"customer"}, "__rpiRuntimeKey":"unchanged"}),
+            structured_content: Some(serde_json::json!({"ids":[1,2]})),
             usage: Some(rpi_ai::types::Usage::zero()),
             added_tool_names: vec!["read".into(), "read".into()],
             terminate: true,
@@ -476,11 +491,13 @@ mod tests {
         let wire = serde_json::to_value(RemoteEvent::from_agent_event(&event)).unwrap();
         assert_eq!(wire["type"], "tool_execution_end");
         assert_eq!(wire["result"], expected);
+        assert_eq!(wire["result"]["structuredContent"]["ids"][0], 1);
         assert!(wire["result"]["content"][0]["textSignature"].is_string());
         assert_eq!(wire["isError"], true);
         assert!(wire["result"].get("isError").is_none());
         let plain = tool_result_json(&AgentToolResult::text("unsigned"));
         assert!(plain["content"][0].get("textSignature").is_none());
+        assert!(plain.get("structuredContent").is_none());
         assert!(plain["usage"].is_null());
     }
 
@@ -646,6 +663,7 @@ mod tests {
                 event_type: "text_delta".into(),
                 content_index: Some(0),
                 delta: Some("hi".into()),
+                output_tokens: None,
             },
             RemoteEvent::ToolExecutionEnd {
                 tool_call_id: "c1".into(),

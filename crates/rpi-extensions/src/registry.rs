@@ -85,20 +85,131 @@ impl ToolPromptMetadata {
 /// derives because [`Tool`] is `Clone` and [`PluginToolHandle`] is `Copy`.
 #[derive(Clone)]
 pub struct ExtensionTool {
-    /// The provider-facing tool definition (name/description/parameters).
+    /// The registered definition, including host-only schema keywords.
     pub tool: Tool,
     /// Optional prompt contributions owned by the same registration as the tool.
     pub prompt: ToolPromptMetadata,
     pub(crate) handle: PluginToolHandle,
+    pub(crate) contract: ToolContract,
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct ToolContract {
+    pub renderer: Option<rpi_agent::presentation::ToolRenderer>,
+    pub execution_mode: Option<rpi_agent::ToolExecutionMode>,
+    pub default_active: Option<bool>,
+    pub output: Option<rpi_ai::schema::ToolOutputSchema>,
+    pub annotations: Option<rpi_agent::agent_tool::ToolAnnotations>,
+    pub sampling: Option<rpi_ai::types::ConstrainedSamplingConfig>,
+    pub exposure: rpi_agent::agent_tool::LiveToolExposure,
+    pub namespace: Option<rpi_agent::agent_tool::ToolNamespace>,
+}
+
+impl ToolContract {
+    pub(crate) fn parse(tool: &Tool) -> Result<Self, rpi_ai::AiError> {
+        use rpi_ai::types::ConstrainedSamplingConfig;
+        use rpi_plugin_sdk::{TOOL_ANNOTATIONS_KEY, TOOL_OUTPUT_SCHEMA_KEY, TOOL_SAMPLING_KEY};
+        let parameters = tool.parameters.as_value();
+        let invalid = || rpi_ai::AiError::Schema {
+            message: "invalid native tool metadata".into(),
+        };
+        let output = parameters
+            .get(TOOL_OUTPUT_SCHEMA_KEY)
+            .cloned()
+            .map(rpi_ai::schema::ToolOutputSchema::compile)
+            .transpose()?;
+        let annotations = parameters
+            .get(TOOL_ANNOTATIONS_KEY)
+            .map(|v| {
+                if !v
+                    .as_object()
+                    .is_some_and(|fields| fields.values().all(serde_json::Value::is_boolean))
+                {
+                    return Err(invalid());
+                }
+                serde_json::from_value(v.clone()).map_err(|_| invalid())
+            })
+            .transpose()?;
+        let namespace = parameters
+            .get("x-rpi-namespace")
+            .cloned()
+            .map(|value| {
+                let namespace: rpi_agent::agent_tool::ToolNamespace =
+                    serde_json::from_value(value).map_err(|_| invalid())?;
+                namespace.validate().map_err(|_| invalid())?;
+                Ok(namespace)
+            })
+            .transpose()?;
+        let renderer = parameters
+            .get(rpi_plugin_sdk::TOOL_RENDERER_KEY)
+            .map(|v| rpi_agent::presentation::ToolRenderer::parse(v).ok_or_else(invalid))
+            .transpose()?;
+        let execution_mode = parameters
+            .get(rpi_plugin_sdk::TOOL_EXECUTION_MODE_KEY)
+            .map(|mode| match mode.as_str() {
+                Some("sequential") => Ok(rpi_agent::ToolExecutionMode::Sequential),
+                Some("parallel") => Ok(rpi_agent::ToolExecutionMode::Parallel),
+                _ => Err(invalid()),
+            })
+            .transpose()?;
+        let default_active = parameters
+            .get(rpi_plugin_sdk::TOOL_DEFAULT_ACTIVE_KEY)
+            .map(|v| v.as_bool().ok_or_else(invalid))
+            .transpose()?;
+        let exposure = parameters
+            .get("x-rpi-exposure")
+            .cloned()
+            .map(|value| serde_json::from_value(value).map_err(|_| invalid()))
+            .transpose()?
+            .unwrap_or_default();
+        let sampling = match parameters.get(TOOL_SAMPLING_KEY) {
+            None => tool.constrained_sampling.clone(),
+            Some(serde_json::Value::Bool(false)) => None,
+            Some(value) => {
+                let config: ConstrainedSamplingConfig =
+                    serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+                if value.as_object().is_none_or(|fields| fields.len() != 2)
+                    || matches!(&config, ConstrainedSamplingConfig::Grammar{variants} if variants.is_empty() || variants.values().any(|s|s.trim().is_empty()))
+                {
+                    return Err(invalid());
+                }
+                Some(config)
+            }
+        };
+        Ok(Self {
+            renderer,
+            execution_mode,
+            default_active,
+            output,
+            annotations,
+            sampling,
+            exposure,
+            namespace,
+        })
+    }
 }
 
 impl ExtensionTool {
+    /// Static exposure, after validating and splitting the native schema.
+    pub fn exposure(&self) -> rpi_agent::LiveToolExposure {
+        self.contract.exposure
+    }
+
     pub fn new(tool: Tool, handle: PluginToolHandle) -> Self {
         Self {
             tool,
             prompt: ToolPromptMetadata::default(),
             handle,
+            contract: ToolContract::default(),
         }
+    }
+
+    pub(crate) fn try_new(tool: Tool, handle: PluginToolHandle) -> Result<Self, rpi_ai::AiError> {
+        let contract = ToolContract::parse(&tool)?;
+        Ok(Self {
+            contract,
+            ..Self::new(tool, handle)
+        })
     }
 
     /// Pass this opaque binding and the session keepalive to the adapter.
@@ -470,6 +581,7 @@ pub struct ExtensionRegistry {
     before_agent_start: Vec<BeforeAgentStartHandler>,
     before_provider_headers: Vec<BeforeProviderHeadersHandler>,
     pub(crate) execution_hooks: Vec<(String, JsonTransformHandler)>,
+    pub(crate) tool_hooks: Vec<crate::execution_hook::ToolHook>,
     /// `tool_result` transforms, chained in registration order.
     tool_result: Vec<ToolResultHandler>,
     /// Autocomplete providers registered by plugins (pi's
@@ -536,6 +648,7 @@ impl ExtensionRegistry {
             before_agent_start: Vec::new(),
             before_provider_headers: Vec::new(),
             execution_hooks: Vec::new(),
+            tool_hooks: Vec::new(),
             tool_result: Vec::new(),
             autocomplete: Vec::new(),
             argument_suggesters: Vec::new(),
@@ -555,10 +668,18 @@ impl ExtensionRegistry {
         &self.tools
     }
 
-    /// Register a tool. Returns `true` if a **prior** tool of the same name was
-    /// kept (first-wins: the new one is dropped). Returns `false` on insert.
+    /// Returns `false` when inserted. Duplicate names and invalid output
+    /// schemas leave the existing registry unchanged and return `true`.
     pub fn register_tool(&mut self, tool: Tool, handle: PluginToolHandle) -> bool {
-        if self.tools.iter().any(|t| t.tool.name == tool.name) {
+        ExtensionTool::try_new(tool, handle).map_or(true, |tool| self.register_definition(tool))
+    }
+
+    pub(crate) fn register_definition(&mut self, tool: ExtensionTool) -> bool {
+        if self
+            .tools
+            .iter()
+            .any(|existing| existing.tool.name == tool.tool.name)
+        {
             // First-wins: keep the prior, drop the new handle. We must destroy
             // the dropped handle's allocation? No — `handle` is just fn pointers
             // + a FreeStringFn (all Copy, no allocation). Dropping it is a no-op.
@@ -567,7 +688,7 @@ impl ExtensionRegistry {
             // registration, so nothing to free.
             return true;
         }
-        self.tools.push(ExtensionTool::new(tool, handle));
+        self.tools.push(tool);
         false
     }
 
@@ -1021,6 +1142,9 @@ impl ExtensionRegistry {
             before_agent_start: self.before_agent_start.clone(),
             before_provider_headers: self.before_provider_headers.clone(),
             execution_hooks: self.execution_hooks.clone(),
+            tool_hooks: self.tool_hooks.clone(),
+            outcome_grants: Default::default(),
+            input_edit_grants: Default::default(),
             tool_result: self.tool_result.clone(),
             autocomplete: self.autocomplete.clone(),
             argument_suggesters: self.argument_suggesters.clone(),
@@ -1112,6 +1236,7 @@ impl ExtensionRegistry {
         self.before_provider_headers
             .append(&mut other.before_provider_headers);
         self.execution_hooks.append(&mut other.execution_hooks);
+        self.tool_hooks.append(&mut other.tool_hooks);
         self.plugin_events.append(&mut other.plugin_events);
         self.live_command_handlers += other.live_command_handlers;
         self.services.append(&mut other.services);
@@ -1198,6 +1323,8 @@ impl ExtensionRegistry {
 /// registry (on session swap) invalidates this snapshot too.
 pub struct RegistrySnapshot {
     pub(crate) live_commands: Arc<crate::live_commands::Table>,
+    pub(crate) outcome_grants: std::sync::OnceLock<crate::execution_hook::OutcomeGrants>,
+    pub(crate) input_edit_grants: std::sync::OnceLock<crate::execution_hook::InputEditGrants>,
     tools: Vec<ExtensionTool>,
     commands: Vec<RegisteredCommand>,
     flags: Vec<RegisteredFlag>,
@@ -1207,6 +1334,7 @@ pub struct RegistrySnapshot {
     before_agent_start: Vec<BeforeAgentStartHandler>,
     before_provider_headers: Vec<BeforeProviderHeadersHandler>,
     pub(crate) execution_hooks: Vec<(String, JsonTransformHandler)>,
+    pub(crate) tool_hooks: Vec<crate::execution_hook::ToolHook>,
     tool_result: Vec<ToolResultHandler>,
     autocomplete: Vec<RegisteredAutocompleteProvider>,
     argument_suggesters: Vec<ArgumentSuggester>,
@@ -1438,6 +1566,33 @@ fn _ensure_handler_accessor_used(snap: &RegistrySnapshot) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_contract_parses_exposure_and_rejects_unknown_modes() {
+        let mut tool = Tool {
+            name: "hidden".into(),
+            description: "test".into(),
+            parameters: rpi_ai::types::Schema::new(
+                serde_json::json!({"type":"object","x-rpi-exposure":"hidden"}),
+            ),
+            constrained_sampling: None,
+        };
+        assert_eq!(
+            ToolContract::parse(&tool).unwrap().exposure,
+            rpi_agent::agent_tool::LiveToolExposure::Hidden
+        );
+        tool.parameters = rpi_ai::types::Schema::new(
+            serde_json::json!({"type":"object","x-rpi-exposure":"model-only"}),
+        );
+        assert_eq!(
+            ToolContract::parse(&tool).unwrap().exposure,
+            rpi_agent::agent_tool::LiveToolExposure::ModelOnly
+        );
+        tool.parameters = rpi_ai::types::Schema::new(
+            serde_json::json!({"type":"object","x-rpi-exposure":"unknown"}),
+        );
+        assert!(ToolContract::parse(&tool).is_err());
+    }
 
     #[test]
     fn shortcuts_first_wins_and_merge() {

@@ -525,8 +525,16 @@ fn has_terminal_provider_code(error: &serde_json::Value) -> bool {
     })
 }
 
-fn wrapped_provider_error_json(text: &str) -> Option<serde_json::Value> {
-    // The envelope locates the JSON; its bracketed status is not a retry signal.
+struct WrappedProviderError {
+    status: u16,
+    /// Exactly two non-empty tag segments: `[provider/model]`.
+    exact_provider_model: bool,
+    json: Option<serde_json::Value>,
+}
+
+fn wrapped_provider_error(text: &str) -> Option<WrappedProviderError> {
+    // The envelope locates the payload; its bracketed status is not a general
+    // retry signal.
     let (tag, rest) = text.strip_prefix('[')?.split_once("] [")?;
     let (provider, model) = tag.split_once('/')?;
     if provider.is_empty()
@@ -539,8 +547,12 @@ fn wrapped_provider_error_json(text: &str) -> Option<serde_json::Value> {
         return None;
     }
     let (status, payload) = rest.split_once("]:")?;
-    status.parse::<u16>().ok()?;
-    provider_error_json(payload)
+    let status = status.parse::<u16>().ok()?;
+    Some(WrappedProviderError {
+        status,
+        exact_provider_model: !model.contains('/'),
+        json: provider_error_json(payload),
+    })
 }
 
 fn is_terminal_provider_error(message: &str) -> bool {
@@ -576,15 +588,25 @@ fn is_terminal_provider_error(message: &str) -> bool {
         })
         .and_then(serde_json::Value::as_str)
         .unwrap_or(body);
-    wrapped_provider_error_json(inner)
-        .as_ref()
-        .is_some_and(has_terminal_provider_code)
+    wrapped_provider_error(inner).is_some_and(|wrapped| {
+        wrapped
+            .json
+            .as_ref()
+            .is_some_and(has_terminal_provider_code)
+            // A code-less auth failure in the exact `[provider/model] [401|403]:`
+            // envelope at the start of the message is terminal too; widened
+            // tags still need an explicit terminal code.
+            || (wrapped.exact_provider_model && matches!(wrapped.status, 401 | 403))
+    })
 }
 
 /// Classify provider HTTP statuses and typed SSE body read failures. Use
 /// transient text heuristics for unstructured errors. Quota, billing, and
 /// explicit terminal provider errors take precedence over retryable statuses.
 pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
+    if rpi_ai::overflow::explicit_overflow(message) {
+        return false;
+    }
     if message.stop_reason != StopReason::Error {
         return false;
     }
@@ -1330,7 +1352,41 @@ mod tests {
                 true,
             ),
             (
+                r#"http error 503: {"error":{"message":"[provider/model] [401]: upstream error"}}"#,
+                false,
+            ),
+            (
                 r#"http error 503: {"error":{"message":"[provider/model] [403]: upstream error"}}"#,
+                false,
+            ),
+            ("[provider/model] [401]: upstream error", false),
+            (
+                r#"http error 503: {"error":{"message":"[provider/model] [403]: {\"error\":{\"type\":\"rate_limit_error\"}}"}}"#,
+                false,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[provider/model] [429]: upstream error"}}"#,
+                true,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[provider/model] [503]: upstream error"}}"#,
+                true,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"[provider/model] [529]: upstream error"}}"#,
+                true,
+            ),
+            ("http error 503: [worker] [401]: upstream error", true),
+            (
+                "http error 503: [provider/vendor/model] [401]: upstream error",
+                true,
+            ),
+            (
+                "http error 503: [provider//model] [401]: upstream error",
+                true,
+            ),
+            (
+                r#"http error 503: {"error":{"message":"upstream said [provider/model] [401]: upstream error"}}"#,
                 true,
             ),
             (

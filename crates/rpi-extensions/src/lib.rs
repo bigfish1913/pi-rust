@@ -129,6 +129,8 @@ mod cleanup;
 mod editor_text;
 mod event_log;
 mod execution_hook;
+mod grant_path;
+pub use execution_hook::ToolOutcomeGrant;
 mod plugin_events;
 mod plugin_services;
 pub use plugin_events::PluginEventRoute;
@@ -580,24 +582,25 @@ fn register_tool(
         set_waker_fn,
         runtime_handle: None,
     };
-    // `register_tool` returns `bool` (true on overwrite of a prior same-named
-    // tool). For the plugin a name collision is not a hard failure — always
-    // return 0 (success) when the registry accepted it; -1 only if the registry
-    // was already detached.
+    // Keep the prior registration on a name collision. Invalid schemas return
+    // 2 and a detached registry returns -1, as for other registration errors.
     let ok = with_current_api(|api| {
         let mut functions = functions;
         functions.runtime_handle = api
             .action_bridge
             .as_ref()
             .map(|bridge| bridge.user_data() as usize);
-        api.with_registry(|reg| reg.register_tool(tool, PluginToolHandle::native(functions)))
-            .is_some()
+        let Ok(definition) =
+            crate::registry::ExtensionTool::try_new(tool, PluginToolHandle::native(functions))
+        else {
+            return 2;
+        };
+        match api.with_registry(|reg| reg.register_definition(definition)) {
+            Some(_) => 0,
+            None => -1,
+        }
     });
-    if ok == Some(true) {
-        0
-    } else {
-        -1
-    }
+    ok.unwrap_or(-1)
 }
 
 extern "C" fn trampoline_register_tool_live(

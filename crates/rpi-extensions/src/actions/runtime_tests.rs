@@ -7,6 +7,8 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct Host {
     pub(crate) tool_changes: AtomicUsize,
     calls: AtomicUsize,
+    query_pause: Option<Arc<tokio::sync::Notify>>,
+    query_started: tokio::sync::Notify,
     revoked: AtomicUsize,
     aborts: AtomicUsize,
     command_lists: AtomicUsize,
@@ -70,6 +72,26 @@ impl RuntimeActionHost for Host {
     async fn set_session_name(&self, _: Value) -> Result<Value, String> {
         unreachable!()
     }
+    async fn append_usage(
+        &self,
+        args: Value,
+        current: Box<dyn FnOnce(String) -> bool + Send>,
+    ) -> Result<Value, String> {
+        if !current("session".into()) {
+            return Err("expired usage grant".into());
+        }
+        Ok(args)
+    }
+    async fn get_settings(&self, _: Value) -> Result<Value, String> {
+        self.query_started.notify_one();
+        if let Some(pause) = &self.query_pause {
+            pause.notified().await;
+        }
+        Ok(json!({"cacheRetention":"short"}))
+    }
+    async fn get_capabilities(&self, _: Value) -> Result<Value, String> {
+        Ok(json!({"provider":{"id":"fixture"}}))
+    }
     async fn get_active_tools(&self, _: Value) -> Result<Value, String> {
         unreachable!()
     }
@@ -129,7 +151,7 @@ fn call(id: usize, args: Value) -> (i32, Value) {
     call_action(RuntimeActionId::IndependentRun, id, args)
 }
 
-fn call_action(action: RuntimeActionId, id: usize, args: Value) -> (i32, Value) {
+pub(super) fn call_action(action: RuntimeActionId, id: usize, args: Value) -> (i32, Value) {
     call_raw_action(action.into(), id, args)
 }
 
@@ -455,3 +477,84 @@ async fn integrated_commands_abort_dialog_and_stop_round_dispatch_without_renumb
 #[path = "../../../rpi-agent/tests/common/mod.rs"]
 mod agent_common;
 mod tool_program;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_queries_require_a_live_plugin_and_reject_narrowed_or_stale_invocations() {
+    let root = ActionBridge::new(Handle::current(), Arc::new(Host::default()));
+    let plugin = root.for_plugin("catalog");
+    let child = plugin.for_invocation(true, CancellationToken::new());
+    let token = CancellationToken::new();
+    let parent = plugin.for_invocation(false, token.clone());
+    let query = |action, bridge: &Arc<ActionBridge>, args| {
+        call_action(action, bridge.user_data() as usize, args).0
+    };
+    let actions = [
+        RuntimeActionId::GetSettings,
+        RuntimeActionId::GetCapabilities,
+    ];
+    for action in actions {
+        assert_eq!(query(action, &root, json!({})), 1);
+        assert_eq!(query(action, &plugin, json!({"raw":true})), 1);
+        assert_eq!(query(action, &plugin, json!({})), 0);
+        assert_eq!(query(action, &parent, json!({})), 1);
+        assert_eq!(
+            query(
+                action,
+                &parent,
+                json!({"__rpiRuntimeKey":parent.invocation_key()})
+            ),
+            0
+        );
+        assert_eq!(
+            query(
+                action,
+                &child,
+                json!({"__rpiRuntimeKey":child.invocation_key()})
+            ),
+            1
+        );
+        let _guard = child.enter_invocation();
+        assert_eq!(query(action, &plugin, json!({})), 1);
+    }
+    token.cancel();
+    for action in actions {
+        assert_eq!(
+            query(
+                action,
+                &parent,
+                json!({"__rpiRuntimeKey":parent.invocation_key()})
+            ),
+            1
+        );
+    }
+    root.invalidate();
+    for action in actions {
+        assert_eq!(query(action, &plugin, json!({})), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retirement_during_settings_lookup_discards_the_old_result() {
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let host = Arc::new(Host {
+        query_pause: Some(resume.clone()),
+        ..Default::default()
+    });
+    let root = ActionBridge::new(Handle::current(), host.clone());
+    let plugin = root.for_plugin("catalog");
+    let id = plugin.user_data() as usize;
+    let read = tokio::task::spawn_blocking(move || {
+        call_action(RuntimeActionId::GetSettings, id, json!({}))
+    });
+    let started = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        host.query_started.notified(),
+    )
+    .await;
+    root.invalidate();
+    resume.notify_one();
+    started.unwrap();
+    let (status, data) = read.await.unwrap();
+    assert_eq!(status, 1);
+    assert!(data.get("cacheRetention").is_none());
+}
