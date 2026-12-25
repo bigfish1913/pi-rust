@@ -1819,7 +1819,7 @@ pub async fn build_prepared(
         dev_extension: None,
         startup_notices: Vec::new(),
         live_refresher: Arc::clone(&live_refresher),
-        _provider_refresher: Arc::clone(&provider_refresher),
+        provider_refresher: Arc::clone(&provider_refresher),
     };
 
     if !harness.has_exact_resources() || reviewed {
@@ -1938,8 +1938,12 @@ pub(crate) struct ProviderCatalogRefresher {
 }
 
 impl ProviderCatalogRefresher {
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.running.lock().await
+    }
+
     async fn run(&self) -> Result<usize, String> {
-        let _guard = self.running.lock().await;
+        let _guard = self.lock().await;
         let Some(harness) = self.harness_cell.get().and_then(|cell| cell.upgrade()) else {
             return Err("session harness is unavailable".into());
         };
@@ -2265,7 +2269,7 @@ pub struct ReloadContext {
     /// Live-tool refresher; the action host holds only a `Weak` to this.
     pub(crate) live_refresher: Arc<LiveToolRefresher>,
     /// Keeps the provider-catalog refresher alive; the action host holds a `Weak`.
-    _provider_refresher: Arc<ProviderCatalogRefresher>,
+    provider_refresher: Arc<ProviderCatalogRefresher>,
     /// Non-owning evidence includes failed candidates and every reload generation.
     pub(crate) plugin_cleanup: Arc<crate::host::cli_cleanup::PluginCleanupLedger>,
     pub(crate) plugin_resources: Arc<crate::host::cli_resources::CliPluginResources>,
@@ -2544,6 +2548,9 @@ where
             project_trusted: None,
         };
     }
+    // Serialize against live provider-catalog refreshes so a refresh cannot
+    // commit stale bindings across the session swap or overwrite the reload.
+    let _provider_refresh = ctx.provider_refresher.lock().await;
     // Fence the whole candidate preparation, including dev builds and rejected
     // candidates; cleanup must not seal receipts while any reload can still load.
     let Some(reload_permit) = ctx.plugin_resources.begin_reload().await else {
