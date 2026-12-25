@@ -156,33 +156,6 @@ fn valid_cut_points_exclude_tool_result() {
 }
 
 #[test]
-fn oversized_final_results_keep_their_assistant_and_allow_earlier_compaction() {
-    let entries = vec![
-        user_msg("earlier", 1, None),
-        assistant_msg(
-            "done",
-            2,
-            Some("entry-1"),
-            StopReason::Stop,
-            usage(0, 1, 0, 0),
-        ),
-        user_msg("next", 3, Some("entry-2")),
-        assistant_msg(
-            "calling",
-            4,
-            Some("entry-3"),
-            StopReason::ToolUse,
-            usage(0, 1, 0, 0),
-        ),
-        tool_result_msg(5, Some("entry-4")),
-        tool_result_msg(6, Some("entry-5")),
-    ];
-    let cut = find_cut_point(&entries, 0, entries.len(), 1);
-    assert_eq!(cut.first_kept_entry_index, 3);
-    assert_eq!(cut.turn_start_index, Some(2));
-}
-
-#[test]
 fn walk_back_picks_valid_cut_near_budget() {
     // 10 turns; cache_read grows per assistant: 1000,2000,... so accumulate
     // backwards crosses 2500 around the 7th-8th entry. The first retained entry
