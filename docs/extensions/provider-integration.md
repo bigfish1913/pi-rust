@@ -89,7 +89,9 @@ serde_json::json!({
 - `apiKeyEnv` 可省略，表示没有 package 专属环境变量回退；`requiresAuth` 默认 `true`。
   只有明确允许无凭据请求的服务才设为 `false`，它仍可接受用户配置的凭据。
 - 声明不能代替实现注册，只有同一插件成功注册的 provider 才能提供对应目录。
-  同名 provider 跨插件冲突时按加载顺序保留第一份实现及其目录，不拼接两家的声明。
+  实现按 `(provider_id, api_style)` 注册：同一组合按加载顺序保留第一份，不同 `api_style`
+  作为独立路由共存，一个 provider ID 可声明多种 wire API 的模型；目录与认证策略归首个实现
+  该 ID 的插件，不拼接其他插件的声明。
 - 目录声明不得包含 key、Bearer token 或已解析的私密请求头。注册与目录发现应能离线完成，
   不要求先登录；用户 `models.json` 可以覆盖 package 的默认端点、请求头与模型定义。
 - 没有声明的旧插件仍可搭配 `models.json` 工作；新 package 应提供声明，保证安装后可发现。
