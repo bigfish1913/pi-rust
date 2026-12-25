@@ -146,6 +146,7 @@ fn highlighted(text: &str, spec: &ExtensionPanel) -> String {
         let color = match highlight.color {
             PanelHighlightColor::Warning => colors.warning,
             PanelHighlightColor::Error => colors.error,
+            PanelHighlightColor::Rgb(r, g, b) => rpi_tui::theme::Color::Rgb(r, g, b),
         };
         result.push_str(&color.fg(&highlight.text));
         rest = &rest[at + highlight.text.len()..];
@@ -666,6 +667,43 @@ mod tests {
             )
             .unwrap();
         assert_eq!(footer.render(80), vec![colors.dim.fg("Err0")]);
+    }
+
+    #[test]
+    fn hex_highlights_render_rgb_and_reject_invalid_colors() {
+        let mailbox = rpi_extensions::ExtensionStatusMailbox::new();
+        mailbox
+            .component(
+                1,
+                serde_json::json!({"op":"register","id":"hex","slot":"footer.after",
+                "width":240,"maxHeight":1,"border":false}),
+            )
+            .unwrap();
+        mailbox
+            .component(
+                1,
+                serde_json::json!({"op":"update","id":"hex",
+                "text":"model | 5h",
+                "highlights":[{"text":"model","color":"#9333ea"},
+                              {"text":"5h","color":"#16A34A"}]}),
+            )
+            .unwrap();
+        let footer = DockedPanels {
+            mailbox: mailbox.clone(),
+            layout: PanelLayout::Footer,
+        };
+        let line = footer.render(80).pop().unwrap();
+        assert!(line.contains(&rpi_tui::theme::Color::Rgb(0x93, 0x33, 0xea).fg("model")));
+        assert!(line.contains(&rpi_tui::theme::Color::Rgb(0x16, 0xa3, 0x4a).fg("5h")));
+
+        for bad in ["red", "#123", "#gggggg", "#12zz00", "warning "] {
+            let err = mailbox.component(
+                1,
+                serde_json::json!({"op":"update","id":"hex","text":"model",
+                "highlights":[{"text":"model","color":bad}]}),
+            );
+            assert!(err.is_err(), "{bad} must be rejected");
+        }
     }
     #[test]
     fn footer_monitor_follows_usage_row_and_hides_without_taking_sidebar_space() {
