@@ -473,7 +473,16 @@ def roundtrip(host, model):
     assert content_text(model.calls[-1]["messages"][-1].get("content")) == "AFTER_ABORT", model.calls[-1]
     cleared = host.call("configure_external_tools", tools=[])
     assert cleared["tools"] == [] and set(cleared["activeTools"]) == set(baseline["activeTools"]), cleared
-    assert host.call("get_available_tools") == baseline
+    # Removing the tool restores the original catalog, but must not revive
+    # a revision reviewed before either registry change.
+    restored = host.call("get_available_tools")
+    revisions = [view["toolRevision"] for view in (baseline, before, restored)]
+    assert all(isinstance(rev, str) and rev for rev in revisions) and len(set(revisions)) == 3
+    assert restored == dict(baseline, toolRevision=restored["toolRevision"])
+    for stale in revisions[:2]:
+        host.call("set_active_tools", ok=False, expected_error="tool selection changed",
+                  tools=["read"], expectedToolRevision=stale)
+        assert host.call("get_available_tools") == restored, "stale edit mutated the restored catalog"
     host.call("stop")
     host.joined()
     # Check last so even a misclassified native abort still exercises late reply,

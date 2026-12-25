@@ -702,13 +702,20 @@ impl ExtensionSession {
         self.snapshot.as_deref()
     }
 
-    fn routable_plugins(&self) -> impl Iterator<Item = (&Path, &Arc<ActionBridge>)> {
+    pub(crate) fn routable_plugins(&self) -> impl Iterator<Item = (&Path, &Arc<ActionBridge>)> {
         self.keepalive.plugins.iter().filter_map(|plugin| {
             Some((
                 plugin.event_path.as_deref()?,
                 plugin.action_bridge.as_ref()?,
             ))
         })
+    }
+
+    pub(crate) fn registered_plugins(&self) -> impl Iterator<Item = (&Path, &Arc<ActionBridge>)> {
+        self.keepalive
+            .plugins
+            .iter()
+            .filter_map(|plugin| Some((plugin.path.as_path(), plugin.action_bridge.as_ref()?)))
     }
 
     /// Activate explicitly granted routes only after this load commits. The

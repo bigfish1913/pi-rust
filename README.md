@@ -582,7 +582,7 @@ one-shot request. Closing a client ends its session and leaves the Host running.
 The `default` area uses ordinary Session storage. Other areas use
 `local-host-v1/area-<name>/sessions` under the agent home unless an explicit
 Session directory is supplied. A named area can set `maxAgents` (default 32,
-range 1–256) and `idleTimeoutSeconds` (default 0, disabled).
+range 1–256) and `idleTimeoutSeconds` (default 900 seconds, 0 disables).
 
 Native extensions run inside the Host. They must use the session workspace and
 release resources on shutdown. A native crash or a leaked resource can affect
@@ -632,7 +632,7 @@ machine. See [`docs/remote/user-guide.md`](docs/remote/user-guide.md).
 
 | | |
 | --- | --- |
-| Current release | **[1.4.0](https://github.com/bigfish1913/pi-rust/releases)** (eleven workspace crates, one shared version) |
+| Current release | **[1.5.0](https://github.com/bigfish1913/pi-rust/releases)** (eleven workspace crates, one shared version) |
 | Stability | `rpi-ai`, `rpi-agent`, `rpi-tools`, `rpi-harness`, `rpi-plugin-sdk` are the intended stable surface |
 | MSRV | 1.88 |
 | Platforms | Linux (GNU and musl), macOS, Windows (CI runs the suite on Linux) |
@@ -711,7 +711,7 @@ Join us to ask questions, share ideas and try early builds.
 <table>
   <tr>
     <td align="center" width="50%">
-      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-22"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-22" width="230" alt="WeChat group QR code"></a><br>
+      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-25"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-25" width="230" alt="WeChat group QR code"></a><br>
       <sub><b>WeChat</b> — Scan to join</sub>
     </td>
     <td align="center" width="50%">

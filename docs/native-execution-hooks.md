@@ -123,3 +123,317 @@ library suffix in the second argument.
 cargo build --locked -p rpi-cli -p plugin-stub
 python3 -B scripts/native-context-smoke.py target/debug/rpi target/debug/libplugin_stub.dylib
 ```
+
+## Tool declarations and argument preparation
+
+`replace_live_tools` accepts optional `annotations` and `constrainedSampling`
+beside `parameters`. Static tools and single live registrations can use
+`x-rpi-annotations` and `x-rpi-constrained-sampling` at the root of the parameter
+schema. Supply each field only once. Invalid definitions leave a live batch
+unchanged. The host removes these private keywords from provider parameters.
+
+```json
+{
+  "name": "lookup",
+  "description": "Look up an item by key",
+  "parameters": {"type":"object","properties":{"key":{"type":"string"}},"required":["key"]},
+  "annotations": {"readOnlyHint":true,"openWorldHint":false},
+  "constrainedSampling": {"type":"json_schema","strict":"prefer"}
+}
+```
+
+`readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint` are
+optional booleans from the author. Catalogs preserve explicit `false`. They have
+no effect on approval, search, availability or execution. Sampling accepts
+`false`, a JSON schema request (`prefer` or `require`) or a grammar request with
+nonempty `openai_lark` or `openai_regex` variants. The selected provider controls
+which requests it supports. The host still validates input locally.
+
+Register `rpi_plugin_sdk::register_prepare_arguments` once during initialization.
+This callback receives `kind`, `toolName`, `toolCallId` and `value` only for tools
+owned by its registration. Use `toolName` to select the relevant tool. Return
+`{}` to keep the input, `{"action":"replace","value":{"key":"example"}}` to
+supply an object, or a block decision to reject the call. Keep the callback free
+of side effects. Input validation, `before_tool_call` and approval run afterwards.
+The host skips recorded calls. Registering callbacks keeps the library eager.
+
+## Optional outcome changes
+
+`register_tool_outcome` is separate from the existing content redactors. It
+uses the execution hook ABI, just like argument preparation. Hosts predating
+these hooks return `-1` or `2`. Registration alone leaves the callback inactive.
+To allow a trusted plugin to adjust outcomes, put a regular file named
+`plugin-tool-outcomes.json` in the user agent directory and reload resources.
+
+```json
+[
+  {"plugin":"/opt/rpi/plugins/libmeter.so","tool":"lookup","usage":true},
+  {"plugin":"/opt/rpi/plugins/libclassifier.so","tool":"lookup","isError":true}
+]
+```
+
+Each grant matches the transformer library's canonical absolute installation
+path and an exact target tool name. It applies across projects and subsequent
+replacements at that path or tool name. Protect the directory. `isError` can
+change whether a workflow proceeds. `usage` can change recorded accounting.
+Grant each field independently. A malformed or duplicate policy disables this
+channel in the replacement generation. The limits are 128 grants and 64 KiB.
+Shared Host and exact resource sessions do not enable this policy.
+
+On Windows, a canonical drive or UNC path may use its ordinary spelling
+(`C:\plugins\meter.dll` or `\\server\share\meter.dll`) or its verbatim spelling
+(`\\?\C:\plugins\meter.dll` or `\\?\UNC\server\share\meter.dll`). Use the
+same case and backslashes as the loaded path and escape backslashes in JSON.
+Two spellings of the same path and tool count as a duplicate. The host compares
+these paths against the loaded registration without opening the policy path
+or resolving aliases.
+
+The callback receives `kind`, `toolName`, `toolCallId` and only the granted
+fields under `value`. A missing original usage is represented as `null`. Return
+`{}` to continue or `{"action":"replace","value":{"isError":true}}` to patch.
+Usage requires a complete `Usage` object with nonnegative counters up to
+4,294,967,295 and finite nonnegative costs. A malformed or unauthorized patch
+leaves the original outcome unchanged. Callbacks run in registration order.
+The host adds nested costs after these changes. A successful result must still
+pass output schema validation. Failed validation, rejected approvals, replay,
+cancellation and infrastructure failures cannot be reclassified here.
+
+Run `python3 scripts/native-tool-contract-smoke.py <rpi> <plugin-stub>` with
+local builds to exercise preparation, validation, grant activation and revocation
+in a temporary agent directory.
+
+## Exposure and namespaces
+
+Static and single live registrations use `x-rpi-exposure` and `x-rpi-namespace`
+in the parameter schema. The host removes both keys before sending schemas to
+providers. A single live update that omits exposure keeps the previous mode.
+Batch definitions set `exposure` and `namespace` at the top level. An embedded
+`x-rpi-exposure` in batch parameters rejects the whole batch.
+
+Static and single live registrations accept a boolean `x-rpi-default-active`
+(default `true`). A single live update that omits it keeps the previous value.
+Live batches use `defaultActive` on the definition. A dormant tool remains in the
+registry. Explicit `--tools`, user `defaultTools` or an active tool selection can
+opt it in. Exclusions, hidden exposure, resource policies and approvals still
+apply. The provider input schema omits this preference.
+
+| Exposure | Initial model declaration | Execution when active |
+| --- | --- | --- |
+| `direct` (default) | Yes | Model, nested tools and eligible Session Tools |
+| `model-only` | Yes | Top-level model call only |
+| `deferred` | No | After a successful `tool_search` in the same run |
+| `codemode` | No | Child of a host-recognized top-level CodeMode entry |
+| `hidden` | No | Cannot be activated or called |
+
+`get_available_tools` and the extended active-tools action return a `loadout`
+with three arrays of names. `registered` includes all current registrations.
+`callable` follows Pi's composition catalog and includes active direct tools
+and all registered deferred and CodeMode tools. `declared` describes the
+initial model request before discovery. The catalog grants no access. Real
+calls still require an active binding, the appropriate entry point, current
+registration, resource policy and approval. Session Tools exclude the CodeMode
+entry and the model-only search helper.
+
+`ToolLoadout::get_namespace(tool_name)` resolves a tool's group. A namespace
+has a `name`, optional `aliases`, `description` and `instructions`. Catalogs
+omit instructions. CodeMode can request them by name or alias through
+`tools.describeNamespace(name)` for tools visible to that invocation.
+Conflicting matches fail. The optional `namespace` filter on `tool_search`
+accepts either the group name or an alias.
+
+Run `python3 scripts/native-exposure-smoke.py <rpi> <plugin-stub> --codemode <codemode>`
+to check static and live registrations with a local model fixture.
+
+### Scheduling and prompt metadata
+
+Set `x-rpi-execution-mode` in a static or single live tool's parameter schema,
+or `executionMode` on a live batch definition. The values are `sequential`
+and `parallel` (default). An update to a single live tool that omits the mode
+keeps its existing schedule. A sequential call serializes the model's batch.
+A per-tool hint cannot override a session-wide sequential policy.
+
+The host reports `executionMode`, `promptSnippet` and `promptGuidelines` in
+the metadata catalog. These are separate from provider input parameters.
+A ToolProgram list includes nonempty guidelines only for tools visible to
+that invocation. Namespace instructions still require an explicit lookup.
+
+### Editing the active selection
+
+RPC `get_available_tools` returns `selectableTools`, `effectiveActiveTools`,
+`toolsEditable`, `followsRegistry` and an opaque `toolRevision`. Use the effective
+list for checked rows. An inactive or missing tool can still appear in the raw
+`activeTools` request. An empty request restores the default selection.
+
+Send the revision as `expectedToolRevision` with `set_active_tools`. The host
+checks it while pinning the current registrations. Reload, replacement, session
+switch and selection changes invalidate the revision. Refresh on rejection and
+let the user review the updated list before trying again. Native `GetActiveTools`
+with `includeMetadata` and `SetActiveTools` support the same revision. Older
+clients may omit it and keep the previous name-based behavior. The revision is
+not an authorization grant.
+
+## Declarative tool presentation
+
+A tool registration may include `x-rpi-renderer` in its parameter schema.
+Use the `renderer` field on a live batch definition. Supply at least one section.
+
+```json
+{
+  "renderShell": "self",
+  "renderCall": {"label": "Open document", "fields": ["name"]},
+  "renderResult": {"label": "Document opened", "fields": ["pages"]}
+}
+```
+
+`renderCall` selects top-level argument fields. `renderResult` selects fields
+from partial and final result `details`. Choose up to four non-sensitive fields
+per section. The host projects strings, numbers and booleans only, removes
+control characters and limits strings to 160 characters. Labels have a 96-byte
+limit. Unknown keys and invalid fields reject the registration. `renderShell`
+defaults to `default` (name first). `self` puts the section first and retains
+the actual tool name. Clients own the error indicator, raw content and controls.
+
+Live RPC execution events carry an optional `toolPresentation` object with
+`version: 1`, `slot`, `shell`, `label` and `fields`. The host checks the original
+registration before projecting. Calls recorded upstream and injected messages
+receive no local presentation. The provider schema, durable messages and
+approval payloads stay unchanged. Older clients and reopened history use
+the ordinary tool card. Run `scripts/native-tool-presentation-smoke.py` with
+the CLI and plugin-stub library to verify static and live tools in both RPC modes.
+
+`renderResult.blocks` can additionally project text, badges, progress, lists
+and tables from the same result `details`. For example, a registration can use
+
+```json
+{
+  "renderResult": {
+    "label": "File review",
+    "blocks": [
+      {"type": "badge", "field": "phase"},
+      {"type": "progress", "field": "percent"},
+      {"type": "text", "field": "summary"},
+      {"type": "list", "field": "warnings"},
+      {"type": "table", "field": "files", "columns": ["name", "lines"]}
+    ]
+  }
+}
+```
+
+Progress must be an integer from 0 to 100. A list selects scalar values and a
+table selects named scalar columns from an array of records. Each declaration
+supports up to six blocks, six columns and twelve rows per block. The host
+omits malformed or oversized blocks and limits the combined block payload to
+16 KiB. Clients should display text literally and keep original results and
+errors accessible. These display blocks cannot trigger client actions.
+
+Rust consumers can opt into `ExecutionReceiver::recv_with_presentation` and
+`try_recv_with_presentation` to receive the event and its optional metadata.
+The original receiver methods and `ExecutionEvent` variants are unchanged.
+
+## Provider cache controls
+
+The user agent directory's `settings.json` accepts `cacheRetention` with a
+value of `none`, `short` or `long`. The default is `short`. A new CLI session
+reads this preference when constructing its stream options. The read-only
+settings action exposes the normalized value. The provider request event uses
+the same lowercase spelling. The streaming plugin request envelope keeps
+`None`, `Short` and `Long` for older SDKs. The new SDK accepts both forms.
+
+The JSON SDK helpers `get_settings` and `get_capabilities` use read-only
+runtime actions 40 and 41. Call them on a live plugin registration or an
+authenticated top-level invocation. Child invocations and retired handles are
+rejected. Older hosts return unsupported status 2. Neither action grants any
+new write or execution authority.
+
+`get_capabilities` includes `provider.supportedThinkingLevels` and a bounded
+`provider.cache` object. It describes the host's generic protocol behavior
+under the current preference. Custom transports manage their own wire behavior.
+`provider.nativeRegistration` is null unless a live registration matches the
+provider ID. It reports `streaming`, the `declaredModels` count and whether an
+OAuth handler is registered. Registration alone does not prove the active
+transport path when a built-in provider has the same ID. The query never
+returns raw compatibility blobs, credentials or endpoint URLs.
+
+- On OpenAI Responses, a session key is enabled by default. Long retention
+  requests `24h` unless model `compat.supportsLongCacheRetention` is false.
+  With `compat.supportsExplicitPromptCacheMode` enabled, long retention uses
+  `prompt_cache_options.ttl` of `30m` and disabled retention requests explicit
+  mode without a key.
+- OpenAI Completions uses automatic session keys for the first-party HTTPS
+  origin and for compatible models explicitly supporting long retention when
+  requested. Set `compat.promptCacheKeyMode` to `enabled`, `disabled` or `auto`
+  on Completions or Responses to control key emission. Keys are limited to
+  64 Unicode scalar values. `none` suppresses keys and retention fields.
+- Anthropic Messages uses the existing ephemeral cache controls. Long retention
+  requests `1h` when supported. `none` suppresses cache markers.
+
+On these two OpenAI-compatible protocols the session policy owns
+`prompt_cache_key`, `prompt_cache_retention` and `prompt_cache_options`.
+They override any values for those fields in the model's sampling parameters.
+
+These preferences control request hints. A remote service determines actual
+retention and cache hits. `scripts/native-cache-controls-smoke.py` checks the
+read-only plugin projection and the outbound shapes with three loopback APIs.
+
+## Context overflow recovery
+
+The host classifies explicit provider capacity errors and compatible `length`
+or silent context overflow responses separately from rate limits, quota and
+extension policy failures. When compaction is enabled and the completed
+assistant has no pending tool calls, the host persists the failed assistant
+attempt, writes one durable compaction entry, rebuilds the branch context and
+retries the provider request once. The failed response is excluded from the
+retry context. A second overflow ends the run without another retry.
+
+The recovery is bound to the current session generation and leaf. A reload,
+cancellation, concurrent write or durable validation failure stops recovery.
+Tool batches are never replayed by this path. A response with unfinished tool
+calls is left to the ordinary failure and recovery machinery. `none` or a
+non-capacity provider error does not trigger this recovery.
+
+## Input message editors
+
+A plugin may register `message_end_input` with
+`register_message_end_input`. The callback is inactive until the user grants
+the plugin in `plugin-input-edits.json`.
+
+The host invokes the callback once for a new user message or ordinary custom
+message, before queue or durable admission. The event contains `kind:
+"message_end"`, `input: true`, `sessionId`, `lane`, and the complete `message`
+object. A replacement must preserve the message envelope and every content
+block except the text of an unsigned text block. Plain user text may be
+replaced with another non-empty string. Images, tool calls, signatures,
+identities, timestamps and custom data remain host-owned.
+
+The host validates the replacement against the previously accepted message.
+The admitted value is persisted and reused by queue delivery and recovery, so
+the editor is not invoked a second time for the same input.
+Internal `rpi.*` custom messages are excluded. The grant is bound to the
+current plugin generation and session context.
+
+## Plugin usage records
+
+Use `rpi_plugin_sdk::UsageRecord::append` or `append_usage` for work outside
+normal model accounting. Both use action 39. Older hosts return status 2.
+Check `get_capabilities` for `appendUsageGranted` before submitting. Each
+accepted call adds a new record. Never retry an uncertain write automatically.
+
+In the standalone CLI, put a JSON array of up to 128 unique canonical absolute
+library paths in the user agent directory's `plugin-usage.json`, for example
+`["/opt/rpi/plugins/libmeter.so"]`. Reload resources after changing grants.
+Other plugin permissions and project settings confer no metering access.
+
+Supply `kind` (1–64 bytes), a complete `usage` breakdown and optional
+`provider`, `model` and `note` strings (up to 1024 bytes each). The host
+requires nonnegative counts up to `u32::MAX` and finite nonnegative costs.
+Reasoning and one-hour cache writes cannot exceed output and cache writes,
+respectively. The host stamps the plugin filename and, for authenticated
+invocations, `toolCallId` in the recorded details. Nested ToolProgram calls add
+`parentToolCallId`, `rootToolCallId` and `rootToolName`. The bridge rejects
+caller-supplied identity fields and independent child invocations.
+
+The host records an `adjustment` on the current lane, linked to its current
+leaf and open operation when present. It contributes to session `get_stats`
+without creating a message or sending accounting metadata to the model.
+`scripts/native-usage-smoke.py` checks direct calls and accepts `--codemode`
+for a nested call through a local CodeMode library.

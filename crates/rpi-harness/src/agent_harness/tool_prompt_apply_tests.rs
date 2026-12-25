@@ -1095,3 +1095,79 @@ async fn rejected_mid_loop_custom_compaction_prevents_the_next_provider_call() {
     assert!(!harness.lane("main").has_pending_resume().await);
     assert!(harness.active_operation_snapshot().is_none());
 }
+
+#[tokio::test]
+async fn guarded_selection_rejects_stale_replaced_absent_and_foreign_tools() {
+    let h = harness().await;
+    let other = harness().await;
+    let revision = || h.tool_registry_snapshot().unwrap().revision;
+    let query = || vec!["query".to_owned()];
+    let first = owned_probe("query", Some(7));
+    let previous = [Arc::downgrade(&first.tool)];
+    h.set_tools(vec![first], None).await.unwrap();
+    let initial = revision();
+    assert_eq!(revision(), initial);
+    assert!(h
+        .apply_tool_selection(
+            query(),
+            Some(&other.tool_registry_snapshot().unwrap().revision)
+        )
+        .is_err());
+    assert!(h
+        .apply_tool_selection(vec!["missing".into()], Some(&initial))
+        .is_err());
+    h.apply_tool_selection(query(), Some(&initial)).unwrap();
+    assert!(h.apply_tool_selection(vec![], Some(&initial)).is_err());
+    let selected = revision();
+    h.replace_live_tools(&previous, vec![owned_probe("query", Some(8))])
+        .unwrap();
+    assert!(h.apply_tool_selection(query(), Some(&selected)).is_err());
+    assert!(h.tool_registry_snapshot().unwrap().effective.is_empty());
+    let current = revision();
+    h.apply_tool_selection(query(), Some(&current)).unwrap();
+    assert_eq!(h.tool_registry_snapshot().unwrap().effective, query());
+    let before = revision();
+    h.update_client_tools(&[], vec![probe_tool("remote")], None)
+        .unwrap();
+    assert_ne!(before, revision());
+    let before = revision();
+    h.lane("main").set_active_tools(query()).await.unwrap();
+    assert_ne!(before, revision());
+    h.seal_resources(query()).unwrap();
+    assert!(h.apply_tool_selection(query(), Some(&revision())).is_err());
+}
+
+#[tokio::test]
+async fn only_one_edit_of_a_reviewed_tool_list_commits_and_rebinding_invalidates_it() {
+    let h = harness().await;
+    h.set_tools(vec![probe_tool("one"), probe_tool("two")], None)
+        .await
+        .unwrap();
+    let reviewed = h.tool_registry_snapshot().unwrap().revision;
+    let start = std::sync::Barrier::new(2);
+    let winner = std::thread::scope(|scope| {
+        let writes = ["one", "two"].map(|name| {
+            let (start, h, reviewed) = (&start, &h, &reviewed);
+            scope.spawn(move || {
+                start.wait();
+                h.apply_tool_selection(vec![name.into()], Some(reviewed))
+                    .map(|_| name)
+            })
+        });
+        let mut successes = writes
+            .into_iter()
+            .filter_map(|write| write.join().unwrap().ok());
+        let winner = successes.next().unwrap();
+        assert!(successes.next().is_none());
+        winner
+    });
+    let selected = h.tool_registry_snapshot().unwrap();
+    assert_eq!(selected.effective, [winner]);
+    h.set_session(Session::new(h.session().storage(), None))
+        .await
+        .unwrap();
+    assert!(h
+        .apply_tool_selection(vec![], Some(&selected.revision))
+        .is_err());
+    assert_eq!(h.tool_registry_snapshot().unwrap().effective, [winner]);
+}

@@ -32,6 +32,7 @@
 //! rejections are `Result<T, HarnessError>`.
 
 mod discovery;
+mod overflow;
 pub use discovery::{search_tool, SEARCH_NAME};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -784,6 +785,8 @@ pub struct LiveSelectionContinuation {
 
 /// Registry and selection observed under the same lock as live refresh.
 pub struct ToolRegistrySnapshot {
+    /// Opaque identity of this registry, selection and session binding.
+    pub revision: String,
     /// Installed tools in registry order.
     pub tools: Vec<HarnessTool>,
     /// Requested names, including temporary absences and the legacy all sentinel.
@@ -794,6 +797,8 @@ pub struct ToolRegistrySnapshot {
     pub exact: bool,
     /// Follows the default registry, including a materialized list of all tools.
     pub follows_registry: bool,
+    /// Unified registered/callable/declared projection for controllers and clients.
+    pub loadout: rpi_agent::ToolLoadout,
 }
 
 /// Shared mutable state. Cloned out (field-by-field) at the start of each
@@ -813,6 +818,7 @@ struct HarnessInner {
     // The CLI materializes its initial all-tools default. An explicit lane
     // selection, even one naming every current tool, freezes that list.
     follow_tool_registry: bool,
+    tool_revision: uuid::Uuid,
     // Retain the original owner while an explicitly selected name is absent.
     selected_live_owners: BTreeMap<String, u64>,
     // Explicit live selections carried across a full reload re-pin only to a
@@ -891,6 +897,7 @@ impl HarnessInner {
             .filter(|name| {
                 self.tools.iter().any(|t| {
                     t.tool.schema().name == **name
+                        && !t.tool.hidden()
                         && !self.pending_live_selections.contains_key(*name)
                         && (self.follow_tool_registry
                             || t.tool.live_registration_owner()
@@ -912,7 +919,48 @@ impl HarnessInner {
             .collect()
     }
 
+    fn apply_tool_selection(
+        &mut self,
+        names: Vec<String>,
+        expected: Option<&str>,
+    ) -> HarnessResult<()> {
+        if self.closed {
+            return Err(HarnessError::closed());
+        }
+        if self.exact_resources {
+            return Err(HarnessError::io(
+                "set_active_tools unsupported with exact resources; changes require a new session and restart",
+            ));
+        }
+        if let Some(expected) = expected {
+            if expected != self.tool_revision.to_string() {
+                return Err(HarnessError::io(
+                    "tool selection changed; refresh the tool list",
+                ));
+            }
+            if names.iter().any(|name| {
+                !self
+                    .tools
+                    .iter()
+                    .any(|tool| tool.tool.schema().name == *name && tool.tool.is_current())
+            }) {
+                return Err(HarnessError::io("tool unavailable; refresh the tool list"));
+            }
+        }
+        // Never filter a hidden-only request down to the legacy empty/all sentinel.
+        if self
+            .tools
+            .iter()
+            .any(|t| t.tool.hidden() && names.contains(&t.tool.schema().name))
+        {
+            return Err(HarnessError::io("hidden tools cannot be activated"));
+        }
+        self.select_tools(names, false);
+        Ok(())
+    }
+
     fn select_tools(&mut self, names: Vec<String>, follow: bool) {
+        self.tool_revision = uuid::Uuid::now_v7();
         self.selected_live_owners = Self::live_owners(&self.tools, &names);
         self.pending_live_selections.clear();
         self.active_tool_names = names;
@@ -1066,6 +1114,91 @@ mod weak;
 pub use weak::WeakAgentHarness;
 
 impl AgentHarness {
+    /// Attribute an adjustment to the current leaf and open operation. The host
+    /// must recheck authorization for this session at admission under the write gate.
+    pub async fn record_plugin_usage(
+        &self,
+        usage: Usage,
+        details: JsonValue,
+        current: Box<dyn FnOnce(String) -> bool + Send>,
+    ) -> HarnessResult<RecordUsageResult> {
+        self.record_lane_usage(usage, None, Some(details), Some(current))
+            .await
+    }
+
+    async fn record_lane_usage(
+        &self,
+        usage: Usage,
+        entry_id: Option<&str>,
+        details: Option<JsonValue>,
+        plugin_guard: Option<Box<dyn FnOnce(String) -> bool + Send>>,
+    ) -> HarnessResult<RecordUsageResult> {
+        // Keep the operation association and write atomic with session swaps
+        // and operation_finished. End callbacks still hold admission, but no
+        // longer own an open durable operation to associate usage with.
+        let binding = self.session.binding_id();
+        let _gate = self.message_writes.lock().await;
+        if self.session.binding_id() != binding {
+            return Err(HarnessError::agent("usage binding changed"));
+        }
+        // Scope the !Send `std::sync::MutexGuard` before the `.await`.
+        let run_id = {
+            let inner = self.inner.lock().unwrap();
+            if inner.closed {
+                return Err(HarnessError::closed());
+            }
+            inner
+                .active_run
+                .as_ref()
+                .filter(|active| active.lane == self.lane && !active.finishing)
+                .map(|active| active.run_id.clone())
+        };
+        // Admission also covers preparation before operation_started is
+        // durable. Usage from that phase is a lane fact, not a run record.
+        let run_id = if let Some(run_id) = run_id {
+            self.session
+                .find_open_operations(&self.lane, None)
+                .await
+                .map_err(session_to_harness_err)?
+                .iter()
+                .any(|operation| operation.base.id == run_id)
+                .then_some(run_id)
+        } else {
+            None
+        };
+
+        let (cause, entry_id) = if let Some(current) = plugin_guard {
+            let leaf = self.get_leaf_id().await?;
+            if !current(self.session_id()) {
+                return Err(HarnessError::agent("plugin usage authorization expired"));
+            }
+            (UsageCause::Adjustment, leaf)
+        } else {
+            (UsageCause::Assistant, entry_id.map(str::to_owned))
+        };
+        let record = LaneRecord::Usage(UsageRecord {
+            base: RecordBase {
+                id: self.session.id_generator().next(),
+                seq: 0,
+                lane: self.lane.clone(),
+                timestamp: 0,
+            },
+            usage,
+            cause,
+            run_id,
+            entry_id,
+            attempt: None,
+            stop_reason: None,
+            tool_call_id: None,
+            details,
+        });
+        self.session
+            .append_record(record)
+            .await
+            .map_err(session_to_harness_err)?;
+        Ok(RecordUsageResult)
+    }
+
     /// Read-only startup gate for resource transitions. Application-level idle
     /// authorization remains the caller's responsibility.
     pub async fn validate_resource_transition_idle(session: &Session) -> HarnessResult<()> {
@@ -1352,6 +1485,7 @@ impl AgentHarness {
             skill_execution_env: None,
             model: options.model,
             thinking_level: options.thinking_level,
+            tool_revision: uuid::Uuid::now_v7(),
             follow_tool_registry: options.active_tool_names.is_empty(),
             selected_live_owners: HarnessInner::live_owners(
                 &options.tools,
@@ -1516,6 +1650,16 @@ impl AgentHarness {
             // A run with no resume data is the chain's origin.
             _ => (started.base.id.clone(), 0),
         }
+    }
+
+    /// Current non-secret cache preference for this session.
+    pub fn cache_retention(&self) -> rpi_ai::CacheRetention {
+        self.inner
+            .lock()
+            .unwrap()
+            .stream_options
+            .cache_retention
+            .unwrap_or_default()
     }
 
     /// The compaction budget in force for the currently active model, so a
@@ -1698,9 +1842,22 @@ impl AgentHarness {
         mut message: AgentMessage,
         signal: &CancellationToken,
     ) -> HarnessResult<(AgentMessage, Option<String>)> {
+        let mut checked_binding = None;
+        let input_edit_eligible = matches!(&message, AgentMessage::User(_))
+            || matches!(&message, AgentMessage::Custom(custom) if !custom.role.starts_with("rpi."));
+        if input_edit_eligible {
+            let event = serde_json::json!({"message": message.clone()});
+            let (decision, binding) = self
+                .check_bound_operation("message_end_input", event, signal.clone())
+                .await?;
+            if let Some(replacement) = decision {
+                let _ = rpi_agent::message_end::edit_input(&mut message, &replacement);
+            }
+            checked_binding = binding;
+        }
         let hooks = self.inner.lock().unwrap().provider_hooks.clone();
         let Some(hooks) = hooks.filter(|h| h.has_execution_hook("before_input")) else {
-            return Ok((message, None));
+            return Ok((message, checked_binding));
         };
         if let AgentMessage::User(user) = &mut message {
             let binding = self.session.binding_id();
@@ -2015,7 +2172,9 @@ impl AgentHarness {
     /// durably queued until a turn boundary. The returned id is reserved, so
     /// `get_entry` may return `None` until the message has been committed.
     pub async fn append_message(&self, message: AgentMessage) -> HarnessResult<String> {
+        let (message, binding) = self.check_input(message, &CancellationToken::new()).await?;
         let gate = self.message_writes.lock().await;
+        self.check_input_binding(binding.as_deref())?;
         let result = self.append_message_locked(message.clone()).await;
         drop(gate);
         let (id, _, appended) = match result {
@@ -2948,6 +3107,7 @@ impl AgentHarness {
     /// The caller replaces the fresh default token with its admitted run token.
     fn deferred_stream_options(&self, snap: &ConfigSnapshot) -> rpi_ai::SimpleStreamOptions {
         rpi_ai::SimpleStreamOptions {
+            cache_retention: snap.stream_options.cache_retention.unwrap_or_default(),
             timeout: snap.stream_options.timeout,
             stream_idle_timeout: snap.stream_options.stream_idle_timeout,
             session_id: None,
@@ -2984,6 +3144,7 @@ impl AgentHarness {
         if inner.exact_resources {
             return Err(HarnessError::io("exact resources are sealed"));
         }
+        inner.tool_revision = uuid::Uuid::now_v7();
         inner.follow_tool_registry = follow || inner.active_tool_names.is_empty();
         if follow && !inner.active_tool_names.is_empty() {
             inner.active_tool_names = discovery::defaults(&inner.tools);
@@ -2998,20 +3159,44 @@ impl AgentHarness {
             return Err(HarnessError::closed());
         }
         let names = inner.effective_tool_names();
-        let effective = inner
-            .tools
+        let registered = inner.tools.iter().map(|t| Arc::clone(&t.tool)).collect();
+        let mut loadout = rpi_agent::ToolLoadout::from_tools(registered, &names);
+        let effective: Vec<_> = loadout
+            .registered
             .iter()
-            .map(|t| &t.tool.schema().name)
+            .map(|t| &t.schema().name)
             .filter(|name| names.contains(name))
             .cloned()
             .collect();
+        // Discovery removes the host search helper when it has no candidates.
+        if !loadout.registered.iter().any(|t| {
+            t.exposure() == rpi_agent::LiveToolExposure::Deferred
+                && effective.contains(&t.schema().name)
+        }) {
+            loadout.declared.retain(|t| t.tool_source() != "search");
+        }
         Ok(ToolRegistrySnapshot {
+            revision: inner.tool_revision.to_string(),
             tools: inner.tools.clone(),
             selected: inner.active_tool_names.clone(),
             effective,
             exact: inner.exact_resources,
             follows_registry: !inner.exact_resources && inner.follow_tool_registry,
+            loadout,
         })
+    }
+
+    /// Check the optional snapshot revision and pin live owners in one critical section.
+    /// Legacy callers can omit the revision and request names that are currently absent.
+    pub fn apply_tool_selection(
+        &self,
+        names: Vec<String>,
+        expected: Option<&str>,
+    ) -> HarnessResult<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .apply_tool_selection(names, expected)
     }
 
     /// Seal the host's exact startup selection. Empty means no tools. Resource
@@ -3122,9 +3307,7 @@ impl AgentHarness {
             active.extend(
                 tools
                     .iter()
-                    .filter(|t| {
-                        eligible(t) && t.tool.live_metadata().is_none_or(|m| m.default_active)
-                    })
+                    .filter(|t| eligible(t) && !t.tool.hidden() && t.tool.default_active())
                     .map(|t| t.tool.schema().name.clone()),
             );
             inner.selected_live_owners = HarnessInner::live_owners(&tools, &active);
@@ -3162,6 +3345,7 @@ impl AgentHarness {
         // Leave explicit lists intact, including temporarily absent names.
         // snapshot_config intersects them with the registry. Pruning the last
         // selected name here would turn a denial into legacy empty-means-all.
+        inner.tool_revision = uuid::Uuid::now_v7();
         if inner.follow_tool_registry && !inner.active_tool_names.is_empty() {
             inner.active_tool_names = discovery::defaults(&tools);
         }
@@ -3308,6 +3492,7 @@ impl AgentHarness {
                 .remove(&tool.tool.schema().name);
         }
         let retired = std::mem::replace(&mut inner.tools, tools);
+        inner.tool_revision = uuid::Uuid::now_v7();
         inner.active_tool_names = active.clone();
         inner.client_prompt_append = prompt_append;
         drop(inner);
@@ -3523,6 +3708,7 @@ impl AgentHarness {
             scope.cancel();
             *scope = CancellationToken::new();
         }
+        inner.tool_revision = uuid::Uuid::now_v7();
         self.session.rebind_to(&target);
         Ok(())
     }
@@ -4130,7 +4316,11 @@ impl AgentHarness {
     }
 
     fn has_tool_policy(hooks: Option<&dyn rpi_ai::ProviderHooks>) -> bool {
-        hooks.is_some_and(|hooks| hooks.has_execution_hook("before_tool_call"))
+        hooks.is_some_and(|hooks| {
+            ["before_tool_call", "prepare_arguments", "tool_outcome"]
+                .iter()
+                .any(|kind| hooks.has_execution_hook(kind))
+        })
     }
 
     /// Startup repair must never bypass a host authorization hook or wait for
@@ -5869,6 +6059,7 @@ impl AgentHarness {
             return Ok(RunResult { run_id, outcome });
         }
 
+        let compacted_this_run = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Pre-run compaction evaluation. Build the same context that the run
         // will use, but retain it when no compaction is needed. The old path
         // loaded and projected the complete branch here and then rebuilt it
@@ -5942,6 +6133,7 @@ impl AgentHarness {
                                     )
                                     .await?;
                                 compaction_applied = true;
+                                compacted_this_run.store(true, Ordering::Release);
                             }
                             Err(e) => {
                                 let mut outcome = HarnessRunOutcome::Failed {
@@ -6063,6 +6255,7 @@ impl AgentHarness {
 
         let retry_policy = snap.retry.clone();
         let mut retry_attempt = 0u32;
+        let mut overflow_retried = false;
         // Commit-on-settle: persist an assistant message carrying tool calls as
         // soon as it is final, so the tools it calls can be recorded before they
         // run (`tool_started` requires the assistant entry to exist).
@@ -6173,6 +6366,7 @@ impl AgentHarness {
                     .cloned();
                 let compaction_signal = signal.clone();
                 let compaction_run_id = run_id.clone();
+                let compacted = Arc::clone(&compacted_this_run);
                 let compaction_error = Arc::clone(&context_write_error);
                 let rejection = Arc::clone(&summary_rejection);
                 if enabled && model.context_window > 0 && provider.is_some() {
@@ -6191,6 +6385,7 @@ impl AgentHarness {
                         let compaction_run_id = compaction_run_id.clone();
                         let compaction_error = Arc::clone(&compaction_error);
                         let rejection=Arc::clone(&rejection);
+                        let compacted = Arc::clone(&compacted);
                         let context = ctx.context.clone();
                         let new_messages_len = ctx.new_messages.len();
                         Box::pin(async move {
@@ -6226,6 +6421,7 @@ impl AgentHarness {
                             // context over the threshold.
                             if harness.persist_compaction_entry(&compaction_run_id, &result, CompactionReason::Threshold).await.is_err() { return None; }
                             cut.store(new_messages_len, Ordering::Release);
+                            compacted.store(true, Ordering::Release);
                             let mut messages = Vec::with_capacity(result.retained_tail.len() + 1);
                             messages.push(create_context_compaction_summary(&result.summary, result.tokens_before, 0, result.retained_tail.len()));
                             messages.extend(result.retained_tail);
@@ -6416,6 +6612,57 @@ impl AgentHarness {
             self.close_active_prompt_attempt(&run_id).await;
             if let Some(error) = settle_state.identity_error() {
                 return Err(HarnessError::io(error));
+            }
+            if snap.compaction.enabled
+                && !from_assistant
+                && !signal.is_cancelled()
+                && !overflow_retried
+            {
+                if let Ok(messages) = &attempt_result {
+                    if let Some(AgentMessage::Assistant(assistant)) = messages.last() {
+                        let has_tool_call = assistant
+                            .content
+                            .iter()
+                            .any(|b| matches!(b, Content::ToolCall(_)));
+                        let can_recover =
+                            rpi_ai::overflow::needs_compaction(assistant, &snap.model)
+                                && !has_tool_call
+                                && (assistant.stop_reason != StopReason::Stop
+                                    || !compacted_this_run.load(Ordering::Acquire));
+                        if can_recover {
+                            let cut = post_compaction_cut
+                                .load(Ordering::Acquire)
+                                .min(messages.len());
+                            self.persist_new_messages(&messages[cut..], cut, &settle_state)
+                                .await?;
+                            settle_state
+                                .release_pending_agent_end(frame_recorder.as_ref())
+                                .await;
+                            if let Some(id) =
+                                settle_state.entry_at(messages.len().saturating_sub(1))
+                            {
+                                if self.recover_overflow(&run_id, &id, &signal).await? {
+                                    if assistant.stop_reason == StopReason::Stop {
+                                        break attempt_result;
+                                    }
+                                    overflow_retried = true;
+                                    settle_state.set_attempt(retry_attempt);
+                                    post_compaction_cut.store(0, Ordering::Release);
+                                    agent_context.messages =
+                                        if build_opts.entry_transforms.is_empty()
+                                            && build_opts.entry_projectors.is_empty()
+                                        {
+                                            self.branch_context_default().await?.messages
+                                        } else {
+                                            let path = self.branch_path_oldest_first(None).await?;
+                                            build_session_context_owned(path, &build_opts).messages
+                                        };
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let retry_error = attempt_result
                 .as_ref()
@@ -7243,57 +7490,7 @@ impl AgentLane for AgentHarness {
         entry_id: Option<&str>,
         details: Option<JsonValue>,
     ) -> HarnessResult<RecordUsageResult> {
-        // Keep the operation association and write atomic with session swaps
-        // and operation_finished. End callbacks still hold admission, but no
-        // longer own an open durable operation to associate usage with.
-        let _gate = self.message_writes.lock().await;
-        // Scope the !Send `std::sync::MutexGuard` before the `.await`.
-        let run_id = {
-            let inner = self.inner.lock().unwrap();
-            if inner.closed {
-                return Err(HarnessError::closed());
-            }
-            inner
-                .active_run
-                .as_ref()
-                .filter(|active| active.lane == self.lane && !active.finishing)
-                .map(|active| active.run_id.clone())
-        };
-        // Admission also covers preparation before operation_started is
-        // durable. Usage from that phase is a lane fact, not a run record.
-        let run_id = if let Some(run_id) = run_id {
-            self.session
-                .find_open_operations(&self.lane, None)
-                .await
-                .map_err(session_to_harness_err)?
-                .iter()
-                .any(|operation| operation.base.id == run_id)
-                .then_some(run_id)
-        } else {
-            None
-        };
-
-        let record = LaneRecord::Usage(UsageRecord {
-            base: RecordBase {
-                id: self.session.id_generator().next(),
-                seq: 0,
-                lane: self.lane.clone(),
-                timestamp: 0,
-            },
-            usage,
-            cause: UsageCause::Assistant,
-            run_id,
-            entry_id: entry_id.map(|s| s.to_string()),
-            attempt: None,
-            stop_reason: None,
-            tool_call_id: None,
-            details,
-        });
-        self.session
-            .append_record(record)
-            .await
-            .map_err(session_to_harness_err)?;
-        Ok(RecordUsageResult)
+        self.record_lane_usage(usage, entry_id, details, None).await
     }
 
     async fn wait_for_idle(&self) -> HarnessResult<()> {
@@ -7401,17 +7598,7 @@ impl AgentLane for AgentHarness {
     }
 
     async fn set_active_tools(&self, names: Vec<String>) -> HarnessResult<()> {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.closed {
-            return Err(HarnessError::closed());
-        }
-        if inner.exact_resources {
-            return Err(HarnessError::io(
-                "set_active_tools unsupported with exact resources; changes require a new session and restart",
-            ));
-        }
-        inner.select_tools(names, false);
-        Ok(())
+        self.inner.lock().unwrap().apply_tool_selection(names, None)
     }
 
     fn session_view(&self) -> Arc<dyn SessionTree> {
@@ -7765,17 +7952,7 @@ impl AgentLane for LaneHandle {
     }
 
     async fn set_active_tools(&self, names: Vec<String>) -> HarnessResult<()> {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.closed {
-            return Err(HarnessError::closed());
-        }
-        if inner.exact_resources {
-            return Err(HarnessError::io(
-                "set_active_tools unsupported with exact resources; changes require a new session and restart",
-            ));
-        }
-        inner.select_tools(names, false);
-        Ok(())
+        self.inner.lock().unwrap().apply_tool_selection(names, None)
     }
 
     fn session_view(&self) -> Arc<dyn SessionTree> {

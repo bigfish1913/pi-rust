@@ -290,6 +290,10 @@ impl LiveToolTable {
         if bytes > MAX_LIVE_TOOL_SCHEMA_BYTES {
             return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
         }
+        let Ok(definition) = ExtensionTool::try_new(tool, handle) else {
+            return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+        };
+        let tool = &definition.tool;
         let token = {
             let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             if !inner.is_active() || !inner.owners.contains(&owner) {
@@ -314,8 +318,12 @@ impl LiveToolTable {
                 token,
                 owner,
                 source: source.map(str::to_owned),
-                tool: ExtensionTool::new(tool, handle),
-                metadata: LiveToolMetadata::default(),
+                metadata: LiveToolMetadata {
+                    exposure: definition.exposure(),
+                    default_active: definition.contract.default_active.unwrap_or(true),
+                    ..Default::default()
+                },
+                tool: definition,
                 bytes,
             });
             self.revision.fetch_add(1, Ordering::AcqRel);
@@ -331,6 +339,9 @@ impl LiveToolTable {
         if bytes > MAX_LIVE_TOOL_SCHEMA_BYTES || !tool.parameters.as_value().is_object() {
             return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
         }
+        let Ok(mut contract) = crate::registry::ToolContract::parse(&tool) else {
+            return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
+        };
         let next = {
             let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             if !inner.is_active() || !inner.owners.contains(&owner) {
@@ -359,7 +370,23 @@ impl LiveToolTable {
                 return REGISTER_TOOL_LIVE_CAPACITY;
             };
             let entry = &mut inner.entries[index];
+            // A schema-only update must not turn a restricted live tool into a direct tool.
+            if tool.parameters.as_value().get("x-rpi-exposure").is_none() {
+                contract.exposure = entry.metadata.exposure;
+            }
+            entry.metadata.exposure = contract.exposure;
+            // Keep the registration and its published metadata in sync on schema-only updates.
+            let active = contract
+                .default_active
+                .unwrap_or(entry.metadata.default_active);
+            contract.default_active = Some(active);
+            entry.metadata.default_active = active;
+            // A schema-only replacement must not relax sequential scheduling.
+            contract.execution_mode = contract
+                .execution_mode
+                .or(entry.tool.contract.execution_mode);
             entry.tool.tool = tool;
+            entry.tool.contract = contract;
             entry.bytes = bytes;
             entry.token = next;
             inner.bytes = total;
@@ -714,6 +741,113 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn output_schema_is_part_of_the_atomic_live_definition_and_is_hidden_from_inputs() {
+        use rpi_agent::AgentTool;
+        use serde_json::json;
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("static")), [7]);
+        let publish = |remove: &[i32], output: serde_json::Value| {
+            table.replace_batch(7, json!({"remove":remove,"tools":[{
+                "name":"structured","description":"demo","parameters":{"type":"object"},"outputSchema":output
+            }]}).to_string().as_bytes(), handle())
+        };
+        let first = publish(&[], json!({"type":"integer"}));
+        assert!(first > 0);
+        let revision = table.revision();
+        assert_eq!(
+            publish(&[first], json!(null)),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        assert_eq!(table.revision(), revision);
+        assert!(table.admits(first));
+        let adapter = crate::PluginToolAdapter::from_registration(
+            &table.entries()[0].tool,
+            crate::PluginKeepalive::empty(),
+        );
+        assert_eq!(
+            adapter.schema().parameters.as_value(),
+            &json!({"type":"object"})
+        );
+        assert!(adapter.output_schema().unwrap().is_valid(&json!(7)));
+        assert!(!adapter.output_schema().unwrap().is_valid(&json!("7")));
+        let mut replacement = tool("structured");
+        replacement.parameters = rpi_ai::types::Schema::new(
+            json!({"type":"object","x-rpi-output-schema":{"type":"string"}}),
+        );
+        let next = table.update(7, first, replacement);
+        assert!(next > 0 && !table.admits(first));
+        let adapter = crate::PluginToolAdapter::from_registration(
+            &table.entries()[0].tool,
+            crate::PluginKeepalive::empty(),
+        );
+        assert_eq!(
+            adapter.output_schema().unwrap().definition(),
+            &json!({"type":"string"})
+        );
+    }
+
+    #[test]
+    fn annotations_and_sampling_stay_with_each_valid_registration() {
+        use rpi_agent::AgentTool;
+        use serde_json::json;
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("static")), [7]);
+        let publish = |remove: &[i32], hints: serde_json::Value, sampling: serde_json::Value| {
+            table.replace_batch(
+                7,
+                json!({"remove":remove,"tools":[{
+                    "name":"query","description":"fixture","parameters":{"type":"object"},
+                    "annotations":hints,"constrainedSampling":sampling
+                }]})
+                .to_string()
+                .as_bytes(),
+                handle(),
+            )
+        };
+        let hints = json!({"readOnlyHint":false, "destructiveHint":true});
+        let config = json!({"type":"json_schema","strict":"prefer"});
+        let first = publish(&[], hints.clone(), config.clone());
+        assert!(first > 0);
+        let revision = table.revision();
+        for (bad_hints, bad_config) in [
+            (json!({"readOnlyHint":null}), json!(false)),
+            (json!({"grant":true}), json!(false)),
+            (json!({}), json!(true)),
+            (json!({}), json!({"type":"grammar","variants":{}})),
+            (
+                json!({}),
+                json!({"type":"json_schema","strict":"require","extra":0}),
+            ),
+        ] {
+            assert_eq!(
+                publish(&[first], bad_hints, bad_config),
+                REGISTER_TOOL_LIVE_INVALID_SCHEMA
+            );
+        }
+        assert_eq!(table.revision(), revision);
+        let adapter = || {
+            crate::PluginToolAdapter::from_registration(
+                &table.entries()[0].tool,
+                crate::PluginKeepalive::empty(),
+            )
+        };
+        let before = adapter();
+        assert_eq!(json!(before.annotations()), hints);
+        assert_eq!(json!(before.schema().constrained_sampling), config);
+        assert_eq!(
+            before.schema().parameters.as_value(),
+            &json!({"type":"object"})
+        );
+        let next = publish(&[first], json!({}), json!(false));
+        assert!(next > 0 && !table.admits(first));
+        assert!(adapter().schema().constrained_sampling.is_none());
+        assert_eq!(json!(adapter().annotations()), json!({}));
+        let grammar = json!({"type":"grammar","variants":{"openai_regex":"[ab]+"}});
+        assert!(publish(&[next], json!({}), grammar.clone()) > 0);
+        assert_eq!(json!(adapter().schema().constrained_sampling), grammar);
+    }
+
+    #[test]
     fn atomic_batch_is_owner_scoped_and_rejects_invalid_deltas_without_publication() {
         use serde_json::json;
         let table = LiveToolTable::new();
@@ -735,14 +869,49 @@ pub(crate) mod tests {
         let def =
             |name: &str| json!({"name":name,"description":"demo","parameters":{"type":"object"}});
         let mut a = def("one");
+        a["namespace"] = json!({"name":"demo","aliases":["sample"]});
+        a["parameters"]["x-rpi-exposure"] = json!("hidden");
+        assert_eq!(
+            replace(7, &[], json!([a])),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        a["parameters"]
+            .as_object_mut()
+            .unwrap()
+            .remove("x-rpi-exposure");
         a["defaultActive"] = json!(false);
         a["exposure"] = json!("deferred");
+        for mode in [json!(null), json!("invalid"), json!(true)] {
+            a["executionMode"] = mode;
+            assert_eq!(
+                replace(7, &[], json!([a])),
+                REGISTER_TOOL_LIVE_INVALID_SCHEMA
+            );
+        }
+        a["executionMode"] = json!("sequential");
+        a["parameters"]["x-rpi-execution-mode"] = json!("parallel");
+        assert_eq!(
+            replace(7, &[], json!([a])),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        a["parameters"] = json!({"type":"object"});
         a["promptSnippet"] = json!("  test   prompt ");
         a["promptGuidelines"] = json!([" rule ", "rule"]);
         let first = replace(7, &[], json!([a, def("two")]));
         assert!(first > 0);
         let entries = table.entries();
         assert_eq!(entries[1].token, first + 1);
+        assert!(entries[0]
+            .tool
+            .contract
+            .namespace
+            .as_ref()
+            .unwrap()
+            .matches("sample"));
+        assert_eq!(
+            entries[0].tool.exposure(),
+            rpi_agent::LiveToolExposure::Deferred
+        );
         let meta = &entries[0].metadata;
         assert_eq!(
             meta.exposure,
@@ -873,6 +1042,138 @@ pub(crate) mod tests {
         assert_eq!(changes.load(Ordering::SeqCst), 2);
         assert!(table.entries().is_empty());
         assert_eq!(table.unregister(7, token), REGISTER_TOOL_LIVE_UNKNOWN_TOKEN);
+    }
+
+    #[test]
+    fn live_exposure_survives_schema_updates_and_retires_old_bindings() {
+        use rpi_agent::LiveToolExposure::{Hidden, ModelOnly};
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("static")), [7]);
+        let mut definition = tool("private");
+        definition.parameters.0["x-rpi-exposure"] = serde_json::json!("hidden");
+        let first = table.register(7, definition.clone(), handle());
+        assert_eq!(table.identity(first).unwrap().1.exposure, Hidden);
+        let next = table.update(7, first, tool("private"));
+        assert!(!table.admits(first));
+        assert_eq!(table.identity(next).unwrap().1.exposure, Hidden);
+        assert_eq!(table.tools()[0].exposure(), Hidden);
+        definition.parameters.0["x-rpi-exposure"] = serde_json::json!("invalid");
+        assert_eq!(
+            table.update(7, next, definition.clone()),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        assert!(table.admits(next));
+        definition.parameters.0["x-rpi-exposure"] = serde_json::json!("model-only");
+        let last = table.update(7, next, definition);
+        assert!(!table.admits(next));
+        assert_eq!(table.identity(last).unwrap().1.exposure, ModelOnly);
+        assert_eq!(table.tools()[0].exposure(), ModelOnly);
+    }
+
+    #[test]
+    fn invalid_renderer_cannot_replace_or_attach_to_a_live_registration() {
+        use serde_json::json;
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("anchor")), [7]);
+        let publish = |remove: &[i32],
+                       parameters: serde_json::Value,
+                       renderer: serde_json::Value| {
+            let batch = json!({"remove":remove, "tools":[{"name":"report", "description":"report", "parameters":parameters, "renderer":renderer}]});
+            table.replace_batch(7, batch.to_string().as_bytes(), handle())
+        };
+        let valid = json!({"renderCall":{"label":"Report"}});
+        let token = publish(&[], json!({"type":"object"}), valid.clone());
+        assert!(token > 0);
+        let revision = table.revision();
+        for invalid in [
+            json!(null),
+            json!({"renderCall":{"label":"Report", "command":"untrusted"}}),
+        ] {
+            assert_eq!(
+                publish(&[token], json!({"type":"object"}), invalid),
+                REGISTER_TOOL_LIVE_INVALID_SCHEMA
+            );
+        }
+        assert_eq!(
+            publish(
+                &[token],
+                json!({"type":"object","x-rpi-renderer":valid}),
+                valid
+            ),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        assert_eq!(revision, table.revision());
+        assert!(table.admits(token));
+        let next = table.update(7, token, tool("report"));
+        assert!(next > token && !table.admits(token));
+        assert!(table.tools()[0].contract.renderer.is_none());
+    }
+
+    #[test]
+    fn live_scheduling_is_validated_and_survives_schema_only_updates() {
+        use rpi_agent::{AgentTool, ToolExecutionMode};
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("anchor")), [7]);
+        let definition = |mode: &str| {
+            let mut t = tool("scheduled");
+            t.parameters.0[rpi_plugin_sdk::TOOL_EXECUTION_MODE_KEY] = mode.into();
+            t
+        };
+        let mode = || {
+            let adapter = crate::PluginToolAdapter::from_registration(
+                &table.tools()[0],
+                crate::PluginKeepalive::empty(),
+            );
+            assert!(adapter
+                .schema()
+                .parameters
+                .as_value()
+                .get(rpi_plugin_sdk::TOOL_EXECUTION_MODE_KEY)
+                .is_none());
+            adapter.execution_mode()
+        };
+        let first = table.register(7, definition("sequential"), handle());
+        assert!(first > 0);
+        assert_eq!(mode(), ToolExecutionMode::Sequential);
+        assert_eq!(
+            table.update(7, first, definition("bad")),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        assert!(table.admits(first));
+        let next = table.update(7, first, tool("scheduled"));
+        assert!(next > first && !table.admits(first));
+        assert_eq!(mode(), ToolExecutionMode::Sequential);
+        assert!(table.update(7, next, definition("parallel")) > next);
+        assert_eq!(mode(), ToolExecutionMode::Parallel);
+    }
+
+    #[test]
+    fn single_registration_preserves_dormancy_and_rejects_non_boolean_defaults() {
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("anchor")), [7]);
+        let definition = |v: serde_json::Value| {
+            let mut t = tool("opt_in");
+            t.parameters = rpi_ai::types::Schema::new(
+                serde_json::json!({"type":"object","x-rpi-default-active":v}),
+            );
+            t
+        };
+        for invalid in [
+            serde_json::json!(null),
+            serde_json::json!("false"),
+            serde_json::json!(0),
+        ] {
+            assert_eq!(
+                table.register(7, definition(invalid), handle()),
+                REGISTER_TOOL_LIVE_INVALID_SCHEMA
+            );
+        }
+        let first = table.register(7, definition(false.into()), handle());
+        assert!(first > 0 && !table.entries()[0].metadata.default_active);
+        let next = table.update(7, first, tool("opt_in"));
+        assert!(next > first && !table.entries()[0].metadata.default_active);
+        assert!(table.update(7, next, definition(true.into())) > next);
+        assert!(table.entries()[0].metadata.default_active);
     }
 
     #[test]

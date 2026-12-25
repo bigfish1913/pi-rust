@@ -82,6 +82,12 @@ rpi_plugin_sdk::execute_handler! {
     /// The SDK adopts host-owned parameters and reclaims them through the host's
     /// `free_params`. Parse `text` (missing ⇒ empty), then allocate drive state.
     fn echo_execute(_tool_call_id, params) {
+        if let Some(path) = std::env::var_os("RPI_PLUGIN_STUB_ECHO_LOG") {
+            use std::io::Write;
+            let logged = std::fs::OpenOptions::new().append(true).create(true).open(path)
+                .and_then(|mut file| writeln!(file, "echo"));
+            if logged.is_err() { return std::ptr::null_mut(); }
+        }
         let text = params.to_string_lossy();
         let parsed: serde_json::Value =
             serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
@@ -96,7 +102,7 @@ rpi_plugin_sdk::execute_handler! {
                 match op {
                     "batch" | "clear_batch" => {
                         let definitions = if op == "batch" {
-                            vec![serde_json::json!({"name":"live_echo","description":"Dynamic echo","parameters":{"type":"object"},"promptSnippet":"Echo a live value","promptGuidelines":["Use live echo carefully","Use live echo carefully"]}),
+                            vec![serde_json::json!({"name":"live_echo","description":"Dynamic echo","renderer":{"renderCall":{"label":"Dynamic input","fields":["text"]},"renderResult":{"label":"Dynamic reply"}},"parameters":{"type":"object"},"executionMode":"sequential","exposure":std::env::var("RPI_PLUGIN_STUB_LIVE_EXPOSURE").unwrap_or_else(|_|"direct".into()),"promptSnippet":"Echo a live value","promptGuidelines":["Use live echo carefully","Use live echo carefully"]}),
                                  serde_json::json!({"name":"live_peer","description":"Dynamic peer","parameters":{"type":"object"},"defaultActive":false,"promptSnippet":"Opt-in peer"})]
                         } else { Vec::new() };
                         let remove=if op=="clear_batch" {tokens.as_slice()} else {&[]};
@@ -132,6 +138,42 @@ rpi_plugin_sdk::execute_handler! {
                     }
                     "unregister" => {
                         rpi_plugin_sdk::unregister_tool_live(api, tokens[0]);
+                    }
+                    "list_guidelines" => {
+                        let mut raw = StbString::empty();
+                        let rc = (api.runtime_action)(rpi_plugin_sdk::RuntimeActionId::ToolProgram.into(),
+                            StbStringRef::from_str(r#"{"op":"list","limit":128}"#), &mut raw, api.user_data);
+                        // SAFETY: runtime_action transfers its owned buffer with the host deallocator.
+                        let output = unsafe { rpi_plugin_sdk::callbacks::OwnedString::from_raw(raw, Some(api.free_string)) };
+                        if rc != 0 { return std::ptr::null_mut(); }
+                        let Ok(catalog) = serde_json::from_str::<serde_json::Value>(&output.as_str_lossy()) else {
+                            return std::ptr::null_mut();
+                        };
+                        let Some(tools) = catalog["tools"].as_array() else { return std::ptr::null_mut(); };
+                        let guidelines = tools.iter().find(|t| t["name"] == "live_echo")
+                            .map(|tool| &tool["promptGuidelines"]);
+                        return ECHO_DRIVES.insert(EchoDrive {
+                            text: serde_json::json!(guidelines).to_string(), context: None, polls: 0,
+                        });
+                    }
+                    "usage" => {
+                        let mut usage = serde_json::json!({"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,
+                            "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}});
+                        if value == "invalid" {usage["input"] = serde_json::json!(-1);}
+                        let record = rpi_plugin_sdk::UsageRecord {kind:"plugin",usage:&usage,provider:Some("fixture"),model:Some("echo"),note:Some("native smoke")};
+                        let text = match record.append(api) {
+                            Ok(reply) if reply["recorded"] == true => "usage recorded",
+                            _ => "usage refused",
+                        };
+                        return ECHO_DRIVES.insert(EchoDrive {text:text.into(),context:None,polls:0});
+                    }
+                    "cache_controls" => {
+                        let settings = rpi_plugin_sdk::get_settings(api);
+                        let capabilities = rpi_plugin_sdk::get_capabilities(api);
+                        return ECHO_DRIVES.insert(EchoDrive {
+                            text: serde_json::json!({"settings":settings.ok(),"capabilities":capabilities.ok()}).to_string(),
+                            context: None, polls: 0,
+                        });
                     }
                     "context_usage" => {
                         let mut raw=StbString::empty();
@@ -201,9 +243,12 @@ extern "C" fn echo_poll(
         let Some((text, context)) = completed else {
             // Emit a partial progress result through the callback path.
             if let Some(cb) = partial_cb {
-                let progress = StbString::from_string(
-                    r#"{"content":[{"type":"text","text":"..."}]}"#.to_string(),
-                );
+                let progress = if std::env::var_os("RPI_PLUGIN_STUB_BLOCKS").is_some() {
+                    r#"{"content":[{"type":"text","text":"..."}],"details":{"completion":10}}"#
+                } else {
+                    r#"{"content":[{"type":"text","text":"..."}]}"#
+                };
+                let progress = StbString::from_string(progress.to_owned());
                 // The host frees the partial's StbString (it is plugin-produced here,
                 // and the host reclaims it through our registered plugin_free_string).
                 cb(progress, user_data);
@@ -214,16 +259,25 @@ extern "C" fn echo_poll(
         };
 
         // Second poll: terminal Done with the echoed text.
-        let body = match context {
-            Some(context) => serde_json::json!({
-                "content":[{"type":"text","text":format!("echo: {text}")}],
-                "details":{"context":context}
-            })
-            .to_string(),
-            None => format!(
-                r#"{{"content":[{{"type":"text","text":"echo: {}"}}]}}"#,
-                escape_json_string(&text)
-            ),
+        let body = if std::env::var_os("RPI_PLUGIN_STUB_TOOL_CONTRACT").is_some() {
+            let details=if std::env::var_os("RPI_PLUGIN_STUB_BLOCKS").is_some(){
+                serde_json::json!({"ui":"fixture","completion":75,"files":[{"name":"a.rs","lines":17,"other":"not displayed"}],"warnings":["reviewed","pending"],"summary":"Fixture summary"})
+            }else{serde_json::json!({"ui":"fixture"})};
+            serde_json::json!({"content":[{"type":"text","text":format!("echo: {text}")}],
+                "structuredContent":{"echo":text},"details":details})
+            .to_string()
+        } else {
+            match context {
+                Some(context) => serde_json::json!({
+                    "content":[{"type":"text","text":format!("echo: {text}")}],
+                    "details":{"context":context}
+                })
+                .to_string(),
+                None => format!(
+                    r#"{{"content":[{{"type":"text","text":"echo: {}"}}]}}"#,
+                    escape_json_string(&text)
+                ),
+            }
         };
         StepResult::done(StbString::from_string(body))
     })
@@ -689,6 +743,14 @@ rpi_plugin_sdk::string_handler! {
                 let Some(index)=sources.iter().rposition(|s|s["role"]=="user") else{return 1;};
                 json!({"action":"replace","value":{"systemPrompt":"temporary system prompt","userText":[{"index":index,"block":0,"text":"temporary user text"}]}})
             }
+            "message_end" if event["input"]==true => {
+                let mut value = event["message"].clone();
+                if let Some(text)=value["content"].as_str() { value["content"] = json!(format!("edited {text}")); }
+                if let Some(blocks)=value["content"].as_array_mut() {
+                    for block in blocks { if let Some(text)=block["text"].as_str() { block["text"] = json!(format!("edited {text}")); } }
+                }
+                json!({"action":"replace","value":value})
+            }
             "custom_compaction" if event["customInstructions"]=="bad"=>json!({"action":"handled","value":"# Heading"}),
             "custom_compaction"=>json!({"action":"handled","value":"Native summary of the recorded conversation."}),
             "before_tool_call"=>match event["value"]["text"].as_str(){
@@ -708,7 +770,40 @@ rpi_plugin_sdk::string_handler! {
 // The SDK macro exports the unified `rpi_plugin_register` symbol and applies
 // the version/null checks before running our registration body. Return 0 on
 // success; nonzero means the host logs and skips this plugin.
+// The optional contract fixture uses the same lifecycle as the ordinary echo tool.
+rpi_plugin_sdk::string_handler! {
+    fn prepare_echo(input, out, _data) {
+        let event: serde_json::Value = serde_json::from_str(input).unwrap();
+        let reply = if let Some(text) = event["value"].get("legacyText") {
+            serde_json::json!({"action":"replace","value":{"text":text}})
+        } else {serde_json::json!({})};
+        i32::from(!out.write(reply.to_string()))
+    }
+}
+
+rpi_plugin_sdk::string_handler! {
+    fn transform_echo(input, out, _data) {
+        let event: serde_json::Value = serde_json::from_str(input).unwrap();
+        let mut patch = serde_json::json!({});
+        if event["value"].get("isError").is_some() {patch["isError"] = serde_json::json!(true);}
+        if event["value"].get("usage").is_some() {
+            patch["usage"] = serde_json::json!({"input":4,"output":3,"cacheRead":0,"cacheWrite":0,"totalTokens":7,
+                "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}});
+        }
+        i32::from(!out.write(serde_json::json!({"action":"replace","value":patch}).to_string()))
+    }
+}
+
 rpi_plugin_sdk::export_plugin!(|api| {
+    let contract = std::env::var_os("RPI_PLUGIN_STUB_TOOL_CONTRACT").is_some();
+    if contract
+        && (rpi_plugin_sdk::register_prepare_arguments(api, prepare_echo, std::ptr::null_mut())
+            != 0
+            || rpi_plugin_sdk::register_tool_outcome(api, transform_echo, std::ptr::null_mut())
+                != 0)
+    {
+        return 1;
+    }
     if std::env::var_os("RPI_PLUGIN_STUB_CONTEXT").is_some() {
         let data = std::ptr::null_mut();
         if rpi_plugin_sdk::register_context_source(api, "fixture.memory", fixture_policy, data) != 0
@@ -717,6 +812,12 @@ rpi_plugin_sdk::export_plugin!(|api| {
         {
             return 1;
         }
+    }
+    if std::env::var_os("RPI_PLUGIN_STUB_INPUT_END").is_some()
+        && rpi_plugin_sdk::register_message_end_input(api, fixture_policy, std::ptr::null_mut())
+            != 0
+    {
+        return 1;
     }
     if std::env::var_os("RPI_PLUGIN_STUB_POLICY").is_some() {
         for kind in [
@@ -775,8 +876,21 @@ rpi_plugin_sdk::export_plugin!(|api| {
             "Echoes back the provided text (a B2 ABI smoke-test tool).".to_string(),
         ),
         parameters: StbString::from_string(
-            r#"{"type":"object","properties":{"text":{"type":"string","description":"The text to echo back."}},"required":["text"]}"#
-                    .to_string(),
+            if !contract && std::env::var_os("RPI_PLUGIN_STUB_DORMANT").is_some() {
+                serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-default-active":false}).to_string()
+            } else if let Ok(exposure) = std::env::var("RPI_PLUGIN_STUB_STATIC_EXPOSURE") {
+                serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-execution-mode":"sequential","x-rpi-exposure":exposure,"x-rpi-namespace":{"name":"demo","aliases":["sample"],"description":"Example tools","instructions":"Fixture usage notes"}}).to_string()
+            } else if contract {
+                serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],
+                "x-rpi-renderer":{"renderShell":"self","renderCall":{"label":"Echo input","fields":["text"]},"renderResult":{"label":"Echo reply","blocks":[{"type":"badge","field":"ui"},{"type":"progress","field":"completion"},{"type":"table","field":"files","columns":["name","lines"]},{"type":"list","field":"warnings"},{"type":"text","field":"summary"}]}},
+                "x-rpi-default-active":std::env::var_os("RPI_PLUGIN_STUB_DORMANT").is_none(),
+                "x-rpi-output-schema":{"type":"object","properties":{"echo":{"type":"string"}},"required":["echo"]},
+                "x-rpi-annotations":{"readOnlyHint":true,"openWorldHint":false},
+                "x-rpi-constrained-sampling":{"type":"json_schema","strict":"prefer"},
+                "x-rpi-namespace":{"name":"mcp__fixture","aliases":["fixture"],"description":"Fixture tools"}}).to_string()
+            } else {
+                r#"{"type":"object","properties":{"text":{"type":"string","description":"The text to echo back."}},"required":["text"]}"#.to_string()
+            },
         ),
     });
     let schema_ptr = &*schema as *const StableToolSchema;

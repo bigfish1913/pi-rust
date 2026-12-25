@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cache;
 pub mod constrained;
 pub mod error;
 pub mod event_stream;
@@ -22,6 +23,7 @@ pub mod http;
 pub mod images;
 pub mod json_parse;
 pub mod model;
+pub mod overflow;
 pub mod provider;
 pub mod providers;
 pub(crate) mod redact;
