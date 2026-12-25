@@ -1837,30 +1837,54 @@ impl AgentHarness {
         Ok((decision, Some(binding)))
     }
 
+    async fn edit_message_input(
+        &self,
+        message: &mut AgentMessage,
+        signal: &CancellationToken,
+    ) -> HarnessResult<Option<String>> {
+        let hooks = self.inner.lock().unwrap().provider_hooks.clone();
+        if !hooks.is_some_and(|h| h.has_execution_hook("message_end_input")) {
+            return Ok(None);
+        }
+        // Custom notices share the role `custom`. Only the payload identifies
+        // their type. Never send internal messages or other roles to editors.
+        let eligible = matches!(message, AgentMessage::User(_))
+            || crate::messages::custom_data(message).is_some_and(|data| {
+                !data.custom_type.starts_with("rpi.")
+                    && !matches!(data.custom_type.as_str(), "runBudget" | "runResume")
+            });
+        if !eligible {
+            return Ok(None);
+        }
+        let (decision, binding) = self
+            .check_bound_operation(
+                "message_end_input",
+                serde_json::json!({"message":message}),
+                signal.clone(),
+            )
+            .await?;
+        if signal.is_cancelled() {
+            return Err(HarnessError::agent("input edit cancelled"));
+        }
+        if let Some(replacement) = decision {
+            rpi_agent::message_end::edit_input(message, &replacement);
+        }
+        Ok(binding)
+    }
+
     async fn check_input(
         &self,
         mut message: AgentMessage,
         signal: &CancellationToken,
     ) -> HarnessResult<(AgentMessage, Option<String>)> {
-        let mut checked_binding = None;
-        let input_edit_eligible = matches!(&message, AgentMessage::User(_))
-            || matches!(&message, AgentMessage::Custom(custom) if !custom.role.starts_with("rpi."));
-        if input_edit_eligible {
-            let event = serde_json::json!({"message": message.clone()});
-            let (decision, binding) = self
-                .check_bound_operation("message_end_input", event, signal.clone())
-                .await?;
-            if let Some(replacement) = decision {
-                let _ = rpi_agent::message_end::edit_input(&mut message, &replacement);
-            }
-            checked_binding = binding;
-        }
+        let checked_binding = self.edit_message_input(&mut message, signal).await?;
         let hooks = self.inner.lock().unwrap().provider_hooks.clone();
         let Some(hooks) = hooks.filter(|h| h.has_execution_hook("before_input")) else {
             return Ok((message, checked_binding));
         };
         if let AgentMessage::User(user) = &mut message {
-            let binding = self.session.binding_id();
+            let binding = checked_binding.unwrap_or_else(|| self.session.binding_id());
+            self.check_input_binding(Some(&binding))?;
             let session = self.session_id();
             let mut texts: Vec<&mut String> = match &mut user.content {
                 UserContent::Text(text) => vec![text],
@@ -1904,7 +1928,7 @@ impl AgentHarness {
             self.check_input_binding(Some(&binding))?;
             return Ok((message, Some(binding)));
         }
-        Ok((message, None))
+        Ok((message, checked_binding))
     }
 
     fn check_input_binding(&self, binding: Option<&str>) -> HarnessResult<()> {
@@ -2173,6 +2197,14 @@ impl AgentHarness {
     /// `get_entry` may return `None` until the message has been committed.
     pub async fn append_message(&self, message: AgentMessage) -> HarnessResult<String> {
         let (message, binding) = self.check_input(message, &CancellationToken::new()).await?;
+        self.append_admitted_message(message, binding).await
+    }
+
+    async fn append_admitted_message(
+        &self,
+        message: AgentMessage,
+        binding: Option<String>,
+    ) -> HarnessResult<String> {
         let gate = self.message_writes.lock().await;
         self.check_input_binding(binding.as_deref())?;
         let result = self.append_message_locked(message.clone()).await;
@@ -2788,13 +2820,15 @@ impl AgentHarness {
     /// message. Returns `true` when the entry existed and was accepted.
     /// Mirrors the TS runtime accept step.
     pub async fn accept(&self, entry_id: &str) -> HarnessResult<bool> {
+        let binding = self.session.binding_id();
         let Some(entry) = self.get_entry(entry_id).await? else {
             return Ok(false);
         };
         let Entry::Message(me) = entry else {
             return Ok(false);
         };
-        self.append_message(me.message).await?;
+        self.append_admitted_message(me.message, Some(binding))
+            .await?;
         Ok(true)
     }
 
