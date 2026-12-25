@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 mod tool_hooks;
 pub use tool_hooks::ToolOutcomeGrant;
-pub(crate) use tool_hooks::{OutcomeGrants, ToolHook};
+pub(crate) use tool_hooks::{InputEditGrants, OutcomeGrants, ToolHook};
 
 fn source_name(kind: &str) -> Option<&str> {
     kind.strip_prefix("context_source:").filter(|s| {
@@ -35,7 +35,10 @@ pub(crate) extern "C" fn register(
         }
         // SAFETY: registration lends a valid UTF-8 name for this call.
         let kind = unsafe { kind.as_str() };
-        if matches!(kind, "prepare_arguments" | "tool_outcome") {
+        if matches!(
+            kind,
+            "prepare_arguments" | "tool_outcome" | "message_end_input"
+        ) {
             return tool_hooks::register(
                 kind,
                 JsonTransformHandler {
@@ -99,6 +102,7 @@ impl RegistrySnapshot {
         match kind {
             "prepare_arguments" => self.tool_hooks.iter().any(|h| h.kind == kind),
             "tool_outcome" => self.outcome_grants.get().is_some_and(|g| !g.is_empty()),
+            "message_end_input" => self.input_edit_grants.get().is_some_and(|g| !g.is_empty()),
             _ => self
                 .execution_hooks
                 .iter()
@@ -170,7 +174,10 @@ pub(crate) async fn apply(
     let task = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let _keepalive = keepalive;
-        if matches!(kind, "prepare_arguments" | "tool_outcome") {
+        if matches!(
+            kind,
+            "prepare_arguments" | "tool_outcome" | "message_end_input"
+        ) {
             return tool_hooks::apply(&snapshot, &worker_cancel, kind, event, binding);
         }
         let mut changed = false;

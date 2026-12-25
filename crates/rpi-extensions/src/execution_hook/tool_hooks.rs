@@ -55,6 +55,17 @@ impl OutcomeGrants {
     }
 }
 
+pub(crate) struct InputEditGrants {
+    owners: Vec<u64>,
+    context: ToolCallContext,
+}
+
+impl InputEditGrants {
+    pub(super) fn is_empty(&self) -> bool {
+        self.owners.is_empty()
+    }
+}
+
 impl ExtensionSession {
     /// Bind the user's policy to this loaded generation only. No wildcard,
     /// project setting, or earlier `tool_result` registration grants access.
@@ -106,6 +117,50 @@ impl ExtensionSession {
     }
 }
 
+impl ExtensionSession {
+    /// Bind the separate user-approved input-edit policy to this plugin generation.
+    pub fn activate_input_edits(
+        &self,
+        grants: &[PathBuf],
+        context: ToolCallContext,
+    ) -> Result<(), String> {
+        let Some(snapshot) = self.snapshot() else {
+            return Ok(());
+        };
+        if grants.len() > 128 {
+            return Err("too many input edit grants".into());
+        }
+        let mut seen = HashSet::new();
+        let mut owners = Vec::new();
+        for grant in grants {
+            if !grant.is_absolute() {
+                return Err("input edit plugin path must be absolute".into());
+            }
+            let plugin = crate::grant_path::identity(grant);
+            if !seen.insert(plugin.clone()) {
+                return Err("duplicate input edit grant".into());
+            }
+            if let Some(owner) = self.registered_plugins().find_map(|(path, bridge)| {
+                (crate::grant_path::identity(path) == plugin)
+                    .then(|| bridge.live_tool_owner())
+                    .flatten()
+            }) {
+                if snapshot
+                    .tool_hooks
+                    .iter()
+                    .any(|h| h.kind == "message_end_input" && h.owner == owner)
+                {
+                    owners.push(owner);
+                }
+            }
+        }
+        snapshot
+            .input_edit_grants
+            .set(InputEditGrants { owners, context })
+            .map_err(|_| "input edit grants already installed".into())
+    }
+}
+
 fn valid_usage(value: &Value) -> bool {
     let Ok(usage) = serde_json::from_value::<rpi_ai::types::Usage>(value.clone()) else {
         return false;
@@ -146,11 +201,25 @@ pub(super) fn matches(snapshot: &RegistrySnapshot, kind: &str, event: &Value) ->
                 .iter()
                 .any(|(_, name, _, _)| event["toolName"].as_str() == Some(name.as_str()))
         }),
+        "message_end_input" => snapshot.input_edit_grants.get().is_some_and(|g| {
+            g.owners.iter().any(|owner| {
+                snapshot
+                    .tool_hooks
+                    .iter()
+                    .any(|h| h.kind == kind && h.owner == *owner)
+            })
+        }),
         _ => true,
     }
 }
 
 pub(super) fn binding(snapshot: &RegistrySnapshot, kind: &str) -> Option<(String, u64)> {
+    if kind == "message_end_input" {
+        return snapshot
+            .input_edit_grants
+            .get()
+            .and_then(|g| g.context.event_session());
+    }
     snapshot
         .outcome_grants
         .get()
@@ -165,6 +234,45 @@ pub(super) fn apply(
     mut event: Value,
     binding: Option<(String, u64)>,
 ) -> Result<Option<Value>, String> {
+    if kind == "message_end_input" {
+        let grants = snapshot
+            .input_edit_grants
+            .get()
+            .ok_or("input editing unavailable")?;
+        let current = || {
+            !cancel.is_cancelled()
+                && snapshot.is_active()
+                && binding.is_some()
+                && grants.context.event_session() == binding
+        };
+        event["kind"] = json!("message_end");
+        event["input"] = json!(true);
+        let mut changed = false;
+        for hook in snapshot
+            .tool_hooks
+            .iter()
+            .filter(|h| h.kind == kind && grants.owners.contains(&h.owner))
+        {
+            if !current() {
+                return Err("input editor retired".into());
+            }
+            match invoke(hook.handler, &event.to_string())? {
+                Decision::Continue {} => {}
+                Decision::Replace { value }
+                    if rpi_agent::message_end::valid_replacement(&event["message"], &value) =>
+                {
+                    event["message"] = value;
+                    changed = true;
+                }
+                Decision::Replace { .. } => tracing::warn!("ignored invalid input edit"),
+                _ => tracing::warn!("ignored unsupported input edit response"),
+            }
+        }
+        if !current() {
+            return Err("input editor retired".into());
+        }
+        return Ok(changed.then(|| event["message"].take()));
+    }
     let grants = snapshot
         .outcome_grants
         .get()
