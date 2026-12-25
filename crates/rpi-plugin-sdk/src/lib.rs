@@ -2337,9 +2337,10 @@ pub struct PluginApi {
 unsafe impl Send for PluginApi {}
 unsafe impl Sync for PluginApi {}
 
-/// Register during plugin initialization. `before_input`, `before_tool_call`,
-/// `before_user_bash`, `before_session_switch`, `before_session_fork`,
-/// `before_session_tree`, `before_compact` and `before_provider_request` receive
+/// Register during plugin initialization. `before_input`, `message_end_input`,
+/// `before_tool_call`, `before_user_bash`, `before_session_switch`,
+/// `before_session_fork`, `before_session_tree`, `before_compact` and
+/// `before_provider_request` receive
 /// an object with `kind`, `sessionId` and operation fields. Return `{}` or
 /// `{"action":"continue"}`, `{"action":"block","reason":"..."}`, or
 /// `{"action":"replace","value":...}` for input text and tool arguments.
@@ -2380,6 +2381,17 @@ pub fn register_prepare_arguments(
     data: *mut c_void,
 ) -> i32 {
     register_execution_hook(api, "prepare_arguments", handler, data)
+}
+
+/// Register an opted-in editor for new user and custom input messages.
+/// The host invokes it once before durable admission when the plugin is named
+/// by `plugin-input-edits.json`.
+pub fn register_message_end_input(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "message_end_input", handler, data)
 }
 
 /// Register one user-granted error/usage transformer. Only fields authorized by

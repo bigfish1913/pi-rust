@@ -1757,9 +1757,22 @@ impl AgentHarness {
         mut message: AgentMessage,
         signal: &CancellationToken,
     ) -> HarnessResult<(AgentMessage, Option<String>)> {
+        let mut checked_binding = None;
+        let input_edit_eligible = matches!(&message, AgentMessage::User(_))
+            || matches!(&message, AgentMessage::Custom(custom) if !custom.role.starts_with("rpi."));
+        if input_edit_eligible {
+            let event = serde_json::json!({"message": message.clone()});
+            let (decision, binding) = self
+                .check_bound_operation("message_end_input", event, signal.clone())
+                .await?;
+            if let Some(replacement) = decision {
+                let _ = rpi_agent::message_end::edit_input(&mut message, &replacement);
+            }
+            checked_binding = binding;
+        }
         let hooks = self.inner.lock().unwrap().provider_hooks.clone();
         let Some(hooks) = hooks.filter(|h| h.has_execution_hook("before_input")) else {
-            return Ok((message, None));
+            return Ok((message, checked_binding));
         };
         if let AgentMessage::User(user) = &mut message {
             let binding = self.session.binding_id();
@@ -2074,7 +2087,9 @@ impl AgentHarness {
     /// durably queued until a turn boundary. The returned id is reserved, so
     /// `get_entry` may return `None` until the message has been committed.
     pub async fn append_message(&self, message: AgentMessage) -> HarnessResult<String> {
+        let (message, binding) = self.check_input(message, &CancellationToken::new()).await?;
         let gate = self.message_writes.lock().await;
+        self.check_input_binding(binding.as_deref())?;
         let result = self.append_message_locked(message.clone()).await;
         drop(gate);
         let (id, _, appended) = match result {

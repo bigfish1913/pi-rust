@@ -390,3 +390,23 @@ cancellation, concurrent write or durable validation failure stops recovery.
 Tool batches are never replayed by this path. A response with unfinished tool
 calls is left to the ordinary failure and recovery machinery. `none` or a
 non-capacity provider error does not trigger this recovery.
+
+## Input message editors
+
+A plugin may register `message_end_input` with
+`register_message_end_input`. The callback is inactive until the user grants
+the plugin in `plugin-input-edits.json`.
+
+The host invokes the callback once for a new user message or ordinary custom
+message, before queue or durable admission. The event contains `kind:
+"message_end"`, `input: true`, `sessionId`, `lane`, and the complete `message`
+object. A replacement must preserve the message envelope and every content
+block except the text of an unsigned text block. Plain user text may be
+replaced with another non-empty string. Images, tool calls, signatures,
+identities, timestamps and custom data remain host-owned.
+
+The host validates the replacement against the previously accepted message.
+The admitted value is persisted and reused by queue delivery and recovery, so
+the editor is not invoked a second time for the same input.
+Internal `rpi.*` custom messages are excluded. The grant is bound to the
+current plugin generation and session context.
