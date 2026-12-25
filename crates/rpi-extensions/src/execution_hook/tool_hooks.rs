@@ -245,6 +245,12 @@ pub(super) fn apply(
                 && binding.is_some()
                 && grants.context.event_session() == binding
         };
+        if binding
+            .as_ref()
+            .is_none_or(|(id, _)| event["sessionId"] != *id)
+        {
+            return Err("input editor session mismatch".into());
+        }
         event["kind"] = json!("message_end");
         event["input"] = json!(true);
         let mut changed = false;
@@ -256,7 +262,11 @@ pub(super) fn apply(
             if !current() {
                 return Err("input editor retired".into());
             }
-            match invoke(hook.handler, &event.to_string())? {
+            let input = event.to_string();
+            if input.len() > 4 * 1024 * 1024 {
+                return Ok(None);
+            }
+            match invoke(hook.handler, &input)? {
                 Decision::Continue {} => {}
                 Decision::Replace { value }
                     if rpi_agent::message_end::valid_replacement(&event["message"], &value) =>
