@@ -410,3 +410,30 @@ The admitted value is persisted and reused by queue delivery and recovery, so
 the editor is not invoked a second time for the same input.
 Internal `rpi.*` custom messages are excluded. The grant is bound to the
 current plugin generation and session context.
+
+## Plugin usage records
+
+Use `rpi_plugin_sdk::UsageRecord::append` or `append_usage` for work outside
+normal model accounting. Both use action 39. Older hosts return status 2.
+Check `get_capabilities` for `appendUsageGranted` before submitting. Each
+accepted call adds a new record. Never retry an uncertain write automatically.
+
+In the standalone CLI, put a JSON array of up to 128 unique canonical absolute
+library paths in the user agent directory's `plugin-usage.json`, for example
+`["/opt/rpi/plugins/libmeter.so"]`. Reload resources after changing grants.
+Other plugin permissions and project settings confer no metering access.
+
+Supply `kind` (1–64 bytes), a complete `usage` breakdown and optional
+`provider`, `model` and `note` strings (up to 1024 bytes each). The host
+requires nonnegative counts up to `u32::MAX` and finite nonnegative costs.
+Reasoning and one-hour cache writes cannot exceed output and cache writes,
+respectively. The host stamps the plugin filename and, for authenticated
+invocations, `toolCallId` in the recorded details. Nested ToolProgram calls add
+`parentToolCallId`, `rootToolCallId` and `rootToolName`. The bridge rejects
+caller-supplied identity fields and independent child invocations.
+
+The host records an `adjustment` on the current lane, linked to its current
+leaf and open operation when present. It contributes to session `get_stats`
+without creating a message or sending accounting metadata to the model.
+`scripts/native-usage-smoke.py` checks direct calls and accepts `--codemode`
+for a nested call through a local CodeMode library.
