@@ -49,8 +49,77 @@ fn builtin_tool_schemas_preserve_field_descriptions() {
     let edit = create_edit_tool(&ctx);
     let bs = &bash.schema().parameters.0;
     let es = &edit.schema().parameters.0;
-    let defs = es.get("definitions").or_else(|| es.get("$defs"));
     assert!(has_desc(&bs["properties"]["command"]));
     assert!(has_desc(&read.schema().parameters.0["properties"]["path"]));
-    assert!(defs.is_some_and(|d| has_desc(&d["ReplaceEditJson"]["properties"]["oldText"])));
+    assert!(has_desc(
+        &es["properties"]["edits"]["items"]["properties"]["oldText"]
+    ));
+}
+
+#[test]
+fn coding_schemas_are_compact_and_keep_input_constraints() {
+    let ctx = fresh_context();
+    let tools = [
+        create_read_tool(&ctx, None),
+        create_bash_tool(&ctx, None),
+        create_edit_tool(&ctx),
+        create_write_tool(&ctx),
+    ];
+    let mut bytes = 0;
+    for tool in &tools {
+        let schema = tool.schema();
+        let params = &schema.parameters.0;
+        let json = serde_json::to_string(params).unwrap();
+        bytes += schema.description.len() + json.len();
+        for key in [
+            "$schema",
+            "title",
+            "definitions",
+            "$ref",
+            "format",
+            "default",
+        ] {
+            assert!(!json.contains(&format!("\"{key}\":")), "{json}");
+        }
+        let validator = jsonschema::JSONSchema::compile(params).unwrap();
+        assert!(!validator.is_valid(&serde_json::json!({})));
+        let (valid, invalid) = match schema.name.as_str() {
+            "read" => (
+                serde_json::json!({"path":"a", "offset":null}),
+                serde_json::json!({"path":"a", "offset":-1}),
+            ),
+            "bash" => (
+                serde_json::json!({"command":"ls", "timeout":null}),
+                serde_json::json!({"command":"ls", "timeout":{}}),
+            ),
+            "edit" => (
+                serde_json::json!({"path":"a", "edits":[{"oldText":"x", "newText":"y"}]}),
+                serde_json::json!({"path":"a", "edits":[{"oldText":"x"}]}),
+            ),
+            "write" => (
+                serde_json::json!({"path":"a", "content":""}),
+                serde_json::json!({"path":"a"}),
+            ),
+            _ => unreachable!(),
+        };
+        assert!(validator.is_valid(&valid), "{json}");
+        assert!(!validator.is_valid(&invalid), "{json}");
+    }
+    // Stable size proxy independent of the provider's tokenizer and envelope.
+    assert!(
+        bytes <= 2400,
+        "four tool descriptions and schemas grew to {bytes} bytes"
+    );
+}
+
+#[test]
+fn headless_bash_omits_only_the_ui_label_and_accepts_recorded_calls() {
+    let interactive = create_bash_tool(&fresh_context(), None);
+    let headless = create_bash_tool(&fresh_context().with_bash_labels(false), None);
+    let mut expected = interactive.schema().parameters.0.clone();
+    let fields = expected["properties"].as_object_mut().unwrap();
+    assert!(fields.remove("description").is_some());
+    assert_eq!(headless.schema().parameters.0, expected);
+    let validator = jsonschema::JSONSchema::compile(&expected).unwrap();
+    assert!(validator.is_valid(&serde_json::json!({"command":"ls", "description":"List files"})));
 }

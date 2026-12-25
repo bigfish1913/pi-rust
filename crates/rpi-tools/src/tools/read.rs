@@ -118,18 +118,19 @@ pub struct ReadTool {
 
 impl ReadTool {
     fn schema() -> Tool {
-        let params = schemars::schema_for!(ReadInput);
+        let params = super::coding_parameters::<ReadInput>();
         Tool {
             name: "read".to_string(),
             description: format!(
-                "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). \
-                 Images are sent as attachments. For text files, output is truncated to {DEFAULT_MAX_LINES} \
-                 lines or {kb}KB (whichever is hit first). Use offset/limit for large files. When you need \
-                 the full file, continue with offset until complete.",
-                kb = DEFAULT_MAX_BYTES / 1024
+                "Read text or attach an image (jpg, png, gif, webp, bmp). Text is limited to \
+                 {DEFAULT_MAX_LINES} lines or {kb}KB. Continue with offset/limit for large files. \
+                 Request independent reads together.",
+                kb = DEFAULT_MAX_BYTES / 1024,
             ),
-            parameters: rpi_ai::types::Schema::new(serde_json::to_value(params).unwrap_or_default()),
-            constrained_sampling: Some(ConstrainedSamplingConfig::JsonSchema { strict: ConstrainedStrictness::Prefer }),
+            parameters: rpi_ai::types::Schema::new(params),
+            constrained_sampling: Some(ConstrainedSamplingConfig::JsonSchema {
+                strict: ConstrainedStrictness::Prefer,
+            }),
         }
     }
 }

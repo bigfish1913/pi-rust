@@ -46,9 +46,7 @@ pub const DEFAULT_BASH_TIMEOUT_SECONDS: f64 = 120.0;
 pub struct BashInput {
     /// Bash command to execute.
     pub command: String,
-    /// Brief description of what this command does (5–10 words), shown to the
-    /// user in the collapsed tool row. Optional; the host falls back to the
-    /// command text when omitted.
+    /// Brief command summary for the collapsed tool row (5–10 words).
     #[serde(default)]
     pub description: Option<String>,
     /// Timeout in seconds (optional; uses the host default, otherwise 120 seconds).
@@ -126,23 +124,33 @@ pub struct BashTool {
 }
 
 impl BashTool {
-    fn schema(default_timeout: f64) -> Tool {
-        let mut params = serde_json::to_value(schemars::schema_for!(BashInput)).unwrap_or_default();
+    fn schema(default_timeout: f64, labels: bool) -> Tool {
+        let mut params = super::coding_parameters::<BashInput>();
         params["properties"]["timeout"]["description"] =
-            format!("Timeout in seconds (optional, defaults to {default_timeout} seconds).").into();
+            format!("Timeout in seconds (defaults to {default_timeout} seconds).").into();
+        let guidance = if labels {
+            "Include a short description for the UI."
+        } else {
+            // Print mode has no collapsed tool row. Keep deserialization compatible
+            // with calls recorded in interactive sessions.
+            if let Some(fields) = params["properties"].as_object_mut() {
+                fields.remove("description");
+            }
+            "Batch independent checks. Verify changes, then reuse passing results unless \
+             relevant inputs change or a rerun is requested."
+        };
+        let platform = if cfg!(windows) {
+            " Use POSIX commands instead of PowerShell cmdlets."
+        } else {
+            ""
+        };
         Tool {
             name: "bash".to_string(),
             description: format!(
-                "Execute a Bash command in the current working directory using Bash/POSIX syntax, even on Windows. PowerShell cmdlets (Get-ChildItem, Select-Object, Select-String) are not valid here; use ls, find, rg, and POSIX pipelines instead. Returns stdout and \
-                 stderr. Output is truncated to last {DEFAULT_MAX_LINES} lines or {kb}KB \
-                 (whichever is hit first). If truncated, full output is saved to a temp file. \
-                 Defaults to a {default_timeout}-second timeout; provide timeout in seconds to override it. \
-                 A non-zero exit code is a command result: probe commands such as grep (no match) or \
-                 git config --get (missing key) legitimately return 1. Read the output before deciding \
-                 whether to retry; details carries exit_code and failure_kind. \
-                 Always pass `description`: a concise 5-10 word summary of the command's purpose \
-                 (e.g. \"Run the test suite\"); hosts show it in the collapsed tool row.",
-                kb = DEFAULT_MAX_BYTES / 1024
+                "Run Bash in the current directory ({default_timeout}-second timeout).{platform} \
+                 Returns the last {DEFAULT_MAX_LINES} lines or {kb}KB of stdout/stderr, with a file \
+                 for truncated output. Check nonzero exits before retrying. {guidance}",
+                kb = DEFAULT_MAX_BYTES / 1024,
             ),
             parameters: rpi_ai::types::Schema::new(params),
             constrained_sampling: Some(ConstrainedSamplingConfig::JsonSchema {
@@ -163,6 +171,7 @@ pub fn create_bash_tool(
             options
                 .default_timeout
                 .unwrap_or(DEFAULT_BASH_TIMEOUT_SECONDS),
+            context.bash_labels,
         ),
         env: context.env().clone(),
         options,
