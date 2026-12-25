@@ -106,7 +106,8 @@ def exercise(args, server, root, api, retention, compat, expected):
         effective = retention if retention in ('none', 'short', 'long') else 'short'
         assert data['settings']['cacheRetention'] == effective, data
         actions = data['capabilities']['runtimeActions']
-        assert 40 in actions and 41 in actions and not {36, 37, 38, 39, 42}.intersection(actions), actions
+        assert data['capabilities']['appendUsageGranted'] is False
+        assert {39, 40, 41}.issubset(actions) and not {36, 37, 38, 42}.intersection(actions), actions
         caps = data['capabilities']['provider']
         assert caps['api'] == api and caps['supportedThinkingLevels'], caps
         assert caps['nativeRegistration'] is None, caps

@@ -156,6 +156,17 @@ rpi_plugin_sdk::execute_handler! {
                             text: serde_json::json!(guidelines).to_string(), context: None, polls: 0,
                         });
                     }
+                    "usage" => {
+                        let mut usage = serde_json::json!({"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,
+                            "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}});
+                        if value == "invalid" {usage["input"] = serde_json::json!(-1);}
+                        let record = rpi_plugin_sdk::UsageRecord {kind:"plugin",usage:&usage,provider:Some("fixture"),model:Some("echo"),note:Some("native smoke")};
+                        let text = match record.append(api) {
+                            Ok(reply) if reply["recorded"] == true => "usage recorded",
+                            _ => "usage refused",
+                        };
+                        return ECHO_DRIVES.insert(EchoDrive {text:text.into(),context:None,polls:0});
+                    }
                     "cache_controls" => {
                         let settings = rpi_plugin_sdk::get_settings(api);
                         let capabilities = rpi_plugin_sdk::get_capabilities(api);
