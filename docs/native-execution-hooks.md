@@ -374,3 +374,66 @@ They override any values for those fields in the model's sampling parameters.
 These preferences control request hints. A remote service determines actual
 retention and cache hits. `scripts/native-cache-controls-smoke.py` checks the
 read-only plugin projection and the outbound shapes with three loopback APIs.
+
+## Context overflow recovery
+
+The host classifies explicit provider capacity errors and compatible `length`
+or silent context overflow responses separately from rate limits, quota and
+extension policy failures. When compaction is enabled and the completed
+assistant has no pending tool calls, the host persists the failed assistant
+attempt, writes one durable compaction entry, rebuilds the branch context and
+retries the provider request once. The failed response is excluded from the
+retry context. A second overflow ends the run without another retry.
+
+The recovery is bound to the current session generation and leaf. A reload,
+cancellation, concurrent write or durable validation failure stops recovery.
+Tool batches are never replayed by this path. A response with unfinished tool
+calls is left to the ordinary failure and recovery machinery. `none` or a
+non-capacity provider error does not trigger this recovery.
+
+## Input message editors
+
+A plugin may register `message_end_input` with
+`register_message_end_input`. The callback is inactive until the user grants
+the plugin in `plugin-input-edits.json`.
+
+The host invokes the callback once for a new user message or ordinary custom
+message, before queue or durable admission. The event contains `kind:
+"message_end"`, `input: true`, `sessionId`, `lane`, and the complete `message`
+object. A replacement must preserve the message envelope and every content
+block except the text of an unsigned text block. Plain user text may be
+replaced with another non-empty string. Images, tool calls, signatures,
+identities, timestamps and custom data remain host-owned.
+
+The host validates the replacement against the previously accepted message.
+The admitted value is persisted and reused by queue delivery and recovery, so
+the editor is not invoked a second time for the same input.
+Internal `rpi.*` custom messages are excluded. The grant is bound to the
+current plugin generation and session context.
+
+## Plugin usage records
+
+Use `rpi_plugin_sdk::UsageRecord::append` or `append_usage` for work outside
+normal model accounting. Both use action 39. Older hosts return status 2.
+Check `get_capabilities` for `appendUsageGranted` before submitting. Each
+accepted call adds a new record. Never retry an uncertain write automatically.
+
+In the standalone CLI, put a JSON array of up to 128 unique canonical absolute
+library paths in the user agent directory's `plugin-usage.json`, for example
+`["/opt/rpi/plugins/libmeter.so"]`. Reload resources after changing grants.
+Other plugin permissions and project settings confer no metering access.
+
+Supply `kind` (1–64 bytes), a complete `usage` breakdown and optional
+`provider`, `model` and `note` strings (up to 1024 bytes each). The host
+requires nonnegative counts up to `u32::MAX` and finite nonnegative costs.
+Reasoning and one-hour cache writes cannot exceed output and cache writes,
+respectively. The host stamps the plugin filename and, for authenticated
+invocations, `toolCallId` in the recorded details. Nested ToolProgram calls add
+`parentToolCallId`, `rootToolCallId` and `rootToolName`. The bridge rejects
+caller-supplied identity fields and independent child invocations.
+
+The host records an `adjustment` on the current lane, linked to its current
+leaf and open operation when present. It contributes to session `get_stats`
+without creating a message or sending accounting metadata to the model.
+`scripts/native-usage-smoke.py` checks direct calls and accepts `--codemode`
+for a nested call through a local CodeMode library.

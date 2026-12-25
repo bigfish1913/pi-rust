@@ -1374,6 +1374,8 @@ pub enum RuntimeActionId {
     /// Read the current main session context estimate, window and compaction
     /// settings. Accepts `{}`. No messages, credentials or control handles.
     GetContextUsage = 35,
+    /// Append a user-granted plugin usage adjustment. Host supplies identity.
+    AppendUsage = 39,
     /// Read the effective non-secret session settings. Takes an empty object.
     GetSettings = 40,
     /// Read the active model and protocol capabilities. Takes an empty object.
@@ -1433,6 +1435,7 @@ impl TryFrom<u32> for RuntimeActionId {
             33 => Ok(Self::IndependentRun),
             34 => Ok(Self::UiNotify),
             35 => Ok(Self::GetContextUsage),
+            39 => Ok(Self::AppendUsage),
             40 => Ok(Self::GetSettings),
             41 => Ok(Self::GetCapabilities),
             other => Err(UnknownRuntimeActionId(other)),
@@ -1483,6 +1486,7 @@ impl RuntimeActionId {
         Self::IndependentRun,
         Self::UiNotify,
         Self::GetContextUsage,
+        Self::AppendUsage,
         Self::GetSettings,
         Self::GetCapabilities,
     ];
@@ -1519,6 +1523,60 @@ pub fn get_settings(api: &PluginApi) -> Result<serde_json::Value, i32> {
 #[cfg(feature = "json")]
 pub fn get_capabilities(api: &PluginApi) -> Result<serde_json::Value, i32> {
     let (rc, text) = call_action!(api, RuntimeActionId::GetCapabilities, "{}");
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+
+/// A provider-independent usage adjustment. The host supplies identity and branch fields.
+#[cfg(feature = "json")]
+#[derive(Clone, Copy, Debug)]
+pub struct UsageRecord<'a> {
+    pub kind: &'a str,
+    pub usage: &'a serde_json::Value,
+    pub provider: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub note: Option<&'a str>,
+}
+
+#[cfg(feature = "json")]
+impl UsageRecord<'_> {
+    /// Submit once. Do not automatically retry an uncertain write.
+    pub fn append(&self, api: &PluginApi) -> Result<serde_json::Value, i32> {
+        append_usage(
+            api,
+            self.usage,
+            self.kind,
+            self.provider,
+            self.model,
+            self.note,
+        )
+    }
+}
+
+/// Submit a separate usage adjustment. Status 2 means the host lacks action 39.
+/// Never retry a write whose outcome is uncertain.
+#[cfg(feature = "json")]
+pub fn append_usage(
+    api: &PluginApi,
+    usage: &serde_json::Value,
+    kind: &str,
+    provider: Option<&str>,
+    model: Option<&str>,
+    note: Option<&str>,
+) -> Result<serde_json::Value, i32> {
+    let mut payload = serde_json::json!({"usage": usage, "kind": kind});
+    if let Some(value) = provider {
+        payload["provider"] = serde_json::Value::String(value.into());
+    }
+    if let Some(value) = model {
+        payload["model"] = serde_json::Value::String(value.into());
+    }
+    if let Some(value) = note {
+        payload["note"] = serde_json::Value::String(value.into());
+    }
+    let (rc, text) = call_action!(api, RuntimeActionId::AppendUsage, &payload.to_string());
     if rc != 0 {
         return Err(rc);
     }
@@ -2348,9 +2406,10 @@ pub struct PluginApi {
 unsafe impl Send for PluginApi {}
 unsafe impl Sync for PluginApi {}
 
-/// Register during plugin initialization. `before_input`, `before_tool_call`,
-/// `before_user_bash`, `before_session_switch`, `before_session_fork`,
-/// `before_session_tree`, `before_compact` and `before_provider_request` receive
+/// Register during plugin initialization. `before_input`, `message_end_input`,
+/// `before_tool_call`, `before_user_bash`, `before_session_switch`,
+/// `before_session_fork`, `before_session_tree`, `before_compact` and
+/// `before_provider_request` receive
 /// an object with `kind`, `sessionId` and operation fields. Return `{}` or
 /// `{"action":"continue"}`, `{"action":"block","reason":"..."}`, or
 /// `{"action":"replace","value":...}` for input text and tool arguments.
@@ -2391,6 +2450,17 @@ pub fn register_prepare_arguments(
     data: *mut c_void,
 ) -> i32 {
     register_execution_hook(api, "prepare_arguments", handler, data)
+}
+
+/// Register an opted-in editor for new user and custom input messages.
+/// The host invokes it once before durable admission when the plugin is named
+/// by `plugin-input-edits.json`.
+pub fn register_message_end_input(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "message_end_input", handler, data)
 }
 
 /// Register one user-granted error/usage transformer. Only fields authorized by
@@ -3401,6 +3471,7 @@ mod tests {
             RuntimeActionId::IndependentRun,
             RuntimeActionId::UiNotify,
             RuntimeActionId::GetContextUsage,
+            RuntimeActionId::AppendUsage,
             RuntimeActionId::GetSettings,
             RuntimeActionId::GetCapabilities,
         ];
@@ -3432,14 +3503,19 @@ mod tests {
         assert_eq!(u32::from(RuntimeActionId::IndependentRun), 33);
         assert_eq!(u32::from(RuntimeActionId::UiNotify), 34);
         assert_eq!(u32::from(RuntimeActionId::GetContextUsage), 35);
-        for reserved in 36..=39 {
+        for reserved in 36..=38 {
             assert_eq!(
                 RuntimeActionId::try_from(reserved),
                 Err(UnknownRuntimeActionId(reserved))
             );
         }
+        assert_eq!(
+            RuntimeActionId::try_from(42),
+            Err(UnknownRuntimeActionId(42))
+        );
         assert_eq!(u32::from(RuntimeActionId::GetSettings), 40);
         assert_eq!(u32::from(RuntimeActionId::GetCapabilities), 41);
+        assert_eq!(u32::from(RuntimeActionId::AppendUsage), 39);
         assert_eq!(RuntimeActionId::MAX, 41);
         // One past the highest defined id is rejected (nothing is silently
         // accepted), and so is the u32 ceiling.
@@ -3464,6 +3540,10 @@ mod tests {
         api.runtime_action = old_host;
         assert_eq!(get_settings(&api), Err(2));
         assert_eq!(get_capabilities(&api), Err(2));
+        assert_eq!(
+            append_usage(&api, &serde_json::json!({}), "meter", None, None, None),
+            Err(2)
+        );
     }
 
     fn entrypoint_test_api() -> PluginApi {

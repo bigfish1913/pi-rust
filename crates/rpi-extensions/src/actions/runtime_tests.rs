@@ -83,6 +83,16 @@ impl RuntimeActionHost for Host {
     async fn set_session_name(&self, _: Value) -> Result<Value, String> {
         unreachable!()
     }
+    async fn append_usage(
+        &self,
+        args: Value,
+        current: Box<dyn FnOnce(String) -> bool + Send>,
+    ) -> Result<Value, String> {
+        if !current("session".into()) {
+            return Err("expired usage grant".into());
+        }
+        Ok(args)
+    }
     async fn get_settings(&self, _: Value) -> Result<Value, String> {
         self.query_started.notify_one();
         if let Some(pause) = &self.query_pause {
@@ -152,7 +162,7 @@ fn call(id: usize, args: Value) -> (i32, Value) {
     call_action(RuntimeActionId::IndependentRun, id, args)
 }
 
-fn call_action(action: RuntimeActionId, id: usize, args: Value) -> (i32, Value) {
+pub(super) fn call_action(action: RuntimeActionId, id: usize, args: Value) -> (i32, Value) {
     call_raw_action(action.into(), id, args)
 }
 

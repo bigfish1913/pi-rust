@@ -156,6 +156,17 @@ rpi_plugin_sdk::execute_handler! {
                             text: serde_json::json!(guidelines).to_string(), context: None, polls: 0,
                         });
                     }
+                    "usage" => {
+                        let mut usage = serde_json::json!({"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,
+                            "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}});
+                        if value == "invalid" {usage["input"] = serde_json::json!(-1);}
+                        let record = rpi_plugin_sdk::UsageRecord {kind:"plugin",usage:&usage,provider:Some("fixture"),model:Some("echo"),note:Some("native smoke")};
+                        let text = match record.append(api) {
+                            Ok(reply) if reply["recorded"] == true => "usage recorded",
+                            _ => "usage refused",
+                        };
+                        return ECHO_DRIVES.insert(EchoDrive {text:text.into(),context:None,polls:0});
+                    }
                     "cache_controls" => {
                         let settings = rpi_plugin_sdk::get_settings(api);
                         let capabilities = rpi_plugin_sdk::get_capabilities(api);
@@ -732,6 +743,14 @@ rpi_plugin_sdk::string_handler! {
                 let Some(index)=sources.iter().rposition(|s|s["role"]=="user") else{return 1;};
                 json!({"action":"replace","value":{"systemPrompt":"temporary system prompt","userText":[{"index":index,"block":0,"text":"temporary user text"}]}})
             }
+            "message_end" if event["input"]==true => {
+                let mut value = event["message"].clone();
+                if let Some(text)=value["content"].as_str() { value["content"] = json!(format!("edited {text}")); }
+                if let Some(blocks)=value["content"].as_array_mut() {
+                    for block in blocks { if let Some(text)=block["text"].as_str() { block["text"] = json!(format!("edited {text}")); } }
+                }
+                json!({"action":"replace","value":value})
+            }
             "custom_compaction" if event["customInstructions"]=="bad"=>json!({"action":"handled","value":"# Heading"}),
             "custom_compaction"=>json!({"action":"handled","value":"Native summary of the recorded conversation."}),
             "before_tool_call"=>match event["value"]["text"].as_str(){
@@ -793,6 +812,12 @@ rpi_plugin_sdk::export_plugin!(|api| {
         {
             return 1;
         }
+    }
+    if std::env::var_os("RPI_PLUGIN_STUB_INPUT_END").is_some()
+        && rpi_plugin_sdk::register_message_end_input(api, fixture_policy, std::ptr::null_mut())
+            != 0
+    {
+        return 1;
     }
     if std::env::var_os("RPI_PLUGIN_STUB_POLICY").is_some() {
         for kind in [

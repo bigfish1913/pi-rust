@@ -989,6 +989,46 @@ impl RuntimeActionHost for HarnessActionHost {
         Ok(serde_json::json!({ "entryId": id }))
     }
 
+    async fn append_usage(
+        &self,
+        mut args: serde_json::Value,
+        current: Box<dyn FnOnce(String) -> bool + Send>,
+    ) -> Result<serde_json::Value, String> {
+        let usage: rpi_ai::types::Usage =
+            serde_json::from_value(args["usage"].take()).map_err(|_| "invalid usage")?;
+        let values = [
+            usage.input,
+            usage.output,
+            usage.cache_read,
+            usage.cache_write,
+            usage.total_tokens,
+            usage.reasoning.unwrap_or(0),
+            usage.cache_write_1h.unwrap_or(0),
+        ];
+        if values
+            .iter()
+            .any(|value| *value < 0 || *value > u32::MAX as i64)
+            || usage.reasoning.unwrap_or(0) > usage.output
+            || usage.cache_write_1h.unwrap_or(0) > usage.cache_write
+            || [
+                usage.cost.input,
+                usage.cost.output,
+                usage.cost.cache_read,
+                usage.cost.cache_write,
+                usage.cost.total,
+            ]
+            .iter()
+            .any(|value| !value.is_finite() || *value < 0.0)
+        {
+            return Err("usage is outside host limits".into());
+        }
+        self.harness()?
+            .record_plugin_usage(usage, args["details"].take(), current)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({"recorded":true}))
+    }
+
     async fn get_settings(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
         if !args.as_object().is_some_and(|object| object.is_empty()) {
             return Err("GetSettings expects an empty object".into());

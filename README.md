@@ -582,7 +582,7 @@ one-shot request. Closing a client ends its session and leaves the Host running.
 The `default` area uses ordinary Session storage. Other areas use
 `local-host-v1/area-<name>/sessions` under the agent home unless an explicit
 Session directory is supplied. A named area can set `maxAgents` (default 32,
-range 1–256) and `idleTimeoutSeconds` (default 0, disabled).
+range 1–256) and `idleTimeoutSeconds` (default 900 seconds, 0 disables).
 
 Native extensions run inside the Host. They must use the session workspace and
 release resources on shutdown. A native crash or a leaked resource can affect
@@ -711,7 +711,7 @@ Join us to ask questions, share ideas and try early builds.
 <table>
   <tr>
     <td align="center" width="50%">
-      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-24"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-24" width="230" alt="WeChat group QR code"></a><br>
+      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-25"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-25" width="230" alt="WeChat group QR code"></a><br>
       <sub><b>WeChat</b> — Scan to join</sub>
     </td>
     <td align="center" width="50%">

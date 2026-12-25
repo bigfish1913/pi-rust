@@ -44,6 +44,8 @@ static BRIDGES: OnceLock<Mutex<HashMap<usize, RegistryEntry>>> = OnceLock::new()
 fn bridges() -> &'static Mutex<HashMap<usize, RegistryEntry>> {
     BRIDGES.get_or_init(Mutex::default)
 }
+mod usage;
+
 thread_local! {
     static CURRENT_INVOCATION: std::cell::RefCell<Option<Arc<ActionBridge>>> = const { std::cell::RefCell::new(None) };
 }
@@ -769,6 +771,15 @@ pub trait RuntimeActionHost: Send + Sync {
     /// be custom messages: acceptance is idempotent on the current branch and
     /// pending context stays with its source state entry.
     async fn append_entry(&self, args: serde_json::Value) -> Result<serde_json::Value, String>;
+    /// Append a host-attributed plugin usage adjustment. Check `current` with
+    /// the destination session ID at write admission, after any lock waits.
+    async fn append_usage(
+        &self,
+        _args: serde_json::Value,
+        _current: Box<dyn FnOnce(String) -> bool + Send>,
+    ) -> Result<serde_json::Value, String> {
+        Err("plugin usage is not supported by this host".into())
+    }
     /// `SetSessionName` — set the session's display name.
     async fn set_session_name(&self, args: serde_json::Value) -> Result<serde_json::Value, String>;
     /// `GetActiveTools` — the active tool-name list.
@@ -1067,6 +1078,8 @@ pub struct ActionBridge {
     live_tools: Arc<crate::live_tools::LiveToolTable>,
     /// Runtime-updated provider catalogs shared by every bridge of one session.
     live_provider_catalogs: Arc<crate::live_provider_catalog::LiveProviderCatalogTable>,
+    /// User-granted usage identity for this plugin registration.
+    usage_grant: Arc<usage::Grant>,
 }
 
 struct ToolInvocation {
@@ -1074,6 +1087,7 @@ struct ToolInvocation {
     key: String,
     signal: tokio_util::sync::CancellationToken,
     tool_call_id: Option<String>,
+    parent: Option<rpi_agent::tool_program::NestedParent>,
 }
 
 impl ActionBridge {
@@ -1149,6 +1163,7 @@ impl ActionBridge {
                 key: uuid::Uuid::new_v4().to_string(),
                 signal,
                 tool_call_id,
+                parent: rpi_agent::tool_program::nested_parent(),
             }),
             execution_context,
             tool_program,
@@ -1168,6 +1183,7 @@ impl ActionBridge {
             active: self.active.clone(),
             live_tools: self.live_tools.clone(),
             live_provider_catalogs: self.live_provider_catalogs.clone(),
+            usage_grant: self.usage_grant.clone(),
         })
     }
     /// Native receipt selection uses the driver-captured invocation, never a
@@ -1248,6 +1264,7 @@ impl ActionBridge {
             active: Arc::new(AtomicBool::new(true)),
             live_tools,
             live_provider_catalogs,
+            usage_grant: Default::default(),
         })
     }
 
@@ -1296,6 +1313,7 @@ impl ActionBridge {
             active: Arc::new(AtomicBool::new(true)),
             live_tools,
             live_provider_catalogs,
+            usage_grant: Default::default(),
         })
     }
 
@@ -1330,6 +1348,7 @@ impl ActionBridge {
             active: Arc::new(AtomicBool::new(true)),
             live_tools,
             live_provider_catalogs,
+            usage_grant: Default::default(),
         })
     }
 
@@ -1365,6 +1384,7 @@ impl ActionBridge {
             active: self.active.clone(),
             live_tools: self.live_tools.clone(),
             live_provider_catalogs: self.live_provider_catalogs.clone(),
+            usage_grant: Default::default(),
         })
     }
 
@@ -1476,6 +1496,7 @@ impl ActionBridge {
     }
 
     pub(crate) fn retire_live_tools(&self) {
+        self.usage_grant.retire();
         if let Some((owner, _)) = &self.plugin_identity {
             self.live_tools.retire_owner(*owner);
             self.live_provider_catalogs.retire_owner(*owner);
@@ -1820,6 +1841,7 @@ async fn dispatch(
         RuntimeActionId::SendMessage => host.send_message(args).await,
         RuntimeActionId::SendUserMessage => host.send_user_message(args).await,
         RuntimeActionId::AppendEntry => host.append_entry(args).await,
+        RuntimeActionId::AppendUsage => Err("usage requires a scoped plugin bridge".into()),
         RuntimeActionId::SetSessionName => host.set_session_name(args).await,
         RuntimeActionId::GetActiveTools => host.get_active_tools(args).await,
         RuntimeActionId::SetActiveTools => host.set_active_tools(args).await,
@@ -1996,14 +2018,15 @@ fn run_action(
         return 1;
     }
 
-    // Preserve legacy empty-argument handling for existing actions. New
-    // settings queries accept only a JSON object and an optional runtime key.
-    let settings_query = matches!(
+    // Strictly parse scoped actions before authenticating the invocation.
+    let scoped_action = matches!(
         action,
-        RuntimeActionId::GetSettings | RuntimeActionId::GetCapabilities
+        RuntimeActionId::GetSettings
+            | RuntimeActionId::GetCapabilities
+            | RuntimeActionId::AppendUsage
     );
     let args_str = unsafe { args_json.as_str() };
-    let mut args: serde_json::Value = if settings_query {
+    let mut args: serde_json::Value = if scoped_action {
         serde_json::from_str(args_str).unwrap_or(serde_json::Value::Null)
     } else if args_str.is_empty() {
         serde_json::Value::Object(serde_json::Map::new())
@@ -2030,7 +2053,7 @@ fn run_action(
     let editor_text = bridge.editor_text.clone();
     let reload_cb = bridge.reload.clone();
     let execution_context = bridge.execution_context.clone();
-    if settings_query {
+    if scoped_action {
         let authenticated = bridge.invocation.as_ref().is_none_or(|invocation| {
             !invocation.child
                 && (invocation_thread
@@ -2047,15 +2070,39 @@ fn run_action(
         };
         if !authenticated || bridge.plugin_identity.is_none() || !current() {
             let _ = tx.send(Err("inactive or narrowed plugin context".into()));
+        } else if action == RuntimeActionId::AppendUsage
+            && runtime_key.is_some()
+            && bridge.invocation.is_none()
+        {
+            // An invocation credential on a registration handle cannot silently
+            // degrade to a write without tool attribution.
+            let _ = tx.send(Err("usage invocation handle required".into()));
+        } else if action == RuntimeActionId::AppendUsage {
+            match bridge.prepare_usage(args) {
+                Err(error) => {
+                    let _ = tx.send(Err(error));
+                }
+                Ok((payload, guard)) => {
+                    bridge.runtime.spawn(async move {
+                        let _ = tx.send(host.append_usage(payload, guard).await);
+                    });
+                }
+            }
         } else if !args.as_object().is_some_and(|obj| obj.is_empty()) {
             let _ = tx.send(Err(
                 "settings and capability queries expect an empty object".into(),
             ));
         } else {
+            let granted = bridge.usage_grant.active();
             bridge.runtime.spawn(async move {
                 let result = match action {
                     RuntimeActionId::GetSettings => host.get_settings(args).await,
-                    _ => host.get_capabilities(args).await,
+                    _ => host.get_capabilities(args).await.map(|mut caps| {
+                        if let Some(fields) = caps.as_object_mut() {
+                            fields.insert("appendUsageGranted".into(), granted.into());
+                        }
+                        caps
+                    }),
                 };
                 let _ = tx.send(if current() {
                     result
@@ -2381,6 +2428,10 @@ mod tests {
             RuntimeActionId::try_from(35),
             Ok(RuntimeActionId::GetContextUsage)
         );
+        assert_eq!(
+            RuntimeActionId::try_from(39),
+            Ok(RuntimeActionId::AppendUsage)
+        );
         // Read-only settings and model metadata expose no child control.
         assert_eq!(
             RuntimeActionId::try_from(40),
@@ -2391,7 +2442,7 @@ mod tests {
             Ok(RuntimeActionId::GetCapabilities)
         );
         assert!(
-            (36..=39).all(|id| RuntimeActionId::try_from(id).is_err())
+            (36..=38).all(|id| RuntimeActionId::try_from(id).is_err())
                 && RuntimeActionId::try_from(42).is_err(),
             "a new RuntimeActionId was added: re-verify that host-only child-agent control \
              (un-owner-scoped roster/stop) is still unreachable from the plugin ABI"

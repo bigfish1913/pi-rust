@@ -32,6 +32,7 @@
 //! rejections are `Result<T, HarnessError>`.
 
 mod discovery;
+mod overflow;
 pub use discovery::{search_tool, SEARCH_NAME};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1113,6 +1114,91 @@ mod weak;
 pub use weak::WeakAgentHarness;
 
 impl AgentHarness {
+    /// Attribute an adjustment to the current leaf and open operation. The host
+    /// must recheck authorization for this session at admission under the write gate.
+    pub async fn record_plugin_usage(
+        &self,
+        usage: Usage,
+        details: JsonValue,
+        current: Box<dyn FnOnce(String) -> bool + Send>,
+    ) -> HarnessResult<RecordUsageResult> {
+        self.record_lane_usage(usage, None, Some(details), Some(current))
+            .await
+    }
+
+    async fn record_lane_usage(
+        &self,
+        usage: Usage,
+        entry_id: Option<&str>,
+        details: Option<JsonValue>,
+        plugin_guard: Option<Box<dyn FnOnce(String) -> bool + Send>>,
+    ) -> HarnessResult<RecordUsageResult> {
+        // Keep the operation association and write atomic with session swaps
+        // and operation_finished. End callbacks still hold admission, but no
+        // longer own an open durable operation to associate usage with.
+        let binding = self.session.binding_id();
+        let _gate = self.message_writes.lock().await;
+        if self.session.binding_id() != binding {
+            return Err(HarnessError::agent("usage binding changed"));
+        }
+        // Scope the !Send `std::sync::MutexGuard` before the `.await`.
+        let run_id = {
+            let inner = self.inner.lock().unwrap();
+            if inner.closed {
+                return Err(HarnessError::closed());
+            }
+            inner
+                .active_run
+                .as_ref()
+                .filter(|active| active.lane == self.lane && !active.finishing)
+                .map(|active| active.run_id.clone())
+        };
+        // Admission also covers preparation before operation_started is
+        // durable. Usage from that phase is a lane fact, not a run record.
+        let run_id = if let Some(run_id) = run_id {
+            self.session
+                .find_open_operations(&self.lane, None)
+                .await
+                .map_err(session_to_harness_err)?
+                .iter()
+                .any(|operation| operation.base.id == run_id)
+                .then_some(run_id)
+        } else {
+            None
+        };
+
+        let (cause, entry_id) = if let Some(current) = plugin_guard {
+            let leaf = self.get_leaf_id().await?;
+            if !current(self.session_id()) {
+                return Err(HarnessError::agent("plugin usage authorization expired"));
+            }
+            (UsageCause::Adjustment, leaf)
+        } else {
+            (UsageCause::Assistant, entry_id.map(str::to_owned))
+        };
+        let record = LaneRecord::Usage(UsageRecord {
+            base: RecordBase {
+                id: self.session.id_generator().next(),
+                seq: 0,
+                lane: self.lane.clone(),
+                timestamp: 0,
+            },
+            usage,
+            cause,
+            run_id,
+            entry_id,
+            attempt: None,
+            stop_reason: None,
+            tool_call_id: None,
+            details,
+        });
+        self.session
+            .append_record(record)
+            .await
+            .map_err(session_to_harness_err)?;
+        Ok(RecordUsageResult)
+    }
+
     /// Read-only startup gate for resource transitions. Application-level idle
     /// authorization remains the caller's responsibility.
     pub async fn validate_resource_transition_idle(session: &Session) -> HarnessResult<()> {
@@ -1756,9 +1842,22 @@ impl AgentHarness {
         mut message: AgentMessage,
         signal: &CancellationToken,
     ) -> HarnessResult<(AgentMessage, Option<String>)> {
+        let mut checked_binding = None;
+        let input_edit_eligible = matches!(&message, AgentMessage::User(_))
+            || matches!(&message, AgentMessage::Custom(custom) if !custom.role.starts_with("rpi."));
+        if input_edit_eligible {
+            let event = serde_json::json!({"message": message.clone()});
+            let (decision, binding) = self
+                .check_bound_operation("message_end_input", event, signal.clone())
+                .await?;
+            if let Some(replacement) = decision {
+                let _ = rpi_agent::message_end::edit_input(&mut message, &replacement);
+            }
+            checked_binding = binding;
+        }
         let hooks = self.inner.lock().unwrap().provider_hooks.clone();
         let Some(hooks) = hooks.filter(|h| h.has_execution_hook("before_input")) else {
-            return Ok((message, None));
+            return Ok((message, checked_binding));
         };
         if let AgentMessage::User(user) = &mut message {
             let binding = self.session.binding_id();
@@ -2073,7 +2172,9 @@ impl AgentHarness {
     /// durably queued until a turn boundary. The returned id is reserved, so
     /// `get_entry` may return `None` until the message has been committed.
     pub async fn append_message(&self, message: AgentMessage) -> HarnessResult<String> {
+        let (message, binding) = self.check_input(message, &CancellationToken::new()).await?;
         let gate = self.message_writes.lock().await;
+        self.check_input_binding(binding.as_deref())?;
         let result = self.append_message_locked(message.clone()).await;
         drop(gate);
         let (id, _, appended) = match result {
@@ -5958,6 +6059,7 @@ impl AgentHarness {
             return Ok(RunResult { run_id, outcome });
         }
 
+        let compacted_this_run = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Pre-run compaction evaluation. Build the same context that the run
         // will use, but retain it when no compaction is needed. The old path
         // loaded and projected the complete branch here and then rebuilt it
@@ -6031,6 +6133,7 @@ impl AgentHarness {
                                     )
                                     .await?;
                                 compaction_applied = true;
+                                compacted_this_run.store(true, Ordering::Release);
                             }
                             Err(e) => {
                                 let mut outcome = HarnessRunOutcome::Failed {
@@ -6152,6 +6255,7 @@ impl AgentHarness {
 
         let retry_policy = snap.retry.clone();
         let mut retry_attempt = 0u32;
+        let mut overflow_retried = false;
         // Commit-on-settle: persist an assistant message carrying tool calls as
         // soon as it is final, so the tools it calls can be recorded before they
         // run (`tool_started` requires the assistant entry to exist).
@@ -6262,6 +6366,7 @@ impl AgentHarness {
                     .cloned();
                 let compaction_signal = signal.clone();
                 let compaction_run_id = run_id.clone();
+                let compacted = Arc::clone(&compacted_this_run);
                 let compaction_error = Arc::clone(&context_write_error);
                 let rejection = Arc::clone(&summary_rejection);
                 if enabled && model.context_window > 0 && provider.is_some() {
@@ -6280,6 +6385,7 @@ impl AgentHarness {
                         let compaction_run_id = compaction_run_id.clone();
                         let compaction_error = Arc::clone(&compaction_error);
                         let rejection=Arc::clone(&rejection);
+                        let compacted = Arc::clone(&compacted);
                         let context = ctx.context.clone();
                         let new_messages_len = ctx.new_messages.len();
                         Box::pin(async move {
@@ -6315,6 +6421,7 @@ impl AgentHarness {
                             // context over the threshold.
                             if harness.persist_compaction_entry(&compaction_run_id, &result, CompactionReason::Threshold).await.is_err() { return None; }
                             cut.store(new_messages_len, Ordering::Release);
+                            compacted.store(true, Ordering::Release);
                             let mut messages = Vec::with_capacity(result.retained_tail.len() + 1);
                             messages.push(create_context_compaction_summary(&result.summary, result.tokens_before, 0, result.retained_tail.len()));
                             messages.extend(result.retained_tail);
@@ -6505,6 +6612,57 @@ impl AgentHarness {
             self.close_active_prompt_attempt(&run_id).await;
             if let Some(error) = settle_state.identity_error() {
                 return Err(HarnessError::io(error));
+            }
+            if snap.compaction.enabled
+                && !from_assistant
+                && !signal.is_cancelled()
+                && !overflow_retried
+            {
+                if let Ok(messages) = &attempt_result {
+                    if let Some(AgentMessage::Assistant(assistant)) = messages.last() {
+                        let has_tool_call = assistant
+                            .content
+                            .iter()
+                            .any(|b| matches!(b, Content::ToolCall(_)));
+                        let can_recover =
+                            rpi_ai::overflow::needs_compaction(assistant, &snap.model)
+                                && !has_tool_call
+                                && (assistant.stop_reason != StopReason::Stop
+                                    || !compacted_this_run.load(Ordering::Acquire));
+                        if can_recover {
+                            let cut = post_compaction_cut
+                                .load(Ordering::Acquire)
+                                .min(messages.len());
+                            self.persist_new_messages(&messages[cut..], cut, &settle_state)
+                                .await?;
+                            settle_state
+                                .release_pending_agent_end(frame_recorder.as_ref())
+                                .await;
+                            if let Some(id) =
+                                settle_state.entry_at(messages.len().saturating_sub(1))
+                            {
+                                if self.recover_overflow(&run_id, &id, &signal).await? {
+                                    if assistant.stop_reason == StopReason::Stop {
+                                        break attempt_result;
+                                    }
+                                    overflow_retried = true;
+                                    settle_state.set_attempt(retry_attempt);
+                                    post_compaction_cut.store(0, Ordering::Release);
+                                    agent_context.messages =
+                                        if build_opts.entry_transforms.is_empty()
+                                            && build_opts.entry_projectors.is_empty()
+                                        {
+                                            self.branch_context_default().await?.messages
+                                        } else {
+                                            let path = self.branch_path_oldest_first(None).await?;
+                                            build_session_context_owned(path, &build_opts).messages
+                                        };
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let retry_error = attempt_result
                 .as_ref()
@@ -7332,57 +7490,7 @@ impl AgentLane for AgentHarness {
         entry_id: Option<&str>,
         details: Option<JsonValue>,
     ) -> HarnessResult<RecordUsageResult> {
-        // Keep the operation association and write atomic with session swaps
-        // and operation_finished. End callbacks still hold admission, but no
-        // longer own an open durable operation to associate usage with.
-        let _gate = self.message_writes.lock().await;
-        // Scope the !Send `std::sync::MutexGuard` before the `.await`.
-        let run_id = {
-            let inner = self.inner.lock().unwrap();
-            if inner.closed {
-                return Err(HarnessError::closed());
-            }
-            inner
-                .active_run
-                .as_ref()
-                .filter(|active| active.lane == self.lane && !active.finishing)
-                .map(|active| active.run_id.clone())
-        };
-        // Admission also covers preparation before operation_started is
-        // durable. Usage from that phase is a lane fact, not a run record.
-        let run_id = if let Some(run_id) = run_id {
-            self.session
-                .find_open_operations(&self.lane, None)
-                .await
-                .map_err(session_to_harness_err)?
-                .iter()
-                .any(|operation| operation.base.id == run_id)
-                .then_some(run_id)
-        } else {
-            None
-        };
-
-        let record = LaneRecord::Usage(UsageRecord {
-            base: RecordBase {
-                id: self.session.id_generator().next(),
-                seq: 0,
-                lane: self.lane.clone(),
-                timestamp: 0,
-            },
-            usage,
-            cause: UsageCause::Assistant,
-            run_id,
-            entry_id: entry_id.map(|s| s.to_string()),
-            attempt: None,
-            stop_reason: None,
-            tool_call_id: None,
-            details,
-        });
-        self.session
-            .append_record(record)
-            .await
-            .map_err(session_to_harness_err)?;
-        Ok(RecordUsageResult)
+        self.record_lane_usage(usage, entry_id, details, None).await
     }
 
     async fn wait_for_idle(&self) -> HarnessResult<()> {
