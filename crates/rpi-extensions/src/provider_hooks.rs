@@ -99,6 +99,7 @@ impl ExtensionProviderHooks {
             && !transforms_prompt
             && snapshot.before_provider_headers().is_empty()
             && snapshot.execution_hooks.is_empty()
+            && snapshot.tool_hooks.is_empty()
         {
             return None;
         }
@@ -240,6 +241,7 @@ impl ProviderHooks for ExtensionProviderHooks {
             "streamIdleTimeoutMs": opts.stream_idle_timeout.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
             "headers": opts.headers,
             "metadata": opts.metadata,
+            "cacheRetention":opts.cache_retention,
             "maxTokens": opts.max_tokens,
             "temperature": opts.temperature,
             // (B) the model-facing messages, so observers (e.g. rpi-langfuse)
@@ -500,6 +502,7 @@ mod tests {
         );
         let request: serde_json::Value = serde_json::from_str(&requests[0].1).unwrap();
         assert_eq!(request["pricingAvailable"], false);
+        assert_eq!(request["cacheRetention"], "short");
         let mut model = model;
         model.cost_configured = true;
         hooks.before_request(&model, &ctx, &opts);

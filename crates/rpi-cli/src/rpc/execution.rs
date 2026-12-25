@@ -74,7 +74,12 @@ pub(crate) fn cache_miss(
     )
 }
 
-pub(crate) async fn forward(out: &RpcWriter, event: ExecutionEvent, correlated: bool) {
+pub(crate) async fn forward(
+    out: &RpcWriter,
+    event: ExecutionEvent,
+    correlated: bool,
+    presentation: Option<Value>,
+) {
     match event {
         ExecutionEvent::SessionProgress(event) => write_agent_event(out, &event).await,
         ExecutionEvent::Started { identity } => {
@@ -90,7 +95,15 @@ pub(crate) async fn forward(out: &RpcWriter, event: ExecutionEvent, correlated: 
             run_id,
             event,
         } => {
-            if correlated {
+            if let Some(presentation) = presentation {
+                let mut value = super::events::project(&event);
+                value["toolPresentation"] = presentation;
+                if correlated {
+                    attach(&mut value, &identity);
+                    value["runId"] = json!(run_id);
+                }
+                write_line(out, &value).await;
+            } else if correlated {
                 write_observed_agent_event(out, &event, &identity, &run_id).await;
             } else {
                 write_agent_event(out, &event).await;

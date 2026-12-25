@@ -1,7 +1,7 @@
 //! `tool_result` transform — a plugin's chance to change what a finished tool
 //! call hands the model.
 //!
-//! pi lets a `tool_result` handler return a changed `content`/`details`
+//! pi lets a `tool_result` handler return changed `content`, `structuredContent` or `details`
 //! (`ToolResultEventResult`), and the agent records that instead of what the
 //! tool produced. rpi broadcasts [`EventTag::ToolResult`] to observers only;
 //! this module carries the return channel, the way
@@ -10,8 +10,8 @@
 //! - **Chained in registration order.** Each handler sees the result the
 //!   previous one returned.
 //! - **Partial replacement.** A handler returns only the fields it changes,
-//!   `content`, `details` or both; anything else (`terminate`, usage, added
-//!   tools) stays the tool's.
+//!   Replacing `content` also clears omitted `structuredContent`. Other fields
+//!   such as `terminate`, usage and added tools stay with the tool.
 //! - **A failing handler is skipped, not fatal.** Nonzero `rc`, a panic or
 //!   unreadable output leave the result as the previous handler left it.
 //! - **Only when registered.** Tools are wrapped only when at least one handler
@@ -127,6 +127,7 @@ pub fn emit_tool_result_with_context(
         return Ok(None);
     }
     let mut content = content_to_json(&result.content);
+    let mut structured_content = result.structured_content.clone();
     let mut details = result.details.clone();
     let mut changed = false;
     let mut content_replaced = false;
@@ -139,6 +140,9 @@ pub fn emit_tool_result_with_context(
             "details": details,
             "isError": is_error,
         });
+        if let Some(output) = &structured_content {
+            envelope["structuredContent"] = output.clone();
+        }
         if let Some(metadata) = context.and_then(crate::ToolCallContext::to_json) {
             envelope[rpi_plugin_sdk::HOST_CONTEXT_KEY] = metadata;
         }
@@ -150,7 +154,13 @@ pub fn emit_tool_result_with_context(
             Ok(Ok(Some(patch))) => {
                 if let Some(next) = patch.get("content").filter(|v| v.is_array()) {
                     content = next.clone();
+                    // Never forward stale machine-readable data after a redaction.
+                    structured_content = None;
                     content_replaced = true;
+                    changed = true;
+                }
+                if let Some(next) = patch.get("structuredContent") {
+                    structured_content = Some(next.clone());
                     changed = true;
                 }
                 if let Some(next) = patch.get("details") {
@@ -176,6 +186,7 @@ pub fn emit_tool_result_with_context(
         } else {
             result.content.clone()
         },
+        structured_content,
         details,
         ..result.clone()
     }))
@@ -191,6 +202,60 @@ struct TransformedTool {
 impl AgentTool for TransformedTool {
     fn schema(&self) -> &Tool {
         self.tool.schema()
+    }
+    fn output_schema(&self) -> Option<&rpi_ai::schema::ToolOutputSchema> {
+        self.tool.output_schema()
+    }
+    fn annotations(&self) -> Option<&rpi_agent::agent_tool::ToolAnnotations> {
+        self.tool.annotations()
+    }
+    fn namespace(&self) -> Option<&rpi_agent::agent_tool::ToolNamespace> {
+        self.tool.namespace()
+    }
+    fn preparation_owner(&self) -> Option<u64> {
+        self.tool.preparation_owner()
+    }
+    fn is_current(&self) -> bool {
+        self.tool.is_current()
+    }
+    fn default_active(&self) -> bool {
+        self.tool.default_active()
+    }
+    fn selected_by_default(&self) -> bool {
+        self.tool.selected_by_default()
+    }
+    fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
+        self.tool.live_metadata()
+    }
+    fn live_registration_owner(&self) -> Option<u64> {
+        self.tool.live_registration_owner()
+    }
+    fn live_registration_source(&self) -> Option<&str> {
+        self.tool.live_registration_source()
+    }
+    fn tool_source(&self) -> &'static str {
+        self.tool.tool_source()
+    }
+    fn is_codemode_entry(&self) -> bool {
+        self.tool.is_codemode_entry()
+    }
+    fn renderer(&self) -> Option<&rpi_agent::presentation::ToolRenderer> {
+        self.tool.renderer()
+    }
+    fn prompt_snippet(&self) -> Option<&str> {
+        self.tool.prompt_snippet()
+    }
+    fn prompt_guidelines(&self) -> &[String] {
+        self.tool.prompt_guidelines()
+    }
+    fn exposure(&self) -> rpi_agent::agent_tool::LiveToolExposure {
+        self.tool.exposure()
+    }
+    fn model_only(&self) -> bool {
+        self.tool.model_only()
+    }
+    fn hidden(&self) -> bool {
+        self.tool.hidden()
     }
     fn label(&self) -> &str {
         self.tool.label()
@@ -470,6 +535,52 @@ mod tests {
             .unwrap();
         assert!(legacy.details["context"].is_null());
         assert_eq!(input["__rpi"]["agentId"], "forged");
+    }
+
+    #[test]
+    fn structured_output_is_updated_before_the_next_handler_even_for_errors() {
+        extern "C" fn inspect(
+            event: StbStringRef,
+            out: *mut StbString,
+            _: *mut std::ffi::c_void,
+        ) -> i32 {
+            // SAFETY: both buffers are live for the duration of this callback.
+            let event: Value = serde_json::from_str(unsafe { event.as_str() }).unwrap();
+            let mut patch = json!({"details":event.get("structuredContent").cloned().unwrap_or(json!("missing"))});
+            if let Some(next) = event["input"].get("replace") {
+                patch["content"] = json!([]);
+                patch["structuredContent"] = next.clone();
+            }
+            unsafe { *out = StbString::from_string(patch.to_string()) };
+            0
+        }
+        let mut original = result();
+        original.structured_content = Some(json!({"private":true}));
+        for error in [true, false] {
+            let run = |handlers: &[rpi_plugin_sdk::ToolResultFn], input| {
+                emit_tool_result_with_status(
+                    "c1",
+                    "read",
+                    &input,
+                    &original,
+                    error,
+                    &snapshot(handlers),
+                )
+                .unwrap()
+                .unwrap()
+            };
+            let kept = run(&[inspect], json!({}));
+            assert_eq!(kept.structured_content, original.structured_content);
+            assert_eq!(kept.details, json!({"private":true}));
+            let redacted = run(&[to_webp, inspect], json!({}));
+            assert!(redacted.structured_content.is_none());
+            assert_eq!(redacted.details, json!("missing"));
+            for next in [Value::Null, json!([1, true])] {
+                let changed = run(&[inspect, inspect], json!({"replace":next}));
+                assert_eq!(changed.structured_content.as_ref(), Some(&next));
+                assert_eq!(changed.details, next);
+            }
+        }
     }
 
     #[test]

@@ -188,6 +188,7 @@ fn decode_result(raw: Value) -> Result<AgentToolResult, AgentError> {
     }
     Ok(AgentToolResult {
         content,
+        structured_content: raw.get("structuredContent").cloned(),
         details: json!({"externalToolResult":raw}),
         ..Default::default()
     })

@@ -93,6 +93,9 @@ impl PublicBindingGuard {
                 }
             }
         }
+        if let Some(output) = &mut result.structured_content {
+            self.value(output);
+        }
         self.value(&mut result.details);
         for name in &mut result.added_tool_names {
             *name = self.string(name);

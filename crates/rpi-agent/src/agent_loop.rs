@@ -748,7 +748,7 @@ async fn stream_assistant_response(
         tools: context
             .tools
             .iter()
-            .filter(|t| !t.codemode_only())
+            .filter(|t| t.is_current() && !t.codemode_only() && !t.hidden())
             .map(|t| t.schema().clone())
             .collect(),
     };
@@ -962,7 +962,7 @@ async fn reject_ambiguous_tool_batch(
             ),
             is_error: true,
         };
-        emit_tool_execution_end(emit, &finalized).await;
+        emit_tool_execution_end(emit, None, &finalized).await;
         let result = create_tool_result_message(call, &finalized.result, true);
         emit_tool_result_message(emit, &result).await;
         messages.push(result);
@@ -1079,22 +1079,14 @@ async fn execute_tool_calls_sequential(
                 config,
             )
             .await;
-            emit_tool_execution_end(emit, &finalized).await;
+            emit_tool_execution_end(emit, Some(current_context), &finalized).await;
             let trm = create_tool_result_message(tool_call, &finalized.result, true);
             emit_tool_result_message(emit, &trm).await;
             messages.push(trm);
             finalized_calls.push(finalized);
             continue;
         }
-        emit_event(
-            emit,
-            AgentEvent::ToolExecutionStart {
-                tool_call_id: tool_call.id.clone(),
-                tool_name: tool_call.name.clone(),
-                args: tool_call.arguments.clone(),
-            },
-        )
-        .await;
+        emit_tool_execution_start(emit, current_context, tool_call).await;
 
         let finalized = run_one_tool_call(
             current_context,
@@ -1106,7 +1098,7 @@ async fn execute_tool_calls_sequential(
         )
         .await?;
 
-        emit_tool_execution_end(emit, &finalized).await;
+        emit_tool_execution_end(emit, Some(current_context), &finalized).await;
         let trm =
             create_tool_result_message(&finalized.tool_call, &finalized.result, finalized.is_error);
         emit_tool_result_message(emit, &trm).await;
@@ -1162,15 +1154,7 @@ async fn execute_tool_calls_parallel(
                     run_result_hooks: true,
                 };
             }
-            emit_event(
-                emit,
-                AgentEvent::ToolExecutionStart {
-                    tool_call_id: tool_call.id.clone(),
-                    tool_name: tool_call.name.clone(),
-                    args: tool_call.arguments.clone(),
-                },
-            )
-            .await;
+            emit_tool_execution_start(emit, current_context, tool_call).await;
             prepare_tool_call(current_context, assistant_message, tool_call, config, None).await
         };
         // Preparation remains sequential, but ready peers must keep running
@@ -1200,7 +1184,7 @@ async fn execute_tool_calls_parallel(
                     }
                 };
                 drive_tool_calls_while(
-                    emit_tool_execution_end(emit, &finalized),
+                    emit_tool_execution_end(emit, Some(current_context), &finalized),
                     &mut running,
                     &mut completed,
                 )
@@ -1219,7 +1203,16 @@ async fn execute_tool_calls_parallel(
                 let execute = std::panic::AssertUnwindSafe(async move {
                     let executed =
                         execute_prepared_tool_call(&tc, &tool, &args, &cfg, &emit, &ctx, &am).await;
-                    finalize_executed_tool_call(&ctx, &am, &tc, &args, executed, &cfg).await
+                    finalize_executed_tool_call(
+                        &ctx,
+                        &am,
+                        &tc,
+                        &args,
+                        executed,
+                        &cfg,
+                        tool.output_schema(),
+                    )
+                    .await
                 })
                 .catch_unwind();
                 running.push(Box::pin(async move {
@@ -1248,7 +1241,7 @@ async fn execute_tool_calls_parallel(
             break;
         };
         drive_tool_calls_while(
-            emit_tool_execution_end(emit, &finalized),
+            emit_tool_execution_end(emit, Some(current_context), &finalized),
             &mut running,
             &mut completed,
         )
@@ -1300,6 +1293,14 @@ pub async fn run_direct_tool(
     call: ToolCall,
     config: &AgentLoopConfig,
 ) -> Result<(AgentToolResult, bool), AgentError> {
+    if tool.exposure() != crate::LiveToolExposure::Direct
+        || tool.is_codemode_entry()
+        || !tool.is_current()
+    {
+        return Err(AgentError::State(
+            "tool is unavailable for direct execution".into(),
+        ));
+    }
     let mut message = AssistantMessage::empty(
         config.model.api.clone(),
         &config.model.provider,
@@ -1385,6 +1386,7 @@ pub(crate) async fn run_one_tool_call(
                 &args,
                 executed,
                 config,
+                tool.output_schema(),
             )
             .await)
         }
@@ -1452,7 +1454,9 @@ async fn prepare_tool_call(
         .iter()
         .find(|t| {
             t.schema().name == tool_call.name
-                && (!t.codemode_only() || program.is_some_and(|p| p.permits(t.as_ref())))
+                && t.is_current()
+                && !t.hidden()
+                && program.map_or_else(|| !t.codemode_only(), |p| p.permits(t.as_ref()))
         })
         .cloned();
     let tool = match tool {
@@ -1476,6 +1480,43 @@ async fn prepare_tool_call(
                 run_result_hooks: true,
             };
         }
+    };
+    let prepared_args = if let Some(hooks) = config
+        .provider_hooks
+        .as_ref()
+        .filter(|h| h.has_execution_hook("prepare_arguments"))
+    {
+        if let Some(owner) = tool.preparation_owner() {
+            let event = serde_json::json!({"owner":owner, "toolName":tool_call.name,
+                "toolCallId":tool_call.id,"value":prepared_args});
+            let prepared = if tool.is_current() && !config.signal.is_cancelled() {
+                hooks
+                    .execution_hook("prepare_arguments", event, config.signal.clone())
+                    .await
+            } else {
+                Err("tool registration retired".into())
+            };
+            match prepared {
+                Ok(value) if tool.is_current() && !config.signal.is_cancelled() => {
+                    value.unwrap_or(prepared_args)
+                }
+                _ => {
+                    return Prepared::Immediate {
+                        result: create_error_tool_result(
+                            &prepared
+                                .err()
+                                .unwrap_or_else(|| "tool registration retired".into()),
+                        ),
+                        is_error: true,
+                        run_result_hooks: true,
+                    }
+                }
+            }
+        } else {
+            prepared_args
+        }
+    } else {
+        prepared_args
     };
     let mut prepared_tool_call = tool_call.clone();
     prepared_tool_call.arguments = prepared_args;
@@ -1646,6 +1687,7 @@ pub fn recorded_tool_result(
         }
         None => return Err(INVALID.into()),
     }
+    let recording_result = recording["result"].get("structuredContent").cloned();
     let recording: Recording =
         serde_json::from_value(recording.clone()).map_err(|_| INVALID.to_string())?;
     let result = recording.result;
@@ -1660,6 +1702,7 @@ pub fn recorded_tool_result(
         .collect::<Result<Vec<_>, _>>()?;
     let result = AgentToolResult {
         content,
+        structured_content: recording_result,
         details: result.details,
         usage: None,
         added_tool_names: Vec::new(),
@@ -1730,6 +1773,7 @@ async fn execute_prepared_tool_call(
     let on_update: Arc<dyn Fn(crate::types::ToolResultPartial) + Send + Sync> = {
         let gate = Arc::clone(&accepting_updates);
         let update_signal = child_token.clone();
+        let binding = crate::presentation::binding(tool);
         Arc::new(move |partial: crate::types::ToolResultPartial| {
             if !gate.load(Ordering::SeqCst) || update_signal.is_cancelled() {
                 return;
@@ -1745,7 +1789,7 @@ async fn execute_prepared_tool_call(
             // awaits (it's an `Arc<dyn Fn>`, not an async). Late-update
             // suppression + ordering: update events interleave correctly because
             // they share the collector's mutex / the broadcast's channel.
-            emit_clone.try_emit(ev);
+            crate::presentation::CURRENT.sync_scope(binding.clone(), || emit_clone.try_emit(ev));
         })
     };
 
@@ -1771,6 +1815,9 @@ async fn execute_prepared_tool_call(
     .catch_unwind()
     .await;
     accepting_updates.store(false, Ordering::SeqCst);
+    // Only real tool returns can be reclassified. Infrastructure failures,
+    // rejected preparations, cancellation and recorded calls stay authoritative.
+    let returned = matches!(&executed, Ok(Ok(_) | Err(AgentError::StructuredTool(_))));
     let mut outcome = match executed {
         Ok(Ok(result)) => ExecutedToolCallOutcome {
             result,
@@ -1802,6 +1849,50 @@ async fn execute_prepared_tool_call(
         );
     }
     capability.finish().await;
+    let was_error = outcome.is_error;
+    if let Some(schema) = tool.output_schema() {
+        check_tool_output(schema, &mut outcome.result, &mut outcome.is_error, false);
+    }
+    if returned && was_error == outcome.is_error && !config.signal.is_cancelled() {
+        if let Some(hooks) = config
+            .provider_hooks
+            .as_ref()
+            .filter(|h| h.has_execution_hook("tool_outcome"))
+        {
+            let event = serde_json::json!({"toolName":tool_call.name,"toolCallId":tool_call.id,
+                "value":{"isError":outcome.is_error,"usage":outcome.result.usage}});
+            // Ignore a failed optional transformation. Child costs are added
+            // afterwards and cannot be overwritten by a parent callback.
+            match hooks
+                .execution_hook("tool_outcome", event, config.signal.clone())
+                .await
+            {
+                Ok(Some(patch)) if !config.signal.is_cancelled() => {
+                    if let Some(status) = patch["isError"].as_bool() {
+                        outcome.is_error = status;
+                        if was_error && !status {
+                            if let Some(schema) = tool.output_schema() {
+                                check_tool_output(
+                                    schema,
+                                    &mut outcome.result,
+                                    &mut outcome.is_error,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(usage) = patch
+                        .get("usage")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    {
+                        outcome.result.usage = Some(usage);
+                    }
+                }
+                Err(_) => tracing::warn!("discarded unsuccessful tool outcome transform"),
+                _ => (),
+            }
+        }
+    }
     if let Err(error) = capability.merge_accounting(&mut outcome.result) {
         outcome.is_error = true;
         outcome.result.content.push(TextContentOrImage::text(error));
@@ -1817,8 +1908,10 @@ async fn finalize_executed_tool_call(
     args: &serde_json::Value,
     executed: ExecutedToolCallOutcome,
     config: &AgentLoopConfig,
+    output_schema: Option<&rpi_ai::schema::ToolOutputSchema>,
 ) -> FinalizedToolCall {
-    finalize_tool_call(
+    let can_omit_after_transform = !executed.is_error;
+    let mut finalized = finalize_tool_call(
         current_context,
         assistant_message,
         tool_call,
@@ -1827,7 +1920,38 @@ async fn finalize_executed_tool_call(
         executed.is_error,
         config,
     )
-    .await
+    .await;
+    if let Some(schema) = output_schema.filter(|_| config.after_tool_call.is_some()) {
+        check_tool_output(
+            schema,
+            &mut finalized.result,
+            &mut finalized.is_error,
+            can_omit_after_transform,
+        );
+    }
+    finalized
+}
+
+fn check_tool_output(
+    schema: &rpi_ai::schema::ToolOutputSchema,
+    result: &mut AgentToolResult,
+    is_error: &mut bool,
+    allow_omitted: bool,
+) {
+    if *is_error {
+        return;
+    }
+    let error = match &result.structured_content {
+        None if !allow_omitted => "Tool succeeded without required structuredContent",
+        Some(output) if !schema.is_valid(output) => {
+            "Tool structuredContent does not match outputSchema"
+        }
+        _ => return,
+    };
+    *is_error = true;
+    result.content = vec![TextContentOrImage::text(error)];
+    result.structured_content = None;
+    result.details = serde_json::Value::Null;
 }
 
 /// Result of `execute` before `after_tool_call` overrides. Mirrors TS
@@ -1859,6 +1983,9 @@ async fn finalize_tool_call(
             context: current_context,
         };
         if let Some(after_result) = after(ctx, config.signal.clone()).await {
+            if after_result.content.is_some() || after_result.structured_content.is_some() {
+                result.structured_content = after_result.structured_content;
+            }
             if let Some(c) = after_result.content {
                 result.content = c;
             }
@@ -1921,10 +2048,54 @@ fn create_tool_result_message(
     }
 }
 
-/// Emit `tool_execution_end` for a finalized call.
-async fn emit_tool_execution_end(emit: &Arc<dyn AgentEmitter>, finalized: &FinalizedToolCall) {
-    emit_event(
+// Only use the immutable, effective context of this batch. In particular,
+// deferred tools are absent until a successful search has unlocked them.
+async fn emit_tool_event(
+    emit: &Arc<dyn AgentEmitter>,
+    context: Option<&AgentContext>,
+    call: &ToolCall,
+    event: AgentEvent,
+) {
+    let binding = context
+        .filter(|_| call.recorded.is_none() && invalid_tool_call_reason(call).is_none())
+        .and_then(|ctx| {
+            ctx.tools
+                .iter()
+                .find(|t| t.schema().name == call.name && !t.hidden() && !t.codemode_only())
+        })
+        .and_then(crate::presentation::binding);
+    crate::presentation::CURRENT
+        .scope(binding, emit_event(emit, event))
+        .await;
+}
+
+async fn emit_tool_execution_start(
+    emit: &Arc<dyn AgentEmitter>,
+    context: &AgentContext,
+    call: &ToolCall,
+) {
+    emit_tool_event(
         emit,
+        Some(context),
+        call,
+        AgentEvent::ToolExecutionStart {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            args: call.arguments.clone(),
+        },
+    )
+    .await;
+}
+
+async fn emit_tool_execution_end(
+    emit: &Arc<dyn AgentEmitter>,
+    context: Option<&AgentContext>,
+    finalized: &FinalizedToolCall,
+) {
+    emit_tool_event(
+        emit,
+        context,
+        &finalized.tool_call,
         AgentEvent::ToolExecutionEnd {
             tool_call_id: finalized.tool_call.id.clone(),
             tool_name: finalized.tool_call.name.clone(),

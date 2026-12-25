@@ -12,6 +12,10 @@ fn structured_object_is_explicit_content_without_metadata_injection() {
     let raw: Value = serde_json::from_str(source).unwrap();
     let result = decode_result(raw.clone()).unwrap();
     assert_eq!(result.details, json!({"externalToolResult": raw}));
+    assert_eq!(
+        result.structured_content.as_ref(),
+        raw.get("structuredContent")
+    );
     assert_eq!(result.content.len(), 2);
     assert_eq!(result.content[0], TextContentOrImage::text("answer"));
     let TextContentOrImage::Text(projected) = &result.content[1] else {

@@ -170,8 +170,8 @@ fn options(value: &serde_json::Value) -> SimpleStreamOptions {
         .and_then(|s| serde_json::from_value(serde_json::json!(s.to_ascii_lowercase())).ok());
     options.thinking_budgets = serde_json::from_value(value["thinkingBudgets"].clone()).ok();
     options.cache_retention = match value["cacheRetention"].as_str() {
-        Some("None") => rpi_ai::CacheRetention::None,
-        Some("Long") => rpi_ai::CacheRetention::Long,
+        Some("None" | "none") => rpi_ai::CacheRetention::None,
+        Some("Long" | "long") => rpi_ai::CacheRetention::Long,
         _ => rpi_ai::CacheRetention::Short,
     };
     options
@@ -595,6 +595,18 @@ mod tests {
     }
     #[test]
     fn options_preserve_provider_controls() {
+        for (raw, expected) in [
+            ("none", rpi_ai::CacheRetention::None),
+            ("None", rpi_ai::CacheRetention::None),
+            ("short", rpi_ai::CacheRetention::Short),
+            ("long", rpi_ai::CacheRetention::Long),
+            ("Long", rpi_ai::CacheRetention::Long),
+        ] {
+            assert_eq!(
+                options(&serde_json::json!({"cacheRetention":raw})).cache_retention,
+                expected
+            );
+        }
         let options = options(
             &serde_json::json!({"apiKey":"key","timeoutMs":42,"streamIdleTimeoutMs":11,
             "maxRetries":3,"maxRetryDelayMs":17,"reasoning":"Xhigh","maxTokens":80,

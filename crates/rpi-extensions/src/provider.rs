@@ -1520,6 +1520,18 @@ mod tests {
     use crate::registry::ExtensionRegistry;
 
     #[test]
+    fn cache_retention_preserves_legacy_provider_spelling() {
+        use rpi_ai::CacheRetention::*;
+        for (cache_retention, spelling) in [(None, "None"), (Short, "Short"), (Long, "Long")] {
+            let options = SimpleStreamOptions {
+                cache_retention,
+                ..Default::default()
+            };
+            assert_eq!(options_json(&options)["cacheRetention"], spelling);
+        }
+    }
+
+    #[test]
     fn stream_idle_duration_preserves_disabled_default_and_large_values_across_abi() {
         for (duration, expected) in [
             (None, serde_json::Value::Null),

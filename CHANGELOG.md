@@ -11,6 +11,33 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
+## [1.5.0](https://github.com/bigfish1913/pi-rust/compare/v1.4.0...v1.5.0)
+
+### Rust API migration
+
+**Three public structs gained fields that require changes to exhaustive Rust literals and patterns.** Use `..Default::default()` when constructing these types with default values for the new fields, or supply the fields explicitly. Use `..` in patterns to ignore unused fields.
+
+- For `rpi_agent::types::AgentToolResult` and `AfterToolCallResult`, set `structured_content: None` when no machine-readable output is supplied. `Some(serde_json::Value::Null)` represents an explicit JSON null ([#732](https://github.com/bigfish1913/pi-rust/pull/732)).
+- For `rpi_extensions::RegistrationInventory`, initialize `live_command_handlers` and `before_provider_headers` to zero, and `execution_hooks`, `plugin_events` and `services` to empty vectors when there are no corresponding registrations ([#715](https://github.com/bigfish1913/pi-rust/pull/715), [#721](https://github.com/bigfish1913/pi-rust/pull/721)).
+
+### Added
+
+- Native extensions can register, update and remove tools at runtime, update command catalogs, and use explicitly authorized events, services and execution hooks ([#705](https://github.com/bigfish1913/pi-rust/pull/705), [#706](https://github.com/bigfish1913/pi-rust/pull/706), [#721](https://github.com/bigfish1913/pi-rust/pull/721)).
+- Inspect registered, callable and model-declared tools separately. Native tools can set exposure policies and use namespace aliases for CodeMode lookup ([#789](https://github.com/bigfish1913/pi-rust/pull/789)).
+- Carry structured tool output through native hooks and ToolProgram calls. Validate declared output schemas on successful results and recheck transformed values ([#732](https://github.com/bigfish1913/pi-rust/pull/732), [#786](https://github.com/bigfish1913/pi-rust/pull/786)).
+- Allow approved per-session provider header changes. Scope argument preparation to the registering extension and require explicit grants for changes to error classification or metering ([#715](https://github.com/bigfish1913/pi-rust/pull/715), [#787](https://github.com/bigfish1913/pi-rust/pull/787)).
+- Guard extension message delivery with an expected session ID to prevent delayed notifications from reaching a different session ([#697](https://github.com/bigfish1913/pi-rust/pull/697)).
+
+### Changed
+
+- Defer loading static tool plugins that opt in to reduce startup work ([#716](https://github.com/bigfish1913/pi-rust/pull/716)).
+
+### Fixed
+
+- Release RPC sessions when the controller exits, cancel rejected handshakes, and reap macOS child processes after missed wakeups ([#717](https://github.com/bigfish1913/pi-rust/pull/717), [#720](https://github.com/bigfish1913/pi-rust/pull/720)).
+- Reject invalid installer option values and distinguish active resource publication from a stale journal ([#691](https://github.com/bigfish1913/pi-rust/pull/691), [#722](https://github.com/bigfish1913/pi-rust/pull/722)).
+- Retry stalled RustFS uploads, repair incomplete mirrors daily and preserve published stable release archives ([#710](https://github.com/bigfish1913/pi-rust/pull/710), [#711](https://github.com/bigfish1913/pi-rust/pull/711)).
+
 ## [1.4.0](https://github.com/bigfish1913/pi-rust/compare/v1.3.0...v1.4.0)
 
 ### Rust API migration
