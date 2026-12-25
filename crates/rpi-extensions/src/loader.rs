@@ -806,15 +806,6 @@ impl ExtensionSession {
             .map(|bridge| Arc::clone(bridge.live_tools()))
     }
 
-    /// The session's runtime-updated provider catalog table, when a plugin bridge exists.
-    pub fn live_provider_catalogs(
-        &self,
-    ) -> Option<Arc<crate::live_provider_catalog::LiveProviderCatalogTable>> {
-        self.action_bridge
-            .as_ref()
-            .map(|bridge| Arc::clone(bridge.live_provider_catalogs()))
-    }
-
     /// Static snapshot tools plus tools registered at runtime, in order.
     pub fn tools(&self) -> Vec<crate::registry::ExtensionTool> {
         match (&self.snapshot, self.live_tools()) {

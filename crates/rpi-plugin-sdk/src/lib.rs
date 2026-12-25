@@ -2707,11 +2707,12 @@ pub fn unregister_tool_live(api: &PluginApi, token: i32) -> i32 {
 pub const UPDATE_PROVIDER_CATALOG_UNSUPPORTED: i32 = -1;
 /// Returned when the provider id or models JSON is invalid or exceeds bounds.
 pub const UPDATE_PROVIDER_CATALOG_INVALID: i32 = -2;
-/// Returned when the provider id is not registered for this plugin.
+/// Returned when no provider with this id is registered in the session.
 pub const UPDATE_PROVIDER_CATALOG_UNKNOWN_PROVIDER: i32 = -3;
 /// Returned when the catalog exceeds the host model-count or byte budget.
 pub const UPDATE_PROVIDER_CATALOG_CAPACITY: i32 = -4;
-/// Returned when the registration is invalidated or shutdown has begun.
+/// Returned when the plugin binding was disabled, retired, sealed, or another
+/// plugin owns the provider id.
 pub const UPDATE_PROVIDER_CATALOG_UNAVAILABLE: i32 = -5;
 
 /// Replace the model catalog for an existing provider id at runtime.

@@ -725,8 +725,11 @@ extern "C" fn trampoline_update_provider_catalog(
     host_handle: *mut c_void,
 ) -> i32 {
     rpi_plugin_sdk::guard_or(rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_INVALID, || {
-        if host_handle.is_null() || provider_id.ptr.is_null() || models_json.ptr.is_null() {
-            return rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_UNSUPPORTED;
+        if host_handle.is_null() {
+            return rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_UNAVAILABLE;
+        }
+        if provider_id.ptr.is_null() || models_json.ptr.is_null() {
+            return rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_INVALID;
         }
         let Some(bridge) = ActionBridge::resolve_handle(host_handle as usize) else {
             return rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_UNAVAILABLE;

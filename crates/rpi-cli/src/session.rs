@@ -2005,7 +2005,9 @@ impl ProviderCatalogRefresher {
             .clone();
         let mut args = self.args.clone();
         let mut current_api = None;
+        let mut has_lane_model = false;
         if let Ok(current) = harness.lane("main").get_model().await {
+            has_lane_model = true;
             current_api = Some(current.api.clone());
             args.provider = Some(current.provider.clone());
             args.model = Some(current.id);
@@ -2015,15 +2017,36 @@ impl ProviderCatalogRefresher {
             }
         }
         let current_models_json = models_json_snapshot(&self.home);
-        let resolved = resolve_with_current_api(
+        let resolved = match resolve_with_current_api(
             &self.home,
             &args,
             &self.cwd,
             self.project_trusted,
             &session,
             current_api.as_ref(),
-        )
-        .map_err(|error| error.to_string())?;
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                // A refreshed catalog may drop the active model id; fall back to
+                // another authenticated model of the same provider instead of
+                // abandoning the whole refresh.
+                if !has_lane_model
+                    || !matches!(error, crate::provider::ResolveError::NoMatch { .. })
+                {
+                    return Err(error.to_string());
+                }
+                args.model = None;
+                resolve_with_current_api(
+                    &self.home,
+                    &args,
+                    &self.cwd,
+                    self.project_trusted,
+                    &session,
+                    current_api.as_ref(),
+                )
+                .map_err(|_| error.to_string())?
+            }
+        };
         let models = build_models_with_extensions_for_reload(
             &resolved.providers,
             &session,
@@ -6446,6 +6469,61 @@ mod tests {
             .unwrap()
             .iter()
             .any(|model| model.id == "second"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reload_models_replaces_a_removed_active_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join("agent");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let home = crate::config::AgentHome::from_option(Some(agent.clone())).unwrap();
+        let write_models = |ids: &[&str]| {
+            let models: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
+            std::fs::write(
+                agent.join("models.json"),
+                serde_json::json!({"providers":{"local":{
+                    "baseUrl":"http://127.0.0.1:9/v1","apiKey":"reload-key","models":models
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_models(&["first"]);
+        let resolved =
+            crate::provider::resolve(&home, Some("local"), Some("first"), None, None, None)
+                .unwrap();
+        let args = Args {
+            no_session: true,
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_context_files: true,
+            ..Args::default()
+        };
+        let (harness, _events, context) =
+            build(&home, &resolved, &args, &cwd, false).await.unwrap();
+
+        // The refreshed catalog drops the active model id; the refresh keeps
+        // the provider and selects another authenticated model from it.
+        write_models(&["second"]);
+        let result = rpi_extensions::RuntimeActionHost::reload_models(
+            &*context.action_host,
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["models"], 1);
+        let current = harness.lane("main").get_model().await.unwrap();
+        assert_eq!(current.provider, "local");
+        assert_eq!(current.id, "second");
+        assert!(context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.provider == "local" && model.id == "second"));
     }
 
     #[tokio::test(flavor = "current_thread")]

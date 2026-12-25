@@ -883,7 +883,9 @@ pub trait RuntimeActionHost: Send + Sync {
 
     /// Called after a plugin updates a provider catalog at runtime.
     async fn extension_provider_catalogs_changed(&self) {
-        let _ = self.reload_models(serde_json::json!({})).await;
+        if let Err(error) = self.reload_models(serde_json::json!({})).await {
+            tracing::warn!(%error, "live provider catalog refresh failed");
+        }
     }
 
     /// Registration workers use this synchronous snapshot so shutdown never
@@ -1428,9 +1430,11 @@ impl ActionBridge {
         self.live_tools.set_controller_names(names)
     }
 
-    /// Disable live tools for this session, including plugins loaded later.
+    /// Disable live tools and provider-catalog updates for this session,
+    /// including plugins loaded later.
     pub fn seal_live_tools(&self) {
         self.live_tools.seal();
+        self.live_provider_catalogs.seal();
     }
 
     /// Only a persistent plugin registration can own live callbacks. Invocation
