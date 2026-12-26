@@ -747,6 +747,7 @@ pub struct PluginToolAdapter {
     output_schema: Option<rpi_ai::schema::ToolOutputSchema>,
     annotations: Option<rpi_agent::agent_tool::ToolAnnotations>,
     namespace: Option<rpi_agent::agent_tool::ToolNamespace>,
+    reaches_tools: Option<rpi_agent::ToolReachability>,
     exposure: rpi_agent::agent_tool::LiveToolExposure,
     live_registration: Option<(Arc<crate::LiveToolTable>, i32)>,
     live_owner: Option<u64>,
@@ -772,10 +773,15 @@ impl PluginToolAdapter {
     /// Build an adapter from the registered schema + handle + the session's
     /// keepalive. `label` defaults to the tool name. The keepalive clone keeps
     /// the owning cdylib mapped for the adapter's lifetime.
-    pub fn new(
+    pub fn new(schema: Tool, handle: PluginToolHandle, keepalive: Arc<PluginKeepalive>) -> Self {
+        Self::from_schema(schema, handle, keepalive, None)
+    }
+
+    fn from_schema(
         mut schema: Tool,
         handle: PluginToolHandle,
         keepalive: Arc<PluginKeepalive>,
+        validated_reach: Option<&rpi_agent::ToolReachability>,
     ) -> Self {
         // Lazy lookup must still compare the full registration, including host keywords.
         let deferred_schema = matches!(handle.0, ToolSource::Deferred(_)).then(|| schema.clone());
@@ -784,6 +790,19 @@ impl PluginToolAdapter {
         if let Some(fields) = schema.parameters.0.as_object_mut() {
             fields.remove(rpi_plugin_sdk::TOOL_RENDERER_KEY);
         }
+        // Raw adapters lack a fallible registration step. Never widen an
+        // invalid restriction or forward this host keyword to the provider.
+        let declaration = schema
+            .parameters
+            .0
+            .as_object_mut()
+            .and_then(|fields| fields.remove(rpi_plugin_sdk::TOOL_REACHES_TOOLS_KEY));
+        let reaches_tools = validated_reach.cloned().or_else(|| {
+            declaration.map(|v| {
+                rpi_agent::ToolReachability::from_json(&v)
+                    .unwrap_or_else(|| rpi_agent::ToolReachability::Names(Vec::new()))
+            })
+        });
         let mode = schema
             .parameters
             .0
@@ -807,6 +826,7 @@ impl PluginToolAdapter {
             output_schema: None,
             annotations: None,
             namespace: None,
+            reaches_tools,
             exposure: rpi_agent::agent_tool::LiveToolExposure::Direct,
             label,
             handle,
@@ -825,7 +845,12 @@ impl PluginToolAdapter {
         tool: &crate::registry::ExtensionTool,
         keepalive: Arc<PluginKeepalive>,
     ) -> Self {
-        let mut adapter = Self::new(tool.tool.clone(), tool.handle(), keepalive);
+        let mut adapter = Self::from_schema(
+            tool.tool.clone(),
+            tool.handle(),
+            keepalive,
+            tool.contract.reaches_tools.as_ref(),
+        );
         if let Some(mode) = tool.contract.execution_mode {
             adapter.execution_mode = mode;
         }
@@ -960,6 +985,9 @@ impl AgentTool for PluginToolAdapter {
     }
     fn namespace(&self) -> Option<&rpi_agent::agent_tool::ToolNamespace> {
         self.namespace.as_ref()
+    }
+    fn reaches_tools(&self) -> Option<&rpi_agent::ToolReachability> {
+        self.reaches_tools.as_ref()
     }
     fn exposure(&self) -> rpi_agent::agent_tool::LiveToolExposure {
         self.exposure
@@ -1494,6 +1522,18 @@ mod tests {
             constrained_sampling: None,
         };
         PluginToolAdapter::new(tool, stub_handle(), PluginKeepalive::empty())
+    }
+
+    #[test]
+    fn malformed_raw_reachability_is_private_and_allows_no_children() {
+        let mut schema = echo_adapter().schema.clone();
+        schema.parameters.0[rpi_plugin_sdk::TOOL_REACHES_TOOLS_KEY] = Value::Null;
+        let adapter = PluginToolAdapter::new(schema, stub_handle(), PluginKeepalive::empty());
+        assert!(!adapter.reaches_tools().unwrap().permits("read"));
+        assert_eq!(
+            adapter.schema().parameters.as_value(),
+            &serde_json::json!({})
+        );
     }
 
     #[test]

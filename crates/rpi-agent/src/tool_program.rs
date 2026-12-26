@@ -9,7 +9,7 @@ use futures::{future::BoxFuture, FutureExt};
 use rpi_ai::types::{AssistantMessage, ToolCall, ToolCallType};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -116,6 +116,7 @@ pub struct ToolProgram {
     model_only_root: bool,
     code_entry: bool,
     code_child: bool,
+    reachable: Option<Arc<HashSet<String>>>,
     terminated: AtomicBool,
     progress: Arc<Progress>,
     pub(crate) signal: CancellationToken,
@@ -137,6 +138,19 @@ impl ToolProgram {
         // Caller cancellation still propagates down into the program and children.
         let signal = signal.child_token();
         let previous = current();
+        // Intersect every declaration in the call chain. An unrestricted
+        // intermediary cannot restore a target excluded by an ancestor.
+        let inherited = previous.as_ref().and_then(|p| p.reachable.as_ref());
+        let reachable = match selected.reaches_tools() {
+            Some(crate::ToolReachability::Names(names)) => Some(Arc::new(
+                names
+                    .iter()
+                    .filter(|name| inherited.is_none_or(|set| set.contains(*name)))
+                    .cloned()
+                    .collect(),
+            )),
+            Some(crate::ToolReachability::All) | None => inherited.cloned(),
+        };
         let mut ancestors = previous
             .as_ref()
             .map(|p| p.ancestors.clone())
@@ -178,6 +192,7 @@ impl ToolProgram {
                 .as_ref()
                 .map(|p| p.result_bytes.clone())
                 .unwrap_or_else(|| Arc::new(Semaphore::new(results::TREE_BYTES))),
+            reachable,
             // Only a top-level, host-recognized entry gets the code-only tools.
             // A nested program (even another CodeMode invocation) cannot inherit them.
             model_only_root: previous.is_none() && selected.model_only(),
@@ -208,8 +223,12 @@ impl ToolProgram {
             && !tool.hidden()
             && !tool.model_only()
             && (!tool.codemode_only() || self.code_entry)
+            && self
+                .reachable
+                .as_ref()
+                .is_none_or(|names| names.contains(&tool.schema().name))
     }
-    /// Effective names, including this tool, for the existing names-only action.
+    /// Effective names for the existing names-only action, within the inherited scope.
     pub fn active_tool_names(&self) -> Vec<String> {
         self.context
             .tools

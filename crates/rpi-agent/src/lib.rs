@@ -39,7 +39,7 @@ pub use agent_loop::{
     run_agent_loop_from_assistant, run_agent_loop_from_assistant_with_stream,
     run_agent_loop_with_stream, LoopOutcome, NewMessages,
 };
-pub use agent_tool::{AgentTool, LiveToolExposure, ToolLoadout, ToolNamespace};
+pub use agent_tool::{AgentTool, LiveToolExposure, ToolLoadout, ToolNamespace, ToolReachability};
 pub use error::AgentError;
 pub use events::{AgentEmitter, AgentEvent, CollectorEmitter};
 pub use hooks::{
