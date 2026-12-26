@@ -2441,6 +2441,16 @@ pub fn register_prepare_arguments(
     register_execution_hook(api, "prepare_arguments", handler, data)
 }
 
+/// Register an editor for unsigned generated assistant and tool-result text.
+/// Requires plugin-generated-edits.json on hosts supporting scoped edits.
+pub fn register_message_end(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "message_end_edit", handler, data)
+}
+
 /// Register an opted-in editor for new user and custom input messages.
 /// The host invokes it once before durable admission when the plugin is named
 /// by `plugin-input-edits.json`.
