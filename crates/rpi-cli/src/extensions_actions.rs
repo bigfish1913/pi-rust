@@ -179,6 +179,16 @@ pub struct HarnessActionHost {
     tools_refresh: std::sync::RwLock<
         Option<std::sync::Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>>,
     >,
+    /// Refresh the provider catalog and runtime bindings for `ReloadModels`.
+    models_refresh: std::sync::RwLock<
+        Option<
+            std::sync::Arc<
+                dyn Fn() -> futures::future::BoxFuture<'static, Result<usize, String>>
+                    + Send
+                    + Sync,
+            >,
+        >,
+    >,
 }
 
 impl HarnessActionHost {
@@ -213,6 +223,7 @@ impl HarnessActionHost {
                 runtime,
                 registry: std::sync::RwLock::new(None),
                 tools_refresh: std::sync::RwLock::new(None),
+                models_refresh: std::sync::RwLock::new(None),
             },
             harness,
         )
@@ -279,6 +290,19 @@ impl HarnessActionHost {
         refresh: std::sync::Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>,
     ) {
         if let Ok(mut slot) = self.tools_refresh.write() {
+            *slot = Some(refresh);
+        }
+    }
+
+    /// Install the callback that refreshes the provider catalog and runtime
+    /// bindings for `ReloadModels` without reloading extensions.
+    pub(crate) fn set_models_refresh(
+        &self,
+        refresh: std::sync::Arc<
+            dyn Fn() -> futures::future::BoxFuture<'static, Result<usize, String>> + Send + Sync,
+        >,
+    ) {
+        if let Ok(mut slot) = self.models_refresh.write() {
             *slot = Some(refresh);
         }
     }
@@ -1312,6 +1336,20 @@ impl RuntimeActionHost for HarnessActionHost {
         // B5d wires the reload callback at the bridge layer; this host impl is
         // the "not configured" fallback.
         Err("reload not configured (no /reload callback on this bridge)".to_string())
+    }
+
+    async fn reload_models(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        if !args.as_object().is_some_and(|object| object.is_empty()) {
+            return Err("ReloadModels expects an empty object".into());
+        }
+        let refresh = self
+            .models_refresh
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .ok_or_else(|| "reload_models is not configured on this host".to_string())?;
+        let models = refresh().await?;
+        Ok(serde_json::json!({ "models": models }))
     }
 }
 
