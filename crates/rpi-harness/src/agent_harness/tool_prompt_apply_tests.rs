@@ -105,6 +105,9 @@ async fn set_tools_and_system_prompt_applies_both_fields_together() {
 async fn set_tools_and_system_prompt_rejects_sealed_exact_resources() {
     let harness = harness().await;
     harness.seal_resources(vec![]).unwrap();
+    assert!(harness
+        .set_tool_prompt_generator(Some(Arc::new(|_| "replacement".into())))
+        .is_err());
     let error = harness
         .set_tools_and_system_prompt(
             vec![probe_tool("live_probe")],

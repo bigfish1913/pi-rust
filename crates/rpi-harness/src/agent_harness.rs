@@ -801,10 +801,14 @@ pub struct ToolRegistrySnapshot {
     pub loadout: rpi_agent::ToolLoadout,
 }
 
+/// Render a host-generated base prompt from the current model-visible tool names.
+pub type ToolPromptGenerator = Arc<dyn Fn(&[String]) -> String + Send + Sync>;
+
 /// Shared mutable state. Cloned out (field-by-field) at the start of each
 /// operation so the loop sees a consistent snapshot; setters replace fields
 /// in place.
 struct HarnessInner {
+    tool_prompt_generator: Option<ToolPromptGenerator>,
     // The final harness owner cancels children even if weak runtime bindings
     // still retain the public session/event facades.
     child_scope: Arc<Mutex<CancellationToken>>,
@@ -906,6 +910,27 @@ impl HarnessInner {
             })
             .cloned()
             .collect()
+    }
+
+    fn tool_loadout(&self) -> (rpi_agent::ToolLoadout, Vec<String>) {
+        let names = self.effective_tool_names();
+        let registered = self.tools.iter().map(|t| Arc::clone(&t.tool)).collect();
+        let mut loadout = rpi_agent::ToolLoadout::from_tools(registered, &names);
+        let effective: Vec<_> = loadout
+            .registered
+            .iter()
+            .map(|t| &t.schema().name)
+            .filter(|name| names.contains(name))
+            .cloned()
+            .collect();
+        // Discovery removes the host search helper when it has no candidates.
+        if !loadout.registered.iter().any(|t| {
+            t.exposure() == rpi_agent::LiveToolExposure::Deferred
+                && effective.contains(&t.schema().name)
+        }) {
+            loadout.declared.retain(|t| t.tool_source() != "search");
+        }
+        (loadout, effective)
     }
 
     fn live_owners(tools: &[HarnessTool], names: &[String]) -> BTreeMap<String, u64> {
@@ -1479,6 +1504,7 @@ impl AgentHarness {
 
         let child_scope = Arc::new(Mutex::new(CancellationToken::new()));
         let inner = HarnessInner {
+            tool_prompt_generator: None,
             child_scope: child_scope.clone(),
             execution_observer: None,
             execution_scope: None,
@@ -3192,23 +3218,7 @@ impl AgentHarness {
         if inner.closed {
             return Err(HarnessError::closed());
         }
-        let names = inner.effective_tool_names();
-        let registered = inner.tools.iter().map(|t| Arc::clone(&t.tool)).collect();
-        let mut loadout = rpi_agent::ToolLoadout::from_tools(registered, &names);
-        let effective: Vec<_> = loadout
-            .registered
-            .iter()
-            .map(|t| &t.schema().name)
-            .filter(|name| names.contains(name))
-            .cloned()
-            .collect();
-        // Discovery removes the host search helper when it has no candidates.
-        if !loadout.registered.iter().any(|t| {
-            t.exposure() == rpi_agent::LiveToolExposure::Deferred
-                && effective.contains(&t.schema().name)
-        }) {
-            loadout.declared.retain(|t| t.tool_source() != "search");
-        }
+        let (loadout, effective) = inner.tool_loadout();
         Ok(ToolRegistrySnapshot {
             revision: inner.tool_revision.to_string(),
             tools: inner.tools.clone(),
@@ -3389,6 +3399,25 @@ impl AgentHarness {
         Ok(())
     }
 
+    /// Install the CLI's generated prompt renderer before the first run.
+    pub fn set_tool_prompt_generator(
+        &self,
+        generator: Option<ToolPromptGenerator>,
+    ) -> HarnessResult<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        if inner.exact_resources {
+            return Err(HarnessError::io("exact resources are restart-required"));
+        }
+        inner.live_prompts = generator.is_some();
+        let previous = std::mem::replace(&mut inner.tool_prompt_generator, generator);
+        drop(inner);
+        drop(previous);
+        Ok(())
+    }
+
     /// Opt into rendering plugin hints only with a host-generated base prompt.
     pub fn enable_live_prompts(&self, enabled: bool) {
         self.inner.lock().unwrap().live_prompts = enabled;
@@ -3434,6 +3463,29 @@ impl AgentHarness {
         live_prompts: bool,
         continue_live_selections: &[LiveSelectionContinuation],
     ) -> HarnessResult<()> {
+        self.install_tool_prompt(
+            tools,
+            active_names,
+            system_prompt,
+            live_prompts,
+            continue_live_selections,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Replace tool selection, generated prompt and optional resources together on reload.
+    pub async fn install_tool_prompt(
+        &self,
+        tools: Vec<HarnessTool>,
+        active_names: Option<Vec<String>>,
+        system_prompt: Option<String>,
+        live_prompts: bool,
+        continue_live_selections: &[LiveSelectionContinuation],
+        generator: Option<ToolPromptGenerator>,
+        resources: Option<AgentHarnessResources>,
+    ) -> HarnessResult<()> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err(HarnessError::closed());
@@ -3458,7 +3510,12 @@ impl AgentHarness {
         }
         inner.system_prompt = system_prompt;
         inner.live_prompts = live_prompts;
+        if let Some(resources) = resources {
+            inner.resources = resources;
+        }
+        let previous = std::mem::replace(&mut inner.tool_prompt_generator, generator);
         drop(inner);
+        drop(previous);
         drop(retired);
         Ok(())
     }
@@ -3773,7 +3830,29 @@ impl AgentHarness {
         if inner.closed {
             return Err(HarnessError::closed());
         }
-        Ok(inner.live_prompt())
+        let Some(generate) = inner
+            .tool_prompt_generator
+            .clone()
+            .filter(|_| inner.live_prompts)
+        else {
+            return Ok(inner.live_prompt());
+        };
+        let (loadout, _) = inner.tool_loadout();
+        let tools = inner.tools.clone();
+        drop(inner);
+        let names: Vec<_> = loadout
+            .declared
+            .iter()
+            .map(|t| t.schema().name.clone())
+            .collect();
+        let mut base = generate(&names);
+        discovery::append_prompt(
+            &mut base,
+            tools
+                .iter()
+                .filter(|t| names.contains(&t.tool.schema().name)),
+        );
+        Ok(Some(base))
     }
 
     // ---- B5d: reload mutation setters -------------------------------------
@@ -3805,6 +3884,9 @@ impl AgentHarness {
         }
         inner.system_prompt = prompt;
         inner.live_prompts = false;
+        let previous = inner.tool_prompt_generator.take();
+        drop(inner);
+        drop(previous);
         Ok(())
     }
 
@@ -5033,6 +5115,7 @@ impl AgentHarness {
             thinking_level: inner.model.clamp_thinking_level(inner.thinking_level),
             active_tool_names: inner.effective_tool_names(),
             live_prompts: inner.live_prompts,
+            tool_prompt_generator: inner.tool_prompt_generator.clone(),
             tools: inner.tools.clone(),
             system_prompt: inner.system_prompt.clone(),
             client_prompt_append: inner.client_prompt_append.clone(),
@@ -6293,7 +6376,7 @@ impl AgentHarness {
         // Commit-on-settle: persist an assistant message carrying tool calls as
         // soon as it is final, so the tools it calls can be recorded before they
         // run (`tool_started` requires the assistant entry to exist).
-        let settle_state = Arc::new(crate::settle::SettleState::new(
+        let mut settle_state = crate::settle::SettleState::new(
             run_id.clone(),
             retry_policy.enabled,
             retry_policy.max_retries,
@@ -6311,7 +6394,30 @@ impl AgentHarness {
                     (tool.tool.schema().name.clone(), replay)
                 })
                 .collect(),
-        ));
+        );
+        // Capture this run's resources and bindings. Discovery can change the
+        // declarations between requests, while reloads affect only later runs.
+        if let Some(generate) = snap.tool_prompt_generator.filter(|_| snap.live_prompts) {
+            let resources = snap.resources;
+            let client = snap.client_prompt_append;
+            let live: Vec<_> = snap
+                .tools
+                .into_iter()
+                .filter(|t| t.tool.live_metadata().is_some())
+                .collect();
+            settle_state.tool_prompt = Some(Arc::new(move |names| {
+                let base = generate(names);
+                let mut prompt =
+                    Self::compose_prompt(Some(&base), client.as_deref(), &resources, names);
+                discovery::append_prompt(
+                    &mut prompt,
+                    live.iter()
+                        .filter(|t| names.contains(&t.tool.schema().name)),
+                );
+                prompt
+            }));
+        }
+        let settle_state = Arc::new(settle_state);
         // A deferred poll's assistant is already history, but this fresh run
         // has not observed its MessageEnd. Seed call registrations from the
         // durable source entry, never by searching for matching text/content
@@ -7209,6 +7315,7 @@ struct ConfigSnapshot {
     model: Model,
     thinking_level: ThinkingLevel,
     active_tool_names: Vec<String>,
+    tool_prompt_generator: Option<ToolPromptGenerator>,
     live_prompts: bool,
     tools: Vec<HarnessTool>,
     system_prompt: Option<String>,
