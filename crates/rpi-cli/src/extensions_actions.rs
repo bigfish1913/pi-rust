@@ -1032,10 +1032,9 @@ impl RuntimeActionHost for HarnessActionHost {
             .as_ref()
             .filter(|s| s.is_active())
             .and_then(|snapshot| {
-                let transport = snapshot
-                    .providers()
-                    .iter()
-                    .find(|p| p.provider_id == model.provider)?;
+                let transport = snapshot.providers().iter().find(|p| {
+                    p.provider_id == model.provider && p.api_style == model.api.as_str()
+                })?;
                 let manifest = snapshot.provider_manifest(&model.provider);
                 Some(serde_json::json!({
                     "streaming":transport.stream_fn.is_some(),

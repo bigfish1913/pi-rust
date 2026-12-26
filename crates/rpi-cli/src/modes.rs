@@ -3803,11 +3803,7 @@ fn rpc_get_auth_status(
     let store = home.read_auth().unwrap_or_default();
     let models = home.models_config().unwrap_or_default();
     let manifests = oauth_snapshot.map_or_else(Vec::new, |snapshot| {
-        snapshot
-            .providers()
-            .iter()
-            .filter_map(|provider| snapshot.provider_manifest(&provider.provider_id).cloned())
-            .collect()
+        crate::provider::manifests_from_snapshot(snapshot)
     });
     let auth_states = crate::credentials::statuses(&models, &store, &manifests);
     let mut provider_ids = rpc_auth_provider_ids(model_catalog, home);
