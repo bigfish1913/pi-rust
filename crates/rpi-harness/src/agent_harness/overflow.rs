@@ -30,24 +30,7 @@ impl AgentHarness {
         {
             path.pop();
         }
-        // A trailing tool result cannot start a retained tail. If the budget
-        // runs out inside the final batch there is no later cut, so the normal
-        // scan retains the entire branch. Only for overflow recovery, let it
-        // reach the assistant that issued these calls.
-        let trailing_tokens = path
-            .iter()
-            .rev()
-            .filter_map(Entry::as_message)
-            .take_while(|message| matches!(message, AgentMessage::ToolResult(_)))
-            .map(crate::compaction::estimate_tokens)
-            .fold(0i64, i64::saturating_add);
-        let mut settings = snap.compaction;
-        if trailing_tokens > 0 {
-            settings.keep_recent_tokens = settings
-                .keep_recent_tokens
-                .max(trailing_tokens.saturating_add(1));
-        }
-        let Ok(Some(prep)) = prepare_compaction(&path, settings) else {
+        let Ok(Some(prep)) = prepare_compaction(&path, snap.compaction) else {
             return Ok(false);
         };
         if prep.messages_to_summarize.is_empty() && prep.turn_prefix_messages.is_empty() {
