@@ -887,6 +887,18 @@ pub trait RuntimeActionHost: Send + Sync {
         false
     }
 
+    /// Opt in when this host can refresh provider bindings after a live catalog.
+    fn supports_live_provider_catalogs(&self) -> bool {
+        false
+    }
+
+    /// Called after a plugin updates a provider catalog at runtime.
+    async fn extension_provider_catalogs_changed(&self) {
+        if let Err(error) = self.reload_models(serde_json::json!({})).await {
+            tracing::warn!(%error, "live provider catalog refresh failed");
+        }
+    }
+
     /// Registration workers use this synchronous snapshot so shutdown never
     /// waits on a task queued on the very runtime joining the worker.
     fn live_discovery_context(&self, _anchor: &str) -> Option<serde_json::Value> {
@@ -1064,6 +1076,8 @@ pub struct ActionBridge {
     active: Arc<AtomicBool>,
     /// Runtime-added tools shared by every scoped bridge of one session.
     live_tools: Arc<crate::live_tools::LiveToolTable>,
+    /// Runtime-updated provider catalogs shared by every bridge of one session.
+    live_provider_catalogs: Arc<crate::live_provider_catalog::LiveProviderCatalogTable>,
     /// User-granted usage identity for this plugin registration.
     usage_grant: Arc<usage::Grant>,
 }
@@ -1168,6 +1182,7 @@ impl ActionBridge {
             editor_text: self.editor_text.clone(),
             active: self.active.clone(),
             live_tools: self.live_tools.clone(),
+            live_provider_catalogs: self.live_provider_catalogs.clone(),
             usage_grant: self.usage_grant.clone(),
         })
     }
@@ -1228,6 +1243,7 @@ impl ActionBridge {
     /// target runtime (pi-cli builds the bridge on the async main thread).
     pub fn new(runtime: Handle, host: Arc<dyn RuntimeActionHost>) -> Arc<Self> {
         let live_tools = Self::live_tools_for(&runtime, &host);
+        let live_provider_catalogs = Self::live_provider_catalogs_for(&runtime, &host);
         Arc::new(Self {
             invocation: None,
             tool_program: None,
@@ -1247,6 +1263,7 @@ impl ActionBridge {
             editor_text: crate::editor_text::EditorTextMailbox::new(),
             active: Arc::new(AtomicBool::new(true)),
             live_tools,
+            live_provider_catalogs,
             usage_grant: Default::default(),
         })
     }
@@ -1275,6 +1292,7 @@ impl ActionBridge {
         ui_dialog: UiDialogMailbox,
     ) -> Arc<Self> {
         let live_tools = Self::live_tools_for(&runtime, &host);
+        let live_provider_catalogs = Self::live_provider_catalogs_for(&runtime, &host);
         Arc::new(Self {
             invocation: None,
             tool_program: None,
@@ -1294,6 +1312,7 @@ impl ActionBridge {
             editor_text: crate::editor_text::EditorTextMailbox::new(),
             active: Arc::new(AtomicBool::new(true)),
             live_tools,
+            live_provider_catalogs,
             usage_grant: Default::default(),
         })
     }
@@ -1308,6 +1327,7 @@ impl ActionBridge {
         editor_text: crate::editor_text::EditorTextMailbox,
     ) -> Arc<Self> {
         let live_tools = Self::live_tools_for(&runtime, &host);
+        let live_provider_catalogs = Self::live_provider_catalogs_for(&runtime, &host);
         Arc::new(Self {
             invocation: None,
             tool_program: None,
@@ -1327,6 +1347,7 @@ impl ActionBridge {
             editor_text,
             active: Arc::new(AtomicBool::new(true)),
             live_tools,
+            live_provider_catalogs,
             usage_grant: Default::default(),
         })
     }
@@ -1362,6 +1383,7 @@ impl ActionBridge {
             editor_text: self.editor_text.clone(),
             active: self.active.clone(),
             live_tools: self.live_tools.clone(),
+            live_provider_catalogs: self.live_provider_catalogs.clone(),
             usage_grant: Default::default(),
         })
     }
@@ -1410,6 +1432,13 @@ impl ActionBridge {
         &self.live_tools
     }
 
+    /// Shared runtime-updated provider catalog table for this bridge's session.
+    pub(crate) fn live_provider_catalogs(
+        &self,
+    ) -> &Arc<crate::live_provider_catalog::LiveProviderCatalogTable> {
+        &self.live_provider_catalogs
+    }
+
     /// Require explicit per-registration grants before loading exact-default resources.
     pub fn require_live_review(&self) {
         self.live_tools.require_review();
@@ -1421,9 +1450,11 @@ impl ActionBridge {
         self.live_tools.set_controller_names(names)
     }
 
-    /// Disable live tools for this session, including plugins loaded later.
+    /// Disable live tools and provider-catalog updates for this session,
+    /// including plugins loaded later.
     pub fn seal_live_tools(&self) {
         self.live_tools.seal();
+        self.live_provider_catalogs.seal();
     }
 
     /// Only a persistent plugin registration can own live callbacks. Invocation
@@ -1468,6 +1499,7 @@ impl ActionBridge {
         self.usage_grant.retire();
         if let Some((owner, _)) = &self.plugin_identity {
             self.live_tools.retire_owner(*owner);
+            self.live_provider_catalogs.retire_owner(*owner);
         }
     }
 
@@ -1497,6 +1529,31 @@ impl ActionBridge {
                     break;
                 }
                 host.extension_tools_changed().await;
+            }
+        });
+        table
+    }
+
+    fn live_provider_catalogs_for(
+        runtime: &Handle,
+        host: &Arc<dyn RuntimeActionHost>,
+    ) -> Arc<crate::live_provider_catalog::LiveProviderCatalogTable> {
+        let table = Arc::new(crate::live_provider_catalog::LiveProviderCatalogTable::new());
+        if !host.supports_live_provider_catalogs() {
+            table.disable();
+            return table;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        table.set_on_change(Arc::new(move || {
+            let _ = tx.try_send(());
+        }));
+        let host = Arc::downgrade(host);
+        runtime.spawn(async move {
+            while rx.recv().await.is_some() {
+                let Some(host) = host.upgrade() else {
+                    break;
+                };
+                host.extension_provider_catalogs_changed().await;
             }
         });
         table

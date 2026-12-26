@@ -179,6 +179,16 @@ pub struct HarnessActionHost {
     tools_refresh: std::sync::RwLock<
         Option<std::sync::Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>>,
     >,
+    /// Refresh the provider catalog and runtime bindings for `ReloadModels`.
+    models_refresh: std::sync::RwLock<
+        Option<
+            std::sync::Arc<
+                dyn Fn() -> futures::future::BoxFuture<'static, Result<usize, String>>
+                    + Send
+                    + Sync,
+            >,
+        >,
+    >,
 }
 
 impl HarnessActionHost {
@@ -213,6 +223,7 @@ impl HarnessActionHost {
                 runtime,
                 registry: std::sync::RwLock::new(None),
                 tools_refresh: std::sync::RwLock::new(None),
+                models_refresh: std::sync::RwLock::new(None),
             },
             harness,
         )
@@ -283,6 +294,19 @@ impl HarnessActionHost {
         }
     }
 
+    /// Install the callback that refreshes the provider catalog and runtime
+    /// bindings for `ReloadModels` without reloading extensions.
+    pub(crate) fn set_models_refresh(
+        &self,
+        refresh: std::sync::Arc<
+            dyn Fn() -> futures::future::BoxFuture<'static, Result<usize, String>> + Send + Sync,
+        >,
+    ) {
+        if let Ok(mut slot) = self.models_refresh.write() {
+            *slot = Some(refresh);
+        }
+    }
+
     /// Publish the loaded extension registry so `ListCommands` can answer.
     ///
     /// `None` publishes "no extensions". A reload that ends with zero plugins
@@ -345,10 +369,21 @@ impl HarnessActionHost {
         Ok(send_message_result(result))
     }
 
-    /// Resolve `id` (case-insensitive exact, then substring) against the
+    /// Resolve `id` (exact `provider/id`, exact id, then substring) against the
     /// catalog. Mirrors the resolver's exact-id-first fallback.
     fn resolve_model(&self, id: &str) -> Option<rpi_ai::Model> {
         let catalog = self.catalog.read().ok()?;
+        if let Some((provider, model_id)) = id
+            .split_once('/')
+            .filter(|(provider, model_id)| !provider.is_empty() && !model_id.is_empty())
+        {
+            if let Some(model) = catalog.iter().find(|model| {
+                model.provider.eq_ignore_ascii_case(provider)
+                    && model.id.eq_ignore_ascii_case(model_id)
+            }) {
+                return Some(model.clone());
+            }
+        }
         catalog
             .iter()
             .find(|m| m.id.eq_ignore_ascii_case(id))
@@ -613,6 +648,10 @@ pub(crate) fn assistant_text(msg: &rpi_ai::types::AssistantMessage) -> String {
 #[async_trait::async_trait]
 impl RuntimeActionHost for HarnessActionHost {
     fn supports_live_tools(&self) -> bool {
+        true
+    }
+
+    fn supports_live_provider_catalogs(&self) -> bool {
         true
     }
 
@@ -1032,11 +1071,10 @@ impl RuntimeActionHost for HarnessActionHost {
             .as_ref()
             .filter(|s| s.is_active())
             .and_then(|snapshot| {
-                let transport = snapshot
-                    .providers()
-                    .iter()
-                    .find(|p| p.provider_id == model.provider)?;
-                let manifest = snapshot.provider_manifest(&model.provider);
+                let transport = snapshot.providers().iter().find(|p| {
+                    p.provider_id == model.provider && p.api_style == model.api.as_str()
+                })?;
+                let manifest = snapshot.effective_provider_manifest(&model.provider);
                 Some(serde_json::json!({
                     "streaming":transport.stream_fn.is_some(),
                     "declaredModels":manifest.map_or(0,|m|m.models.len()),
@@ -1312,6 +1350,20 @@ impl RuntimeActionHost for HarnessActionHost {
         // B5d wires the reload callback at the bridge layer; this host impl is
         // the "not configured" fallback.
         Err("reload not configured (no /reload callback on this bridge)".to_string())
+    }
+
+    async fn reload_models(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        if !args.as_object().is_some_and(|object| object.is_empty()) {
+            return Err("ReloadModels expects an empty object".into());
+        }
+        let refresh = self
+            .models_refresh
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .ok_or_else(|| "reload_models is not configured on this host".to_string())?;
+        let models = refresh().await?;
+        Ok(serde_json::json!({ "models": models }))
     }
 }
 

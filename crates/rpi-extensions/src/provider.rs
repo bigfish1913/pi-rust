@@ -108,9 +108,17 @@ impl PluggableProvider {
         keepalive: Arc<PluginKeepalive>,
         runtime: Handle,
     ) -> Arc<Self> {
+        let api = api_from_style(&record.api_style);
         let models = snapshot
-            .provider_manifest(&record.provider_id)
-            .map(|manifest| manifest.models.clone())
+            .effective_provider_manifest(&record.provider_id)
+            .map(|manifest| {
+                manifest
+                    .models
+                    .iter()
+                    .filter(|model| model.api == api)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         Arc::new(Self {
             record,
@@ -121,13 +129,15 @@ impl PluggableProvider {
         })
     }
 
-    /// Build one [`PluggableProvider`] per registered provider in the session's
-    /// snapshot, as `Arc<dyn Provider>`. Returns an empty vec when no plugin
-    /// registered a provider (so a session without provider plugins injects
-    /// nothing). The `Handle` MUST be captured from a thread running the target
-    /// runtime (pi-cli builds providers on the async main thread, same as the
-    /// `ActionBridge`).
-    pub fn from_session(session: &ExtensionSession, runtime: Handle) -> Vec<Arc<dyn Provider>> {
+    /// Build one [`PluggableProvider`] per registered provider route in the
+    /// session's snapshot, paired with its wire API. Returns an empty vec when
+    /// no plugin registered a provider. The `Handle` MUST be captured from a
+    /// thread running the target runtime (pi-cli builds providers on the async
+    /// main thread, same as the `ActionBridge`).
+    pub fn from_session_with_apis(
+        session: &ExtensionSession,
+        runtime: Handle,
+    ) -> Vec<(Arc<dyn Provider>, rpi_ai::Api)> {
         let Some(snapshot) = session.snapshot_arc() else {
             return Vec::new();
         };
@@ -137,13 +147,28 @@ impl PluggableProvider {
             .iter()
             .cloned()
             .map(|record| {
-                Self::new(
-                    record,
-                    Arc::clone(&snapshot),
-                    Arc::clone(&keepalive),
-                    runtime.clone(),
-                ) as Arc<dyn Provider>
+                let api = api_from_style(&record.api_style);
+                (
+                    Self::new(
+                        record,
+                        Arc::clone(&snapshot),
+                        Arc::clone(&keepalive),
+                        runtime.clone(),
+                    ) as Arc<dyn Provider>,
+                    api,
+                )
             })
+            .collect()
+    }
+
+    /// Build one [`PluggableProvider`] per registered provider route in the
+    /// session's snapshot, as `Arc<dyn Provider>`. Returns an empty vec when no
+    /// plugin registered a provider (so a session without provider plugins
+    /// injects nothing).
+    pub fn from_session(session: &ExtensionSession, runtime: Handle) -> Vec<Arc<dyn Provider>> {
+        Self::from_session_with_apis(session, runtime)
+            .into_iter()
+            .map(|(provider, _)| provider)
             .collect()
     }
 }
@@ -993,7 +1018,7 @@ fn error_message(record: &RegisteredProvider, message: &str) -> AssistantMessage
 /// Decode the registration's `api_style` into an [`Api`](rpi_ai::types::Api).
 /// Mirrors `Api`'s own `Deserialize` (including the `Other(..)` fallback) without
 /// needing a throwaway serde pass.
-fn api_from_style(style: &str) -> rpi_ai::types::Api {
+pub(crate) fn api_from_style(style: &str) -> rpi_ai::types::Api {
     serde_json::from_value::<rpi_ai::types::Api>(serde_json::Value::String(style.to_string()))
         .unwrap_or_else(|_| rpi_ai::types::Api::Other(style.to_string()))
 }
@@ -2428,5 +2453,136 @@ mod tests {
                 "{request}"
             );
         }
+    }
+
+    extern "C" fn noop_request(_: StbStringRef, _: *mut StbString, _: *mut c_void) -> i32 {
+        1
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pluggable_provider_reads_live_provider_catalog() {
+        let registry = {
+            let mut registry = ExtensionRegistry::new();
+            let model = Model::new(
+                "first",
+                "First",
+                rpi_ai::types::Api::Faux,
+                "live",
+                "https://example",
+            );
+            assert!(registry.apply_declaration_json(
+                &serde_json::json!({"providers":[{"id":"live","models":[model]}]}).to_string()
+            ));
+            registry.register_provider(RegisteredProvider {
+                provider_id: "live".into(),
+                base_url: "https://example".into(),
+                api_style: "faux".into(),
+                request_fn: noop_request,
+                stream_fn: None,
+                plugin_free_string: stub_free,
+                user_data: std::ptr::null_mut(),
+            });
+            registry
+        };
+        let snapshot = Arc::new(registry.snapshot());
+        let table = Arc::new(crate::live_provider_catalog::LiveProviderCatalogTable::new());
+        snapshot.attach_live_provider_catalogs(table.clone());
+        table.install(
+            &snapshot,
+            std::collections::BTreeMap::from([("live".to_string(), 1)]),
+        );
+        let record = snapshot.providers()[0].clone();
+        let models = serde_json::to_string(&[
+            Model::new(
+                "first",
+                "First",
+                rpi_ai::types::Api::Faux,
+                "live",
+                "https://example",
+            ),
+            Model::new(
+                "second",
+                "Second",
+                rpi_ai::types::Api::Faux,
+                "live",
+                "https://example",
+            ),
+        ])
+        .unwrap();
+        assert_eq!(table.update(1, "live", models.as_bytes()), 0);
+        let provider = PluggableProvider::new(
+            record,
+            snapshot,
+            PluginKeepalive::empty(),
+            Handle::current(),
+        );
+        let ids: Vec<&str> = provider
+            .models()
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect();
+        assert_eq!(ids, ["first", "second"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_providers_keep_one_route_per_api_style() {
+        extern "C" fn request(_: StbStringRef, out: *mut StbString, _: *mut c_void) -> i32 {
+            let message = AssistantMessage::empty(rpi_ai::types::Api::Faux, "multi", "m", 0);
+            unsafe { *out = StbString::from_string(serde_json::to_string(&message).unwrap()) };
+            0
+        }
+        let record = |api_style: &str| RegisteredProvider {
+            provider_id: "multi".into(),
+            base_url: "https://example".into(),
+            api_style: api_style.into(),
+            request_fn: request,
+            stream_fn: None,
+            plugin_free_string: stub_free,
+            user_data: std::ptr::null_mut(),
+        };
+        let mut registry = ExtensionRegistry::new();
+        let anthropic = Model::new(
+            "claude",
+            "Claude",
+            rpi_ai::types::Api::AnthropicMessages,
+            "multi",
+            "https://example",
+        );
+        let completions = Model::new(
+            "completions",
+            "Completions",
+            rpi_ai::types::Api::OpenaiCompletions,
+            "multi",
+            "https://example",
+        );
+        assert!(registry.apply_declaration_json(
+            &serde_json::json!({"providers":[{"id":"multi","models":[anthropic, completions]}]})
+                .to_string()
+        ));
+        registry.register_provider(record("anthropic-messages"));
+        registry.register_provider(record("openai-completions"));
+        let session = ExtensionSession::from_parts(
+            Arc::new(registry.snapshot()),
+            PluginKeepalive::empty(),
+            vec![],
+            None,
+        );
+        let routes = PluggableProvider::from_session_with_apis(&session, Handle::current());
+        assert_eq!(routes.len(), 2);
+        let by_api: std::collections::BTreeMap<_, _> = routes
+            .iter()
+            .map(|(provider, api)| {
+                (
+                    api.as_str().to_string(),
+                    provider
+                        .models()
+                        .iter()
+                        .map(|model| model.id.clone())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(by_api["anthropic-messages"], ["claude"]);
+        assert_eq!(by_api["openai-completions"], ["completions"]);
     }
 }

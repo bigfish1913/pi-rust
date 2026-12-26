@@ -1,6 +1,6 @@
 //! File, trust and native-extension adapters for the shared model runtime.
 use crate::{config, settings};
-use rpi_ai::{Model, ThinkingLevel};
+use rpi_ai::{Api, Model, ThinkingLevel};
 use rpi_runtime::provider::RuntimeFactories;
 pub use rpi_runtime::provider::{
     authenticated_catalog, available_catalog, ResolveError, ResolvedModel, ANTHROPIC_API_KEY_ENV,
@@ -50,6 +50,7 @@ fn resolve_with_factories(
     provider: Option<&str>,
     model: Option<&str>,
     thinking: Option<ThinkingLevel>,
+    api: Option<&Api>,
     api_key: Option<&str>,
     base_url: Option<&str>,
     settings: settings::Settings,
@@ -65,6 +66,7 @@ fn resolve_with_factories(
             provider,
             model,
             thinking,
+            api: api.cloned(),
             api_key,
             base_url,
             ..Default::default()
@@ -134,6 +136,7 @@ fn resolve_with_settings(
         cli_provider,
         cli_model,
         cli_thinking,
+        None,
         cli_api_key,
         cli_base_url,
         settings,
@@ -148,12 +151,25 @@ pub fn resolve_with_extensions(
     trusted: bool,
     session: &rpi_extensions::ExtensionSession,
 ) -> Result<ResolvedModel, ResolveError> {
+    resolve_with_extensions_for_api(home, args, cwd, trusted, session, None)
+}
+
+/// Resolve with an optional wire API disambiguator for multi-API provider ids.
+pub(crate) fn resolve_with_extensions_for_api(
+    home: &config::AgentHome,
+    args: &crate::args::Args,
+    cwd: &std::path::Path,
+    trusted: bool,
+    session: &rpi_extensions::ExtensionSession,
+    api: Option<&Api>,
+) -> Result<ResolvedModel, ResolveError> {
     let settings = home.effective_model_settings(cwd, trusted)?;
     resolve_with_factories(
         home,
         args.provider.as_deref(),
         args.model.as_deref(),
         args.thinking,
+        api,
         args.api_key.as_deref(),
         args.base_url.as_deref(),
         settings,
@@ -166,24 +182,15 @@ fn factories_from_session(session: &rpi_extensions::ExtensionSession) -> Runtime
     if let Some(refresher) = crate::auth::PackageOAuthRefresher::new(session) {
         factories.set_oauth_refresher(Arc::new(refresher));
     }
-    if let Some(snapshot) = session.snapshot() {
+    if session.snapshot().is_some() {
         for manifest in manifests_from_session(session) {
             factories.declare(declaration(&manifest));
         }
-        for provider in rpi_extensions::PluggableProvider::from_session(
+        for (provider, api) in rpi_extensions::PluggableProvider::from_session_with_apis(
             session,
             tokio::runtime::Handle::current(),
         ) {
-            if let Some(record) = snapshot
-                .providers()
-                .iter()
-                .find(|record| record.provider_id == provider.id())
-            {
-                let api =
-                    serde_json::from_value(serde_json::Value::String(record.api_style.clone()))
-                        .expect("API strings include custom protocols");
-                factories.register(provider, api);
-            }
+            factories.register(provider, api);
         }
     }
     factories
@@ -191,16 +198,27 @@ fn factories_from_session(session: &rpi_extensions::ExtensionSession) -> Runtime
 pub fn catalog_all(home: &config::AgentHome) -> Result<Vec<Model>, config::ConfigError> {
     catalog_with_manifests(home, &[])
 }
+pub fn manifests_from_snapshot(
+    snapshot: &rpi_extensions::RegistrySnapshot,
+) -> Vec<rpi_extensions::ProviderManifest> {
+    let mut seen = std::collections::BTreeSet::new();
+    snapshot
+        .providers()
+        .iter()
+        .filter_map(|provider| {
+            seen.insert(provider.provider_id.as_str())
+                .then(|| snapshot.effective_provider_manifest(&provider.provider_id))
+                .flatten()
+        })
+        .collect()
+}
+
 pub fn manifests_from_session(
     session: &rpi_extensions::ExtensionSession,
 ) -> Vec<rpi_extensions::ProviderManifest> {
-    session.snapshot().map_or_else(Vec::new, |snapshot| {
-        snapshot
-            .providers()
-            .iter()
-            .filter_map(|provider| snapshot.provider_manifest(&provider.provider_id).cloned())
-            .collect()
-    })
+    session
+        .snapshot()
+        .map_or_else(Vec::new, manifests_from_snapshot)
 }
 
 pub fn catalog_with_manifests(

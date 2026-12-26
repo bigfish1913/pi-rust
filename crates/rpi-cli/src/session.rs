@@ -1837,6 +1837,33 @@ pub async fn build_prepared(
         harness_cell: Arc::clone(&harness_cell),
         applied: Mutex::new(applied),
     });
+    let catalog = Arc::new(std::sync::RwLock::new(catalog));
+    let models_json_cache = Arc::new(std::sync::Mutex::new(models_json_snapshot(home)));
+    let provider_refresher = Arc::new(ProviderCatalogRefresher {
+        extension_session: Arc::clone(&extension_session_cell),
+        harness_cell: Arc::clone(&harness_cell),
+        action_host: Arc::clone(&action_host),
+        providers: Arc::clone(&providers),
+        catalog: Arc::clone(&catalog),
+        home: home.clone(),
+        args: reload_args.clone(),
+        cwd: cwd.to_path_buf(),
+        project_trusted,
+        resolved_model: resolved.model.clone(),
+        models_json_cache: Arc::clone(&models_json_cache),
+        runtime: runtime.clone(),
+        running: tokio::sync::Mutex::new(()),
+    });
+    let weak_refresher = Arc::downgrade(&provider_refresher);
+    action_host.set_models_refresh(Arc::new(move || {
+        let weak = weak_refresher.clone();
+        Box::pin(async move {
+            let refresher = weak
+                .upgrade()
+                .ok_or_else(|| "model refresher is unavailable".to_string())?;
+            refresher.run().await
+        })
+    }));
 
     let reload_context = ReloadContext {
         plugin_cleanup,
@@ -1849,7 +1876,7 @@ pub async fn build_prepared(
         tool_context,
         file_io,
         execution_env: Arc::clone(&execution_env_cell),
-        catalog: Arc::new(std::sync::RwLock::new(catalog)),
+        catalog: Arc::clone(&catalog),
         providers,
         runtime: runtime.clone(),
         cwd: cwd.to_path_buf(),
@@ -1858,6 +1885,7 @@ pub async fn build_prepared(
         args: reload_args,
         home: home.clone(),
         resolved_model: resolved.model.clone(),
+        models_json_snapshot: Arc::clone(&models_json_cache),
         broadcast: broadcast_for_context,
         mailbox: reload_mailbox,
         ui_dialog: ui_dialog_mailbox,
@@ -1866,6 +1894,7 @@ pub async fn build_prepared(
         dev_extension: None,
         startup_notices: Vec::new(),
         live_refresher: Arc::clone(&live_refresher),
+        provider_refresher: Arc::clone(&provider_refresher),
     };
 
     if !harness.has_exact_resources() || reviewed {
@@ -1981,6 +2010,146 @@ impl LiveToolRefresher {
             .map_err(|e| e.to_string())?;
         *applied = Some(next);
         Ok(())
+    }
+}
+
+/// Re-resolve providers/models without touching the extension registry or emitter.
+pub(crate) struct ProviderCatalogRefresher {
+    extension_session: ExtensionSessionCell,
+    harness_cell: Arc<std::sync::OnceLock<rpi_harness::agent_harness::WeakAgentHarness>>,
+    action_host: Arc<crate::extensions_actions::HarnessActionHost>,
+    providers: Arc<std::sync::RwLock<Vec<Arc<dyn Provider>>>>,
+    catalog: Arc<std::sync::RwLock<Vec<rpi_ai::Model>>>,
+    home: crate::config::AgentHome,
+    args: Args,
+    cwd: PathBuf,
+    project_trusted: bool,
+    resolved_model: rpi_ai::Model,
+    models_json_cache: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    runtime: tokio::runtime::Handle,
+    running: tokio::sync::Mutex<()>,
+}
+
+impl ProviderCatalogRefresher {
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.running.lock().await
+    }
+
+    async fn run(&self) -> Result<usize, String> {
+        let _guard = self.lock().await;
+        let Some(harness) = self.harness_cell.get().and_then(|cell| cell.upgrade()) else {
+            return Err("session harness is unavailable".into());
+        };
+        let session = self
+            .extension_session
+            .lock()
+            .map_err(|_| "extension session lock poisoned".to_string())?
+            .clone();
+        let mut args = self.args.clone();
+        let mut current_api = None;
+        let mut has_lane_model = false;
+        if let Ok(current) = harness.lane("main").get_model().await {
+            has_lane_model = true;
+            current_api = Some(current.api.clone());
+            args.provider = Some(current.provider.clone());
+            args.model = Some(current.id);
+            if current.provider != self.resolved_model.provider {
+                args.api_key = None;
+                args.base_url = None;
+            }
+        }
+        let current_models_json = models_json_snapshot(&self.home);
+        let resolved = match resolve_with_current_api(
+            &self.home,
+            &args,
+            &self.cwd,
+            self.project_trusted,
+            &session,
+            current_api.as_ref(),
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                // A refreshed catalog may drop the active model id; fall back to
+                // another authenticated model of the same provider instead of
+                // abandoning the whole refresh.
+                if !has_lane_model
+                    || !matches!(error, crate::provider::ResolveError::NoMatch { .. })
+                {
+                    return Err(error.to_string());
+                }
+                args.model = None;
+                resolve_with_current_api(
+                    &self.home,
+                    &args,
+                    &self.cwd,
+                    self.project_trusted,
+                    &session,
+                    current_api.as_ref(),
+                )
+                .map_err(|_| error.to_string())?
+            }
+        };
+        let models = build_models_with_extensions_for_reload(
+            &resolved.providers,
+            &session,
+            self.runtime.clone(),
+        );
+        harness
+            .set_models(models)
+            .await
+            .map_err(|error| error.to_string())?;
+        harness
+            .lane("main")
+            .set_model(resolved.model.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        let catalog = crate::provider::authenticated_catalog(&resolved);
+        *self
+            .providers
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = resolved.providers.clone();
+        self.action_host.set_catalog(catalog.clone());
+        *self
+            .catalog
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = catalog.clone();
+        *self
+            .models_json_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = current_models_json;
+        Ok(catalog.len())
+    }
+}
+
+/// Resolve with the lane's current wire API, falling back to an
+/// API-unfiltered lookup when a `models.json` edit changed that model's API.
+fn resolve_with_current_api(
+    home: &crate::config::AgentHome,
+    args: &Args,
+    cwd: &std::path::Path,
+    project_trusted: bool,
+    session: &ExtensionSession,
+    current_api: Option<&rpi_ai::Api>,
+) -> Result<crate::provider::ResolvedModel, crate::provider::ResolveError> {
+    match crate::provider::resolve_with_extensions_for_api(
+        home,
+        args,
+        cwd,
+        project_trusted,
+        session,
+        current_api,
+    ) {
+        Err(crate::provider::ResolveError::NoMatch { .. }) if current_api.is_some() => {
+            crate::provider::resolve_with_extensions_for_api(
+                home,
+                args,
+                cwd,
+                project_trusted,
+                session,
+                None,
+            )
+        }
+        other => other,
     }
 }
 
@@ -2253,6 +2422,8 @@ pub type ActionBridgeCell = Arc<Mutex<Option<Arc<rpi_extensions::ActionBridge>>>
 pub struct ReloadContext {
     /// Live-tool refresher; the action host holds only a `Weak` to this.
     pub(crate) live_refresher: Arc<LiveToolRefresher>,
+    /// Keeps the provider-catalog refresher alive; the action host holds a `Weak`.
+    provider_refresher: Arc<ProviderCatalogRefresher>,
     /// Non-owning evidence includes failed candidates and every reload generation.
     pub(crate) plugin_cleanup: Arc<crate::host::cli_cleanup::PluginCleanupLedger>,
     pub(crate) plugin_resources: Arc<crate::host::cli_resources::CliPluginResources>,
@@ -2319,6 +2490,9 @@ pub struct ReloadContext {
     /// The resolved model + thinking level (the harness's active model stays
     /// unless `set_model` changed it; reload does not touch the model).
     pub resolved_model: rpi_ai::Model,
+    /// Last `models.json` bytes read for provider resolution. A reload that
+    /// observes different bytes re-resolves providers without a package change.
+    models_json_snapshot: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
     /// The broadcast emitter the harness was built with. Reload rebuilds the
     /// `TeeEmitter` over the fresh `ExtensionEmitter` (the old tee's extension
     /// child is dropped, unsubscribing from the old registry). The broadcast
@@ -2480,6 +2654,12 @@ fn append_reload_resource_paths(
     paths
 }
 
+/// Raw `models.json` bytes for change detection; missing or unreadable maps to None.
+fn models_json_snapshot(home: &crate::config::AgentHome) -> Option<Vec<u8>> {
+    let path = home.models_path().ok()?;
+    std::fs::read(path).ok()
+}
+
 /// Re-run extension + resource discovery and push the rebuilt state into the
 /// live `harness` via the B5d setters. The old `ExtensionSession` +
 /// `ActionBridge` are invalidated + swapped in [`ReloadContext`]'s cells. This
@@ -2532,6 +2712,9 @@ where
             project_trusted: None,
         };
     }
+    // Serialize against live provider-catalog refreshes so a refresh cannot
+    // commit stale bindings across the session swap or overwrite the reload.
+    let _provider_refresh = ctx.provider_refresher.lock().await;
     // Fence the whole candidate preparation, including dev builds and rejected
     // candidates; cleanup must not seal receipts while any reload can still load.
     let Some(reload_permit) = ctx.plugin_resources.begin_reload().await else {
@@ -2687,23 +2870,36 @@ where
 
     let has_package_providers = |session: &ExtensionSession| {
         session.snapshot().is_some_and(|snapshot| {
-            snapshot
-                .providers()
-                .iter()
-                .any(|provider| snapshot.provider_manifest(&provider.provider_id).is_some())
+            snapshot.providers().iter().any(|provider| {
+                snapshot
+                    .effective_provider_manifest(&provider.provider_id)
+                    .is_some()
+            })
         })
     };
     let packaged = has_package_providers(&extension_session)
         || has_package_providers(&ctx.extension_session.lock().unwrap());
-    let refreshed = if packaged {
+    let current_models_json = models_json_snapshot(&ctx.home);
+    let models_json_changed = *ctx
+        .models_json_snapshot
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        != current_models_json;
+    let refreshed = if packaged || models_json_changed {
         let mut args = effective_args.clone();
+        let mut current_api = None;
         if let Ok(current) = harness.lane("main").get_model().await {
+            current_api = Some(current.api.clone());
             let was_package = ctx
                 .extension_session
                 .lock()
                 .unwrap()
                 .snapshot()
-                .is_some_and(|snapshot| snapshot.provider_manifest(&current.provider).is_some());
+                .is_some_and(|snapshot| {
+                    snapshot
+                        .effective_provider_manifest(&current.provider)
+                        .is_some()
+                });
             let has_replacement = extension_session.snapshot().is_some_and(|snapshot| {
                 snapshot
                     .providers()
@@ -2712,7 +2908,7 @@ where
             });
             if was_package && !has_replacement {
                 return ReloadOutcome {
-                    summary: "Reload failed while resolving provider packages".into(),
+                    summary: "Reload failed while resolving providers".into(),
                     had_warnings: true,
                     details: vec![format!(
                         "active provider package '{}' is no longer loaded",
@@ -2729,17 +2925,18 @@ where
                 args.base_url = None;
             }
         }
-        match crate::provider::resolve_with_extensions(
+        match resolve_with_current_api(
             &ctx.home,
             &args,
             &ctx.cwd,
             ctx.project_trusted,
             &extension_session,
+            current_api.as_ref(),
         ) {
             Ok(resolved) => Some(resolved),
             Err(error) => {
                 return ReloadOutcome {
-                    summary: "Reload failed while resolving provider packages".into(),
+                    summary: "Reload failed while resolving providers".into(),
                     had_warnings: true,
                     details: vec![error.to_string()],
                     had_errors: true,
@@ -2983,7 +3180,12 @@ where
     };
     let prompt_tools = declared_prompt_names(&tools, &prompt_tools);
     let prompt_metadata = extension_tool_prompt_metadata(&extension_session);
-    let prior_reasoning_replayed = rpi_ai::model::prior_reasoning_is_replayed(&ctx.resolved_model);
+    let current_model = harness
+        .lane("main")
+        .get_model()
+        .await
+        .unwrap_or_else(|_| ctx.resolved_model.clone());
+    let prior_reasoning_replayed = rpi_ai::model::prior_reasoning_is_replayed(&current_model);
     let mut prompt_sources = PromptSources::resolve(
         &ctx.home,
         &effective_args,
@@ -3067,6 +3269,9 @@ where
         // Refresh the public descriptor. Credentials remain in the newly bound
         // provider instances installed above and never enter the lane model.
         let _ = harness.lane("main").set_model(resolved.model.clone()).await;
+        *ctx.models_json_snapshot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = current_models_json;
     }
 
     if let Err(error) = harness
@@ -3417,10 +3622,11 @@ fn build_models_with_extensions_for_reload(
         // Declared packages must enter through credential-bound factories.
         // Falling back to a raw adapter would reintroduce packages rejected by
         // auth filtering and would discard their configured model snapshot.
-        if extension_session
-            .snapshot()
-            .is_some_and(|snapshot| snapshot.provider_manifest(provider.id()).is_some())
-        {
+        if extension_session.snapshot().is_some_and(|snapshot| {
+            snapshot
+                .effective_provider_manifest(provider.id())
+                .is_some()
+        }) {
             continue;
         }
         if !models.iter().any(|known| known.id() == provider.id()) {
@@ -6280,6 +6486,266 @@ mod tests {
             "{:?}",
             outcome.details
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reload_models_refreshes_catalog_without_reloading_extensions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join("agent");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let home = crate::config::AgentHome::from_option(Some(agent.clone())).unwrap();
+        let write_models = |base: &str, ids: &[&str]| {
+            let models: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
+            std::fs::write(
+                agent.join("models.json"),
+                serde_json::json!({"providers":{"local":{
+                    "baseUrl":base,"apiKey":"reload-key","models":models
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_models("http://127.0.0.1:9/v1", &["first"]);
+        let resolved =
+            crate::provider::resolve(&home, Some("local"), Some("first"), None, None, None)
+                .unwrap();
+        let args = Args {
+            no_session: true,
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_context_files: true,
+            ..Args::default()
+        };
+        let (harness, _events, context) =
+            build(&home, &resolved, &args, &cwd, false).await.unwrap();
+        assert!(!context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.id == "second"));
+
+        write_models("http://127.0.0.1:10/v1", &["first", "second"]);
+        let result = rpi_extensions::RuntimeActionHost::reload_models(
+            &*context.action_host,
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["models"], 2);
+        assert_eq!(
+            *context.models_json_snapshot.lock().unwrap(),
+            models_json_snapshot(&home)
+        );
+        assert!(context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.provider == "local"
+                && model.id == "second"
+                && model.base_url == "http://127.0.0.1:10/v1"));
+        let current = harness.lane("main").get_model().await.unwrap();
+        assert_eq!(current.id, "first");
+        assert_eq!(current.base_url, "http://127.0.0.1:10/v1");
+        let selected = rpi_extensions::RuntimeActionHost::set_model(
+            &*context.action_host,
+            serde_json::json!({"model": "second"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected["model"], "second");
+        assert_eq!(harness.lane("main").get_model().await.unwrap().id, "second");
+
+        std::fs::write(agent.join("models.json"), "{ malformed").unwrap();
+        assert!(rpi_extensions::RuntimeActionHost::reload_models(
+            &*context.action_host,
+            serde_json::json!({}),
+        )
+        .await
+        .is_err());
+        assert_eq!(harness.lane("main").get_model().await.unwrap().id, "second");
+        assert!(context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.id == "second"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reload_models_replaces_a_removed_active_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join("agent");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let home = crate::config::AgentHome::from_option(Some(agent.clone())).unwrap();
+        let write_models = |ids: &[&str]| {
+            let models: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
+            std::fs::write(
+                agent.join("models.json"),
+                serde_json::json!({"providers":{"local":{
+                    "baseUrl":"http://127.0.0.1:9/v1","apiKey":"reload-key","models":models
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_models(&["first"]);
+        let resolved =
+            crate::provider::resolve(&home, Some("local"), Some("first"), None, None, None)
+                .unwrap();
+        let args = Args {
+            no_session: true,
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_context_files: true,
+            ..Args::default()
+        };
+        let (harness, _events, context) =
+            build(&home, &resolved, &args, &cwd, false).await.unwrap();
+
+        // The refreshed catalog drops the active model id; the refresh keeps
+        // the provider and selects another authenticated model from it.
+        write_models(&["second"]);
+        let result = rpi_extensions::RuntimeActionHost::reload_models(
+            &*context.action_host,
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["models"], 1);
+        let current = harness.lane("main").get_model().await.unwrap();
+        assert_eq!(current.provider, "local");
+        assert_eq!(current.id, "second");
+        assert!(context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.provider == "local" && model.id == "second"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reload_refreshes_models_json_without_extension_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join("agent");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let home = crate::config::AgentHome::from_option(Some(agent.clone())).unwrap();
+        let write_models = |base: &str, ids: &[&str]| {
+            let models: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
+            std::fs::write(
+                agent.join("models.json"),
+                serde_json::json!({"providers":{"local":{
+                    "baseUrl":base,"apiKey":"reload-key","models":models
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_models("http://127.0.0.1:9/v1", &["first"]);
+        let resolved =
+            crate::provider::resolve(&home, Some("local"), Some("first"), None, None, None)
+                .unwrap();
+        let args = Args {
+            no_session: true,
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_context_files: true,
+            ..Args::default()
+        };
+        let (harness, _events, context) =
+            build(&home, &resolved, &args, &cwd, false).await.unwrap();
+        assert!(!context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.id == "second"));
+
+        write_models("http://127.0.0.1:10/v1", &["first", "second"]);
+        let outcome = reload_extension_resources(&harness, &context).await;
+        assert!(
+            !outcome.had_errors,
+            "{} {:?}",
+            outcome.summary, outcome.details
+        );
+        assert!(context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.provider == "local"
+                && model.id == "second"
+                && model.base_url == "http://127.0.0.1:10/v1"));
+        let current = harness.lane("main").get_model().await.unwrap();
+        assert_eq!(current.provider, "local");
+        assert_eq!(current.id, "first");
+        assert_eq!(current.base_url, "http://127.0.0.1:10/v1");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reload_applies_models_json_api_switch_for_active_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join("agent");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let home = crate::config::AgentHome::from_option(Some(agent.clone())).unwrap();
+        let write_models = |api: &str| {
+            std::fs::write(
+                agent.join("models.json"),
+                serde_json::json!({"providers":{"local":{
+                    "api":api,"baseUrl":"http://127.0.0.1:9/v1","apiKey":"reload-key",
+                    "models":[{"id":"first"}]
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_models("openai-completions");
+        let resolved =
+            crate::provider::resolve(&home, Some("local"), Some("first"), None, None, None)
+                .unwrap();
+        assert_eq!(resolved.model.api, rpi_ai::Api::OpenaiCompletions);
+        let args = Args {
+            no_session: true,
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_context_files: true,
+            ..Args::default()
+        };
+        let (harness, _events, context) =
+            build(&home, &resolved, &args, &cwd, false).await.unwrap();
+
+        write_models("openai-responses");
+        let outcome = reload_extension_resources(&harness, &context).await;
+        assert!(
+            !outcome.had_errors,
+            "{} {:?}",
+            outcome.summary, outcome.details
+        );
+        let current = harness.lane("main").get_model().await.unwrap();
+        assert_eq!(current.provider, "local");
+        assert_eq!(current.id, "first");
+        assert_eq!(current.api, rpi_ai::Api::OpenaiResponses);
+        assert!(context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.provider == "local"
+                && model.id == "first"
+                && model.api == rpi_ai::Api::OpenaiResponses));
     }
 
     #[tokio::test(flavor = "current_thread")]
