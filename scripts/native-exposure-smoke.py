@@ -102,6 +102,9 @@ def exercise(args, server, root, exposure, live, selection=None, explicit=False)
         host.settlement()
         assert len(server.requests) == len(plan) + 1
         for request in server.requests:
+            definitions = json.dumps(request.get('tools', []))
+            for field in ('x-rpi-execution-mode', 'executionMode', 'promptSnippet', 'promptGuidelines'):
+                assert field not in definitions, field
             names = {tool['function']['name'] for tool in request.get('tools', [])}
             prompt = resource.text(request['messages'][0]['content'])
             if selection == 'dormant' and not live:
@@ -110,7 +113,8 @@ def exercise(args, server, root, exposure, live, selection=None, explicit=False)
                 assert ('<name>visible-skill</name>' in prompt) == ('read' in names), prompt
             if explicit:
                 assert prompt.startswith('Custom system prompt.'), prompt
-                assert 'Available tools:' not in prompt and 'Echo the supplied text' not in prompt, prompt
+                for generated in ('Available tools:', 'Echo the supplied text', 'Use echo only when an echo is requested'):
+                    assert generated not in prompt, prompt
                 continue
             for tool_name, snippet, rule in (
                 ('echo', 'Echo the supplied text', 'Use echo only when an echo is requested'),
@@ -119,9 +123,6 @@ def exercise(args, server, root, exposure, live, selection=None, explicit=False)
                 for hint in (snippet, rule):
                     assert prompt.count(hint) == int(tool_name in names), (selection, exposure, names, hint, prompt)
             assert ('- read ' in prompt) == ('read' in names), (names, prompt)
-            definitions = json.dumps(request.get('tools', []))
-            for field in ('x-rpi-execution-mode', 'executionMode', 'promptSnippet', 'promptGuidelines'):
-                assert field not in definitions, field
         return [{t['function']['name'] for t in r.get('tools', [])} for r in server.requests]
 
     try:
