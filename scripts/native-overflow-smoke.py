@@ -73,12 +73,19 @@ def exercise(args, root, server, repeat):
         host.settlement()
         host.call('prompt', message='call echo once')
         result = host.__dict__.pop('settled', None) or host.wait(lambda msg: msg['type'] == 'agent_settled')
-        assert len(server.requests) == 6, (len(server.requests), result)
-        assert server.requests[-1][-1]['role']=='tool' and server.requests[-1][-1]['tool_call_id']=='original'
-        assert sum(any(m['role']=='tool' for m in msgs) for msgs in server.requests)==2
+        # Earlier turn, tool call, overflow, one history summary and one retry.
+        assert len(server.requests) == 5, (len(server.requests), result)
+        summary, retry = server.requests[-2:]
+        assert 'earlier task' in str(summary) and 'call echo once' not in str(summary)
+        assert 'earlier task' not in str(retry)
+        assert [m['role'] for m in retry[-3:]] == ['user', 'assistant', 'tool'], retry
+        assert resource.text(retry[-3]['content']) == 'call echo once', retry
+        assert retry[-2]['tool_calls'][0]['id'] == 'original', retry
+        assert retry[-1]['tool_call_id'] == 'original', retry
+        assert sum(any(m['role'] == 'tool' for m in msgs) for msgs in server.requests) == 2
         assert result['outcome'] == ('failed' if repeat else 'completed'), result
-        assert 'Earlier work summarized.' in str(server.requests[-1]), server.requests[-1]
-        assert 'context_length_exceeded' not in str(server.requests[-1])
+        assert 'Earlier work summarized.' in str(retry), retry
+        assert 'context_length_exceeded' not in str(retry)
         host.call('stop')
         host.exit_ok()
     finally:
@@ -90,7 +97,12 @@ def exercise(args, root, server, repeat):
     tools = [m for m in messages if m['role'] == 'toolResult']
     assert len(tools) == 1 and tools[0]['toolCallId'] == 'original', tools
     assert resource.text(tools[0]['content']) == 'echo: test'
-    assert sum(row.get('type') == 'compaction' for row in records) == 1
+    compacted, = [row for row in records if row.get('type') == 'compaction']
+    tail = compacted['retainedTail']
+    assert [m['role'] for m in tail] == ['user', 'assistant', 'toolResult'], tail
+    assert resource.text(tail[0]['content']) == 'call echo once'
+    assert tail[-1]['toolCallId'] == 'original'
+    assert 'split turn' not in compacted['summary']
 
 
 if __name__ == '__main__':

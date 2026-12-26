@@ -119,6 +119,7 @@ pub fn find_cut_point(
 
     let mut accumulated_tokens = 0i64;
     let mut cut_index = cut_points[0];
+    let mut kept_whole_turn = false;
 
     // Walk back from endIndex-1 to startIndex, summing message tokens.
     if end_index > 0 {
@@ -134,11 +135,26 @@ pub fn find_cut_point(
             let message_tokens = estimate_tokens(message);
             accumulated_tokens += message_tokens;
             if accumulated_tokens >= keep_recent_tokens {
-                // Pick the smallest valid cut point >= i.
-                for &c in &cut_points {
-                    if c >= i {
-                        cut_index = c;
-                        break;
+                if let Some(&cut) = cut_points.iter().find(|&&cut| cut >= i) {
+                    cut_index = cut;
+                } else if message.role() == AgentMessageRole::ToolResult {
+                    // No boundary follows this batch. Retain the requesting
+                    // turn intact when earlier history can be summarized. For
+                    // a lone turn keep the issuing assistant and summarize its
+                    // prefix, so overflow recovery can still make progress.
+                    if let Some(assistant) = entries[start..i]
+                        .iter()
+                        .rposition(|entry| entry.as_message().is_some_and(|m| m.is_assistant()))
+                    {
+                        let assistant = start + assistant;
+                        if let Some(turn) = find_turn_start_index(entries, assistant, start)
+                            .filter(|&turn| turn > cut_points[0])
+                        {
+                            cut_index = turn;
+                            kept_whole_turn = true;
+                        } else {
+                            cut_index = assistant;
+                        }
                     }
                 }
                 break;
@@ -156,20 +172,20 @@ pub fn find_cut_point(
         }
     }
 
-    let cut_entry = &entries[cut_index];
-    let is_user_message =
-        matches!(cut_entry, Entry::Message(m) if m.message.role() == AgentMessageRole::User);
-    let turn_start_index = if is_user_message {
+    // Moving back over metadata must not turn a complete retained turn into
+    // a split of the previous user request.
+    let turn_start_index = if kept_whole_turn
+        || matches!(&entries[cut_index], Entry::Message(m) if m.message.role() == AgentMessageRole::User)
+    {
         None
     } else {
         find_turn_start_index(entries, cut_index, start_index)
     };
-    let is_split_turn = !is_user_message && turn_start_index.is_some();
 
     CutPointResult {
         first_kept_entry_index: cut_index,
         turn_start_index,
-        is_split_turn,
+        is_split_turn: turn_start_index.is_some(),
     }
 }
 
