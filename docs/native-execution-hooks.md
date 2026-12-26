@@ -472,10 +472,10 @@ Each handler sees the projected effects of earlier accepted patches. Return
 {"action":"replace","value":{"entries":[{"type":"custom","customType":"review.state","data":{"checked":true}},{"type":"custom_message","customType":"review.next","display":true,"content":"Check remaining items."}],"continue":true}}
 ```
 
-The host assigns IDs and timestamps. A list accepts up to 32 `custom` or
+The host assigns IDs and timestamps. The basic grant accepts up to 32 `custom` or
 `custom_message` drafts. Messages contain nonblank strings or up to 32 unsigned
-text blocks. An invalid draft rejects that handler's entire patch. Host notices,
-images, history edits and compaction records are excluded. Drafts are validated
+text blocks. An invalid draft rejects that handler's entire patch. Host notices
+are reserved. Drafts are validated
 before writing. A storage failure can leave a committed prefix. A branch change
 or plugin replacement during the callback invalidates pending drafts.
 
@@ -484,3 +484,38 @@ continue. A stop request, cancellation, exhausted turn budget, suspended run
 or terminating tool batch prevents continuation. The extra turn can settle
 again, but cannot request a second continuation. The local CLI contract test is
 `scripts/native-before-settle-smoke.py`.
+
+### Editing projected context and proposing summaries
+
+Add the same absolute library path to `plugin-context-drafts.json` in the user
+agent directory to enable advanced drafts. Both grants must match the same
+loaded library. The callback receives `contextDrafts: true` only in that case.
+Removing either grant and reloading resources disables future advanced writes.
+A later basic handler can preview a batch containing an advanced draft. It
+cannot replace that batch or change its continuation decision.
+
+```json
+{"action":"replace","value":{"entries":[{"type":"context_edit","targetId":"entry-id","replacement":{"content":"Shorter text"}}]}}
+```
+
+Use a `sourceEntry.id` from `context.contextEntries` on the current branch
+after its last compaction. A replacement accepts unsigned text up to 64 KiB.
+Set `replacement` to `null` to omit an eligible message. A tool result can
+change text but must remain paired with its call. Tool calls, signed content,
+images, deferred placeholders and host notices cannot be edited. Advanced
+`custom_message` drafts can also add images that pass the RPC inline image checks.
+
+```json
+{"action":"replace","value":{"entries":[{"type":"compaction","summary":"The parser tests passed.","firstKeptEntryId":null}]}}
+```
+
+A null cut keeps no earlier messages. To keep a suffix, supply a visible
+entry ID at a valid compaction cut. The host checks the summary, derives
+`retainedTail` from the staged projection and estimates `tokensBefore`.
+A draft cannot set `usage`. Report usage through the separate `plugin-usage.json`
+grant. The host estimates edited context until a newer assistant response
+provides a measurement.
+
+Edits and summaries are appended to history. Revocation preserves earlier
+writes. Raw history, other branches and older readers can still expose the
+source messages. **Never use context edits to erase secrets.**

@@ -58,7 +58,9 @@ jobs:
         shell: bash
         run: |
           cargo test --locked -p rpi-agent --test tool_program --test tool_loadout --test tool_output_schema
-          cargo test --locked -p rpi-harness --test tool_program --test tool_program_body --test tool_program_observation --test compaction_cut_point
+          cargo test --locked -p rpi-harness --test tool_program --test tool_program_body --test tool_program_observation --test compaction_cut_point --test before_settle
+          cargo test --locked -p rpi-harness --lib context_edits
+          cargo test --locked -p rpi-harness --lib before_settle::
           cargo test --locked -p rpi-extensions --lib execution_hook::
           cargo test --locked -p rpi-extensions --lib live_tools::
           cargo test --locked -p rpi-extensions --lib grant_path::

@@ -21,6 +21,7 @@ mod branch_queries_compat_tests;
 #[cfg(test)]
 mod branch_queries_tests;
 pub mod context;
+pub(crate) mod context_edits;
 pub(crate) mod diagnostics;
 pub mod durable_adapter;
 pub mod jsonl;

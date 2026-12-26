@@ -13,6 +13,7 @@ struct Probe {
     events: Mutex<Vec<Value>>,
     pause: bool,
     invalid: bool,
+    advanced: bool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -35,6 +36,24 @@ impl rpi_ai::ProviderHooks for Probe {
                 tokio::time::timeout(std::time::Duration::from_secs(15), self.release.notified())
                     .await
                     .unwrap();
+            }
+            if self.advanced {
+                let events = self.events.lock().unwrap();
+                let target = &events[0]["context"]["contextEntries"][0]["sourceEntry"]["id"];
+                let patch = match index {
+                    0 => {
+                        json!({"entries":[{"type":"context_edit","targetId":target,"replacement":{"content":"projected"}}]})
+                    }
+                    1 => {
+                        json!({"entries":[{"type":"custom_message","customType":"untrusted","display":true,"content":"overwritten"}],"continue":true})
+                    }
+                    _ => {
+                        json!({"entries":[events[2]["entries"][0],{"type":"compaction","summary":"A summary.","firstKeptEntryId":target}]})
+                    }
+                };
+                return Ok(Some(
+                    json!({"patch":patch,"more": index < 2,"contextDrafts":index != 1}),
+                ));
             }
             let patch = if index == 0 {
                 json!({"entries":[{"type":"custom","customType":"fixture.state","data":1},{"type":"custom_message","customType":if self.invalid{"rpi.durable.actor"}else{"fixture.note"},"content":"more input","display":true}]})
@@ -261,4 +280,40 @@ async fn sealed_resources_never_expose_the_context_to_settlement_handlers() {
         HarnessRunOutcome::Completed { .. }
     ));
     assert!(probe.events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn basic_handler_cannot_override_an_edit_before_a_later_compaction() {
+    let probe = Arc::new(Probe {
+        advanced: true,
+        ..Default::default()
+    });
+    let h = harness(probe.clone()).await;
+    h.prompt_text("original", vec![]).await.unwrap();
+    let entries = h
+        .session()
+        .find_entries(&EntryQuery::default())
+        .await
+        .unwrap();
+    let compact = entries
+        .iter()
+        .find_map(|entry| match entry {
+            Entry::Compaction(c) => Some(c),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(compact.retained_tail.len(), 2);
+    assert!(compact.usage.is_none());
+    assert!(serde_json::to_string(&compact.retained_tail)
+        .unwrap()
+        .contains("projected"));
+    let events = probe.events.lock().unwrap();
+    assert_eq!(events.len(), 3);
+    for event in &events[1..] {
+        assert_eq!(event["continue"], false);
+        assert_eq!(event["entries"][0]["type"], "context_edit");
+        let preview = event["context"]["llmMessages"].to_string();
+        assert!(preview.contains("projected"));
+        assert!(!preview.contains("original"));
+    }
 }

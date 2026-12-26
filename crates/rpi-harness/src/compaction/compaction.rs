@@ -256,6 +256,21 @@ pub fn prepare_compaction(
     path_entries: &[Entry],
     settings: CompactionSettings,
 ) -> Result<Option<CompactionPreparation>, CompactionError> {
+    let mut projected;
+    let edited = path_entries
+        .iter()
+        .rev()
+        .take_while(|entry| !matches!(entry, Entry::Compaction(_)))
+        .any(crate::session::context_edits::is_edit);
+    let usage_invalidated =
+        edited && crate::session::context_edits::invalidates_usage(path_entries.iter().rev());
+    let path_entries = if edited {
+        projected = path_entries.to_vec();
+        crate::session::context_edits::project(&mut projected);
+        projected.as_slice()
+    } else {
+        path_entries
+    };
     if path_entries.is_empty() {
         return Ok(None);
     }
@@ -313,8 +328,13 @@ pub fn prepare_compaction(
 
     // `tokensBefore` uses the ORIGINAL path entries (not compactable), matching
     // TS `buildSessionContext(pathEntries).messages`.
-    let tokens_before =
-        estimate_context_tokens(&build_session_context(path_entries).messages).tokens;
+    let context = build_session_context(path_entries);
+    let tokens_before = if usage_invalidated {
+        super::tokens::estimate_stored_context(&context.messages)
+    } else {
+        estimate_context_tokens(&context.messages)
+    }
+    .tokens;
 
     let cut_point = find_cut_point(
         &compactable_entries,
@@ -746,7 +766,7 @@ fn build_summary_options(
 }
 
 // Reject heading-only responses and explicit refusals, not empty sections.
-fn validate_summary(text: &str) -> Result<(), CompactionError> {
+pub(crate) fn validate_summary(text: &str) -> Result<(), CompactionError> {
     let content = text
         .lines()
         .map(str::trim)

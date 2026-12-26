@@ -5,7 +5,7 @@ use super::{
 };
 
 pub(crate) struct BoundaryGrants {
-    handlers: Vec<JsonTransformHandler>,
+    handlers: Vec<(JsonTransformHandler, bool)>,
     context: ToolCallContext,
 }
 impl ExtensionSession {
@@ -15,27 +15,42 @@ impl ExtensionSession {
         paths: Vec<PathBuf>,
         context: ToolCallContext,
     ) -> Result<(), String> {
+        self.activate_before_settle_drafts(paths, Vec::new(), context)
+    }
+
+    /// The two grants must identify the same loaded registration. A draft
+    /// grant by itself never exposes a preview or installs a handler.
+    pub fn activate_before_settle_drafts(
+        &self,
+        paths: Vec<PathBuf>,
+        drafts: Vec<PathBuf>,
+        context: ToolCallContext,
+    ) -> Result<(), String> {
         let Some(snapshot) = self.snapshot() else {
             return Ok(());
         };
-        let mut seen = HashSet::new();
-        if paths.len() > 32
-            || paths
-                .iter()
-                .any(|p| !p.is_absolute() || !seen.insert(crate::grant_path::identity(p)))
-        {
-            return Err("expected up to 32 unique absolute plugin paths".into());
-        }
-        let owners: HashSet<_> = self
-            .routable_plugins()
-            .filter(|(path, _)| seen.contains(&crate::grant_path::identity(path)))
-            .filter_map(|(_, bridge)| bridge.live_tool_owner())
-            .collect();
+        let resolve = |paths: &[PathBuf]| -> Result<HashSet<u64>, String> {
+            let mut seen = HashSet::new();
+            if paths.len() > 32
+                || paths
+                    .iter()
+                    .any(|p| !p.is_absolute() || !seen.insert(crate::grant_path::identity(p)))
+            {
+                return Err("expected up to 32 unique absolute plugin paths".into());
+            }
+            Ok(self
+                .routable_plugins()
+                .filter(|(path, _)| seen.contains(&crate::grant_path::identity(path)))
+                .filter_map(|(_, bridge)| bridge.live_tool_owner())
+                .collect())
+        };
+        let owners = resolve(&paths)?;
+        let advanced = resolve(&drafts)?;
         let handlers = snapshot
             .tool_hooks
             .iter()
             .filter(|h| h.kind == "agent_before_settle" && owners.contains(&h.owner))
-            .map(|h| h.handler)
+            .map(|h| (h.handler, advanced.contains(&h.owner)))
             .collect();
         snapshot
             .boundary_grants
@@ -76,14 +91,15 @@ impl BoundaryGrants {
             .and_then(|v| v.as_u64())
             .and_then(|i| usize::try_from(i).ok())
             .ok_or("missing handler index")?;
-        let Some(handler) = self.handlers.get(index) else {
+        let Some(&(handler, advanced)) = self.handlers.get(index) else {
             return Ok(None);
         };
+        event["contextDrafts"] = json!(advanced);
         let input = event.to_string();
         if input.len() > 4 * 1024 * 1024 {
             return Err("boundary preview exceeds 4 MiB".into());
         }
-        let decision = invoke(*handler, &input);
+        let decision = invoke(handler, &input);
         if !current() {
             return Err("boundary retired".into());
         }
@@ -96,7 +112,7 @@ impl BoundaryGrants {
             }
         };
         Ok(Some(
-            json!({"patch":patch,"more":index+1<self.handlers.len()}),
+            json!({"patch":patch,"more":index+1<self.handlers.len(),"contextDrafts":advanced}),
         ))
     }
 }
@@ -116,11 +132,14 @@ mod tests {
         let context = ToolCallContext::new("fixture");
         context.set_session_id("original");
         let grants = BoundaryGrants {
-            handlers: vec![JsonTransformHandler {
-                handler: respond,
-                plugin_free_string: rpi_plugin_sdk::callbacks::free_string,
-                user_data: std::ptr::null_mut(),
-            }],
+            handlers: vec![(
+                JsonTransformHandler {
+                    handler: respond,
+                    plugin_free_string: rpi_plugin_sdk::callbacks::free_string,
+                    user_data: std::ptr::null_mut(),
+                },
+                false,
+            )],
             context: context.clone(),
         };
         let cancel = CancellationToken::new();

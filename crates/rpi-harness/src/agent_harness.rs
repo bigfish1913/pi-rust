@@ -6192,7 +6192,12 @@ impl AgentHarness {
                 let path = self.branch_path_oldest_first(None).await?;
                 build_session_context(&path, &build_opts)
             };
-            let ctx_tokens = estimate_usage(&ctx.messages).tokens;
+            let ctx_tokens = if ctx.usage_invalidated {
+                crate::compaction::tokens::estimate_stored_context(&ctx.messages)
+            } else {
+                estimate_usage(&ctx.messages)
+            }
+            .tokens;
             let window = snap.model.context_window as i64;
             if !should_compact(ctx_tokens, window, &snap.compaction) {
                 if build_opts.entry_transforms.is_empty() && build_opts.entry_projectors.is_empty()

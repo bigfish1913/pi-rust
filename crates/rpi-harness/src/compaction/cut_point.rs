@@ -22,7 +22,7 @@ use crate::session::types::Entry;
 /// `true` if `entry` is a valid compaction cut point. Mirrors the per-entry
 /// check in `findValidCutPoints`: a message whose role is in the cut set (never
 /// `toolResult`), or a `branch_summary` entry (regardless of content).
-fn is_valid_cut_point(entry: &Entry) -> bool {
+pub(crate) fn is_valid_cut_point(entry: &Entry) -> bool {
     match entry {
         Entry::Message(m) => match m.message.role() {
             AgentMessageRole::User | AgentMessageRole::Assistant => true,
