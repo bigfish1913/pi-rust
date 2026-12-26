@@ -31,6 +31,9 @@ impl AgentTool for Program {
     fn label(&self) -> &str {
         "program"
     }
+    fn is_codemode_entry(&self) -> bool {
+        self.schema.name == "codemode" && self.schema.parameters.as_value()["x-rpi-codemode"] == 1
+    }
     fn execution_mode(&self) -> rpi_agent::ToolExecutionMode {
         self.mode
     }
@@ -2672,6 +2675,39 @@ async fn namespace_queries_and_nested_calls_use_the_same_visible_tools() {
     .await;
 }
 
+fn pending_program(body: Body, recognized: bool) -> Arc<dyn AgentTool> {
+    let mut schema = schema("codemode");
+    if recognized {
+        schema.parameters.0["x-rpi-codemode"] = json!(1);
+    }
+    Arc::new(Program {
+        schema,
+        body,
+        mode: ToolExecutionMode::Sequential,
+    })
+}
+
+#[tokio::test]
+async fn name_alone_cannot_enable_pending_namespace_discovery() {
+    let body: Body = Arc::new(|p| {
+        Box::pin(async move {
+            p.bind_live_catalog(Arc::new(|| panic!("unexpected live resolution")));
+            p.set_pending_namespace_provider(Arc::new(|| panic!("unexpected namespace access")));
+            assert!(p
+                .handle(json!({"op":"list"}))
+                .await
+                .unwrap()
+                .get("pendingNamespaces")
+                .is_none());
+            assert!(p
+                .handle(json!({"op":"wait_namespace","name":"docs","generation":1}))
+                .await
+                .is_err());
+        })
+    });
+    run_tools(vec![pending_program(body, false)], common::base_config()).await;
+}
+
 #[tokio::test]
 async fn waiting_is_bounded_cancellable_and_does_not_follow_reconnects() {
     use rpi_agent::tool_program::{PendingNamespace, Publication};
@@ -2713,15 +2749,7 @@ async fn waiting_is_bounded_cancellable_and_does_not_follow_reconnects() {
             assert!(result.is_err());
         })
     });
-    run_tools(
-        vec![Arc::new(CodeEntry(Program {
-            schema: schema("codemode"),
-            body,
-            mode: ToolExecutionMode::Sequential,
-        }))],
-        common::base_config(),
-    )
-    .await;
+    run_tools(vec![pending_program(body, true)], common::base_config()).await;
 }
 
 #[tokio::test]
@@ -2838,14 +2866,6 @@ async fn pending_namespace_import_pins_the_owner_and_the_exact_tool_token() {
             assert_eq!(poll(&p, &id["requestId"]).await["isError"], false);
         })
     });
-    run_tools(
-        vec![Arc::new(CodeEntry(Program {
-            schema: schema("codemode"),
-            body,
-            mode: ToolExecutionMode::Sequential,
-        }))],
-        common::base_config(),
-    )
-    .await;
+    run_tools(vec![pending_program(body, true)], common::base_config()).await;
     assert_eq!(effects.load(Ordering::SeqCst), 1);
 }

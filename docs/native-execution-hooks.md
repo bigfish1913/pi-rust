@@ -244,6 +244,41 @@ accepts either the group name or an alias.
 Run `python3 scripts/native-exposure-smoke.py <rpi> <plugin-stub> --codemode <codemode>`
 to check static and live registrations with a local model fixture.
 
+### Scheduling and prompt metadata
+
+Set `x-rpi-execution-mode` in a static or single live tool's parameter schema,
+or `executionMode` on a live batch definition. The values are `sequential`
+and `parallel` (default). An update to a single live tool that omits the mode
+keeps its existing schedule. A sequential call serializes the model's batch.
+A per-tool hint cannot override a session-wide sequential policy.
+
+The host reports `executionMode`, `promptSnippet` and `promptGuidelines` in
+the metadata catalog. These are separate from provider input parameters.
+A ToolProgram list includes nonempty guidelines only for tools visible to
+that invocation. Namespace instructions still require an explicit lookup.
+
+For each provider request the CLI builds its default tool descriptions and
+rules from the tools declared on that request. A deferred tool contributes
+hints only after discovery in the current run. The skill list requires a
+visible `read` tool. Reload replaces the generated prompt and its resources
+for subsequent runs. Explicit system prompts, appended text and project
+instructions retain their original content. Request hooks still run afterward.
+
+### Editing the active selection
+
+RPC `get_available_tools` returns `selectableTools`, `effectiveActiveTools`,
+`toolsEditable`, `followsRegistry` and an opaque `toolRevision`. Use the effective
+list for checked rows. An inactive or missing tool can still appear in the raw
+`activeTools` request. An empty request restores the default selection.
+
+Send the revision as `expectedToolRevision` with `set_active_tools`. The host
+checks it while pinning the current registrations. Reload, replacement, session
+switch and selection changes invalidate the revision. Refresh on rejection and
+let the user review the updated list before trying again. Native `GetActiveTools`
+with `includeMetadata` and `SetActiveTools` support the same revision. Older
+clients may omit it and keep the previous name-based behavior. The revision is
+not an authorization grant.
+
 ### Waiting for a live namespace
 
 A plugin with live tool registration can announce an asynchronous discovery
@@ -282,41 +317,6 @@ name or alias. Waiting starts no tool. Only active, default-enabled direct or
 CodeMode tools with matching owner and publication tokens may join the current
 invocation. Existing names keep their original bindings. Normal validation,
 approval, execution checkpoints, image handling and cancellation still apply.
-
-### Scheduling and prompt metadata
-
-Set `x-rpi-execution-mode` in a static or single live tool's parameter schema,
-or `executionMode` on a live batch definition. The values are `sequential`
-and `parallel` (default). An update to a single live tool that omits the mode
-keeps its existing schedule. A sequential call serializes the model's batch.
-A per-tool hint cannot override a session-wide sequential policy.
-
-The host reports `executionMode`, `promptSnippet` and `promptGuidelines` in
-the metadata catalog. These are separate from provider input parameters.
-A ToolProgram list includes nonempty guidelines only for tools visible to
-that invocation. Namespace instructions still require an explicit lookup.
-
-For each provider request the CLI builds its default tool descriptions and
-rules from the tools declared on that request. A deferred tool contributes
-hints only after discovery in the current run. The skill list requires a
-visible `read` tool. Reload replaces the generated prompt and its resources
-for subsequent runs. Explicit system prompts, appended text and project
-instructions retain their original content. Request hooks still run afterward.
-
-### Editing the active selection
-
-RPC `get_available_tools` returns `selectableTools`, `effectiveActiveTools`,
-`toolsEditable`, `followsRegistry` and an opaque `toolRevision`. Use the effective
-list for checked rows. An inactive or missing tool can still appear in the raw
-`activeTools` request. An empty request restores the default selection.
-
-Send the revision as `expectedToolRevision` with `set_active_tools`. The host
-checks it while pinning the current registrations. Reload, replacement, session
-switch and selection changes invalidate the revision. Refresh on rejection and
-let the user review the updated list before trying again. Native `GetActiveTools`
-with `includeMetadata` and `SetActiveTools` support the same revision. Older
-clients may omit it and keep the previous name-based behavior. The revision is
-not an authorization grant.
 
 ## Declarative tool presentation
 
