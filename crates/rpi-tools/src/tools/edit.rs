@@ -41,7 +41,8 @@ use crate::tools::tool_context::ExecutionToolContext;
 pub struct EditInput {
     /// Path to the file to edit (relative or absolute).
     pub path: String,
-    /// One or more targeted replacements.
+    /// One or more targeted replacements. Each edit matches the original file.
+    /// Edits must not overlap or nest.
     pub edits: Vec<ReplaceEditJson>,
 }
 
@@ -49,9 +50,9 @@ pub struct EditInput {
 #[derive(Debug, Clone, JsonSchema, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplaceEditJson {
-    /// Unique text to replace.
+    /// Exact text to replace. Must be unique in the original file.
     pub old_text: String,
-    /// Replacement text.
+    /// Replacement text for this targeted edit.
     pub new_text: String,
 }
 
@@ -76,9 +77,11 @@ impl EditTool {
         let params = super::coding_parameters::<EditInput>();
         Tool {
             name: "edit".to_string(),
-            description: "Replace exact text in one file. Read first and preserve whitespace. \
-                          Match each oldText once against the original file. Merge overlapping \
-                          edits. On mismatch, reread and include more context."
+            description: "Edit a single file using exact text replacement. Every edits[].oldText \
+                          must match a unique, non-overlapping region of the original file. \
+                          If two changes affect the same block or nearby lines, merge them into \
+                          one edit instead of emitting overlapping edits. Do not include large \
+                          unchanged regions just to connect distant changes."
                 .to_string(),
             parameters: rpi_ai::types::Schema::new(params),
             constrained_sampling: Some(ConstrainedSamplingConfig::JsonSchema {

@@ -46,9 +46,8 @@ impl WriteTool {
         let params = super::coding_parameters::<WriteInput>();
         Tool {
             name: "write".to_string(),
-            description: "Create or overwrite a file, creating missing parent directories. \
-                          Success confirms the write. Prefer a brief summary over repeating file \
-                          contents in your reply unless requested."
+            description: "Write content to a file. Creates the file if it doesn't exist, \
+                          overwrites if it does. Automatically creates parent directories."
                 .to_string(),
             parameters: rpi_ai::types::Schema::new(params),
             constrained_sampling: Some(ConstrainedSamplingConfig::JsonSchema {

@@ -38,15 +38,12 @@ const BASH_UPDATE_THROTTLE_MS: u64 = 2_000;
 /// Default Bash deadline when neither the caller nor the host specifies one.
 pub const DEFAULT_BASH_TIMEOUT_SECONDS: f64 = 120.0;
 
-// Input for the bash tool. Mirrors TS `BashToolInput` plus a host-side
-// extension: `description` (optional) lets the model state the command's
-// intent in 5–10 words. Collapsed tool rows show it instead of the raw
-// command (ZCode's Bash row reads `input.description` the same way).
+// Mirrors TS `BashToolInput` with an optional label for existing UI clients.
 #[derive(Debug, Clone, JsonSchema, Deserialize)]
 pub struct BashInput {
-    /// Bash command to execute.
+    /// Shell command to execute.
     pub command: String,
-    /// Brief command summary for the collapsed tool row (5–10 words).
+    /// Optional command summary for the collapsed tool row.
     #[serde(default)]
     pub description: Option<String>,
     /// Timeout in seconds (optional; uses the host default, otherwise 120 seconds).
@@ -128,28 +125,18 @@ impl BashTool {
         let mut params = super::coding_parameters::<BashInput>();
         params["properties"]["timeout"]["description"] =
             format!("Timeout in seconds (defaults to {default_timeout} seconds).").into();
-        let guidance = if labels {
-            "Include a short description for the UI."
-        } else {
-            // Print mode has no collapsed tool row. Keep deserialization compatible
-            // with calls recorded in interactive sessions.
+        // Keep recorded calls with labels valid even when the UI field is hidden.
+        if !labels {
             if let Some(fields) = params["properties"].as_object_mut() {
                 fields.remove("description");
             }
-            "Batch independent checks. Verify changes, then reuse passing results unless \
-             relevant inputs change or a rerun is requested."
-        };
-        let platform = if cfg!(windows) {
-            " Use POSIX commands instead of PowerShell cmdlets."
-        } else {
-            ""
-        };
+        }
         Tool {
             name: "bash".to_string(),
             description: format!(
-                "Run Bash in the current directory ({default_timeout}-second timeout).{platform} \
-                 Returns the last {DEFAULT_MAX_LINES} lines or {kb}KB of stdout/stderr, with a file \
-                 for truncated output. Check nonzero exits before retrying. {guidance}",
+                "Execute a bash command in the current working directory. Returns stdout and stderr. \
+                 Output is truncated to last {DEFAULT_MAX_LINES} lines or {kb}KB (whichever is hit first). \
+                 If truncated, full output is saved to a temp file. Defaults to a {default_timeout}-second timeout.",
                 kb = DEFAULT_MAX_BYTES / 1024,
             ),
             parameters: rpi_ai::types::Schema::new(params),

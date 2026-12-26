@@ -57,20 +57,29 @@ fn builtin_tool_schemas_preserve_field_descriptions() {
 }
 
 #[test]
-fn coding_schemas_are_compact_and_keep_input_constraints() {
-    let ctx = fresh_context();
-    let tools = [
+fn coding_schemas_match_pi_fields_and_keep_input_constraints() {
+    fn check_fields(params: &Value, fields: &[&str], required: &[&str]) {
+        let props = params["properties"].as_object().unwrap();
+        assert_eq!(props.len(), fields.len(), "{params}");
+        assert!(fields.iter().all(|k| props.contains_key(*k)), "{params}");
+        let keys = params["required"].as_array().unwrap();
+        assert_eq!(keys.len(), required.len(), "{params}");
+        assert!(
+            required.iter().all(|k| keys.iter().any(|v| v == *k)),
+            "{params}"
+        );
+    }
+
+    let ctx = fresh_context().with_bash_labels(false);
+    for tool in [
         create_read_tool(&ctx, None),
         create_bash_tool(&ctx, None),
         create_edit_tool(&ctx),
         create_write_tool(&ctx),
-    ];
-    let mut bytes = 0;
-    for tool in &tools {
+    ] {
         let schema = tool.schema();
         let params = &schema.parameters.0;
         let json = serde_json::to_string(params).unwrap();
-        bytes += schema.description.len() + json.len();
         for key in [
             "$schema",
             "title",
@@ -84,38 +93,51 @@ fn coding_schemas_are_compact_and_keep_input_constraints() {
         let validator = jsonschema::JSONSchema::compile(params).unwrap();
         assert!(!validator.is_valid(&serde_json::json!({})));
         let (valid, invalid) = match schema.name.as_str() {
-            "read" => (
-                serde_json::json!({"path":"a", "offset":null}),
-                serde_json::json!({"path":"a", "offset":-1}),
-            ),
-            "bash" => (
-                serde_json::json!({"command":"ls", "timeout":null}),
-                serde_json::json!({"command":"ls", "timeout":{}}),
-            ),
-            "edit" => (
-                serde_json::json!({"path":"a", "edits":[{"oldText":"x", "newText":"y"}]}),
-                serde_json::json!({"path":"a", "edits":[{"oldText":"x"}]}),
-            ),
-            "write" => (
-                serde_json::json!({"path":"a", "content":""}),
-                serde_json::json!({"path":"a"}),
-            ),
-            _ => unreachable!(),
+            "read" => {
+                check_fields(params, &["path", "offset", "limit"], &["path"]);
+                (
+                    serde_json::json!({"path":"a", "offset":null}),
+                    serde_json::json!({"path":"a", "offset":-1}),
+                )
+            }
+            "bash" => {
+                check_fields(params, &["command", "timeout"], &["command"]);
+                (
+                    serde_json::json!({"command":"ls", "timeout":null}),
+                    serde_json::json!({"command":"ls", "timeout":{}}),
+                )
+            }
+            "edit" => {
+                check_fields(params, &["path", "edits"], &["path", "edits"]);
+                let fields = &["oldText", "newText"];
+                check_fields(&params["properties"]["edits"]["items"], fields, fields);
+                (
+                    serde_json::json!({"path":"a", "edits":[{"oldText":"x", "newText":"y"}]}),
+                    serde_json::json!({"path":"a", "edits":[{"oldText":"x"}]}),
+                )
+            }
+            "write" => {
+                check_fields(params, &["path", "content"], &["path", "content"]);
+                (
+                    serde_json::json!({"path":"a", "content":""}),
+                    serde_json::json!({"path":"a"}),
+                )
+            }
+            name => panic!("unexpected tool {name}"),
         };
         assert!(validator.is_valid(&valid), "{json}");
         assert!(!validator.is_valid(&invalid), "{json}");
     }
-    // Stable size proxy independent of the provider's tokenizer and envelope.
-    assert!(
-        bytes <= 2400,
-        "four tool descriptions and schemas grew to {bytes} bytes"
-    );
 }
 
 #[test]
 fn headless_bash_omits_only_the_ui_label_and_accepts_recorded_calls() {
     let interactive = create_bash_tool(&fresh_context(), None);
     let headless = create_bash_tool(&fresh_context().with_bash_labels(false), None);
+    assert_eq!(
+        interactive.schema().description,
+        headless.schema().description
+    );
     let mut expected = interactive.schema().parameters.0.clone();
     let fields = expected["properties"].as_object_mut().unwrap();
     assert!(fields.remove("description").is_some());
