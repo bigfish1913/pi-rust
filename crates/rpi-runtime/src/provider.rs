@@ -248,7 +248,7 @@ pub(crate) fn resolve_with_factories(
     // provider id. A key belonging to `anthropic` must never make an unrelated
     // gateway available or become that gateway's provider default.
     apply_manifest_defaults(&mut models_cfg, &factories.manifests);
-    let compat_warnings = config::model_compat_warnings(&models_cfg);
+    let mut compat_warnings = config::model_compat_warnings(&models_cfg);
     let canonical_cli_provider = cli_provider
         .map(|requested| canonicalize_cli_provider(requested, &models_cfg))
         .transpose()?;
@@ -725,6 +725,18 @@ pub(crate) fn resolve_with_factories(
             .cmp(&b.provider.to_ascii_lowercase())
             .then_with(|| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()))
     });
+    // Explicit capabilities can promote even the default medium request to max.
+    // Surface the fallback without changing what a provider declares it accepts.
+    if model.reasoning && model.supported_thinking_levels.is_some() {
+        let effective = model.clamp_thinking_level(thinking_level);
+        if effective != thinking_level {
+            compat_warnings.push(format!(
+                "supportedThinkingLevels for the selected model excludes '{}', using '{}' instead",
+                thinking_level.as_str(),
+                effective.as_str(),
+            ));
+        }
+    }
     let resolved = ResolvedModel {
         provider,
         model,
