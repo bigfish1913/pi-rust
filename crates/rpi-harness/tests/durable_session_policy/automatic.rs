@@ -589,7 +589,27 @@ async fn real_pre_run_and_mid_loop_compaction_preserve_control_receipts_and_prio
             let receipt = service(&h).request_outcome("queue").await.unwrap();
             let facts = controls(&h).await;
             let old = request(&service(&h), "stale", json!({"action":"pause"})).await;
+            let (observer, mut execution) = rpi_harness::execution::ExecutionObserver::channel(
+                256,
+                tokio_util::sync::CancellationToken::new(),
+            );
+            h.set_execution_observer(Some(observer));
             let result = bounded(h.prompt_text("go", vec![])).await.unwrap();
+            h.set_execution_observer(None);
+            let mut progress = Vec::new();
+            while let Ok(event) = execution.try_recv() {
+                if let rpi_harness::execution::ExecutionEvent::CompactionProgress {
+                    run_id,
+                    manual,
+                    active,
+                    ..
+                } = event
+                {
+                    assert_eq!(run_id, result.run_id);
+                    progress.push((manual, active));
+                }
+            }
+            assert_eq!(progress, [(false, true), (false, false)]);
             assert!(matches!(
                 result.outcome,
                 HarnessRunOutcome::Completed { .. }

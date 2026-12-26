@@ -3982,6 +3982,36 @@ impl AgentHarness {
         }
     }
 
+    /// Report summary generation to event listeners and the execution observer
+    /// until the returned guards are dropped.
+    async fn compaction_progress(
+        &self,
+        run_id: &str,
+        manual: bool,
+    ) -> (
+        crate::events::CompactionProgressGuard,
+        Option<crate::execution::CompactionSpan>,
+    ) {
+        let guard = crate::events::CompactionProgressGuard::new(&self.bus, &self.lane, manual);
+        let execution = self
+            .inner
+            .lock()
+            .unwrap()
+            .active_run
+            .as_ref()
+            .and_then(|run| run.execution.as_ref())
+            .map(|execution| (execution.observer.clone(), execution.identity.clone()));
+        let span = match execution {
+            Some((observer, identity)) => {
+                observer
+                    .compaction_started(identity, run_id.to_owned(), manual)
+                    .await
+            }
+            None => None,
+        };
+        (guard, span)
+    }
+
     fn stage_execution(&self, outcome: crate::execution::ExecutionOutcome) {
         if let Some(execution) = self
             .inner
@@ -6231,9 +6261,7 @@ impl AgentHarness {
                             stream_options: snap.stream_options.clone(),
                         };
                         match {
-                            let _progress = crate::events::CompactionProgressGuard::new(
-                                &self.bus, &self.lane, false,
-                            );
+                            let _progress = self.compaction_progress(&run_id, false).await;
                             self.compact_prepared(&run_id, false, &prep, &llm_opts)
                                 .await
                         } {
@@ -6544,7 +6572,7 @@ impl AgentHarness {
                             let prep = match prepare_compaction(&entries, settings) { Ok(Some(p)) => p, _ => return None };
                             let opts = CompactionLlmOptions { provider, model: model.clone(), api_key: None, signal: compaction_signal.clone(), thinking_level: None, retry: None, custom_instructions: None, stream_options };
                             let result = {
-                                let _progress = crate::events::CompactionProgressGuard::new(&harness.bus, &harness.lane, false);
+                                let _progress = harness.compaction_progress(&compaction_run_id, false).await;
                                 match harness.extension_summary(&compaction_run_id,false,&prep,&opts).await {
                                     Ok(Some(result)) => result,
                                     Ok(None) => compact(&prep,&opts).await.ok()?,
@@ -7234,9 +7262,7 @@ impl AgentHarness {
                         stream_options: snap.stream_options.clone(),
                     };
                     match {
-                        let _progress = crate::events::CompactionProgressGuard::new(
-                            &self.bus, &self.lane, true,
-                        );
+                        let _progress = self.compaction_progress(&run_id, true).await;
                         self.compact_prepared(&run_id, true, &prep, &llm_opts).await
                     } {
                         Ok(result) => {
