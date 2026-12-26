@@ -685,10 +685,22 @@ fn prepare_extensions_inner(
 ) -> Result<PreparedExtensions, BuildError> {
     let shared_host = host_plugin_images.is_some();
     crate::native_durable::experimental_epoch::policy(args).map_err(BuildError::HarnessCreate)?;
-    let resource_leases = crate::resource_management::host_leases_for(home, cwd)
-        .map_err(BuildError::HarnessCreate)?;
-    let publication_leases = crate::resource_management::startup_publication_leases(home, cwd)
-        .map_err(BuildError::HarnessCreate)?;
+    // An isolated print run has no project resources to discover or reload.
+    // Do not introduce .rpi lock files into the model's working directory.
+    // Existing scopes (including transaction journals) still take both locks.
+    let isolated_print = !shared_host
+        && args.print
+        && args.mode != crate::args::Mode::Rpc
+        && args.no_session
+        && args.no_extensions
+        && args.no_skills
+        && args.no_prompt_templates
+        && args.no_context_files
+        && args.resource_config.is_none()
+        && args.resource_transition.is_none();
+    let (resource_leases, publication_leases) =
+        crate::resource_management::session_startup_leases(home, cwd, isolated_print)
+            .map_err(BuildError::HarnessCreate)?;
     let preflight_prepare = StartupSpan::start(Phase::PreflightPrepare);
     let (
         resource_selection,
@@ -1069,8 +1081,9 @@ pub async fn build_prepared(
     // `env_dyn` is shared between the tool context (moved in) and the resource
     // loaders below (borrowed); clone one branch so both hold a reference.
     let file_io = Arc::new(rpi_tools::file_io::FileIORouter::new());
-    let ctx =
-        ExecutionToolContext::new(env_dyn.clone(), Some(mut_env)).with_file_io(file_io.clone());
+    let ctx = ExecutionToolContext::new(env_dyn.clone(), Some(mut_env))
+        .with_bash_labels(!args.print || args.mode == crate::args::Mode::Rpc)
+        .with_file_io(file_io.clone());
 
     validate_durable_extensions(&extension_session).map_err(BuildError::HarnessCreate)?;
     let durable_binding = Arc::new(std::sync::OnceLock::new());
@@ -2744,6 +2757,7 @@ where
     let env_dyn: Arc<dyn rpi_tools::ExecutionEnv> = env.clone();
     let mut_env: Arc<dyn rpi_tools::MutatingEnv> = env.clone();
     let tool_ctx = rpi_tools::ExecutionToolContext::new(env_dyn.clone(), Some(mut_env))
+        .with_bash_labels(!effective_args.print || effective_args.mode == crate::args::Mode::Rpc)
         .with_file_io(ctx.file_io.clone());
     // Reuse the binding installed in the durable context hook at startup;
     // constructing a fresh OnceLock here would register a durable tool that
@@ -4872,6 +4886,50 @@ mod runtime_session_tests;
 mod tests {
     use super::*;
     use rpi_harness::types::ToolReplay;
+
+    #[tokio::test]
+    async fn isolated_print_leaves_clean_projects_untouched_and_respects_existing_locks() {
+        use crate::resource_management::mutation_lease;
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().canonicalize().unwrap();
+        let global = cwd.join("agent");
+        let project = cwd.join(".rpi");
+        let home = crate::config::AgentHome::from_option(Some(global.clone())).unwrap();
+        let mut args = Args {
+            print: true,
+            mode: crate::args::Mode::Json,
+            no_session: true,
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_context_files: true,
+            ..Args::default()
+        };
+        let prepared = prepare_extensions(&home, &args, &cwd, true).unwrap();
+        assert!(!project.exists());
+        assert!(mutation_lease(&global).is_err());
+        drop(prepared);
+        assert!(mutation_lease(&global).is_ok());
+        assert!(!project.exists());
+
+        args.no_skills = false;
+        let prepared = prepare_extensions(&home, &args, &cwd, true).unwrap();
+        assert!(project.join(".resource-lease").exists());
+        assert!(project
+            .join(crate::install::NATIVE_PACKAGES_LOCK_FILE)
+            .exists());
+        assert!(mutation_lease(&project).is_err());
+        drop(prepared);
+
+        args.no_skills = true;
+        let exclusive = mutation_lease(&project).unwrap();
+        assert!(prepare_extensions(&home, &args, &cwd, true).is_err());
+        drop(exclusive);
+        let prepared = prepare_extensions(&home, &args, &cwd, true).unwrap();
+        assert!(mutation_lease(&project).is_err());
+        drop(prepared);
+        assert!(mutation_lease(&project).is_ok());
+    }
 
     #[tokio::test]
     async fn shell_path_follows_each_explicit_home_at_startup_and_reload() {
