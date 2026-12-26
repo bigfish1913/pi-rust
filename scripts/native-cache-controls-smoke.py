@@ -45,17 +45,25 @@ class Provider(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def native_registration(args, root):
+def native_registration(args, root, library=None):
     (root / 'workspace').mkdir()
     (root / 'agent').mkdir()
-    provider = {'api': 'openai-completions', 'baseUrl': 'http://127.0.0.1:1/v1',
-                'apiKey': 'private-fixture', 'models': [{'id': 'local', 'name': 'local'}]}
-    (root / 'agent/models.json').write_text(json.dumps({'providers': {'stub-streaming-provider': provider}}))
     env = dict(PATH=os.environ['PATH'], HOME=str(root), TMPDIR=str(root), RPI_CODING_AGENT_DIR=str(root / 'agent'),
                RPI_PLUGIN_STUB_LIVE_FIXTURE='1', RPI_OFFLINE='1')
     command = [str(args.runtime.resolve(strict=True)), '--mode', 'rpc', '--no-session', '--no-approve',
                '--no-context-files', '--no-skills', '--no-prompt-templates', '--local-only', '--extension',
-               str(args.plugin.resolve(strict=True)), '--provider', 'stub-streaming-provider', '--model', 'local', '--tools', 'echo']
+               str(args.plugin.resolve(strict=True)), '--tools', 'echo']
+    if library:
+        # Query registration only. Never send a prompt to the external provider.
+        provider_id, model = 'deepseek', 'deepseek-v4-pro'
+        env['DEEPSEEK_API_KEY'] = 'private-fixture'
+        command.extend(['--extension', str(library.resolve(strict=True))])
+    else:
+        provider_id, model = 'stub-streaming-provider', 'local'
+        provider = {'api': 'openai-completions', 'baseUrl': 'http://127.0.0.1:1/v1',
+                    'apiKey': 'private-fixture', 'models': [{'id': model, 'name': model}]}
+        (root / 'agent/models.json').write_text(json.dumps({'providers': {provider_id: provider}}))
+    command.extend(['--provider', provider_id, '--model', model])
     host = resource.Host(command, root, env, timeout=20)
     try:
         host.wait(lambda frame: frame['type'] == 'ready')
@@ -67,15 +75,19 @@ def native_registration(args, root):
                                arguments={'text': 'config', 'liveFixture': 'cache_controls'})
             data = json.loads(result['text'].removeprefix('echo: '))
             provider = data['capabilities']['provider']
-            assert provider['id'] == 'stub-streaming-provider', provider
+            assert provider['id'] == provider_id, provider
             registration = provider['nativeRegistration']
-            assert registration == {'streaming': True, 'declaredModels': 0, 'oauth': False}, registration
+            if library:
+                assert registration['streaming'] and registration['declaredModels'] > 0, registration
+                assert 'DEEPSEEK_API_KEY' not in result['text']
+            else:
+                assert registration == {'streaming': True, 'declaredModels': 0, 'oauth': False}, registration
             assert not any(key in result['text'] for key in ('private-fixture', 'https://', 'apiKey', '127.0.0.1', 'headers', 'baseUrl', 'compat'))
         host.call('stop')
         host.exit_ok()
     finally:
         host.close()
-    print('PASS scoped native provider registration and reload')
+    print('PASS scoped native provider registration and reload', provider_id)
 
 
 def exercise(args, server, root, api, retention, compat, expected):
@@ -137,9 +149,13 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('runtime', type=Path)
     parser.add_argument('plugin', type=Path)
+    parser.add_argument('--provider', type=Path, help='also check the rpi-provider library offline')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         native_registration(args, Path(tmp).resolve())
+    if args.provider:
+        with tempfile.TemporaryDirectory() as tmp:
+            native_registration(args, Path(tmp).resolve(), args.provider)
     chat, responses, anthropic = 'openai-completions', 'openai-responses', 'anthropic-messages'
     key = {'prompt_cache_key': True}
     long = dict(key, prompt_cache_retention='24h')
