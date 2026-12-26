@@ -116,6 +116,72 @@ def exercise(args, root, server, limited=False):
         'continue with this context', 'second response', 'revoked', 'request continuation'], messages
 
 
+def exercise_drafts(args, root, server, mode, policy):
+    server.requests = []
+    (root / 'workspace').mkdir()
+    agent = root / 'agent'
+    agent.mkdir()
+    provider = {'api': 'openai-completions', 'baseUrl': f'http://127.0.0.1:{server.server_port}/v1',
+                'apiKey': 'fixture', 'models': [{'id': 'local', 'name': 'local'}]}
+    (agent / 'models.json').write_text(json.dumps({'providers': {'fixture': provider}}))
+    plugin = str(args.plugin.resolve(strict=True))
+    basic = agent / 'plugin-before-settle.json'
+    advanced = agent / 'plugin-context-drafts.json'
+    if policy != 'advanced-only':
+        basic.write_text(json.dumps([plugin]))
+    if policy != 'basic-only':
+        path = str(root / args.plugin.name) if policy == 'wrong-path' else plugin
+        advanced.write_text(json.dumps([path]))
+    env = dict(PATH=os.environ['PATH'], HOME=str(root), TMPDIR=str(root), RPI_CODING_AGENT_DIR=str(agent),
+               RPI_PLUGIN_STUB_BOUNDARY_LOG=str(root / 'callbacks'), RPI_PLUGIN_STUB_CONTEXT_DRAFT=mode)
+    sessions = root / 'sessions'
+    command = [str(args.runtime.resolve(strict=True)), '--mode', 'rpc', '--session-dir', str(sessions),
+               '--no-approve', '--no-context-files', '--no-skills', '--no-prompt-templates', '--local-only',
+               '--extension', plugin, '--tools', 'echo', '--provider', 'fixture', '--model', 'local']
+    for resume in (False, True):
+        if resume:
+            basic.unlink(missing_ok=True)
+            command.append('--continue')
+        host = resource.Host(command, root, env, timeout=20)
+        try:
+            host.wait(lambda msg: msg['type'] == 'ready')
+            if not resume and policy == 'revoked':
+                advanced.unlink()
+                host.call('reload_resources')
+            host.call('prompt', message='next question' if resume else 'original question')
+            host.settlement()
+            host.call('get_state')
+            host.call('stop')
+            host.exit_ok()
+        finally:
+            host.close()
+    first, second = server.requests
+    log = root / 'callbacks'
+    if policy == 'advanced-only':
+        assert not log.exists()
+    else:
+        callback, = [json.loads(line) for line in log.read_text().splitlines()]
+        assert callback['contextDrafts'] == (policy == 'both'), callback
+    summary = mode in ('summary', 'keep')
+    valid = policy == 'both' and (summary or mode in ('omit', 'replace'))
+    assert 'original question' in str(first)
+    assert 'next question' in str(second)
+    assert ('original question' in str(second)) != valid, (mode, second)
+    assert ('projected text' in str(second)) == (valid and mode == 'replace')
+    assert ('A summary prepared by the fixture.' in str(second)) == (valid and summary)
+    records = [json.loads(line) for path in sessions.rglob('*.jsonl')
+               for line in path.read_text(encoding='utf-8').splitlines()]
+    assert sum(r.get('customType') == 'fixture.prefix' for r in records) == int(valid)
+    assert sum(r.get('customType') == 'rpi.context.edit.v1' for r in records) == int(valid and not summary)
+    assert sum(r.get('type') == 'compaction' for r in records) == int(valid and summary)
+    assert sum(r.get('message', {}).get('content') == 'original question' for r in records) == 1
+    if valid and summary:
+        saved, = [r for r in records if r.get('type') == 'compaction']
+        assert len(saved['retainedTail']) == int(mode == 'keep'), saved
+        assert ('request continuation' in str(second)) == (mode == 'keep'), second
+    print('PASS context draft', mode, policy)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('runtime', type=Path)
@@ -129,6 +195,11 @@ if __name__ == '__main__':
                 exercise(args, Path(tmp).resolve(), server)
             with tempfile.TemporaryDirectory() as tmp:
                 exercise(args, Path(tmp).resolve(), server, limited=True)
+            cases = [('replace', policy) for policy in ('basic-only', 'advanced-only', 'wrong-path', 'revoked')]
+            cases.extend((mode, 'both') for mode in ('replace', 'omit', 'foreign', 'bad', 'summary', 'keep'))
+            for mode, policy in cases:
+                with tempfile.TemporaryDirectory() as tmp:
+                    exercise_drafts(args, Path(tmp).resolve(), server, mode, policy)
         finally:
             server.shutdown()
             thread.join(timeout=5)

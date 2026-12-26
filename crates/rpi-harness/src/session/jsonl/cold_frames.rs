@@ -733,6 +733,16 @@ impl ResidentState {
             facts,
         })
     }
+    /// Fall back to the projected branch only when a context edit invalidates the usual scan.
+    pub fn edited_usage_plan(&self, lane: &str) -> SessionResult<Option<ContextPlan>> {
+        let Some(leaf) = self.reducer.require_lane(lane)? else {
+            return Ok(None);
+        };
+        if !self.reducer.has_context_edits(&leaf)? {
+            return Ok(None);
+        }
+        self.context_plan(&BranchBounds::default(), &leaf).map(Some)
+    }
     /// Pin the lane leaf and payload generations together under the caller's
     /// state lock. Only default model-visible rows after the latest compaction
     /// can contribute; an ordinary assistant usage lets us skip earlier bodies.
@@ -1179,9 +1189,10 @@ pub(super) struct ContextPlan {
 impl ContextPlan {
     pub async fn read(mut self) -> SessionResult<crate::session::context::SessionContext> {
         let entries = read_entries(self.selected).await?;
-        self.facts.messages =
-            crate::session::context::build_session_context_owned(entries, &Default::default())
-                .messages;
+        let projected =
+            crate::session::context::build_session_context_owned(entries, &Default::default());
+        self.facts.messages = projected.messages;
+        self.facts.usage_invalidated = projected.usage_invalidated;
         Ok(self.facts)
     }
 }

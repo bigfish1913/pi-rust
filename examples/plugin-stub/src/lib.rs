@@ -748,8 +748,21 @@ rpi_plugin_sdk::string_handler! {
                 let path=std::env::var_os("RPI_PLUGIN_STUB_BOUNDARY_LOG").unwrap();
                 let mut file=std::fs::OpenOptions::new().append(true).create(true).open(path).unwrap();
                 let last=event["context"]["llmMessages"].as_array().unwrap().last().unwrap();
-                writeln!(file,"{}",json!({"runId":event["runId"],"outcome":event["outcome"],"last":last["role"]})).unwrap();
-                if last["content"].to_string().contains("request continuation"){
+                writeln!(file,"{}",json!({"runId":event["runId"],"outcome":event["outcome"],"last":last["role"],"contextDrafts":event["contextDrafts"]})).unwrap();
+                if let Ok(mode)=std::env::var("RPI_PLUGIN_STUB_CONTEXT_DRAFT"){
+                    let sources=event["context"]["contextEntries"].as_array().unwrap();
+                    let target=&sources[0]["sourceEntry"]["id"];
+                    let draft=match mode.as_str(){
+                        "omit"=>json!({"type":"context_edit","targetId":target,"replacement":null}),
+                        "replace"=>json!({"type":"context_edit","targetId":target,"replacement":{"content":"projected text"}}),
+                        "foreign"=>json!({"type":"context_edit","targetId":"foreign","replacement":null}),
+                        "bad"=>json!({"type":"compaction","summary":"# Heading","firstKeptEntryId":null}),
+                        "keep"=>json!({"type":"compaction","summary":"A summary prepared by the fixture.","firstKeptEntryId":sources[1]["sourceEntry"]["id"]}),
+                        "summary"=>json!({"type":"compaction","summary":"A summary prepared by the fixture.","firstKeptEntryId":null}),
+                        _=>return 1,
+                    };
+                    json!({"action":"replace","value":{"entries":[{"type":"custom","customType":"fixture.prefix","data":{}},draft]}})
+                }else if last["content"].to_string().contains("request continuation"){
                     json!({"action":"replace","value":{"continue":true,"entries":[
                         {"type":"custom","customType":"fixture.state","data":{"done":true}},
                         {"type":"custom_message","customType":"fixture.next","display":true,"content":"continue with this context"}

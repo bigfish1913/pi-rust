@@ -20,6 +20,7 @@ pub(super) struct QueryAncestry {
     // Length of the default context projection since the latest compaction.
     context_count: usize,
     tool_result_context: bool,
+    has_context_edits: bool,
 }
 
 impl QueryAncestry {
@@ -34,10 +35,14 @@ impl QueryAncestry {
             ancestry.transcript = Some(index);
             ancestry.transcript_count += 1;
         }
+        if meta.custom_type.as_deref() == Some(crate::session::context_edits::TYPE) {
+            ancestry.has_context_edits = true;
+        }
         if meta.context_message_count > 0 {
             ancestry.context = Some(index);
             if meta.kind == "compaction" {
                 ancestry.context_count = 0;
+                ancestry.has_context_edits = false;
                 ancestry.tool_result_context = false;
             }
             ancestry.tool_result_context |= meta.tool_result_context;
@@ -112,6 +117,10 @@ impl<P: Clone> IndexedState<P> {
         }
         rows.reverse();
         Ok((rows, ancestry.transcript_count, next.is_some()))
+    }
+
+    pub(crate) fn has_context_edits(&self, leaf: &str) -> SessionResult<bool> {
+        Ok(self.ancestry_at(Some(leaf))?.has_context_edits)
     }
 
     pub(crate) fn context_usage_selection(

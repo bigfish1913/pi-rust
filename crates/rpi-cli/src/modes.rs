@@ -3733,7 +3733,7 @@ async fn rpc_context_usage(lane: &Arc<dyn AgentLane>, harness: &AgentHarness) ->
 pub(crate) async fn context_estimate(
     harness: &AgentHarness,
 ) -> Result<rpi_harness::compaction::ContextUsageEstimate, String> {
-    use rpi_harness::compaction::{build_session_context, estimate_context_tokens};
+    use rpi_harness::compaction::build_session_context;
     use rpi_harness::session::types::{BranchBounds, EntryOrder, EntryQuery};
     if let Some(estimate) = harness.context_usage().await.map_err(|e| e.to_string())? {
         return Ok(estimate);
@@ -3748,9 +3748,7 @@ pub(crate) async fn context_estimate(
         )
         .await
         .map_err(|e| e.to_string())?;
-    Ok(estimate_context_tokens(
-        &build_session_context(&entries).messages,
-    ))
+    Ok(build_session_context(&entries).estimated_usage())
 }
 
 pub(crate) fn context_usage_json(
