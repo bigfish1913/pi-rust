@@ -68,6 +68,11 @@ the dependency graph stays acyclic.
 | `~/.rpi/agent/extensions` | Global |
 | `--extensions-dir <path>` | Explicit, added by the CLI |
 
+Directory scans select the host’s native library suffix, such as `.dylib` on
+macOS, `.so` on Linux or `.dll` on Windows. Windows also accepts `.pyd`.
+A library passed explicitly with `--extension` is always attempted, so a
+bad path or incompatible file still produces a diagnostic.
+
 ## Installing and developing
 
 ```bash
