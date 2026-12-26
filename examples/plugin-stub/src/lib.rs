@@ -743,6 +743,19 @@ rpi_plugin_sdk::string_handler! {
                 let Some(index)=sources.iter().rposition(|s|s["role"]=="user") else{return 1;};
                 json!({"action":"replace","value":{"systemPrompt":"temporary system prompt","userText":[{"index":index,"block":0,"text":"temporary user text"}]}})
             }
+            "agent_before_settle"=>{
+                use std::io::Write;
+                let path=std::env::var_os("RPI_PLUGIN_STUB_BOUNDARY_LOG").unwrap();
+                let mut file=std::fs::OpenOptions::new().append(true).create(true).open(path).unwrap();
+                let last=event["context"]["llmMessages"].as_array().unwrap().last().unwrap();
+                writeln!(file,"{}",json!({"runId":event["runId"],"outcome":event["outcome"],"last":last["role"]})).unwrap();
+                if last["content"].to_string().contains("request continuation"){
+                    json!({"action":"replace","value":{"continue":true,"entries":[
+                        {"type":"custom","customType":"fixture.state","data":{"done":true}},
+                        {"type":"custom_message","customType":"fixture.next","display":true,"content":"continue with this context"}
+                    ]}})
+                }else{json!({})}
+            }
             "message_end" if event["input"]==true => {
                 let mut value = event["message"].clone();
                 if let Some(text)=value["content"].as_str() { value["content"] = json!(format!("edited {text}")); }
@@ -812,6 +825,12 @@ rpi_plugin_sdk::export_plugin!(|api| {
         {
             return 1;
         }
+    }
+    if std::env::var_os("RPI_PLUGIN_STUB_BOUNDARY_LOG").is_some()
+        && rpi_plugin_sdk::register_agent_before_settle(api, fixture_policy, std::ptr::null_mut())
+            != 0
+    {
+        return 1;
     }
     if std::env::var_os("RPI_PLUGIN_STUB_INPUT_END").is_some()
         && rpi_plugin_sdk::register_message_end_input(api, fixture_policy, std::ptr::null_mut())
