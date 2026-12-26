@@ -442,3 +442,60 @@ async fn rpc_client_prompt_only_reaches_its_session_and_can_be_cleared() {
     assert!(!prompts[2].contains(client_prompt));
     assert_eq!(prompts[3], "project instructions");
 }
+
+#[tokio::test]
+async fn generated_prompts_follow_each_child_tool_set_without_inheriting_client_text() {
+    let script = FauxScript::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    script.set_responses(
+        (0..3)
+            .map(|_| {
+                let seen = seen.clone();
+                FauxStep::factory(move |ctx| {
+                    seen.lock()
+                        .unwrap()
+                        .push(ctx.system_prompt.clone().unwrap());
+                    rpi_ai::providers::faux::faux_assistant_message("ok", StopReason::Stop)
+                })
+            })
+            .collect(),
+    );
+    let (root, _, _) = parent(script).await;
+    root.set_tool_prompt_generator(Some(Arc::new(|names| {
+        format!("visible=[{}]", names.join(","))
+    })))
+    .unwrap();
+    root.set_client_tools(
+        root.get_tools().await.unwrap(),
+        vec!["read".into(), "write".into()],
+        Some("client only".into()),
+    )
+    .unwrap();
+    let child = root
+        .create_independent_run(session("narrow"), emitter(), 1, Some(vec!["write".into()]))
+        .await
+        .unwrap();
+    let (side, _) = root
+        .create_side_question(session("side"), emitter())
+        .await
+        .unwrap();
+    root.set_active_tools(vec!["read".into()]).await.unwrap();
+    assert_eq!(
+        root.get_system_prompt().await.unwrap().as_deref(),
+        Some("visible=[read]")
+    );
+    root.prompt_text("main", vec![]).await.unwrap();
+    child.harness.prompt_text("child", vec![]).await.unwrap();
+    side.harness.prompt_text("side", vec![]).await.unwrap();
+    let prompts = seen.lock().unwrap().clone();
+    assert_eq!(prompts[0], "visible=[read]\n\nclient only");
+    assert_eq!(prompts[1], "visible=[write]");
+    assert!(prompts[2].starts_with("visible=[]\n\nYou answer an independent side question."));
+    root.set_system_prompt(Some("explicit".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        root.get_system_prompt().await.unwrap().as_deref(),
+        Some("explicit")
+    );
+}

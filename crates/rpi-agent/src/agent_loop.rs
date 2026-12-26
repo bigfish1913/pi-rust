@@ -738,19 +738,18 @@ async fn stream_assistant_response(
     diagnostics.llm_messages = llm_messages.len();
 
     let context_build_started = diagnostics.enabled.then(Instant::now);
+    let tools: Vec<_> = context
+        .tools
+        .iter()
+        .filter(|t| t.is_current() && !t.codemode_only() && !t.hidden())
+        .map(|t| t.schema().clone())
+        .collect();
     let mut llm_context = rpi_ai::types::Context {
-        system_prompt: if context.system_prompt.is_empty() {
-            None
-        } else {
-            Some(context.system_prompt.clone())
-        },
+        system_prompt: emit
+            .project_tool_prompt(&tools)
+            .or_else(|| (!context.system_prompt.is_empty()).then(|| context.system_prompt.clone())),
         messages: llm_messages,
-        tools: context
-            .tools
-            .iter()
-            .filter(|t| t.is_current() && !t.codemode_only() && !t.hidden())
-            .map(|t| t.schema().clone())
-            .collect(),
+        tools,
     };
     if let Some(started) = context_build_started {
         diagnostics.context_build_ns = AssistantRequestDiagnostics::elapsed_ns(started);
