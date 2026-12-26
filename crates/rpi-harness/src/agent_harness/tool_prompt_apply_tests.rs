@@ -7,6 +7,7 @@ use rpi_ai::providers::faux::{FauxProvider, FauxScript};
 use rpi_ai::types::{Schema, Tool};
 
 struct ProbeTool {
+    reach: Option<rpi_agent::ToolReachability>,
     metadata: Option<rpi_agent::agent_tool::LiveToolMetadata>,
     owner: Option<u64>,
     source: Option<String>,
@@ -23,6 +24,9 @@ impl AgentTool for ProbeTool {
     }
     fn live_registration_owner(&self) -> Option<u64> {
         self.owner
+    }
+    fn reaches_tools(&self) -> Option<&rpi_agent::ToolReachability> {
+        self.reach.as_ref()
     }
     fn is_codemode_entry(&self) -> bool {
         self.schema.name == "codemode" && self.owner.is_none()
@@ -54,6 +58,7 @@ fn owned_probe(name: &str, owner: Option<u64>) -> HarnessTool {
 
 fn owned_probe_from(name: &str, owner: Option<u64>, source: Option<&str>) -> HarnessTool {
     HarnessTool::new(Arc::new(ProbeTool {
+        reach: None,
         metadata: None,
         owner,
         source: source.map(str::to_owned),
@@ -489,6 +494,7 @@ async fn deferred_discovery_requires_an_executed_search_and_active_candidate_in_
     use rpi_ai::types::{ToolResultMessage, ToolResultRole};
     let deferred = |name: &str, enabled| {
         HarnessTool::new(Arc::new(ProbeTool {
+            reach: None,
             metadata: Some(rpi_agent::agent_tool::LiveToolMetadata {
                 exposure: rpi_agent::agent_tool::LiveToolExposure::Deferred,
                 default_active: enabled,
@@ -588,6 +594,7 @@ async fn program_only_hints_stay_out_of_search_and_current_access_requires_both_
     use rpi_agent::agent_tool::{LiveToolExposure, LiveToolMetadata};
     let harness = harness().await;
     let tool = HarnessTool::new(Arc::new(ProbeTool {
+        reach: None,
         metadata: Some(LiveToolMetadata {
             exposure: LiveToolExposure::CodeMode,
             prompt_snippet: Some("private code snippet".into()),
@@ -630,6 +637,43 @@ async fn program_only_hints_stay_out_of_search_and_current_access_requires_both_
             false
         );
     }
+    let restricted = HarnessTool::new(Arc::new(ProbeTool {
+        reach: Some(rpi_agent::ToolReachability::Names(Vec::new())),
+        metadata: None,
+        owner: None,
+        source: None,
+        schema: probe_tool("codemode").tool.schema().clone(),
+    }));
+    harness
+        .set_tools_and_prompt_policy(
+            vec![restricted, tool.clone()],
+            None,
+            Some("base".into()),
+            true,
+        )
+        .await
+        .unwrap();
+    harness
+        .lane("main")
+        .set_active_tools(vec!["codemode".into(), "lookup".into()])
+        .await
+        .unwrap();
+    let catalog = harness
+        .tool_registry_snapshot()
+        .unwrap()
+        .catalog(false, false);
+    let item = |name: &str| {
+        catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == name)
+            .unwrap()
+    };
+    assert_eq!(item("codemode")["reachesTools"], serde_json::json!([]));
+    assert_eq!(item("lookup")["active"], true);
+    assert_eq!(item("lookup")["codeModeCallable"], false);
+    assert!(!harness.codemode_admits(tool.tool.as_ref()));
 }
 
 #[tokio::test]
@@ -666,6 +710,7 @@ async fn controller_catalog_excludes_search_and_non_direct_bindings_and_rechecks
     let harness = harness().await;
     let live = |name: &str, exposure| {
         HarnessTool::new(Arc::new(ProbeTool {
+            reach: None,
             metadata: Some(LiveToolMetadata {
                 exposure,
                 ..Default::default()

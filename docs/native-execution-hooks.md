@@ -244,6 +244,32 @@ accepts either the group name or an alias.
 Run `python3 scripts/native-exposure-smoke.py <rpi> <plugin-stub> --codemode <codemode>`
 to check static and live registrations with a local model fixture.
 
+### Restricting nested tools
+
+An orchestrator can restrict its ToolProgram calls by setting
+`x-rpi-reaches-tools` in the static or single live parameter schema. For a
+live batch use `reachesTools` on the definition. For example, an orchestrator
+with `"reachesTools": ["read", "grep"]` can request those two tools by exact,
+case-sensitive name. Namespaces, aliases and patterns do not expand the set.
+
+Use up to 256 distinct nonblank names of at most 200 UTF-8 bytes each. Control
+characters and surrounding whitespace are invalid. `[]` excludes all children.
+`"all"` adds no restriction. A new registration without a declaration keeps
+its existing behavior. A single live schema update that omits the declaration
+preserves the current restriction. Invalid declarations reject registration
+or the entire live batch.
+
+Each nested invocation inherits its ancestors' restrictions. The resulting
+intersection limits the active names, ToolProgram catalog, namespace lookup
+and child admission. Existing activation, exposure, registration freshness
+and approval checks still apply. A declared list cannot authorize a tool.
+Controller catalogs report the declared `reachesTools` separately from model
+parameters. The declaration does not restrict other top-level model calls or
+sandbox native code. Older hosts may ignore it.
+
+This static restriction is separate from Pi's input-dependent discovery hints.
+It does not wait for pending namespaces or trigger new registrations.
+
 ### Scheduling and prompt metadata
 
 Set `x-rpi-execution-mode` in a static or single live tool's parameter schema,

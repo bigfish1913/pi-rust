@@ -53,7 +53,7 @@ def exercise(args, server, root, exposure, live, selection=None, explicit=False)
     if live:
         env.update(RPI_PLUGIN_STUB_LIVE_FIXTURE='1', RPI_PLUGIN_STUB_LIVE_EXPOSURE=exposure)
     else:
-        env['RPI_PLUGIN_STUB_STATIC_EXPOSURE'] = exposure
+        env.update(RPI_PLUGIN_STUB_STATIC_EXPOSURE=exposure, RPI_PLUGIN_STUB_LIVE_FIXTURE='1')
     name = 'live_echo' if live else 'echo'
     command = [str(args.runtime.resolve(strict=True)), '--mode', 'rpc', '--no-session', '--no-approve',
                '--no-context-files', '--no-skills', '--no-prompt-templates', '--local-only', '--extension',
@@ -103,7 +103,8 @@ def exercise(args, server, root, exposure, live, selection=None, explicit=False)
         assert len(server.requests) == len(plan) + 1
         for request in server.requests:
             definitions = json.dumps(request.get('tools', []))
-            for field in ('x-rpi-execution-mode', 'executionMode', 'promptSnippet', 'promptGuidelines'):
+            for field in ('x-rpi-execution-mode', 'executionMode', 'promptSnippet', 'promptGuidelines',
+                          'x-rpi-reaches-tools', 'reachesTools'):
                 assert field not in definitions, field
             names = {tool['function']['name'] for tool in request.get('tools', [])}
             prompt = resource.text(request['messages'][0]['content'])
@@ -203,6 +204,20 @@ def exercise(args, server, root, exposure, live, selection=None, explicit=False)
         assert 'x-rpi-exposure' not in json.dumps(server.requests[0].get('tools', []))
         assert 'Fixture usage notes' not in json.dumps(server.requests[0])
         assert log.exists() == declared, (exposure, server.requests[-1]['messages'][-1])
+        if exposure == 'direct':
+            # The same normally active builtin is permitted by the static
+            # registration and excluded by the live batch's explicit empty set.
+            expected = [] if live else ['read']
+            assert 'read' in initial and entry['reachesTools'] == expected, entry
+            assert 'x-rpi-reaches-tools' not in entry['parameters']
+            (root / 'workspace/probe.txt').write_text('nested read sentinel')
+            run((name, {'text': 'probe', 'liveFixture': 'probe_reach'}))
+            body = resource.text(server.requests[-1]['messages'][-1]['content'])
+            probe = json.loads(body.removeprefix('echo: '))
+            assert probe['names'] == expected and [t['name'] for t in probe['tools']] == expected, probe
+            assert probe['started'] == (not live), probe
+            if not live:
+                assert probe['reply']['isError'] is False and 'nested read sentinel' in str(probe['reply']), probe
         if exposure == 'deferred':
             search = {'query': name, 'limit': 1}
             if not live:

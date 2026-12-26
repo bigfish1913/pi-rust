@@ -28,6 +28,9 @@ impl rpi_agent::AgentTool for ChildTool {
     fn namespace(&self) -> Option<&rpi_agent::agent_tool::ToolNamespace> {
         self.tool.namespace()
     }
+    fn reaches_tools(&self) -> Option<&rpi_agent::agent_tool::ToolReachability> {
+        self.tool.reaches_tools()
+    }
     fn preparation_owner(&self) -> Option<u64> {
         self.tool.preparation_owner()
     }

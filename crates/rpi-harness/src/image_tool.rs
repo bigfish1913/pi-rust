@@ -27,6 +27,9 @@ impl AgentTool for ImageTool {
     fn namespace(&self) -> Option<&rpi_agent::agent_tool::ToolNamespace> {
         self.0.namespace()
     }
+    fn reaches_tools(&self) -> Option<&rpi_agent::agent_tool::ToolReachability> {
+        self.0.reaches_tools()
+    }
     fn preparation_owner(&self) -> Option<u64> {
         self.0.preparation_owner()
     }
