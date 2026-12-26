@@ -155,6 +155,95 @@ fn valid_cut_points_exclude_tool_result() {
     assert_eq!(cuts, vec![0, 1, 3]);
 }
 
+fn tool_batch() -> Vec<Entry> {
+    let mut assistant = assistant_msg(
+        "calling",
+        4,
+        Some("entry-3"),
+        StopReason::ToolUse,
+        usage(0, 1, 0, 0),
+    );
+    let Entry::Message(entry) = &mut assistant else {
+        unreachable!()
+    };
+    let AgentMessage::Assistant(message) = &mut entry.message else {
+        unreachable!()
+    };
+    for id in ["call-1", "call-2"] {
+        message.content.push(rpi_ai::types::Content::tool_call(
+            id,
+            "read",
+            serde_json::json!({}),
+        ));
+    }
+    let mut second = tool_result_msg(6, Some("entry-5"));
+    let Entry::Message(entry) = &mut second else {
+        unreachable!()
+    };
+    let AgentMessage::ToolResult(result) = &mut entry.message else {
+        unreachable!()
+    };
+    result.tool_call_id = "call-2".into();
+    vec![
+        user_msg("earlier", 1, None),
+        assistant_msg(
+            "done",
+            2,
+            Some("entry-1"),
+            StopReason::Stop,
+            usage(0, 1, 0, 0),
+        ),
+        user_msg("next", 3, Some("entry-2")),
+        assistant,
+        tool_result_msg(5, Some("entry-4")),
+        second,
+    ]
+}
+
+#[test]
+fn oversized_final_results_keep_the_requesting_turn_and_allow_earlier_compaction() {
+    let entries = tool_batch();
+    // The budget can run out in either result of the parallel batch.
+    for budget in [1, 4] {
+        let cut = find_cut_point(&entries, 0, entries.len(), budget);
+        assert_eq!(cut.first_kept_entry_index, 2);
+        assert_eq!(cut.turn_start_index, None);
+        assert!(!cut.is_split_turn);
+    }
+}
+
+#[test]
+fn metadata_before_the_request_does_not_split_the_previous_turn() {
+    let mut entries = tool_batch();
+    entries.insert(
+        2,
+        Entry::ModelChange(rpi_harness::session::types::ModelChangeEntry {
+            base: base(3, Some("entry-2"), "model_change"),
+            provider: "fixture".into(),
+            model_id: "model".into(),
+        }),
+    );
+    let cut = find_cut_point(&entries, 0, entries.len(), 1);
+    assert_eq!(cut.first_kept_entry_index, 2);
+    assert_eq!(cut.turn_start_index, None);
+    assert!(!cut.is_split_turn);
+}
+
+#[test]
+fn oversized_only_turn_allows_prefix_compaction_without_crossing_range_bounds() {
+    let mut entries = tool_batch();
+    let end = entries.len();
+    entries.push(user_msg("later", 7, Some("entry-6")));
+    let cut = find_cut_point(&entries, 2, end, 1);
+    assert_eq!(cut.first_kept_entry_index, 3);
+    assert_eq!(cut.turn_start_index, Some(2));
+    assert!(cut.is_split_turn);
+    // With a later safe boundary the ordinary cut rule still applies.
+    let cut = find_cut_point(&entries, 0, entries.len(), 3);
+    assert_eq!(cut.first_kept_entry_index, end);
+    assert!(!cut.is_split_turn);
+}
+
 #[test]
 fn walk_back_picks_valid_cut_near_budget() {
     // 10 turns; cache_read grows per assistant: 1000,2000,... so accumulate
