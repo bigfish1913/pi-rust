@@ -1209,6 +1209,8 @@ pub enum RuntimeActionId {
     /// processes from project configuration. Missing context disables startup.
     GetActiveTools = 4,
     SetActiveTools = 5,
+    /// Args: `{"model": id}`, or `{"modelAndThinking": {"model": id, "level": label}}`
+    /// to change both settings or neither. Older hosts reject the combined form.
     SetModel = 6,
     GetThinkingLevel = 7,
     SetThinkingLevel = 8,

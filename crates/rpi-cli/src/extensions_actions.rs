@@ -1155,14 +1155,28 @@ impl RuntimeActionHost for HarnessActionHost {
     }
 
     async fn set_model(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
-        let id = arg_str(&args, "model")?;
+        // The combined request nests its fields so that hosts without it reject
+        // the call instead of applying only the model.
+        let combined = args.get("modelAndThinking");
+        let id = arg_str(combined.unwrap_or(&args), "model")?;
         let model = self
             .resolve_model(&id)
             .ok_or_else(|| format!("model `{id}` not in catalog"))?;
-        let lane = self.harness()?.lane("main");
-        lane.set_model(model.clone())
-            .await
-            .map_err(|e| e.to_string())?;
+        let harness = self.harness()?;
+        if let Some(combined) = combined {
+            let label = arg_str(combined, "level")?;
+            let level = ThinkingLevel::parse(&label)
+                .ok_or_else(|| format!("invalid thinking level `{label}`"))?;
+            harness
+                .set_model_and_thinking(model.clone(), level)
+                .map_err(|e| e.to_string())?;
+        } else {
+            harness
+                .lane("main")
+                .set_model(model.clone())
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         Ok(serde_json::json!({ "model": model.id }))
     }
 

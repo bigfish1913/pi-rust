@@ -3919,6 +3919,24 @@ impl AgentHarness {
         Ok(())
     }
 
+    /// Switch the model and thinking level together. The level is checked against
+    /// the new model first, so an unsupported pair changes neither setting.
+    pub fn set_model_and_thinking(&self, model: Model, level: ThinkingLevel) -> HarnessResult<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        if !model.supported_thinking_levels().contains(&level) {
+            return Err(HarnessError::agent(format!(
+                "thinking level {level:?} is unsupported for {}/{}",
+                model.provider, model.id
+            )));
+        }
+        inner.model = model;
+        inner.thinking_level = level;
+        Ok(())
+    }
+
     /// `setModels(models)`. Replace the provider registry. B5d `/reload`
     /// rebuilds `vec![gateway] + PluggableProvider::from_session(&new_session)`
     /// and installs it here so the next run resolves provider plugins from the
