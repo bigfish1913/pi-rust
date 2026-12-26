@@ -34,6 +34,50 @@ pub enum LiveToolExposure {
     Hidden,
 }
 
+/// Declares which tools an orchestrator may reach through a ToolProgram.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolReachability {
+    All,
+    Names(Vec<String>),
+}
+
+impl ToolReachability {
+    /// Parse exact, case-sensitive tool names. An empty list allows no children.
+    pub fn from_json(value: &serde_json::Value) -> Option<Self> {
+        if value == "all" {
+            return Some(Self::All);
+        }
+        let names = value.as_array().filter(|names| names.len() <= 256)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut result = Vec::with_capacity(names.len());
+        for value in names {
+            let name = value.as_str()?;
+            if name.is_empty()
+                || name.len() > 200
+                || name.trim() != name
+                || name.chars().any(char::is_control)
+                || !seen.insert(name)
+            {
+                return None;
+            }
+            result.push(name.to_owned());
+        }
+        Some(Self::Names(result))
+    }
+
+    pub fn permits(&self, name: &str) -> bool {
+        matches!(self, Self::All)
+            || matches!(self, Self::Names(names) if names.iter().any(|candidate| candidate == name))
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::All => serde_json::Value::String("all".into()),
+            Self::Names(names) => serde_json::json!(names),
+        }
+    }
+}
+
 /// Host-owned registration metadata, kept outside provider parameter schemas.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveToolMetadata {
@@ -215,6 +259,9 @@ pub fn catalog_entry(tool: &dyn AgentTool) -> serde_json::Value {
     if let Some(namespace) = tool.namespace() {
         entry["namespace"] = namespace.listing();
     }
+    if let Some(reach) = tool.reaches_tools() {
+        entry["reachesTools"] = reach.to_json();
+    }
     entry
 }
 
@@ -237,6 +284,11 @@ pub trait AgentTool: Send + Sync {
         None
     }
     fn namespace(&self) -> Option<&ToolNamespace> {
+        None
+    }
+
+    /// Additional restriction on nested ToolProgram calls. Never grants tool access.
+    fn reaches_tools(&self) -> Option<&ToolReachability> {
         None
     }
 

@@ -64,8 +64,10 @@ impl AgentHarness {
         };
         child.is_current()
             && snapshot.effective.contains(&child.schema().name)
-            && snapshot.tools.iter().any(|t| {
-                t.tool.is_codemode_entry() && snapshot.effective.contains(&t.tool.schema().name)
+            && snapshot.active_codemode().is_some_and(|entry| {
+                entry
+                    .reaches_tools()
+                    .is_none_or(|scope| scope.permits(&child.schema().name))
             })
             && snapshot.tools.iter().any(|t| {
                 t.tool.codemode_only()
@@ -76,6 +78,14 @@ impl AgentHarness {
 }
 
 impl ToolRegistrySnapshot {
+    fn active_codemode(&self) -> Option<&dyn AgentTool> {
+        self.tools.iter().map(|t| t.tool.as_ref()).find(|tool| {
+            tool.is_codemode_entry()
+                && tool.is_current()
+                && self.effective.contains(&tool.schema().name)
+        })
+    }
+
     /// Show inactive entries without offering hidden or retired registrations.
     pub fn selectable_names(&self) -> Vec<&str> {
         self.loadout
@@ -99,10 +109,7 @@ impl ToolRegistrySnapshot {
 
     /// Optional metadata for trusted controllers. Keep schemas out of routine picker responses.
     pub fn catalog(&self, live_only: bool, schemas: bool) -> Value {
-        let code_enabled = self
-            .tools
-            .iter()
-            .any(|t| t.tool.is_codemode_entry() && self.effective.contains(&t.tool.schema().name));
+        let code_entry = self.active_codemode();
         let search_enabled = self.tools.iter().any(|t| {
             t.tool.tool_source() == "search" && self.effective.contains(&t.tool.schema().name)
         });
@@ -125,7 +132,8 @@ impl ToolRegistrySnapshot {
                         "active": active,
                         "defaultActive": !t.tool.hidden() && t.tool.default_active(),
                         "exposure": t.tool.exposure(),
-                        "codeModeCallable": active && t.tool.codemode_only() && code_enabled && t.tool.is_current(),
+                        "codeModeCallable": active && t.tool.codemode_only() && t.tool.is_current()
+                            && code_entry.is_some_and(|entry| entry.reaches_tools().is_none_or(|scope| scope.permits(&schema.name))),
                         "searchable": active && deferred(t) && search_enabled,
                     });
                     if meta.is_some() {
@@ -142,6 +150,9 @@ impl ToolRegistrySnapshot {
                     }
                     if let Some(namespace) = t.tool.namespace() {
                         item["namespace"] = namespace.listing();
+                    }
+                    if let Some(reach) = t.tool.reaches_tools() {
+                        item["reachesTools"] = reach.to_json();
                     }
                     if schemas {
                         item["parameters"] = schema.parameters.as_value().clone();

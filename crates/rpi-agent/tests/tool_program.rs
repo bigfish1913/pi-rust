@@ -2443,7 +2443,7 @@ async fn content_parts_count_and_duplicate_expansion_budget() {
 
 /// A named tool alone is not a program binding. The host decides which
 /// registration is entitled to the extra catalog.
-struct CodeEntry(Program);
+struct CodeEntry(Program, Option<rpi_agent::ToolReachability>);
 #[async_trait::async_trait]
 impl AgentTool for CodeEntry {
     fn schema(&self) -> &Tool {
@@ -2454,6 +2454,9 @@ impl AgentTool for CodeEntry {
     }
     fn execution_mode(&self) -> ToolExecutionMode {
         ToolExecutionMode::Sequential
+    }
+    fn reaches_tools(&self) -> Option<&rpi_agent::ToolReachability> {
+        self.1.as_ref()
     }
     fn is_codemode_entry(&self) -> bool {
         true
@@ -2572,8 +2575,8 @@ async fn code_only_tools_require_the_recognized_root_and_each_childs_approval() 
     );
     run_tools(
         vec![
-            Arc::new(CodeEntry(parent)),
-            Arc::new(CodeEntry(program("other", blocked))),
+            Arc::new(CodeEntry(parent, None)),
+            Arc::new(CodeEntry(program("other", blocked), None)),
             effect,
         ],
         cfg,
@@ -2581,6 +2584,84 @@ async fn code_only_tools_require_the_recognized_root_and_each_childs_approval() 
     .await;
     assert_eq!(approvals.load(Ordering::SeqCst), 2);
     assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn nested_programs_can_only_narrow_their_ancestors_scope() {
+    use rpi_agent::ToolReachability::{All, Names};
+    for (root, child, allowed) in [
+        (Names(vec!["bridge".into()]), None, false),
+        (Names(vec!["bridge".into()]), Some(All), false),
+        (
+            Names(vec!["bridge".into()]),
+            Some(Names(vec!["effect".into()])),
+            false,
+        ),
+        (All, Some(Names(vec![])), false),
+        (
+            Names(vec!["bridge".into(), "effect".into()]),
+            Some(Names(vec!["effect".into()])),
+            true,
+        ),
+    ] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let entry = |name, reach, body: Body| -> Arc<dyn AgentTool> {
+            Arc::new(CodeEntry(
+                Program {
+                    schema: schema(name),
+                    mode: ToolExecutionMode::Sequential,
+                    body,
+                },
+                reach,
+            ))
+        };
+        let expected = child.as_ref().map(|c| c.to_json());
+        let outer = entry(
+            "codemode",
+            Some(root),
+            Arc::new(move |p| {
+                let expected = expected.clone();
+                Box::pin(async move {
+                    let page = p.handle(json!({"op":"list"})).await.unwrap();
+                    assert_eq!(page["tools"][0]["name"], "bridge");
+                    assert_eq!(page["tools"][0].get("reachesTools"), expected.as_ref());
+                    let reply = p
+                        .handle(json!({"op":"start","name":"bridge","arguments":{"value":"ok"}}))
+                        .await
+                        .unwrap();
+                    assert_eq!(poll(&p, &reply["requestId"]).await["isError"], false);
+                })
+            }),
+        );
+        let bridge = entry(
+            "bridge",
+            child,
+            Arc::new(move |p| {
+                Box::pin(async move {
+                    assert_eq!(p.active_tool_names().contains(&"effect".into()), allowed);
+                    let list = p.handle(json!({"op":"list"})).await.unwrap();
+                    assert_eq!(
+                        list["tools"].as_array().unwrap().len(),
+                        usize::from(allowed)
+                    );
+                    if allowed {
+                        let id = start(&p).await;
+                        assert_eq!(poll(&p, &id).await["isError"], false);
+                    } else {
+                        assert!(start_result(&p).await.is_err());
+                    }
+                })
+            }),
+        );
+        let effect = Arc::new(Effect {
+            schema: schema("effect"),
+            count: count.clone(),
+            delay: 0,
+            sequential: true,
+        });
+        run_tools(vec![outer, bridge, effect], common::base_config()).await;
+        assert_eq!(count.load(Ordering::SeqCst), usize::from(allowed));
+    }
 }
 
 #[tokio::test]
@@ -2659,9 +2740,42 @@ async fn namespace_queries_and_nested_calls_use_the_same_visible_tools() {
             })
         }),
     };
+    let restricted = Program {
+        schema: schema("codemode"),
+        mode: ToolExecutionMode::Sequential,
+        body: Arc::new(|p| {
+            Box::pin(async move {
+                let ns = p
+                    .handle(json!({"op":"describe_namespace","name":"shared"}))
+                    .await
+                    .unwrap();
+                assert_eq!(ns["namespace"]["name"], "ns_one");
+                assert!(p
+                    .handle(json!({"op":"describe_namespace","name":"alias_two"}))
+                    .await
+                    .is_err());
+                assert!(p
+                    .handle(json!({"op":"start","name":"two","arguments":{"value":"x"}}))
+                    .await
+                    .is_err());
+            })
+        }),
+    };
     run_tools(
         vec![
-            Arc::new(CodeEntry(parent)),
+            Arc::new(CodeEntry(
+                restricted,
+                Some(rpi_agent::ToolReachability::Names(vec!["one".into()])),
+            )),
+            grouped("one", LiveToolExposure::Direct),
+            grouped("two", LiveToolExposure::CodeMode),
+        ],
+        common::base_config(),
+    )
+    .await;
+    run_tools(
+        vec![
+            Arc::new(CodeEntry(parent, None)),
             grouped("one", LiveToolExposure::Direct),
             grouped("two", LiveToolExposure::CodeMode),
             grouped("model", LiveToolExposure::ModelOnly),

@@ -334,7 +334,7 @@ impl LiveToolTable {
     }
 
     /// A successful replacement has one publication and a fresh admission fence.
-    pub(crate) fn update(&self, owner: u64, token: i32, tool: Tool) -> i32 {
+    pub(crate) fn update(&self, owner: u64, token: i32, mut tool: Tool) -> i32 {
         let bytes = schema_bytes(&tool);
         if bytes > MAX_LIVE_TOOL_SCHEMA_BYTES || !tool.parameters.as_value().is_object() {
             return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
@@ -358,6 +358,17 @@ impl LiveToolTable {
             if old.tool.tool.name != tool.name {
                 return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
             }
+            // Preserve omitted restrictions across schema-only updates. Keep
+            // the stored schema and byte budgets consistent with the contract.
+            let bytes = if let (None, Some(reach)) =
+                (&contract.reaches_tools, &old.tool.contract.reaches_tools)
+            {
+                tool.parameters.0[rpi_plugin_sdk::TOOL_REACHES_TOOLS_KEY] = reach.to_json();
+                contract.reaches_tools = Some(reach.clone());
+                schema_bytes(&tool)
+            } else {
+                bytes
+            };
             let bytes = bytes + batch::metadata_size(&old.metadata);
             if bytes > MAX_LIVE_TOOL_SCHEMA_BYTES {
                 return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
@@ -1042,6 +1053,53 @@ pub(crate) mod tests {
         assert_eq!(changes.load(Ordering::SeqCst), 2);
         assert!(table.entries().is_empty());
         assert_eq!(table.unregister(7, token), REGISTER_TOOL_LIVE_UNKNOWN_TOKEN);
+    }
+
+    #[test]
+    fn reachability_survives_live_updates_and_malformed_replacements_do_not_publish() {
+        use rpi_agent::AgentTool;
+        use rpi_plugin_sdk::TOOL_REACHES_TOOLS_KEY as KEY;
+        use serde_json::json;
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("anchor")), [7]);
+        let publish = |remove: &[i32], reach: serde_json::Value, params: serde_json::Value| {
+            table.replace_batch(7,json!({"remove":remove,"tools":[{"name":"bridge","description":"bridge","parameters":params,"reachesTools":reach}]}).to_string().as_bytes(),handle())
+        };
+        let first = publish(&[], json!(["read"]), json!({"type":"object"}));
+        assert!(first > 0);
+        let current = table.update(7, first, tool("bridge"));
+        assert!(current > first && !table.admits(first));
+        let adapter = crate::PluginToolAdapter::from_registration(
+            &table.tools()[0],
+            crate::PluginKeepalive::empty(),
+        );
+        assert_eq!(adapter.reaches_tools().unwrap().to_json(), json!(["read"]));
+        assert!(adapter.schema().parameters.as_value().get(KEY).is_none());
+        for invalid in [json!(null), json!(true), json!(["read", "read"])] {
+            assert_eq!(
+                publish(&[current], invalid.clone(), json!({})),
+                REGISTER_TOOL_LIVE_INVALID_SCHEMA
+            );
+            let mut invalid_update = tool("bridge");
+            invalid_update.parameters.0[KEY] = invalid;
+            assert_eq!(
+                table.update(7, current, invalid_update),
+                REGISTER_TOOL_LIVE_INVALID_SCHEMA
+            );
+        }
+        assert_eq!(
+            publish(&[current], json!([]), json!({(KEY):"all"})),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        assert!(table.admits(current));
+        let next = publish(&[current], json!([]), json!({}));
+        assert!(next > current && !table.admits(current));
+        assert!(!table.tools()[0]
+            .contract
+            .reaches_tools
+            .as_ref()
+            .unwrap()
+            .permits("read"));
     }
 
     #[test]

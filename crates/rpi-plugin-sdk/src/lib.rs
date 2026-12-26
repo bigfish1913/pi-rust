@@ -378,6 +378,9 @@ pub const TOOL_OUTPUT_SCHEMA_KEY: &str = "x-rpi-output-schema";
 pub const TOOL_ANNOTATIONS_KEY: &str = "x-rpi-annotations";
 /// Optional data-only call and result presentation for RPC clients.
 pub const TOOL_RENDERER_KEY: &str = "x-rpi-renderer";
+/// Restrict nested ToolProgram calls to an exact array of tool names or `"all"`.
+/// Older hosts may ignore this metadata. It never grants access to a tool.
+pub const TOOL_REACHES_TOOLS_KEY: &str = "x-rpi-reaches-tools";
 /// Host scheduling hint. Accepted values are `sequential` and `parallel`.
 pub const TOOL_EXECUTION_MODE_KEY: &str = "x-rpi-execution-mode";
 /// Boolean registration preference, independent of tool exposure and grants.

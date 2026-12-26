@@ -103,6 +103,7 @@ pub(crate) struct ToolContract {
     pub sampling: Option<rpi_ai::types::ConstrainedSamplingConfig>,
     pub exposure: rpi_agent::agent_tool::LiveToolExposure,
     pub namespace: Option<rpi_agent::agent_tool::ToolNamespace>,
+    pub reaches_tools: Option<rpi_agent::ToolReachability>,
 }
 
 impl ToolContract {
@@ -139,6 +140,10 @@ impl ToolContract {
                 namespace.validate().map_err(|_| invalid())?;
                 Ok(namespace)
             })
+            .transpose()?;
+        let reaches_tools = parameters
+            .get(rpi_plugin_sdk::TOOL_REACHES_TOOLS_KEY)
+            .map(|v| rpi_agent::ToolReachability::from_json(v).ok_or_else(invalid))
             .transpose()?;
         let renderer = parameters
             .get(rpi_plugin_sdk::TOOL_RENDERER_KEY)
@@ -185,6 +190,7 @@ impl ToolContract {
             sampling,
             exposure,
             namespace,
+            reaches_tools,
         })
     }
 }
