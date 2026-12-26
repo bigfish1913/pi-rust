@@ -4,7 +4,7 @@
 //! `rpi_plugin_register` entrypoint (ABI v4). The entrypoint is called exactly
 //! once; a nonzero return is reported via diagnostics.
 //!
-//! [`load_dir`] walks a directory for `.{dll,so,dylib}` files and loads each.
+//! [`load_dir`] discovers libraries by the current platform’s native suffix.
 //! The returned [`LoadedPlugin`]s hold the `libloading::Library` (dropping them
 //! shuts down resources before unloading — keep them alive for the session lifetime).
 
@@ -452,10 +452,7 @@ fn register_library(
 // load_dir
 // ---------------------------------------------------------------------------
 
-/// Platform cdylib extensions.
-const CDYLIB_EXTS: &[&str] = &["dll", "so", "dylib", "pyd"];
-
-/// Load every cdylib in `dir` (non-recursive). Each load failure is logged via
+/// Load every platform cdylib in `dir` (non-recursive). Each load failure is logged via
 /// `diagnostics` and skipped (one bad plugin doesn't abort the rest). Returns
 /// the successfully loaded plugins in directory order.
 ///
@@ -500,12 +497,14 @@ fn scan_dir(dir: &Path, diagnostics: &dyn PluginDiagnostics) -> Vec<PathBuf> {
     }
 }
 
-/// Whether `path`'s extension is a known cdylib extension.
+/// Shared project directories can contain plugins built for multiple hosts.
+/// Only filter discovery. Explicit files still go through the loader and
+/// report diagnostics even when their suffix belongs to another platform.
 fn is_cdylib(path: &Path) -> bool {
-    path.extension()
-        .and_then(OsStr::to_str)
-        .map(|ext| CDYLIB_EXTS.iter().any(|e| e.eq_ignore_ascii_case(ext)))
-        .unwrap_or(false)
+    path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
+        ext.eq_ignore_ascii_case(std::env::consts::DLL_EXTENSION)
+            || (cfg!(windows) && ext.eq_ignore_ascii_case("pyd"))
+    })
 }
 
 /// Convenience: merge a slice of per-plugin [`LoadedPlugin`] registries into one
@@ -2290,13 +2289,43 @@ pub extern "C" fn rpi_plugin_register(api: *const u8) -> i32 {{
     }
 
     #[test]
-    fn is_cdylib_recognizes_extensions() {
-        assert!(is_cdylib(Path::new("foo.dll")));
-        assert!(is_cdylib(Path::new("foo.so")));
-        assert!(is_cdylib(Path::new("foo.dylib")));
-        assert!(is_cdylib(Path::new("FOO.DLL")));
-        assert!(!is_cdylib(Path::new("foo.md")));
+    fn discovery_only_matches_host_libraries() {
+        let native = std::env::consts::DLL_EXTENSION;
+        for ext in ["dll", "dylib", "so", "pyd", "md", "dll.next"] {
+            let expected = ext == native || (cfg!(windows) && ext == "pyd");
+            for name in [ext.to_owned(), ext.to_ascii_uppercase()] {
+                assert_eq!(
+                    is_cdylib(Path::new(&format!("plugin.{name}"))),
+                    expected,
+                    "{name}"
+                );
+            }
+        }
         assert!(!is_cdylib(Path::new("foo")));
+    }
+
+    #[test]
+    fn mixed_platform_scan_skips_foreign_files_but_keeps_requested_diagnostics() {
+        let temp = tempfile::tempdir().unwrap();
+        let native = format!("broken{}", std::env::consts::DLL_SUFFIX);
+        let foreign = if cfg!(windows) {
+            "other.dylib"
+        } else {
+            "other.dll"
+        };
+        let explicit = temp.path().join(foreign);
+        fs::write(&explicit, b"foreign fixture").unwrap();
+        fs::write(temp.path().join(&native), b"bad native fixture").unwrap();
+        let diag = Arc::new(CapturingDiag::default());
+        let dirs = [temp.path().to_owned()];
+        let _ = load_session(&dirs, diag.clone(), None);
+        let warnings = std::mem::take(&mut *diag.warns.lock().unwrap());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(&native));
+        let _ = load_session_mixed(&dirs, &[explicit], diag.clone(), None);
+        let warnings = diag.warns.lock().unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().any(|warning| warning.contains(foreign)));
     }
 }
 
