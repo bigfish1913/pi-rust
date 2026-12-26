@@ -398,6 +398,31 @@ Tool batches are never replayed by this path. A response with unfinished tool
 calls is left to the ordinary failure and recovery machinery. `none` or a
 non-capacity provider error does not trigger this recovery.
 
+## Generated message editors
+
+`register_message_end` requests permission to read newly generated assistant
+messages and tool results and replace their unsigned text. In the standalone
+CLI, put up to 32 unique canonical absolute library paths in the user agent
+directory's `plugin-generated-edits.json`, for example
+`["/opt/rpi/plugins/libreview.so"]`. Missing or invalid grants disable this
+editor. Remove a path and reload resources to revoke it. Shared Host and sealed
+resource sessions do not activate these grants. Input editing, tool outcomes,
+settlement and read-only `MessageEnd` subscriptions grant no output editing.
+
+The internal `message_end_edit` hook delivers `{"kind":"message_end","message":…}`
+once per finalized message in registration order. Return `{}` to keep it or
+`{"action":"replace","value":…}` with the complete replacement message.
+Each editor sees earlier valid edits. Only the text of unsigned text blocks
+can change. Signatures, tool calls, result identity, errors, block order,
+structured data and accounting are protected. A rejected edit leaves the last
+accepted value intact. Cancellation or a stale registration discards the edit.
+
+Streaming deltas, provider responses and tool execution events retain the
+original data. `MessageEnd`, subsequent requests and session history use the
+accepted text. Treat this as permission to read sensitive output and change
+future model input. It cannot redact data already observed during streaming.
+`scripts/native-message-end-smoke.py` checks this contract with the real CLI.
+
 ## Input message editors
 
 A plugin may register `message_end_input` with

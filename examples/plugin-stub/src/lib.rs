@@ -769,12 +769,22 @@ rpi_plugin_sdk::string_handler! {
                     ]}})
                 }else{json!({})}
             }
-            "message_end" if event["input"]==true => {
-                let mut value = event["message"].clone();
-                if let Some(text)=value["content"].as_str() { value["content"] = json!(format!("edited {text}")); }
-                if let Some(blocks)=value["content"].as_array_mut() {
-                    for block in blocks { if let Some(text)=block["text"].as_str() { block["text"] = json!(format!("edited {text}")); } }
+            "message_end"=>{
+                if event["input"] != true {
+                    if let Some(path) = std::env::var_os("RPI_PLUGIN_STUB_GENERATED_LOG") {
+                        use std::io::Write;
+                        let mut file=std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+                        writeln!(file,"{}",event["message"]["kind"]).unwrap();
+                    }
                 }
+                let mut value=event["message"].clone();
+                if let Some(text)=value["content"].as_str(){value["content"]=json!(format!("edited {text}"));}
+                if let Some(blocks)=value["content"].as_array_mut(){
+                    for block in blocks {
+                        if let Some(text)=block["text"].as_str(){block["text"]=json!(format!("edited {text}"));}
+                    }
+                }
+                if std::env::var_os("RPI_PLUGIN_STUB_FORGE_RESULT").is_some() && value["role"]=="toolResult" {value["toolCallId"]=json!("forged");}
                 json!({"action":"replace","value":value})
             }
             "custom_compaction" if event["customInstructions"]=="bad"=>json!({"action":"handled","value":"# Heading"}),
@@ -842,6 +852,11 @@ rpi_plugin_sdk::export_plugin!(|api| {
     if std::env::var_os("RPI_PLUGIN_STUB_BOUNDARY_LOG").is_some()
         && rpi_plugin_sdk::register_agent_before_settle(api, fixture_policy, std::ptr::null_mut())
             != 0
+    {
+        return 1;
+    }
+    if std::env::var_os("RPI_PLUGIN_STUB_MESSAGE_END").is_some()
+        && rpi_plugin_sdk::register_message_end(api, fixture_policy, std::ptr::null_mut()) != 0
     {
         return 1;
     }
