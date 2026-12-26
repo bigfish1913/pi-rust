@@ -137,6 +137,18 @@ impl ProviderHooks for ExtensionProviderHooks {
         mut event: serde_json::Value,
         signal: tokio_util::sync::CancellationToken,
     ) -> rpi_ai::provider::ProviderHookFuture<'a, Result<Option<serde_json::Value>, String>> {
+        // Decorating an event must never turn a different run's generated
+        // message into one owned by this hook's session.
+        if kind == "message_end_edit"
+            && self.context.as_ref().is_some_and(|context| {
+                context
+                    .session_id
+                    .as_deref()
+                    .is_none_or(|id| event["sessionId"] != id)
+            })
+        {
+            return Box::pin(async { Err("generated editor session mismatch".into()) });
+        }
         self.decorate(&mut event);
         Box::pin(crate::execution_hook::apply(
             self.snapshot.clone(),

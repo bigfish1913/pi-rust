@@ -58,12 +58,12 @@ impl OutcomeGrants {
     }
 }
 
-pub(crate) struct InputEditGrants {
+pub(crate) struct MessageEditGrants {
     owners: Vec<u64>,
     context: ToolCallContext,
 }
 
-impl InputEditGrants {
+impl MessageEditGrants {
     pub(super) fn is_empty(&self) -> bool {
         self.owners.is_empty()
     }
@@ -120,6 +120,16 @@ impl ExtensionSession {
     }
 }
 
+impl RegistrySnapshot {
+    pub(super) fn message_edit_grants(&self, kind: &str) -> Option<&MessageEditGrants> {
+        match kind {
+            "message_end_input" => self.input_edit_grants.get(),
+            "message_end_edit" => self.generated_edit_grants.get(),
+            _ => None,
+        }
+    }
+}
+
 impl ExtensionSession {
     /// Bind the separate user-approved input-edit policy to this plugin generation.
     pub fn activate_input_edits(
@@ -130,37 +140,71 @@ impl ExtensionSession {
         let Some(snapshot) = self.snapshot() else {
             return Ok(());
         };
-        if grants.len() > 128 {
-            return Err("too many input edit grants".into());
-        }
-        let mut seen = HashSet::new();
-        let mut owners = Vec::new();
-        for grant in grants {
-            if !grant.is_absolute() {
-                return Err("input edit plugin path must be absolute".into());
-            }
-            let plugin = crate::grant_path::identity(grant);
-            if !seen.insert(plugin.clone()) {
-                return Err("duplicate input edit grant".into());
-            }
-            if let Some(owner) = self.registered_plugins().find_map(|(path, bridge)| {
-                (crate::grant_path::identity(path) == plugin)
-                    .then(|| bridge.live_tool_owner())
-                    .flatten()
-            }) {
-                if snapshot
-                    .tool_hooks
-                    .iter()
-                    .any(|h| h.kind == "message_end_input" && h.owner == owner)
-                {
-                    owners.push(owner);
-                }
-            }
-        }
+        let grants = snapshot.resolve_message_editors(
+            "message_end_input",
+            grants,
+            128,
+            self.registered_plugins(),
+            context,
+        )?;
         snapshot
             .input_edit_grants
-            .set(InputEditGrants { owners, context })
+            .set(grants)
             .map_err(|_| "input edit grants already installed".into())
+    }
+
+    /// Only canonical live registrations in the generated-message policy can edit output.
+    pub fn activate_generated_edits(
+        &self,
+        grants: &[PathBuf],
+        context: ToolCallContext,
+    ) -> Result<(), String> {
+        let Some(snapshot) = self.snapshot() else {
+            return Ok(());
+        };
+        let grants = snapshot.resolve_message_editors(
+            "message_end_edit",
+            grants,
+            32,
+            self.routable_plugins(),
+            context,
+        )?;
+        snapshot
+            .generated_edit_grants
+            .set(grants)
+            .map_err(|_| "generated edit grants already installed".into())
+    }
+}
+
+impl RegistrySnapshot {
+    fn resolve_message_editors<'a>(
+        &self,
+        kind: &str,
+        paths: &[PathBuf],
+        limit: usize,
+        plugins: impl Iterator<Item = (&'a std::path::Path, &'a std::sync::Arc<crate::ActionBridge>)>,
+        context: ToolCallContext,
+    ) -> Result<MessageEditGrants, String> {
+        let mut seen = HashSet::new();
+        if paths.len() > limit
+            || paths
+                .iter()
+                .any(|p| !p.is_absolute() || !seen.insert(crate::grant_path::identity(p)))
+        {
+            return Err(format!(
+                "expected up to {limit} unique absolute plugin paths"
+            ));
+        }
+        let owners = plugins
+            .filter(|(path, _)| seen.remove(&crate::grant_path::identity(path)))
+            .filter_map(|(_, bridge)| bridge.live_tool_owner())
+            .filter(|owner| {
+                self.tool_hooks
+                    .iter()
+                    .any(|h| h.kind == kind && h.owner == *owner)
+            })
+            .collect();
+        Ok(MessageEditGrants { owners, context })
     }
 }
 
@@ -204,24 +248,23 @@ pub(super) fn matches(snapshot: &RegistrySnapshot, kind: &str, event: &Value) ->
                 .iter()
                 .any(|(_, name, _, _)| event["toolName"].as_str() == Some(name.as_str()))
         }),
-        "message_end_input" => snapshot.input_edit_grants.get().is_some_and(|g| {
-            g.owners.iter().any(|owner| {
-                snapshot
-                    .tool_hooks
-                    .iter()
-                    .any(|h| h.kind == kind && h.owner == *owner)
+        "message_end_input" | "message_end_edit" => {
+            snapshot.message_edit_grants(kind).is_some_and(|g| {
+                g.owners.iter().any(|owner| {
+                    snapshot
+                        .tool_hooks
+                        .iter()
+                        .any(|h| h.kind == kind && h.owner == *owner)
+                })
             })
-        }),
+        }
         _ => true,
     }
 }
 
 pub(super) fn binding(snapshot: &RegistrySnapshot, kind: &str) -> Option<(String, u64)> {
-    if kind == "message_end_input" {
-        return snapshot
-            .input_edit_grants
-            .get()
-            .and_then(|g| g.context.event_session());
+    if let Some(grants) = snapshot.message_edit_grants(kind) {
+        return grants.context.event_session();
     }
     snapshot
         .outcome_grants
@@ -237,11 +280,10 @@ pub(super) fn apply(
     mut event: Value,
     binding: Option<(String, u64)>,
 ) -> Result<Option<Value>, String> {
-    if kind == "message_end_input" {
+    if matches!(kind, "message_end_input" | "message_end_edit") {
         let grants = snapshot
-            .input_edit_grants
-            .get()
-            .ok_or("input editing unavailable")?;
+            .message_edit_grants(kind)
+            .ok_or("message editing unavailable")?;
         let current = || {
             !cancel.is_cancelled()
                 && snapshot.is_active()
@@ -252,10 +294,18 @@ pub(super) fn apply(
             .as_ref()
             .is_none_or(|(id, _)| event["sessionId"] != *id)
         {
-            return Err("input editor session mismatch".into());
+            return Err("message editor session mismatch".into());
         }
-        event["kind"] = json!("message_end");
-        event["input"] = json!(true);
+        match (kind, event["message"]["kind"].as_str()) {
+            ("message_end_input", Some("user" | "custom")) => {
+                event["kind"] = json!("message_end");
+                event["input"] = json!(true);
+            }
+            ("message_end_edit", Some("assistant" | "tool_result")) => {
+                event = json!({"kind":"message_end", "message":event["message"].take()});
+            }
+            _ => return Err("message outside editor grant".into()),
+        }
         let mut changed = false;
         for hook in snapshot
             .tool_hooks
@@ -263,26 +313,26 @@ pub(super) fn apply(
             .filter(|h| h.kind == kind && grants.owners.contains(&h.owner))
         {
             if !current() {
-                return Err("input editor retired".into());
+                return Err("message editor retired".into());
             }
             let input = event.to_string();
             if input.len() > 4 * 1024 * 1024 {
                 return Ok(None);
             }
-            match invoke(hook.handler, &input)? {
-                Decision::Continue {} => {}
-                Decision::Replace { value }
+            match invoke(hook.handler, &input) {
+                Err(error) if kind == "message_end_input" => return Err(error),
+                Ok(Decision::Continue {}) => {}
+                Ok(Decision::Replace { value })
                     if rpi_agent::message_end::valid_replacement(&event["message"], &value) =>
                 {
                     event["message"] = value;
                     changed = true;
                 }
-                Decision::Replace { .. } => tracing::warn!("ignored invalid input edit"),
-                _ => tracing::warn!("ignored unsupported input edit response"),
+                _ => tracing::warn!("ignored invalid message edit"),
             }
         }
         if !current() {
-            return Err("input editor retired".into());
+            return Err("message editor retired".into());
         }
         return Ok(changed.then(|| event["message"].take()));
     }
@@ -392,6 +442,78 @@ mod tests {
                 user_data: std::ptr::null_mut(),
             },
         }
+    }
+
+    rpi_plugin_sdk::string_handler! { fn edit(input, out, _data) {
+        let mut event:Value = serde_json::from_str(input).unwrap();
+        if event["kind"] != "message_end" || event.get("input").is_some() || event.get("sessionId").is_some() {return 1;}
+        let text = &mut event["message"]["content"][0]["text"];
+        *text = json!(format!("{}!",text.as_str().unwrap()));
+        i32::from(!out.write(json!({"action":"replace","value":event["message"]}).to_string()))
+    }}
+    rpi_plugin_sdk::string_handler! { fn forge(input,out,_data) {
+        let mut event:Value = serde_json::from_str(input).unwrap();
+        event["message"]["role"] = json!("user");
+        i32::from(!out.write(json!({"action":"replace","value":event["message"]}).to_string()))
+    }}
+
+    #[test]
+    fn generated_edits_require_the_current_registration_session_and_message_kind() {
+        let mut registry = ExtensionRegistry::new();
+        let kind = "message_end_edit";
+        for owner in 1..=4 {
+            let mut hook = registration(kind, owner);
+            hook.handler.handler = if owner == 2 { forge } else { edit };
+            registry.tool_hooks.push(hook);
+        }
+        let snapshot = registry.snapshot();
+        assert!(!snapshot.has_execution_hook(kind));
+        let context = ToolCallContext::new("fixture");
+        context.set_session_id("bound");
+        assert!(snapshot
+            .generated_edit_grants
+            .set(MessageEditGrants {
+                owners: vec![1, 2, 3],
+                context: context.clone()
+            })
+            .is_ok());
+        assert!(snapshot.has_execution_hook(kind));
+        assert!(!snapshot.has_execution_hook("message_end"));
+        assert!(!snapshot.has_execution_hook("message_end_input"));
+        let event = json!({"sessionId":"bound","message":{"kind":"assistant","role":"assistant","content":[{"type":"text","text":"hello"}]}});
+        let token = CancellationToken::new();
+        let generation = context.event_session();
+        let run = |event| apply(&snapshot, &token, kind, event, generation.clone());
+        let result = run(event.clone()).unwrap().unwrap();
+        assert_eq!(result["role"], "assistant");
+        assert_eq!(result["content"][0]["text"], "hello!!");
+        let mut wrong = event.clone();
+        wrong["message"]["kind"] = json!("user");
+        assert!(run(wrong).is_err());
+        let mut other = event.clone();
+        other["sessionId"] = json!("other");
+        assert!(run(other).is_err());
+        context.set_session_id("bound");
+        assert!(run(event.clone()).is_err());
+        token.cancel();
+        assert!(apply(
+            &snapshot,
+            &token,
+            kind,
+            event.clone(),
+            context.event_session()
+        )
+        .is_err());
+        registry.invalidate();
+        assert!(!snapshot.has_execution_hook(kind));
+        assert!(apply(
+            &snapshot,
+            &CancellationToken::new(),
+            kind,
+            event,
+            context.event_session()
+        )
+        .is_err());
     }
 
     #[test]
