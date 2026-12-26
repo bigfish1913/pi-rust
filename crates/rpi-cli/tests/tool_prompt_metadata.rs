@@ -279,13 +279,20 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
                     .set_active_tools(vec!["live_echo".into()])
                     .await
                     .unwrap();
+                // The single registration has no prompt metadata. Selecting only
+                // live_echo must also remove the inactive static echo's hints.
+                let live_only = harness.get_system_prompt().await.unwrap().unwrap();
+                assert!(!live_only.contains(snippet));
+                assert!(!live_only.contains(rule));
+                assert!(!live_only.contains("Echo a live value"));
+                assert!(!live_only.contains("Use live echo carefully"));
                 // Two tools share one Rust callback and receive identical arguments.
                 invoke(&echo, "register_peer").await.unwrap();
                 let peer = wait_for_live(&harness, "live_peer", true).await.unwrap();
                 let (original, other) = tokio::join!(probe_identity(&live), probe_identity(&peer));
                 assert_ne!(original, other);
                 assert_eq!(probe_identity(&echo).await, None);
-                assert_eq!(harness.get_system_prompt().await.unwrap().unwrap(), prompt);
+                assert_eq!(harness.get_system_prompt().await.unwrap().unwrap(), live_only);
                 invoke(&echo, "reject_update").await.unwrap();
                 assert_eq!(probe_identity(&live).await, original);
                 invoke(&echo, "update").await.unwrap();
