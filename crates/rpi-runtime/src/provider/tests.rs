@@ -649,6 +649,36 @@ fn thinking_suffix_in_model() {
 }
 
 #[test]
+fn declared_effort_fallback_warns_for_defaults_and_explicit_requests() {
+    let _env = TestEnv::new();
+    std::fs::write(
+        config::models_path().unwrap(),
+        r#"{"providers":{"gateway":{"api":"openai-responses","apiKey":"fixture","models":[
+            {"id":"limited","reasoning":true,"supportedThinkingLevels":["max"]},
+            {"id":"standard","reasoning":true,"supportedThinkingLevels":["medium","max"]}
+        ]}}}"#,
+    )
+    .unwrap();
+    for requested in [None, Some(ThinkingLevel::Medium)] {
+        let resolved = resolve(None, Some("gateway/limited"), requested, None, None).unwrap();
+        assert_eq!(resolved.selection().effective_thinking, ThinkingLevel::Max);
+        assert_eq!(resolved.compat_warnings.len(), 1);
+        let warning = &resolved.compat_warnings[0];
+        for expected in ["supportedThinkingLevels", "medium", "max"] {
+            assert!(warning.contains(expected));
+        }
+    }
+    for id in [
+        "gateway/limited:max",
+        "gateway/standard",
+        "gateway/standard:max",
+    ] {
+        let resolved = resolve(None, Some(id), None, None, None).unwrap();
+        assert!(resolved.compat_warnings.is_empty());
+    }
+}
+
+#[test]
 fn runtime_resolves_declared_native_thinking_suffix_and_keeps_catalog_order() {
     let _env = TestEnv::new();
     std::fs::write(

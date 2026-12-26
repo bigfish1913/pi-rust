@@ -118,7 +118,7 @@ pub struct ReadTool {
 
 impl ReadTool {
     fn schema() -> Tool {
-        let params = schemars::schema_for!(ReadInput);
+        let params = super::coding_parameters::<ReadInput>();
         Tool {
             name: "read".to_string(),
             description: format!(
@@ -128,8 +128,10 @@ impl ReadTool {
                  the full file, continue with offset until complete.",
                 kb = DEFAULT_MAX_BYTES / 1024
             ),
-            parameters: rpi_ai::types::Schema::new(serde_json::to_value(params).unwrap_or_default()),
-            constrained_sampling: Some(ConstrainedSamplingConfig::JsonSchema { strict: ConstrainedStrictness::Prefer }),
+            parameters: rpi_ai::types::Schema::new(params),
+            constrained_sampling: Some(ConstrainedSamplingConfig::JsonSchema {
+                strict: ConstrainedStrictness::Prefer,
+            }),
         }
     }
 }
