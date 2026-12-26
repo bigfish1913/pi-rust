@@ -146,6 +146,8 @@ fn highlighted(text: &str, spec: &ExtensionPanel) -> String {
         let color = match highlight.color {
             PanelHighlightColor::Warning => colors.warning,
             PanelHighlightColor::Error => colors.error,
+            // Hex colors are for external rpi-tui frontends; keep built-in panels dim.
+            PanelHighlightColor::Rgb(..) => colors.dim,
         };
         result.push_str(&color.fg(&highlight.text));
         rest = &rest[at + highlight.text.len()..];
