@@ -257,6 +257,13 @@ the metadata catalog. These are separate from provider input parameters.
 A ToolProgram list includes nonempty guidelines only for tools visible to
 that invocation. Namespace instructions still require an explicit lookup.
 
+For each provider request the CLI builds its default tool descriptions and
+rules from the tools declared on that request. A deferred tool contributes
+hints only after discovery in the current run. The skill list requires a
+visible `read` tool. Reload replaces the generated prompt and its resources
+for subsequent runs. Explicit system prompts, appended text and project
+instructions retain their original content. Request hooks still run afterward.
+
 ### Editing the active selection
 
 RPC `get_available_tools` returns `selectableTools`, `effectiveActiveTools`,

@@ -142,6 +142,12 @@ impl AgentEvent {
 ///   Order is preserved because `try_emit` is only ever called from within a
 ///   single tool's `execute`, and `emit` is awaited between tool phases.
 pub trait AgentEmitter: Send + Sync {
+    /// Render host-generated instructions for this request's visible tools.
+    /// Return `None` to keep the context's prompt unchanged.
+    fn project_tool_prompt(&self, _tools: &[rpi_ai::types::Tool]) -> Option<String> {
+        None
+    }
+
     /// Optional native child observation; ordinary emitters remain unchanged.
     fn tool_program_observer(
         &self,

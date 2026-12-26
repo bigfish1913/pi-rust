@@ -260,6 +260,26 @@ Current working directory: {cwd}"
     )
 }
 
+/// Keep only the generated prefix replaceable. Explicit prompts never opt in,
+/// and appended instructions and project files remain byte-for-byte intact.
+fn tool_prompt_generator(
+    sources: &PromptSources,
+    composed: &str,
+    cwd: &str,
+    replayed: bool,
+    metadata: BTreeMap<String, ToolPromptMetadata>,
+) -> Option<rpi_harness::agent_harness::ToolPromptGenerator> {
+    if !sources.generated {
+        return None;
+    }
+    let suffix = composed.strip_prefix(sources.base.trim())?.to_owned();
+    let cwd = cwd.to_owned();
+    Some(Arc::new(move |names| {
+        let base = default_system_prompt_with_tool_prompts(&cwd, replayed, names, &metadata);
+        format!("{}{suffix}", base.trim())
+    }))
+}
+
 /// Take metadata from the same winning extension definitions used for tool
 /// merging, including empty metadata for overrides. Called on startup/reload.
 fn extension_tool_prompt_metadata(
@@ -1332,6 +1352,13 @@ pub async fn build_prepared(
     }
 
     let system_prompt = prompt_sources.compose(&context_block);
+    let prompt_generator = tool_prompt_generator(
+        &prompt_sources,
+        &system_prompt,
+        &cwd_str,
+        prior_reasoning_replayed,
+        prompt_metadata,
+    );
 
     // ---- Debug: dump the resolved system-prompt sections (verification) ----
     // A verification affordance for Part-A resource discovery: prints the
@@ -1622,7 +1649,9 @@ pub async fn build_prepared(
         None => AgentHarness::create(options).await,
     }
     .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
-    harness.enable_live_prompts(prompt_sources.generated);
+    harness
+        .set_tool_prompt_generator(prompt_generator)
+        .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
     harness
         .set_follow_tool_registry(resource_selection.is_none())
         .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
@@ -2972,6 +3001,13 @@ where
     );
     prompt_sources.record_context_files(&context_files);
     let system_prompt = prompt_sources.compose(&context_block);
+    let prompt_generator = tool_prompt_generator(
+        &prompt_sources,
+        &system_prompt,
+        &cwd_str,
+        prior_reasoning_replayed,
+        prompt_metadata,
+    );
 
     // ---- Rebuild the emitter (TeeEmitter over fresh ExtensionEmitter) ----
     let emitter: Arc<dyn rpi_agent::AgentEmitter> = match extension_session.snapshot_arc() {
@@ -2996,7 +3032,6 @@ where
             Some(prompt_templates.clone())
         },
     };
-    let _ = harness.set_resources(resources).await;
     let _ = harness.set_agent_emitter(Some(emitter)).await;
     let _ = harness
         .set_models(build_models_with_extensions_for_reload(
@@ -3035,12 +3070,14 @@ where
     }
 
     if let Err(error) = harness
-        .set_tools_and_prompt_with_continuations(
+        .install_tool_prompt(
             tools,
             reload_selection.active,
             Some(system_prompt),
             prompt_sources.generated,
             &reload_selection.continue_live_selections,
+            prompt_generator,
+            Some(resources),
         )
         .await
     {
