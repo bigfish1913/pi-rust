@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 mod tool_hooks;
 pub use tool_hooks::ToolOutcomeGrant;
-pub(crate) use tool_hooks::{BoundaryGrants, InputEditGrants, OutcomeGrants, ToolHook};
+pub(crate) use tool_hooks::{BoundaryGrants, MessageEditGrants, OutcomeGrants, ToolHook};
 
 fn source_name(kind: &str) -> Option<&str> {
     kind.strip_prefix("context_source:").filter(|s| {
@@ -37,7 +37,11 @@ pub(crate) extern "C" fn register(
         let kind = unsafe { kind.as_str() };
         if matches!(
             kind,
-            "prepare_arguments" | "tool_outcome" | "message_end_input" | "agent_before_settle"
+            "prepare_arguments"
+                | "tool_outcome"
+                | "message_end_input"
+                | "message_end_edit"
+                | "agent_before_settle"
         ) {
             return tool_hooks::register(
                 kind,
@@ -109,7 +113,12 @@ impl RegistrySnapshot {
                         .get()
                         .is_some_and(BoundaryGrants::active)
             }
-            "message_end_input" => self.input_edit_grants.get().is_some_and(|g| !g.is_empty()),
+            "message_end_input" | "message_end_edit" => {
+                self.is_active()
+                    && self
+                        .message_edit_grants(kind)
+                        .is_some_and(|g| !g.is_empty())
+            }
             _ => self
                 .execution_hooks
                 .iter()
@@ -197,7 +206,7 @@ pub(crate) async fn apply(
         }
         if matches!(
             kind,
-            "prepare_arguments" | "tool_outcome" | "message_end_input"
+            "prepare_arguments" | "tool_outcome" | "message_end_input" | "message_end_edit"
         ) {
             return tool_hooks::apply(&snapshot, &worker_cancel, kind, event, binding);
         }
