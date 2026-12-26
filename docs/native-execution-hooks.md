@@ -244,6 +244,45 @@ accepts either the group name or an alias.
 Run `python3 scripts/native-exposure-smoke.py <rpi> <plugin-stub> --codemode <codemode>`
 to check static and live registrations with a local model fixture.
 
+### Waiting for a live namespace
+
+A plugin with live tool registration can announce an asynchronous discovery
+attempt. Call these optional SDK helpers from the owning registration handle.
+
+| Action | Helper | Result |
+| --- | --- | --- |
+| 36 | `register_pending_namespace(api, &namespace)` | A fresh `generation` and `connecting` status |
+| 37 | `settle_pending_namespace(api, name, generation, status, None)` | One `ready` or `failed` settlement for that attempt |
+| 38 | `get_pending_namespaces(api)` | Connecting entries owned by this registration |
+
+Keep the generation with the attempt. Publish the tools through the existing
+live registration API with matching namespace metadata and names of the form
+`<namespace>__<tool>`, then settle as `ready`. Settle as `failed` on an error.
+The host rejects duplicate, stale and foreign settlements and discards diagnostics.
+The C ABI layout is unchanged. Older hosts return status 2 for unknown actions.
+Rust callers matching `RuntimeActionId` exhaustively must handle the three new variants.
+
+A recognized top-level CodeMode tool following the live registry can see
+`pendingNamespaces` in its ToolProgram `list` response for namespaces missing
+when the invocation started. Listings omit instructions, owner IDs and tokens.
+Explicit selections, sealed or reviewed resources, child runs, nested programs
+and CodeMode registrations with a restricted tool list keep a fixed catalog.
+
+```json
+{"op":"wait_namespace","name":"mcp__demo","generation":1,"timeoutMs":2000}
+```
+
+Use the canonical name and generation from the listing. The timeout is 1–5000 ms
+and defaults to 2000 ms. All waits on the invocation share a five-second deadline
+starting at the first wait. The response status is `ready`, `failed`, `retired`
+or `timeout`. Cancellation stops the wait. A reconnect requires a new invocation.
+
+After `ready`, refresh `list` and use `describe_namespace` for an unambiguous
+name or alias. Waiting starts no tool. Only active, default-enabled direct or
+CodeMode tools with matching owner and publication tokens may join the current
+invocation. Existing names keep their original bindings. Normal validation,
+approval, execution checkpoints, image handling and cancellation still apply.
+
 ### Scheduling and prompt metadata
 
 Set `x-rpi-execution-mode` in a static or single live tool's parameter schema,

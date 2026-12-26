@@ -11,6 +11,8 @@ use tokio_util::sync::CancellationToken;
 use crate::{agent_harness::AgentHarness, settle::SettleState};
 
 pub(crate) struct ToolExecutionBarrier {
+    /// Late publications must still belong to the original session at execution.
+    pub(crate) late_binding: Option<String>,
     pub(crate) tool: Arc<dyn AgentTool>,
     pub(crate) harness: AgentHarness,
     pub(crate) settle: Arc<SettleState>,
@@ -67,6 +69,27 @@ impl AgentTool for ToolExecutionBarrier {
     }
     fn is_current(&self) -> bool {
         self.tool.is_current()
+            && self.late_binding.as_ref().is_none_or(|binding| {
+                self.harness.session().binding_id() == *binding
+                    && self.harness.tool_registry_snapshot().is_ok_and(|snapshot| {
+                        snapshot.follows_registry
+                            && snapshot.effective.contains(&self.tool.schema().name)
+                            && snapshot.tools.iter().any(|t| {
+                                t.tool.is_codemode_entry()
+                                    && snapshot.effective.contains(&t.tool.schema().name)
+                            })
+                            && snapshot.tools.iter().any(|t| {
+                                t.tool.live_registration_token()
+                                    == self.tool.live_registration_token()
+                                    && t.tool.live_registration_owner()
+                                        == self.tool.live_registration_owner()
+                                    && t.tool.schema().name == self.tool.schema().name
+                            })
+                    })
+            })
+    }
+    fn live_registration_token(&self) -> Option<i32> {
+        self.tool.live_registration_token()
     }
     fn live_registration_owner(&self) -> Option<u64> {
         self.tool.live_registration_owner()
@@ -89,6 +112,51 @@ impl AgentTool for ToolExecutionBarrier {
     ) -> Result<AgentToolResult, AgentError> {
         if signal.is_cancelled() || self.signal.is_cancelled() {
             return Err(AgentError::Abort);
+        }
+        if self.tool.is_codemode_entry()
+            && !rpi_agent::tool_execution_scope::is_child_execution()
+            && self
+                .harness
+                .tool_registry_snapshot()
+                .is_ok_and(|s| s.follows_registry)
+        {
+            if let Some(program) = rpi_agent::tool_program::current() {
+                let harness = self.harness.clone();
+                let settle = self.settle.clone();
+                let write_error = self.write_error.clone();
+                let run_signal = self.signal.clone();
+                let binding = harness.session().binding_id();
+                program.bind_live_catalog(Arc::new(move || {
+                    let snapshot = harness.tool_registry_snapshot().ok()?;
+                    if !snapshot.follows_registry
+                        || run_signal.is_cancelled()
+                        || harness.session().binding_id() != binding
+                    {
+                        return None;
+                    }
+                    Some(
+                        snapshot
+                            .tools
+                            .into_iter()
+                            .filter(|t| {
+                                t.tool.live_registration_token().is_some()
+                                    && t.tool.default_active()
+                                    && snapshot.effective.contains(&t.tool.schema().name)
+                            })
+                            .map(|t| {
+                                Arc::new(ToolExecutionBarrier {
+                                    late_binding: Some(binding.clone()),
+                                    tool: crate::image_tool::wrap(t.tool),
+                                    harness: harness.clone(),
+                                    settle: settle.clone(),
+                                    write_error: write_error.clone(),
+                                    signal: run_signal.clone(),
+                                }) as Arc<dyn AgentTool>
+                            })
+                            .collect(),
+                    )
+                }));
+            }
         }
         let parent = rpi_agent::tool_program::nested_parent();
         if parent.is_some()
@@ -150,14 +218,15 @@ impl AgentTool for ToolExecutionBarrier {
         }
         // A user can disable either binding while an approval or checkpoint is pending.
         // Recheck both right before the native effect without widening the run snapshot.
-        let result =
-            if self.tool.codemode_only() && !self.harness.codemode_admits(self.tool.as_ref()) {
-                Err(AgentError::tool("CodeMode access was withdrawn"))
-            } else {
-                self.tool
-                    .execute(tool_call_id, params, signal, on_update)
-                    .await
-            };
+        let result = if (self.late_binding.is_some() && !self.is_current())
+            || (self.tool.codemode_only() && !self.harness.codemode_admits(self.tool.as_ref()))
+        {
+            Err(AgentError::tool("CodeMode access was withdrawn"))
+        } else {
+            self.tool
+                .execute(tool_call_id, params, signal, on_update)
+                .await
+        };
         if let Some(parent) = parent {
             if let Err(error) = self.harness.append_custom_entry("rpi.tool_program.finished.v1", Some(serde_json::json!({"rootToolCallId":parent.root_id,"parentToolCallId":parent.parent_id,"requestId":tool_call_id,"isError":result.is_err()}))).await {
                 self.signal.cancel();

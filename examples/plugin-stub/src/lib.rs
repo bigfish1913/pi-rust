@@ -821,6 +821,41 @@ rpi_plugin_sdk::string_handler! {
 }
 
 rpi_plugin_sdk::export_plugin!(|api| {
+    if let Some(path) = std::env::var_os("RPI_PLUGIN_STUB_PENDING_LOG") {
+        use rpi_plugin_sdk::{
+            get_pending_namespaces, register_pending_namespace, settle_pending_namespace,
+        };
+        use std::io::Write;
+        let ns =
+            serde_json::json!({"name":"fixture", "aliases":["alias"], "instructions":"private"});
+        let Ok(start) = register_pending_namespace(api, &ns) else {
+            return 1;
+        };
+        let Some(generation) = start["generation"].as_u64() else {
+            return 1;
+        };
+        let Ok(list) = get_pending_namespaces(api) else {
+            return 1;
+        };
+        let Ok(end) =
+            settle_pending_namespace(api, "fixture", generation, "failed", Some("private"))
+        else {
+            return 1;
+        };
+        let Ok(after) = get_pending_namespaces(api) else {
+            return 1;
+        };
+        let trace = serde_json::json!([start, list, end, after]);
+        if std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| writeln!(file, "{trace}"))
+            .is_err()
+        {
+            return 1;
+        }
+    }
     let contract = std::env::var_os("RPI_PLUGIN_STUB_TOOL_CONTRACT").is_some();
     if contract
         && (rpi_plugin_sdk::register_prepare_arguments(api, prepare_echo, std::ptr::null_mut())

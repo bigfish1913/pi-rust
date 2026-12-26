@@ -2671,3 +2671,181 @@ async fn namespace_queries_and_nested_calls_use_the_same_visible_tools() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn waiting_is_bounded_cancellable_and_does_not_follow_reconnects() {
+    use rpi_agent::tool_program::{PendingNamespace, Publication};
+    let body: Body = Arc::new(|p| {
+        Box::pin(async move {
+            let state = Arc::new(Mutex::new(PendingNamespace {
+                owner: 17,
+                generation: 3,
+                namespace: rpi_agent::ToolNamespace {
+                    name: "docs".into(),
+                    ..Default::default()
+                },
+                publication: Publication::Connecting,
+            }));
+            p.bind_live_catalog(Arc::new(|| Some(Vec::new())));
+            let current = state.clone();
+            p.set_pending_namespace_provider(Arc::new(move || {
+                vec![current.lock().unwrap().clone()]
+            }));
+            let wait = |timeout: u64| {
+                p.handle(
+                    json!({"op":"wait_namespace","name":"docs","generation":3,"timeoutMs":timeout}),
+                )
+            };
+            assert_eq!(wait(5).await.unwrap()["status"], "timeout");
+            state.lock().unwrap().publication = Publication::Failed;
+            assert_eq!(wait(500).await.unwrap()["status"], "failed");
+            state.lock().unwrap().generation = 4;
+            assert_eq!(wait(500).await.unwrap()["status"], "retired");
+            {
+                let mut s = state.lock().unwrap();
+                s.generation = 3;
+                s.publication = Publication::Connecting;
+            }
+            let (result, ()) = tokio::join!(wait(5000), async {
+                tokio::task::yield_now().await;
+                p.cancel_all()
+            });
+            assert!(result.is_err());
+        })
+    });
+    run_tools(
+        vec![Arc::new(CodeEntry(Program {
+            schema: schema("codemode"),
+            body,
+            mode: ToolExecutionMode::Sequential,
+        }))],
+        common::base_config(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn pending_namespace_import_pins_the_owner_and_the_exact_tool_token() {
+    use rpi_agent::{
+        tool_program::{PendingNamespace, Publication},
+        ToolNamespace,
+    };
+    struct Published {
+        schema: Tool,
+        group: ToolNamespace,
+        owner: u64,
+        token: i32,
+        effects: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl AgentTool for Published {
+        fn schema(&self) -> &Tool {
+            &self.schema
+        }
+        fn label(&self) -> &str {
+            "published"
+        }
+        fn namespace(&self) -> Option<&ToolNamespace> {
+            Some(&self.group)
+        }
+        fn live_registration_owner(&self) -> Option<u64> {
+            Some(self.owner)
+        }
+        fn live_registration_token(&self) -> Option<i32> {
+            Some(self.token)
+        }
+        async fn execute(
+            &self,
+            _: &str,
+            _: Value,
+            _: CancellationToken,
+            _: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+        ) -> Result<AgentToolResult, AgentError> {
+            self.effects.fetch_add(1, Ordering::SeqCst);
+            Ok(AgentToolResult::text("published"))
+        }
+    }
+    let effects = Arc::new(AtomicUsize::new(0));
+    let calls = effects.clone();
+    let body: Body = Arc::new(move |p| {
+        let calls = calls.clone();
+        Box::pin(async move {
+            let group = ToolNamespace {
+                name: "docs".into(),
+                aliases: vec!["d".into()],
+                instructions: Some("private".into()),
+                ..Default::default()
+            };
+            let state = Arc::new(Mutex::new(vec![PendingNamespace {
+                owner: 7,
+                generation: 1,
+                namespace: group.clone(),
+                publication: Publication::Connecting,
+            }]));
+            let source = state.clone();
+            let counter = calls.clone();
+            let published = move |name, owner, token| -> Arc<dyn AgentTool> {
+                Arc::new(Published {
+                    schema: schema(name),
+                    group: group.clone(),
+                    owner,
+                    token,
+                    effects: counter.clone(),
+                })
+            };
+            p.bind_live_catalog(Arc::new(move || {
+                Some(vec![
+                    published("docs__foreign", 8, 10),
+                    published("docs__replaced", 7, 11),
+                    published("docs__read", 7, 10),
+                ])
+            }));
+            p.set_pending_namespace_provider(Arc::new(move || source.lock().unwrap().clone()));
+            let list = || p.handle(json!({"op":"list"}));
+            let wait = |generation| {
+                p.handle(json!({"op":"wait_namespace","name":"docs","generation":generation}))
+            };
+            let start = |name: &str| {
+                p.handle(json!({"op":"start","name":name,"arguments":{"value":"test"}}))
+            };
+            let page = list().await.unwrap();
+            assert_eq!(page["pendingNamespaces"][0]["generation"], 1);
+            assert!(!page.to_string().contains("private"));
+            assert!(wait(2).await.is_err());
+            assert!(start("docs__read").await.is_err());
+            let mut other = state.lock().unwrap()[0].clone();
+            other.owner = 8;
+            other.generation = 2;
+            state.lock().unwrap().push(other);
+            assert!(list().await.unwrap().get("pendingNamespaces").is_none());
+            assert_eq!(wait(1).await.unwrap()["status"], "retired");
+            state.lock().unwrap().pop();
+            state.lock().unwrap()[0].publication = Publication::Ready(vec![10]);
+            assert_eq!(
+                list().await.unwrap()["pendingNamespaces"][0]["generation"],
+                1
+            );
+            assert_eq!(wait(1).await.unwrap()["status"], "ready");
+            let page = list().await.unwrap();
+            assert!(page.get("pendingNamespaces").is_none());
+            assert_eq!(page["tools"].as_array().unwrap().len(), 1);
+            assert_eq!(page["tools"][0]["name"], "docs__read");
+            assert!(!page.to_string().contains("private"));
+            assert!(start("docs__foreign").await.is_err());
+            assert!(start("docs__replaced").await.is_err());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            let id = start("docs__read").await.unwrap();
+            assert_eq!(poll(&p, &id["requestId"]).await["isError"], false);
+        })
+    });
+    run_tools(
+        vec![Arc::new(CodeEntry(Program {
+            schema: schema("codemode"),
+            body,
+            mode: ToolExecutionMode::Sequential,
+        }))],
+        common::base_config(),
+    )
+    .await;
+    assert_eq!(effects.load(Ordering::SeqCst), 1);
+}

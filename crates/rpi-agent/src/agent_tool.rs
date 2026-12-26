@@ -276,6 +276,11 @@ pub trait AgentTool: Send + Sync {
         self.live_metadata()
             .map_or(&[], |m| m.prompt_guidelines.as_slice())
     }
+    /// Host-only token for the exact live publication. Never expose it in a catalog.
+    fn live_registration_token(&self) -> Option<i32> {
+        None
+    }
+
     fn live_metadata(&self) -> Option<&LiveToolMetadata> {
         None
     }

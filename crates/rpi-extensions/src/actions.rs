@@ -1784,6 +1784,11 @@ async fn dispatch(
         RuntimeActionId::SendMessage => host.send_message(args).await,
         RuntimeActionId::SendUserMessage => host.send_user_message(args).await,
         RuntimeActionId::AppendEntry => host.append_entry(args).await,
+        RuntimeActionId::RegisterPendingNamespace
+        | RuntimeActionId::SettlePendingNamespace
+        | RuntimeActionId::GetPendingNamespaces => {
+            Err("namespace action requires a plugin registration".into())
+        }
         RuntimeActionId::AppendUsage => Err("usage requires a scoped plugin bridge".into()),
         RuntimeActionId::SetSessionName => host.set_session_name(args).await,
         RuntimeActionId::GetActiveTools => host.get_active_tools(args).await,
@@ -1962,6 +1967,12 @@ fn run_action(
     }
 
     // Strictly parse scoped actions before authenticating the invocation.
+    let namespace_action = matches!(
+        action,
+        RuntimeActionId::RegisterPendingNamespace
+            | RuntimeActionId::SettlePendingNamespace
+            | RuntimeActionId::GetPendingNamespaces
+    );
     let scoped_action = matches!(
         action,
         RuntimeActionId::GetSettings
@@ -1969,7 +1980,7 @@ fn run_action(
             | RuntimeActionId::AppendUsage
     );
     let args_str = unsafe { args_json.as_str() };
-    let mut args: serde_json::Value = if scoped_action {
+    let mut args: serde_json::Value = if scoped_action || namespace_action {
         serde_json::from_str(args_str).unwrap_or(serde_json::Value::Null)
     } else if args_str.is_empty() {
         serde_json::Value::Object(serde_json::Map::new())
@@ -1996,7 +2007,15 @@ fn run_action(
     let editor_text = bridge.editor_text.clone();
     let reload_cb = bridge.reload.clone();
     let execution_context = bridge.execution_context.clone();
-    if scoped_action {
+    if namespace_action {
+        // Only a retained registration can publish. An invocation credential
+        // cannot be reused as a registration operation, even on a worker thread.
+        let owner = bridge.live_tool_owner().filter(|_| runtime_key.is_none());
+        let result = owner
+            .ok_or_else(|| "namespace action requires a plugin registration".to_owned())
+            .and_then(|owner| bridge.live_tools.pending_action(owner, action, args));
+        let _ = tx.send(result);
+    } else if scoped_action {
         let authenticated = bridge.invocation.as_ref().is_none_or(|invocation| {
             !invocation.child
                 && (invocation_thread
@@ -2385,7 +2404,10 @@ mod tests {
             Ok(RuntimeActionId::GetCapabilities)
         );
         assert!(
-            (36..=38).all(|id| RuntimeActionId::try_from(id).is_err())
+            // Namespace lifecycle actions have no child roster or stop capability.
+            RuntimeActionId::try_from(36) == Ok(RuntimeActionId::RegisterPendingNamespace)
+                && RuntimeActionId::try_from(37) == Ok(RuntimeActionId::SettlePendingNamespace)
+                && RuntimeActionId::try_from(38) == Ok(RuntimeActionId::GetPendingNamespaces)
                 && RuntimeActionId::try_from(42).is_err(),
             "a new RuntimeActionId was added: re-verify that host-only child-agent control \
              (un-owner-scoped roster/stop) is still unreachable from the plugin ABI"
