@@ -1144,6 +1144,7 @@ impl ExtensionRegistry {
             execution_hooks: self.execution_hooks.clone(),
             tool_hooks: self.tool_hooks.clone(),
             outcome_grants: Default::default(),
+            boundary_grants: Default::default(),
             input_edit_grants: Default::default(),
             tool_result: self.tool_result.clone(),
             autocomplete: self.autocomplete.clone(),
@@ -1324,6 +1325,7 @@ impl ExtensionRegistry {
 pub struct RegistrySnapshot {
     pub(crate) live_commands: Arc<crate::live_commands::Table>,
     pub(crate) outcome_grants: std::sync::OnceLock<crate::execution_hook::OutcomeGrants>,
+    pub(crate) boundary_grants: std::sync::OnceLock<crate::execution_hook::BoundaryGrants>,
     pub(crate) input_edit_grants: std::sync::OnceLock<crate::execution_hook::InputEditGrants>,
     tools: Vec<ExtensionTool>,
     commands: Vec<RegisteredCommand>,

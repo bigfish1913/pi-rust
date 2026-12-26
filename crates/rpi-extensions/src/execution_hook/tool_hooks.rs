@@ -6,6 +6,9 @@ use serde_json::{json, Value};
 use std::{collections::HashSet, path::PathBuf};
 use tokio_util::sync::CancellationToken;
 
+mod boundary;
+pub(crate) use boundary::BoundaryGrants;
+
 #[derive(Clone)]
 pub(crate) struct ToolHook {
     pub kind: String,

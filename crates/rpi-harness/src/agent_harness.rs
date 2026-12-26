@@ -31,6 +31,7 @@
 //! `RunOutcome::Suspended` (the operation stays open until `resume`). All
 //! rejections are `Result<T, HarnessError>`.
 
+mod before_settle;
 mod discovery;
 mod overflow;
 pub use discovery::{search_tool, SEARCH_NAME};
@@ -6333,7 +6334,7 @@ impl AgentHarness {
         // nothing bounds — one observed session ran 112 turns / 867s in a single
         // run (`docs/debugging/llm-repetition-forensics.md` §二). Upstream has no such
         // ceiling either, so this is **off unless** `RPI_MAX_TURNS_PER_RUN=<n>`
-        // asks for it; when off the hook stays `None` and the loop is unchanged.
+        // asks for it. StopRound remains available with the ceiling off.
         let run_budget = Arc::new(Mutex::new(match self.max_turns {
             Some(limit) => crate::run_budget::RunBudget::new(limit),
             None => crate::run_budget::RunBudget::from_env(),
@@ -6343,29 +6344,18 @@ impl AgentHarness {
         // being true ends the run at the turn boundary.
         //
         let stop_round_flag = Arc::clone(&self.stop_round);
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let budget_enabled = run_budget.lock().unwrap().is_enabled();
-        let should_stop_after_turn: Option<rpi_agent::ShouldStopAfterTurn> = if budget_enabled {
-            let budget = Arc::clone(&run_budget);
+        let should_stop_after_turn: Option<rpi_agent::ShouldStopAfterTurn> = {
+            let budget = run_budget.clone();
+            let stopped = stopped.clone();
             Some(Arc::new(
                 move |_ctx: ShouldStopAfterTurnContext<'_>| -> BoxFuture<'static, bool> {
-                    let budget = Arc::clone(&budget);
-                    let flag = Arc::clone(&stop_round_flag);
-                    Box::pin(async move {
-                        // The user's "stop after this round" wins and is
-                        // **one-shot**: consume the flag, or the next prompt
-                        // would stop immediately too.
-                        let requested = flag.swap(false, std::sync::atomic::Ordering::SeqCst);
-                        requested || budget.lock().unwrap().observe_turn().is_some()
-                    })
-                },
-            ))
-        } else {
-            // No turn ceiling, but the hook must still exist — without it
-            // `StopRound` has nowhere to take effect.
-            Some(Arc::new(
-                move |_ctx: ShouldStopAfterTurnContext<'_>| -> BoxFuture<'static, bool> {
-                    let flag = Arc::clone(&stop_round_flag);
-                    Box::pin(async move { flag.swap(false, std::sync::atomic::Ordering::SeqCst) })
+                    let requested = stop_round_flag.swap(false, Ordering::SeqCst);
+                    let stop = requested
+                        || (budget_enabled && budget.lock().unwrap().observe_turn().is_some());
+                    stopped.store(stop, Ordering::SeqCst);
+                    Box::pin(async move { stop })
                 },
             ))
         };
@@ -6715,6 +6705,12 @@ impl AgentHarness {
             self.clone(),
             signal.clone(),
         ));
+        let boundary_hooks = snap.provider_hooks.as_ref().filter(|hooks| {
+            !self.is_child
+                && !self.has_exact_resources()
+                && hooks.has_execution_hook("agent_before_settle")
+        });
+        let mut boundary_continued = false;
         let result = loop {
             // An attempt owns its history. A retry reloads the durable branch
             // below, so retaining a deep copy of these messages is unnecessary.
@@ -6723,7 +6719,7 @@ impl AgentHarness {
                 messages: std::mem::take(&mut agent_context.messages),
                 tools: agent_context.tools.clone(),
             };
-            if retry_attempt > 0 {
+            if retry_attempt > 0 || boundary_continued {
                 if let Some(run) = &discovery {
                     run.restore(&mut attempt_context);
                 }
@@ -6830,6 +6826,55 @@ impl AgentHarness {
                 // so retrying would run them a second time. One attempt only.
                 || from_assistant
             {
+                // A settlement continuation starts from the committed branch.
+                // Keep the attempt indices intact unless a new request will run.
+                if let (Some(hooks), Ok(messages)) = (boundary_hooks, &attempt_result) {
+                    let terminal = messages.last().and_then(AgentMessage::as_assistant);
+                    if let Some(last) = terminal.filter(|m| {
+                        matches!(
+                            m.stop_reason,
+                            StopReason::Stop | StopReason::Error | StopReason::Length
+                        ) && !m.content.iter().any(|b| matches!(b, Content::ToolCall(_)))
+                            && !signal.is_cancelled()
+                            && !stopped.load(Ordering::SeqCst)
+                            && context_write_error.lock().unwrap().is_none()
+                            && summary_rejection.lock().unwrap().is_none()
+                    }) {
+                        let cut = post_compaction_cut
+                            .load(Ordering::Acquire)
+                            .min(messages.len());
+                        self.persist_new_messages(&messages[cut..], cut, &settle_state)
+                            .await?;
+                        settle_state
+                            .release_pending_agent_end(frame_recorder.as_ref())
+                            .await;
+                        let allow_continue = !from_assistant
+                            && !boundary_continued
+                            && last.stop_reason == StopReason::Stop;
+                        let outcome = if last.stop_reason == StopReason::Error {
+                            "error"
+                        } else {
+                            "completed"
+                        };
+                        if let Some(context) = self
+                            .before_settle(
+                                &run_id,
+                                &build_opts,
+                                outcome,
+                                &signal,
+                                allow_continue,
+                                hooks,
+                            )
+                            .await?
+                        {
+                            boundary_continued = true;
+                            settle_state.set_attempt(retry_attempt);
+                            post_compaction_cut.store(0, Ordering::Release);
+                            agent_context.messages = context;
+                            continue;
+                        }
+                    }
+                }
                 break attempt_result;
             }
 

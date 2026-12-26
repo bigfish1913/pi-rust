@@ -444,3 +444,43 @@ leaf and open operation when present. It contributes to session `get_stats`
 without creating a message or sending accounting metadata to the model.
 `scripts/native-usage-smoke.py` checks direct calls and accepts `--codemode`
 for a nested call through a local CodeMode library.
+
+## Pre-settlement drafts
+
+`register_agent_before_settle` registers an optional `agent_before_settle`
+callback using the existing execution hook ABI. This grant exposes the
+projected conversation and pending messages to the library. It also permits
+appending custom data, adding text to model context and requesting one extra
+continuation per run. That continuation can incur model charges and run tools
+under the normal permission and budget checks.
+
+Only grant trusted libraries. In the standalone CLI, put up to 32 unique
+canonical absolute library paths in `plugin-before-settle.json` in the user
+agent directory, for example `["/opt/rpi/plugins/libreview.so"]`. Remove a
+path and reload resources to revoke access. No other grant or project setting
+activates the hook. Shared Host sessions, sealed resource sets and independent
+child runs do not activate it.
+
+After retries and assistant persistence, the host passes `sessionId`, `lane`,
+`runId`, `outcome`, `entries`, `continue` and a `context` preview in registration
+order. `context` contains `contextEntries` with source IDs, `contextMessages`,
+`llmMessages` using the default converter, `pendingMessages` and `canContinue`.
+Each handler sees the projected effects of earlier accepted patches. Return
+`{}` to keep them, or replace the draft list and/or the continuation flag.
+
+```json
+{"action":"replace","value":{"entries":[{"type":"custom","customType":"review.state","data":{"checked":true}},{"type":"custom_message","customType":"review.next","display":true,"content":"Check remaining items."}],"continue":true}}
+```
+
+The host assigns IDs and timestamps. A list accepts up to 32 `custom` or
+`custom_message` drafts. Messages contain nonblank strings or up to 32 unsigned
+text blocks. An invalid draft rejects that handler's entire patch. Host notices,
+images, history edits and compaction records are excluded. Drafts are validated
+before writing. A storage failure can leave a committed prefix. A branch change
+or plugin replacement during the callback invalidates pending drafts.
+
+Only a normally completed assistant turn with runnable new user context may
+continue. A stop request, cancellation, exhausted turn budget, suspended run
+or terminating tool batch prevents continuation. The extra turn can settle
+again, but cannot request a second continuation. The local CLI contract test is
+`scripts/native-before-settle-smoke.py`.
