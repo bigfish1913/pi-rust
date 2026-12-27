@@ -651,16 +651,19 @@ impl ExtensionSession {
                 .filter_map(|plugin| plugin.action_bridge.as_ref())
                 .filter_map(|plugin| plugin.live_tool_owner());
             let mut provider_owners = std::collections::BTreeMap::new();
+            let mut claimed = std::collections::BTreeSet::new();
             for plugin in &keepalive.plugins {
-                let Some(owner) = plugin
+                let owner = plugin
                     .action_bridge
                     .as_ref()
-                    .and_then(|bridge| bridge.live_tool_owner())
-                else {
-                    continue;
-                };
+                    .and_then(|bridge| bridge.live_tool_owner());
                 for id in &plugin.provider_ids {
-                    provider_owners.entry(id.clone()).or_insert(owner);
+                    // Even a library without a live bridge can win absorption.
+                    if claimed.insert(id) {
+                        if let Some(owner) = owner {
+                            provider_owners.insert(id.clone(), owner);
+                        }
+                    }
                 }
             }
             bridge.live_tools().install(&snapshot, owners);

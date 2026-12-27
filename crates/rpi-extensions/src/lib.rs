@@ -141,7 +141,7 @@ mod live_commands;
 mod live_provider_catalog;
 mod live_tools;
 pub use live_commands::{LiveCommand, LiveCommandGrant};
-pub use live_provider_catalog::LiveProviderCatalogTable;
+pub use live_provider_catalog::ProviderCatalogGrant;
 mod loader;
 mod oauth;
 mod prompt_transform;
@@ -733,10 +733,16 @@ extern "C" fn trampoline_update_provider_catalog(
         if provider_id.ptr.is_null() || models_json.ptr.is_null() {
             return rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_INVALID;
         }
+        if provider_id.len > 256 {
+            return rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_INVALID;
+        }
+        if models_json.len > live_provider_catalog::MAX_LIVE_PROVIDER_CATALOG_BYTES {
+            return rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_CAPACITY;
+        }
         let Some(bridge) = ActionBridge::resolve_handle(host_handle as usize) else {
             return rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_UNAVAILABLE;
         };
-        let Some(owner) = bridge.live_tool_owner() else {
+        let Some((owner, _)) = bridge.event_owner() else {
             return rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_UNAVAILABLE;
         };
         // SAFETY: both inputs are borrowed for this synchronous call only.

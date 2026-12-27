@@ -2509,7 +2509,11 @@ mod tests {
             ),
         ])
         .unwrap();
+        table.approve_fixture("live");
         assert_eq!(table.update(1, "live", models.as_bytes()), 0);
+        table
+            .refresh(&crate::actions::runtime_tests::Host::default())
+            .await;
         let provider = PluggableProvider::new(
             record,
             snapshot,

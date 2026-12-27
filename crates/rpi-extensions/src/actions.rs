@@ -892,13 +892,6 @@ pub trait RuntimeActionHost: Send + Sync {
         false
     }
 
-    /// Called after a plugin updates a provider catalog at runtime.
-    async fn extension_provider_catalogs_changed(&self) {
-        if let Err(error) = self.reload_models(serde_json::json!({})).await {
-            tracing::warn!(%error, "live provider catalog refresh failed");
-        }
-    }
-
     /// Registration workers use this synchronous snapshot so shutdown never
     /// waits on a task queued on the very runtime joining the worker.
     fn live_discovery_context(&self, _anchor: &str) -> Option<serde_json::Value> {
@@ -1548,12 +1541,13 @@ impl ActionBridge {
             let _ = tx.try_send(());
         }));
         let host = Arc::downgrade(host);
+        let catalogs = Arc::downgrade(&table);
         runtime.spawn(async move {
             while rx.recv().await.is_some() {
-                let Some(host) = host.upgrade() else {
+                let (Some(host), Some(catalogs)) = (host.upgrade(), catalogs.upgrade()) else {
                     break;
                 };
-                host.extension_provider_catalogs_changed().await;
+                catalogs.refresh(host.as_ref()).await;
             }
         });
         table

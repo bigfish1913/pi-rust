@@ -6,12 +6,34 @@ example after discovering models or credentials change) without unloading
 extensions or invalidating the current session snapshot. Provider
 implementations, auth policy and the extension registry stay unchanged.
 
+## Authorization
+
+The CLI accepts updates only for an explicitly approved library and provider
+pair. Add the following field to the user's agent-home `settings.json` and
+start a new session or run `/reload`. Project settings and plugin declarations
+cannot grant access. Use the canonical absolute path of the loaded library.
+
+```json
+{
+  "liveProviderCatalogs": [
+    {"plugin": "/opt/rpi/libacme.dylib", "provider": "acme"}
+  ]
+}
+```
+
+Only grant this to a trusted library. A published model can select a new
+endpoint for requests using this provider's credentials. The first library
+implementing an ID owns all of its routes. Another library with the same ID
+cannot inherit this approval. The owner needs a static provider declaration
+and a registered implementation for every published API. Each registration
+uses a fresh approval list of up to 128 entries. Remove the entry and reload
+to revoke access. Exact resource sessions do not accept updates.
+
 ## Plugin SDK
 
-Use `rpi_plugin_sdk::update_provider_catalog` after the session has loaded the
-plugin's bridge (for example from a session event or command), not during
-`rpi_plugin_register`. The models JSON is an array in the same shape as
-`declare.providers[].models`.
+Call `rpi_plugin_sdk::update_provider_catalog` after startup from a command or
+session event. Pass a JSON array of complete model objects and keep the active
+model in the list. This example assumes that `acme-large` is the active model.
 
 ```rust
 let models = serde_json::json!([
@@ -38,50 +60,37 @@ slot is appended to the end of `PluginApi`; older hosts return
 
 | Return code | Meaning |
 | --- | --- |
-| `0` | The catalog was accepted and the host refresh was scheduled. |
+| `0` | The host accepted a candidate for asynchronous refresh. |
 | `UPDATE_PROVIDER_CATALOG_UNSUPPORTED` | The host predates the appended ABI slot. |
-| `UPDATE_PROVIDER_CATALOG_INVALID` | Blank or oversized provider id, unparseable models JSON, empty model id, a model whose `provider` differs from `provider_id`, or a model whose `api` is not one of the provider's registered wire API styles. |
+| `UPDATE_PROVIDER_CATALOG_INVALID` | Blank or oversized provider id, unparseable models JSON, empty model id, a model whose `provider` differs from `provider_id`, duplicate API and model ID, request headers, or an unregistered API. |
 | `UPDATE_PROVIDER_CATALOG_UNKNOWN_PROVIDER` | The session has no registered provider with this id. |
 | `UPDATE_PROVIDER_CATALOG_CAPACITY` | More than 2048 models or more than 4 MiB of JSON. |
-| `UPDATE_PROVIDER_CATALOG_UNAVAILABLE` | The plugin binding was disabled, retired, sealed, or another plugin owns the provider id. |
-
-A plugin may only replace catalogs for provider ids its own registration
-registered, and a declaration alone is not enough: the same plugin must have
-registered the provider implementation. A provider id is owned by the first
-plugin that registers it; that plugin may expose several wire-API routes and
-owns the shared catalog, while later plugins cannot add routes for that id. The
-static manifest's auth policy (`requiresAuth`, `apiKeyEnv`) is retained; only
-`models` is replaced.
+| `UPDATE_PROVIDER_CATALOG_UNAVAILABLE` | Missing approval or declaration, disabled or retired binding, sealed session, or an ID owned by another library. |
 
 ## Runtime behavior
 
-The updated catalog is an overlay on the session snapshot. It is visible to
-`PluggableProvider::models()`, auth status and the reload/resolution paths that
-check provider manifests, but `provider_manifest` itself still reports the
-static declaration.
+The host coalesces queued updates for each provider and processes the latest
+list through `ReloadModels`. A zero return code acknowledges scheduling only.
+Check `get_available_models` before selecting a new model. During resolution,
+only the refresh task sees the candidate. Publication retains `requiresAuth`
+and `apiKeyEnv` from the static manifest. The provider and its selected model
+change together. A concurrent model selection wins and triggers re-resolution.
 
-After an accepted update the host triggers `ReloadModels`, which re-resolves
-providers and the authenticated catalog without reloading extensions. In the
-CLI the provider list and the resolved active model are published atomically
-through the harness, so an admitted run sees either the old pair or the new
-pair. A concurrent model switch wins over the refresh and is re-resolved
-against the refreshed catalog; when the refresh no longer resolves the active
-model id, it selects another authenticated model of the same provider instead
-of abandoning the refresh. A resolution failure that still leaves no model
-keeps the previous bindings and catalog intact.
+The active provider, wire API and exact model ID must still resolve. If they
+change, the configuration is invalid, or the host is busy with a reload, the
+previous catalog and bindings stay in place. The plugin can resubmit a corrected
+list after the host becomes available. Existing requests keep their bindings.
 
-The overlay follows plugin ownership. Unloading, reloading or shutting down a
-plugin retires its live catalogs so the next generation does not inherit stale
-models. A retried update from an old binding after retirement returns
-`UPDATE_PROVIDER_CATALOG_UNAVAILABLE`. Exact-resource sessions seal the table
-with live tools, so updates there get the same code.
+`RegistrySnapshot::provider_manifest` returns the static declaration.
+`effective_provider_manifest` includes committed updates for new provider
+adapters, authentication status and model resolution. A full reload retires the
+previous plugin handles and starts with the static catalog. Switch back to a
+statically available model before a full reload if the current model exists
+only in the live catalog.
 
-## Limits and verification
+## Limits
 
-- Provider ids are nonblank and at most 256 bytes; every model id is nonblank.
-- At most 2048 models and 4 MiB of JSON per update.
-- Keep catalogs free of credentials or private request headers.
-- Cover `PluggableProvider::models()`, ownership retirement, sealing, invalid
-  input, the ABI trampoline and the `ReloadModels` refresh when changing the
-  host integration. Existing session snapshots keep serving the old binding
-  until the refresh commits.
+- Provider IDs must be nonblank and at most 256 bytes.
+- Send at most 2048 models and 4 MiB of JSON per call.
+- Use nonblank IDs unique within each API. Every model must name the owning provider.
+- Omit model headers. Keep endpoints and model metadata free of secrets.

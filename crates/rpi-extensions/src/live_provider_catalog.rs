@@ -7,7 +7,81 @@ use rpi_plugin_sdk::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// User approval of a particular library and provider ID for this session.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderCatalogGrant {
+    plugin: std::path::PathBuf,
+    provider: String,
+}
+
+impl crate::ExtensionSession {
+    /// Commit the task's validated proposal before releasing the host's
+    /// refresh permit. Ordinary ReloadModels calls have no proposal.
+    pub fn commit_provider_catalog(&self) {
+        if let Some(bridge) = self.action_bridge() {
+            let _ =
+                CANDIDATE.try_with(|candidate| bridge.live_provider_catalogs().commit(candidate));
+        }
+    }
+
+    /// Resolve user policy against the first implementation retained at load.
+    pub fn activate_provider_catalogs(
+        &self,
+        grants: &[ProviderCatalogGrant],
+    ) -> Result<(), String> {
+        let Some(bridge) = self.action_bridge() else {
+            return Ok(());
+        };
+        let table = bridge.live_provider_catalogs();
+        let mut approved = BTreeSet::new();
+        if grants.len() > 128 {
+            return Err("too many provider catalog grants".into());
+        }
+        let owners = table
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .owners
+            .clone();
+        for grant in grants {
+            if !grant.plugin.is_absolute()
+                || grant.provider.trim().is_empty()
+                || grant.provider.len() > 256
+            {
+                return Err("expected an absolute plugin path and a provider ID".into());
+            }
+            let Some(&owner) = owners.get(&grant.provider) else {
+                continue;
+            };
+            if self.routable_plugins().any(|(path, registration)| {
+                registration.live_tool_owner() == Some(owner)
+                    && crate::grant_path::identity(path)
+                        == crate::grant_path::identity(&grant.plugin)
+            }) {
+                approved.insert(grant.provider.clone());
+            }
+        }
+        table
+            .approved
+            .set(approved)
+            .map_err(|_| "provider catalog policy already installed".into())
+    }
+}
+
+// Only the resolver processing this proposal may see it before publication.
+// A different task, provider, or session keeps its committed view.
+struct Candidate {
+    session: Arc<AtomicBool>,
+    owner: u64,
+    manifest: Arc<ProviderManifest>,
+}
+
+tokio::task_local! {
+    static CANDIDATE: Arc<Candidate>;
+}
 
 /// Maximum models one live provider catalog may publish.
 pub const MAX_LIVE_PROVIDER_MODELS: usize = 2048;
@@ -21,7 +95,8 @@ struct State {
     owners: BTreeMap<String, u64>,
     static_manifests: BTreeMap<String, ProviderManifest>,
     registered_apis: BTreeMap<String, BTreeSet<String>>,
-    entries: BTreeMap<String, (u64, ProviderManifest)>,
+    entries: BTreeMap<String, (u64, Arc<ProviderManifest>)>,
+    pending: BTreeMap<String, (u64, ProviderManifest)>,
 }
 
 /// Shared live overlay for provider manifests. Static manifests stay in the
@@ -30,6 +105,7 @@ struct State {
 pub struct LiveProviderCatalogTable {
     inner: Mutex<State>,
     enabled: AtomicBool,
+    approved: OnceLock<BTreeSet<String>>,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -50,8 +126,10 @@ impl LiveProviderCatalogTable {
                 static_manifests: BTreeMap::new(),
                 registered_apis: BTreeMap::new(),
                 entries: BTreeMap::new(),
+                pending: BTreeMap::new(),
             }),
             enabled: AtomicBool::new(true),
+            approved: OnceLock::new(),
             on_change: Mutex::new(None),
         }
     }
@@ -65,6 +143,7 @@ impl LiveProviderCatalogTable {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.sealed = true;
         inner.entries.clear();
+        inner.pending.clear();
     }
 
     /// Bind the overlay to one session snapshot and provider ownership map.
@@ -75,6 +154,7 @@ impl LiveProviderCatalogTable {
             // sealed session rejects live catalogs. Fail closed like live tools.
             inner.sealed = true;
             inner.entries.clear();
+            inner.pending.clear();
             return;
         }
         inner.static_manifests = snapshot.provider_manifests_map().clone();
@@ -118,14 +198,25 @@ impl LiveProviderCatalogTable {
         if inner.sealed {
             return None;
         }
-        let active = inner
+        let session = inner
             .active
             .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Acquire));
-        if !active {
-            return None;
-        }
-        inner.entries.get(id).map(|(_, manifest)| manifest.clone())
+            .filter(|flag| flag.load(Ordering::Acquire))?;
+        CANDIDATE
+            .try_with(|candidate| {
+                (Arc::ptr_eq(&candidate.session, session)
+                    && candidate.manifest.id == id
+                    && inner.retained.contains(&candidate.owner))
+                .then(|| (*candidate.manifest).clone())
+            })
+            .ok()
+            .flatten()
+            .or_else(|| {
+                inner
+                    .entries
+                    .get(id)
+                    .map(|(_, manifest)| (**manifest).clone())
+            })
     }
 
     pub(crate) fn update(&self, owner: u64, provider_id: &str, bytes: &[u8]) -> i32 {
@@ -144,10 +235,13 @@ impl LiveProviderCatalogTable {
         if models.len() > MAX_LIVE_PROVIDER_MODELS {
             return UPDATE_PROVIDER_CATALOG_CAPACITY;
         }
-        if models
-            .iter()
-            .any(|model| model.id.trim().is_empty() || model.provider != provider_id)
-        {
+        let mut seen = BTreeSet::new();
+        if models.iter().any(|model| {
+            model.id.trim().is_empty()
+                || model.provider != provider_id
+                || !seen.insert((model.api.as_str(), &model.id))
+                || model.headers.is_some()
+        }) {
             return UPDATE_PROVIDER_CATALOG_INVALID;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -167,6 +261,13 @@ impl LiveProviderCatalogTable {
                 UPDATE_PROVIDER_CATALOG_UNKNOWN_PROVIDER
             };
         }
+        if !self
+            .approved
+            .get()
+            .is_some_and(|ids| ids.contains(provider_id))
+        {
+            return UPDATE_PROVIDER_CATALOG_UNAVAILABLE;
+        }
         if models.iter().any(|model| {
             !inner
                 .registered_apis
@@ -175,28 +276,91 @@ impl LiveProviderCatalogTable {
         }) {
             return UPDATE_PROVIDER_CATALOG_INVALID;
         }
-        let mut manifest = inner
-            .static_manifests
-            .get(provider_id)
-            .cloned()
-            .unwrap_or_else(|| ProviderManifest {
-                id: provider_id.to_string(),
-                models: Vec::new(),
-                api_key_env: None,
-                requires_auth: true,
-            });
-        manifest.models = models;
+        let Some(policy) = inner.static_manifests.get(provider_id) else {
+            return UPDATE_PROVIDER_CATALOG_UNAVAILABLE;
+        };
+        let manifest = ProviderManifest {
+            id: provider_id.into(),
+            models,
+            api_key_env: policy.api_key_env.clone(),
+            requires_auth: policy.requires_auth,
+        };
         inner
-            .entries
+            .pending
             .insert(provider_id.to_string(), (owner, manifest));
         drop(inner);
         self.notify();
         0
     }
 
+    /// Coalesce updates per provider. Never hold a registry lock across host
+    /// callbacks. A failed refresh cannot leave an unusable overlay behind.
+    pub(crate) async fn refresh(&self, host: &dyn crate::RuntimeActionHost) {
+        let (session, pending) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(flag) = inner.active.clone() else {
+                return;
+            };
+            (flag, std::mem::take(&mut inner.pending))
+        };
+        for (owner, manifest) in pending.into_values() {
+            if !session.load(Ordering::Acquire) || !self.accepts(owner) {
+                continue;
+            }
+            let candidate = Arc::new(Candidate {
+                session: session.clone(),
+                owner,
+                manifest: Arc::new(manifest),
+            });
+            let result = CANDIDATE
+                .scope(
+                    Arc::clone(&candidate),
+                    host.reload_models(serde_json::json!({})),
+                )
+                .await;
+            if result.is_ok() {
+                // Hosts without a separate publication permit commit on return.
+                self.commit(&candidate);
+            } else {
+                tracing::warn!("live provider catalog refresh rejected, keeping previous catalog");
+            }
+        }
+    }
+
+    fn commit(&self, candidate: &Candidate) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.sealed
+            && candidate.session.load(Ordering::Acquire)
+            && inner
+                .active
+                .as_ref()
+                .is_some_and(|flag| Arc::ptr_eq(flag, &candidate.session))
+            && inner.retained.contains(&candidate.owner)
+            && inner.owners.get(&candidate.manifest.id) == Some(&candidate.owner)
+        {
+            inner.entries.insert(
+                candidate.manifest.id.clone(),
+                (candidate.owner, Arc::clone(&candidate.manifest)),
+            );
+        }
+    }
+
+    fn accepts(&self, owner: u64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !inner.sealed && inner.retained.contains(&owner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn approve_fixture(&self, id: &str) {
+        self.approved.set(BTreeSet::from([id.to_string()])).unwrap();
+    }
+
     pub(crate) fn retire_owner(&self, owner: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.retained.remove(&owner);
+        inner
+            .pending
+            .retain(|_, (entry_owner, _)| *entry_owner != owner);
         inner
             .entries
             .retain(|_, (entry_owner, _)| *entry_owner != owner);
@@ -246,15 +410,20 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn live_catalog_overlays_one_owned_provider_and_retires_with_owner() {
+    #[tokio::test]
+    async fn live_catalog_overlays_one_owned_provider_and_retires_with_owner() {
         let snapshot = snapshot();
         let table = Arc::new(LiveProviderCatalogTable::new());
+        table.approve_fixture("acme");
         snapshot.attach_live_provider_catalogs(table.clone());
         let owners = BTreeMap::from([("acme".to_string(), 7)]);
         table.install(&snapshot, owners);
         let bytes = models_json(&["first", "second"]);
         assert_eq!(table.update(7, "acme", bytes.as_bytes()), 0);
+        assert!(table.manifest("acme").is_none());
+        table
+            .refresh(&crate::actions::runtime_tests::Host::default())
+            .await;
         assert_eq!(
             snapshot
                 .effective_provider_manifest("acme")
@@ -319,10 +488,66 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn live_provider_catalog_requires_approval_and_commits_only_validated_updates() {
+        let snapshot = snapshot();
+        let table = Arc::new(LiveProviderCatalogTable::new());
+        snapshot.attach_live_provider_catalogs(table.clone());
+        table.install(&snapshot, BTreeMap::from([("acme".to_string(), 7)]));
+        let update = |ids: &[&str]| table.update(7, "acme", models_json(ids).as_bytes());
+        assert_eq!(update(&["denied"]), UPDATE_PROVIDER_CATALOG_UNAVAILABLE);
+        table.approve_fixture("acme");
+        assert_eq!(update(&["twice", "twice"]), UPDATE_PROVIDER_CATALOG_INVALID);
+        assert_eq!(update(&["old"]), 0);
+        assert_eq!(update(&["latest"]), 0);
+        let host = crate::actions::runtime_tests::Host::default();
+        table.refresh(&host).await;
+        assert_eq!(host.catalog_reloads.load(Ordering::SeqCst), 1);
+        assert_eq!(table.manifest("acme").unwrap().models[0].id, "latest");
+        assert_eq!(update(&["rejected"]), 0);
+        host.reject_catalog.store(true, Ordering::SeqCst);
+        table.refresh(&host).await;
+        assert_eq!(table.manifest("acme").unwrap().models[0].id, "latest");
+        assert_eq!(update(&["stale"]), 0);
+        table.retire_owner(7);
+        table.refresh(&host).await;
+        assert_eq!(host.catalog_reloads.load(Ordering::SeqCst), 2);
+        assert_eq!(update(&["again"]), UPDATE_PROVIDER_CATALOG_UNAVAILABLE);
+        assert!(table.manifest("acme").is_none());
+    }
+
+    #[test]
+    fn live_provider_catalog_limits_apply_before_publication() {
+        let snapshot = snapshot();
+        let table = LiveProviderCatalogTable::new();
+        table.install(&snapshot, BTreeMap::from([("acme".to_string(), 7)]));
+        table.approve_fixture("acme");
+        assert_eq!(
+            table.update(7, "acme", &vec![0; MAX_LIVE_PROVIDER_CATALOG_BYTES + 1]),
+            UPDATE_PROVIDER_CATALOG_CAPACITY
+        );
+        assert_eq!(
+            table.update(
+                7,
+                "acme",
+                models_json(&vec!["x"; MAX_LIVE_PROVIDER_MODELS + 1]).as_bytes()
+            ),
+            UPDATE_PROVIDER_CATALOG_CAPACITY
+        );
+        let mut models: Vec<Model> = serde_json::from_str(&models_json(&["x"])).unwrap();
+        models[0].headers = Some(BTreeMap::from([("authorization".into(), "fixture".into())]));
+        assert_eq!(
+            table.update(7, "acme", &serde_json::to_vec(&models).unwrap()),
+            UPDATE_PROVIDER_CATALOG_INVALID
+        );
+        assert!(table.manifest("acme").is_none());
+    }
+
     #[test]
     fn disabled_table_rejects_updates() {
         let snapshot = snapshot();
         let table = Arc::new(LiveProviderCatalogTable::new());
+        table.approve_fixture("acme");
         snapshot.attach_live_provider_catalogs(table.clone());
         table.install(&snapshot, BTreeMap::from([("acme".to_string(), 7)]));
         table.disable();
@@ -332,16 +557,20 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sealed_table_hides_overlay_and_rejects_updates() {
+    #[tokio::test]
+    async fn sealed_table_hides_overlay_and_rejects_updates() {
         let snapshot = snapshot();
         let table = Arc::new(LiveProviderCatalogTable::new());
+        table.approve_fixture("acme");
         snapshot.attach_live_provider_catalogs(table.clone());
         table.install(&snapshot, BTreeMap::from([("acme".to_string(), 7)]));
         assert_eq!(
             table.update(7, "acme", models_json(&["first", "second"]).as_bytes()),
             0
         );
+        table
+            .refresh(&crate::actions::runtime_tests::Host::default())
+            .await;
         assert_eq!(
             snapshot
                 .effective_provider_manifest("acme")
@@ -370,6 +599,7 @@ mod tests {
         let first = snapshot();
         let second = snapshot();
         let table = Arc::new(LiveProviderCatalogTable::new());
+        table.approve_fixture("acme");
         first.attach_live_provider_catalogs(table.clone());
         second.attach_live_provider_catalogs(table.clone());
         let owners = BTreeMap::from([("acme".to_string(), 7)]);
@@ -403,6 +633,7 @@ mod tests {
             .expect("plugin bridge owns callbacks");
         let snapshot = snapshot();
         let table = Arc::clone(root.live_provider_catalogs());
+        table.approve_fixture("acme");
         snapshot.attach_live_provider_catalogs(table.clone());
         table.install(&snapshot, BTreeMap::from([("acme".to_string(), owner)]));
         root.seal_live_tools();
@@ -431,6 +662,7 @@ mod tests {
             .expect("plugin bridge owns callbacks");
         let snapshot = snapshot();
         let table = Arc::clone(root.live_provider_catalogs());
+        table.approve_fixture("acme");
         snapshot.attach_live_provider_catalogs(table.clone());
         table.install(&snapshot, BTreeMap::from([("acme".to_string(), owner)]));
         let bytes = models_json(&["first", "second"]);
@@ -442,6 +674,12 @@ mod tests {
             ),
             0
         );
+        for _ in 0..200 {
+            if host.catalog_reloads.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         assert_eq!(
             snapshot
                 .effective_provider_manifest("acme")
@@ -450,12 +688,6 @@ mod tests {
                 .len(),
             2
         );
-        for _ in 0..200 {
-            if host.catalog_reloads.load(Ordering::SeqCst) == 1 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
         assert_eq!(host.catalog_reloads.load(Ordering::SeqCst), 1);
     }
 
@@ -468,6 +700,7 @@ mod tests {
         let owner = owner_bridge.live_tool_owner().unwrap();
         let snapshot = snapshot();
         let table = Arc::clone(root.live_provider_catalogs());
+        table.approve_fixture("acme");
         snapshot.attach_live_provider_catalogs(table.clone());
         table.install(&snapshot, BTreeMap::from([("acme".to_string(), owner)]));
         let bytes = models_json(&["first"]);
