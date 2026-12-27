@@ -340,7 +340,7 @@ fn header_only_plugins_chain_per_request_and_keep_observer_approval_separate() {
 }
 
 #[tokio::test]
-async fn generated_editor_never_relabels_another_sessions_message() {
+async fn scoped_hooks_never_relabel_another_sessions_payload() {
     for session_id in [None, Some("bound".to_string())] {
         let hook = hooks(
             registry(),
@@ -350,10 +350,12 @@ async fn generated_editor_never_relabels_another_sessions_message() {
             },
         );
         for event in [json!({}), json!({"sessionId":"other"})] {
-            assert!(hook
-                .execution_hook("message_end_edit", event, Default::default())
-                .await
-                .is_err());
+            for kind in ["message_end_edit", "prepare_loadout"] {
+                assert!(hook
+                    .execution_hook(kind, event.clone(), Default::default())
+                    .await
+                    .is_err());
+            }
         }
     }
 }

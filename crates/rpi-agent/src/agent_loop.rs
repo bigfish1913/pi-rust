@@ -751,6 +751,17 @@ async fn stream_assistant_response(
         messages: llm_messages,
         tools,
     };
+    if let Some(hooks) = config
+        .provider_hooks
+        .as_ref()
+        .filter(|h| h.has_execution_hook("prepare_loadout"))
+    {
+        if let Some(project) =
+            emit.project_tool_declarations(&context.tools, &mut llm_context.tools, hooks)
+        {
+            project.await;
+        }
+    }
     if let Some(started) = context_build_started {
         diagnostics.context_build_ns = AssistantRequestDiagnostics::elapsed_ns(started);
     }

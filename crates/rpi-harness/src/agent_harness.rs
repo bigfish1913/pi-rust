@@ -33,6 +33,7 @@
 
 mod before_settle;
 mod discovery;
+mod loadout;
 mod overflow;
 pub use discovery::{search_tool, SEARCH_NAME};
 use std::collections::{BTreeMap, VecDeque};

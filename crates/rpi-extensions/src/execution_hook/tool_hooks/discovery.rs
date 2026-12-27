@@ -1,4 +1,4 @@
-//! Only the exact granted registration may hint at namespaces for its own input.
+//! Exact registration and tool routes. Discovery and declaration grants use separate slots.
 use super::*;
 use std::sync::{Arc, Weak};
 
@@ -10,7 +10,15 @@ pub struct ToolDiscoveryGrant {
     tool: String,
 }
 
-pub(crate) struct DiscoveryGrants {
+/// One independently approved library and tool pair in `plugin-loadout.json`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadoutGrant {
+    plugin: PathBuf,
+    tool: String,
+}
+
+pub(crate) struct ToolRoutes {
     routes: Vec<(u64, String, JsonTransformHandler)>,
     context: ToolCallContext,
     table: Weak<crate::LiveToolTable>,
@@ -27,23 +35,62 @@ impl ExtensionSession {
         let Some(snapshot) = self.snapshot() else {
             return Ok(());
         };
+        let routes = self.resolve_tool_routes(
+            snapshot,
+            "reaches_tools",
+            grants.iter().map(|g| (&g.plugin, &g.tool)),
+            context,
+        )?;
+        snapshot
+            .discovery_grants
+            .set(routes)
+            .map_err(|_| "discovery grants already installed".into())
+    }
+
+    /// Only a grant for this exact loaded library and tool can change declarations.
+    pub fn activate_tool_loadout(
+        &self,
+        grants: &[LoadoutGrant],
+        context: ToolCallContext,
+    ) -> Result<(), String> {
+        let Some(snapshot) = self.snapshot() else {
+            return Ok(());
+        };
+        let routes = self.resolve_tool_routes(
+            snapshot,
+            "prepare_loadout",
+            grants.iter().map(|g| (&g.plugin, &g.tool)),
+            context,
+        )?;
+        snapshot
+            .loadout_grants
+            .set(routes)
+            .map_err(|_| "loadout grants already installed".into())
+    }
+
+    fn resolve_tool_routes<'a>(
+        &self,
+        snapshot: &RegistrySnapshot,
+        kind: &str,
+        grants: impl ExactSizeIterator<Item = (&'a PathBuf, &'a String)>,
+        context: ToolCallContext,
+    ) -> Result<ToolRoutes, String> {
         if grants.len() > 32 {
-            return Err("too many discovery grants".into());
+            return Err(format!("too many {kind} grants"));
         }
         let mut seen = HashSet::new();
         let mut routes = Vec::new();
-        for grant in grants {
-            let path = crate::grant_path::identity(&grant.plugin);
-            if !grant.plugin.is_absolute()
-                || grant.tool.is_empty()
-                || grant.tool.len() > 200
-                || !grant
-                    .tool
+        for (plugin, tool) in grants {
+            let path = crate::grant_path::identity(plugin);
+            if !plugin.is_absolute()
+                || tool.is_empty()
+                || tool.len() > 200
+                || !tool
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                || !seen.insert((path.clone(), &grant.tool))
+                || !seen.insert((path.clone(), tool))
             {
-                return Err("invalid or duplicate discovery grant".into());
+                return Err("invalid or duplicate tool grant".into());
             }
             let owner = self.routable_plugins().find_map(|(p, bridge)| {
                 (crate::grant_path::identity(p) == path)
@@ -53,9 +100,9 @@ impl ExtensionSession {
             if let Some(hook) = snapshot
                 .tool_hooks
                 .iter()
-                .find(|h| h.kind == "reaches_tools" && Some(h.owner) == owner)
+                .find(|h| h.kind == kind && Some(h.owner) == owner)
             {
-                routes.push((hook.owner, grant.tool.clone(), hook.handler));
+                routes.push((hook.owner, tool.clone(), hook.handler));
             }
         }
         let table = self
@@ -63,23 +110,25 @@ impl ExtensionSession {
             .as_ref()
             .map(Arc::downgrade)
             .unwrap_or_default();
-        snapshot
-            .discovery_grants
-            .set(DiscoveryGrants {
-                routes,
-                context,
-                table,
-            })
-            .map_err(|_| "discovery grants already installed".into())
+        Ok(ToolRoutes {
+            routes,
+            context,
+            table,
+        })
     }
 }
 
-impl DiscoveryGrants {
+impl ToolRoutes {
     pub(in crate::execution_hook) fn active(&self) -> bool {
         !self.routes.is_empty()
     }
     pub(super) fn binding(&self) -> Option<(String, u64)> {
         self.context.event_session()
+    }
+    pub(crate) fn permits(&self, owner: u64, name: &str) -> bool {
+        self.routes
+            .iter()
+            .any(|(id, tool, _)| *id == owner && tool == name)
     }
     pub(super) fn handler(&self, event: &Value) -> Option<JsonTransformHandler> {
         self.routes
@@ -101,6 +150,7 @@ impl DiscoveryGrants {
         &self,
         snapshot: &RegistrySnapshot,
         cancel: &CancellationToken,
+        kind: &str,
         mut event: Value,
         binding: Option<(String, u64)>,
     ) -> Result<Option<Value>, String> {
@@ -118,20 +168,54 @@ impl DiscoveryGrants {
                 .as_ref()
                 .is_none_or(|(id, _)| event["sessionId"] != *id)
         {
-            return Err("stale discovery callback".into());
+            return Err("stale tool callback".into());
         }
-        let input = json!({"kind":"reaches_tools", "toolName":event["toolName"], "input":event["input"].take()}).to_string();
+        // Never forward internal control fields, session IDs or owner handles.
+        let mut payload = json!({"kind":kind,"toolName":event["toolName"]});
+        if kind == "prepare_loadout" {
+            for key in ["registered", "declared", "callable"] {
+                payload[key] = event[key].take();
+            }
+            if event["includePending"] == true {
+                if let Some(table) = self.table.upgrade() {
+                    let pending = table.pending_snapshot();
+                    let mut counts = std::collections::HashMap::new();
+                    for entry in &pending {
+                        if entry.publication != rpi_agent::tool_program::Publication::Failed {
+                            *counts.entry(&entry.namespace.name).or_insert(0) += 1;
+                        }
+                    }
+                    payload["pendingNamespaces"] = Value::Array(
+                        pending
+                            .iter()
+                            .filter(|e| {
+                                e.publication == rpi_agent::tool_program::Publication::Connecting
+                                    && counts.get(&e.namespace.name) == Some(&1)
+                                    && !payload["callable"].as_array().is_some_and(|ts| {
+                                        ts.iter()
+                                            .any(|t| t["namespace"]["name"] == e.namespace.name)
+                                    })
+                            })
+                            .map(|e| e.listing())
+                            .collect(),
+                    );
+                }
+            }
+        } else {
+            payload["input"] = event["input"].take();
+        }
+        let input = payload.to_string();
         if input.len() > 4 * 1024 * 1024 {
-            return Err("discovery input exceeds 4 MiB".into());
+            return Err("tool callback input exceeds 4 MiB".into());
         }
         let decision = invoke(handler, &input)?;
         if !current() {
-            return Err("discovery callback retired".into());
+            return Err("tool callback retired".into());
         }
         match decision {
             Decision::Continue {} => Ok(None),
             Decision::Replace { value } => Ok(Some(value)),
-            _ => Err("invalid discovery response".into()),
+            _ => Err("invalid tool callback response".into()),
         }
     }
 }
@@ -150,6 +234,56 @@ mod tests {
         }
     }
 
+    rpi_plugin_sdk::string_handler! {fn prepare(input,out,_data){
+        let e: Value = serde_json::from_str(input).unwrap();
+        if e != json!({"kind":"prepare_loadout","toolName":"one","declared":[],"registered":[],"callable":[]}) {return 1;}
+        i32::from(!out.write(json!({"action":"replace","value":{"hiddenDeclarations":["one"]}}).to_string()))
+    }}
+
+    #[test]
+    fn loadout_route_checks_owner_generation_and_removes_private_fields() {
+        let context = ToolCallContext::new("fixture");
+        context.set_session_id("session");
+        let registry = crate::ExtensionRegistry::new();
+        let snapshot = registry.snapshot();
+        let handler = JsonTransformHandler {
+            handler: prepare,
+            plugin_free_string: rpi_plugin_sdk::callbacks::free_string,
+            user_data: std::ptr::null_mut(),
+        };
+        let grants = ToolRoutes {
+            context: context.clone(),
+            routes: vec![(7, "one".into(), handler)],
+            table: Weak::new(),
+        };
+        let signal = CancellationToken::new();
+        let binding = grants.binding();
+        let call = |owner, name, id| {
+            grants.apply(&snapshot,&signal,"prepare_loadout",json!({
+            "sessionId":id,"owner":owner,"toolName":name,"includePending":false,"declared":[],"registered":[],"callable":[],"input":"private"
+        }),binding.clone())
+        };
+        assert_eq!(
+            call(7, "one", "session").unwrap().unwrap()["hiddenDeclarations"],
+            json!(["one"])
+        );
+        assert_eq!(call(8, "one", "session").unwrap(), None);
+        assert_eq!(call(7, "two", "session").unwrap(), None);
+        assert!(call(7, "one", "other").is_err());
+        context.set_session_id("session");
+        assert!(call(7, "one", "session").is_err());
+        registry.invalidate();
+        assert!(grants
+            .apply(
+                &snapshot,
+                &signal,
+                "prepare_loadout",
+                json!({"owner":7,"toolName":"one","sessionId":"session"}),
+                grants.binding()
+            )
+            .is_err());
+    }
+
     #[test]
     fn discovery_rejects_other_registrations_and_rebound_sessions() {
         let snapshot = crate::ExtensionRegistry::new().snapshot();
@@ -160,7 +294,7 @@ mod tests {
             plugin_free_string: rpi_plugin_sdk::callbacks::free_string,
             user_data: std::ptr::null_mut(),
         };
-        let grants = DiscoveryGrants {
+        let grants = ToolRoutes {
             routes: vec![(7, "runner".into(), handler)],
             context: context.clone(),
             table: Weak::new(),
@@ -168,7 +302,7 @@ mod tests {
         let token = CancellationToken::new();
         let binding = grants.binding();
         let run = |owner: u64, name: &str| {
-            grants.apply(&snapshot, &token, json!({"sessionId":"bound", "owner":owner, "toolName":name,"input":{"text":"docs"}}), binding.clone())
+            grants.apply(&snapshot, &token, "reaches_tools", json!({"sessionId":"bound", "owner":owner, "toolName":name,"input":{"text":"docs"}}), binding.clone())
         };
         assert_eq!(run(8, "runner").unwrap(), None);
         assert_eq!(run(7, "other").unwrap(), None);
