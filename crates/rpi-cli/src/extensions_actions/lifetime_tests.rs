@@ -363,6 +363,36 @@ async fn abort_reclaims_on_an_idle_lane_and_keeps_queue_kinds() {
 }
 
 #[tokio::test]
+async fn reload_models_requires_an_installed_refresh_callback() {
+    let (host, _) = HarnessActionHost::new_empty(
+        vec![],
+        std::env::temp_dir(),
+        Handle::current(),
+        BTreeMap::new(),
+        rpi_extensions::ToolCallContext::default(),
+    );
+    assert!(host
+        .reload_models(json!({}))
+        .await
+        .unwrap_err()
+        .contains("not configured"));
+    assert!(host
+        .reload_models(json!({"unexpected": true}))
+        .await
+        .unwrap_err()
+        .contains("empty object"));
+    host.set_models_refresh(Arc::new(|| Box::pin(async { Ok(7) })));
+    assert_eq!(host.reload_models(json!({})).await.unwrap()["models"], 7);
+    host.set_models_refresh(Arc::new(|| {
+        Box::pin(async { Err("catalog refresh failed".to_string()) })
+    }));
+    assert_eq!(
+        host.reload_models(json!({})).await.unwrap_err(),
+        "catalog refresh failed"
+    );
+}
+
+#[tokio::test]
 async fn background_discovery_requires_an_active_anchor_and_current_project_approval() {
     let ctx = rpi_extensions::ToolCallContext::new("/workspace");
     ctx.set_session_id("first");
@@ -398,34 +428,4 @@ async fn background_discovery_requires_an_active_anchor_and_current_project_appr
     assert_eq!(current()["projectStartupApproved"], false);
     drop(parent);
     assert!(host.live_discovery_context("tool_search").is_none());
-}
-
-#[tokio::test]
-async fn reload_models_requires_an_installed_refresh_callback() {
-    let (host, _) = HarnessActionHost::new_empty(
-        vec![],
-        std::env::temp_dir(),
-        Handle::current(),
-        BTreeMap::new(),
-        rpi_extensions::ToolCallContext::default(),
-    );
-    assert!(host
-        .reload_models(json!({}))
-        .await
-        .unwrap_err()
-        .contains("not configured"));
-    assert!(host
-        .reload_models(json!({"unexpected": true}))
-        .await
-        .unwrap_err()
-        .contains("empty object"));
-    host.set_models_refresh(Arc::new(|| Box::pin(async { Ok(7) })));
-    assert_eq!(host.reload_models(json!({})).await.unwrap()["models"], 7);
-    host.set_models_refresh(Arc::new(|| {
-        Box::pin(async { Err("catalog refresh failed".to_string()) })
-    }));
-    assert_eq!(
-        host.reload_models(json!({})).await.unwrap_err(),
-        "catalog refresh failed"
-    );
 }

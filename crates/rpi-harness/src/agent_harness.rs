@@ -96,6 +96,10 @@ use crate::watcher::{watch_listener, HarnessWatcher};
 #[path = "recovery_tail_tests.rs"]
 mod recovery_tail_tests;
 
+#[cfg(test)]
+#[path = "agent_harness/provider_refresh_tests.rs"]
+mod provider_refresh_tests;
+
 // ===========================================================================
 // Outcomes — mirror the TS RunOutcome / CompactionOutcome / NavigationOutcome
 // unions (agent-harness.ts:89-103). Each carries the lane + terminal ids.
@@ -1026,6 +1030,16 @@ impl HarnessInner {
 /// The harness created by [`AgentHarness::create`] is bound to `"main"`.
 /// [`AgentHarness::lane`] creates another lane-bound runner. Cheap to clone;
 /// clones share the same session, event bus, and inner state.
+/// Outcome of [`AgentHarness::refresh_models_and_model`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModelsRefreshOutcome {
+    /// The refreshed provider list and the model resolved from it became active
+    /// together.
+    Published,
+    /// Another model change won first; nothing was replaced.
+    ModelChanged(Model),
+}
+
 #[derive(Clone)]
 pub struct AgentHarness {
     session: Session,
@@ -3933,6 +3947,41 @@ impl AgentHarness {
         }
         inner.models = models;
         Ok(())
+    }
+
+    /// Publish a provider-registry refresh together with the model resolved
+    /// from it. Both fields swap under one configuration lock while run
+    /// admission is held off, so an admitted run snapshots either the previous
+    /// pair or the refreshed pair. The swap is skipped when the active model is
+    /// no longer `expected`, preserving a concurrent model choice for the
+    /// caller to re-resolve. Rejects a model whose provider is missing from
+    /// `models` without changing state.
+    pub async fn refresh_models_and_model(
+        &self,
+        expected: &Model,
+        models: Vec<Arc<dyn AiProvider>>,
+        model: Model,
+    ) -> HarnessResult<ModelsRefreshOutcome> {
+        if !models
+            .iter()
+            .any(|provider| provider.id() == model.provider)
+        {
+            return Err(HarnessError::agent(format!(
+                "No provider registered for model provider '{}'",
+                model.provider
+            )));
+        }
+        let _admission = self.message_writes.lock().await;
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        if inner.model != *expected {
+            return Ok(ModelsRefreshOutcome::ModelChanged(inner.model.clone()));
+        }
+        inner.models = models;
+        inner.model = model;
+        Ok(ModelsRefreshOutcome::Published)
     }
 
     /// `setProviderHooks(hooks)`. Replace the per-call provider hooks (B4's
