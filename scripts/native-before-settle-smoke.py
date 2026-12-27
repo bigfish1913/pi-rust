@@ -29,6 +29,8 @@ class Provider(BaseHTTPRequestHandler):
         else:
             continued = resource.text(last['content']) == 'continue with this context'
             content = 'second response' if continued else 'request continuation'
+            if getattr(self.server, 'repeat', False):
+                content = f'request continuation {len(self.server.requests)}'
             delta, finish = {'role': 'assistant', 'content': content}, 'stop'
         frame = {'id': 'fixture', 'object': 'chat.completion.chunk', 'model': 'local',
                  'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]}
@@ -40,7 +42,7 @@ class Provider(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def exercise(args, root, server, limited=False):
+def exercise(args, root, server, limited=False, repeated=False):
     server.requests = []
     (root / 'workspace').mkdir()
     agent = root / 'agent'
@@ -62,10 +64,72 @@ def exercise(args, root, server, limited=False):
     plugin = str(args.plugin.resolve(strict=True))
     if limited:
         policy.write_text(json.dumps([plugin]), encoding='utf-8')
-        env['RPI_MAX_TURNS_PER_RUN'] = '1'
+        env['RPI_MAX_TURNS_PER_RUN'] = '2' if repeated else '1'
     host = resource.Host(command, root, env, timeout=20)
     try:
         host.wait(lambda msg: msg['type'] == 'ready')
+        if repeated:
+            server.repeat = True
+            grant = agent / 'plugin-continuations.json'
+            expected_messages = []
+
+            def configure(*entries):
+                grant.write_text(json.dumps(entries), encoding='utf-8')
+                host.call('reload_resources')
+
+            def turn(message, expected, limit):
+                before = len(server.requests)
+                old = log.read_text().splitlines() if log.exists() else []
+                host.call('prompt', message=message)
+                host.settlement()
+                expected_messages.append(message)
+                requests = server.requests[before:]
+                assert len(requests) == expected, (message, len(requests), expected)
+                for index, request in enumerate(requests):
+                    assert resource.text(request[-1]['content']) == (message if not index else 'continue with this context')
+                    if index:
+                        assert resource.text(request[-2]['content']) == f'request continuation {before + index}'
+                    expected_messages.append(f'request continuation {before + index + 1}')
+                    if limit and (not limited or index + 1 < expected):
+                        # An exhausted handler may still append its final draft.
+                        expected_messages.append('continue with this context')
+                if not limit:
+                    assert not log.exists()
+                    return
+                rows = [json.loads(line) for line in log.read_text().splitlines()[len(old):]]
+                assert len({r['runId'] for r in rows}) == 1, rows
+                assert [r['used'] for r in rows] == list(range(expected - int(limited))), rows
+                assert all(r['limit'] == limit and not r['contextDrafts'] for r in rows), rows
+
+            extra = {'plugin': plugin, 'maxContinuations': 3}
+            configure(extra)
+            if limited:
+                turn('run budget', 2, 3)
+            else:
+                turn('extra grant alone', 1, None)
+                policy.write_text(json.dumps([plugin]), encoding='utf-8')
+                configure(extra)
+                turn('three continuations', 4, 3)
+                turn('new run resets count', 4, 3)
+                for invalid in [[dict(extra, plugin=str(root / 'other'))], [dict(extra, plugin='relative')],
+                                [extra, extra], [dict(extra, maxContinuations=0)], [dict(extra, unexpected=True)]]:
+                    configure(*invalid)
+                    turn('unmatched or invalid', 2, 1)
+                configure(dict(extra, maxContinuations=2))
+                turn('two continuations', 3, 2)
+                grant.unlink()
+                host.call('reload_resources')
+                turn('back to one', 2, 1)
+            host.call('stop')
+            host.exit_ok()
+            records = [json.loads(line) for path in sessions.rglob('*.jsonl')
+                       for line in path.read_text(encoding='utf-8').splitlines()]
+            messages = [resource.text(row['message']['content']) for row in records
+                        if row.get('type') == 'message' and row['message'].get('customType') != 'runBudget'
+                        and row['message'].get('data', {}).get('customType') != 'runBudget']
+            assert messages == expected_messages, messages
+            print('PASS repeated settlement limits, grants, revocation, persistence, limited', limited)
+            return
         if limited:
             host.call('prompt', message='budget check')
             host.settlement()
@@ -93,7 +157,8 @@ def exercise(args, root, server, limited=False):
         assert [m['tool_call_id'] for m in continuation if m['role'] == 'tool'] == ['settle-echo']
         assert 'fixture.state' not in str(continuation)
         first, second = [json.loads(line) for line in log.read_text().splitlines()]
-        assert first == second and first['last'] == 'assistant' and first['outcome'] == 'completed'
+        assert [first.pop('used'), second.pop('used')] == [0, 1]
+        assert first == second and first['limit'] == 1 and first['last'] == 'assistant' and first['outcome'] == 'completed'
         assert first['runId']
         policy.unlink()
         host.call('reload_resources')
@@ -103,6 +168,7 @@ def exercise(args, root, server, limited=False):
         host.call('stop')
         host.exit_ok()
     finally:
+        server.repeat = False
         host.close()
     assert calls.read_text().splitlines() == ['echo']
     records = [json.loads(line) for path in sessions.rglob('*.jsonl')
@@ -191,6 +257,9 @@ if __name__ == '__main__':
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
+            for limited in (False, True):
+                with tempfile.TemporaryDirectory() as tmp:
+                    exercise(args, Path(tmp).resolve(), server, limited=limited, repeated=True)
             with tempfile.TemporaryDirectory() as tmp:
                 exercise(args, Path(tmp).resolve(), server)
             with tempfile.TemporaryDirectory() as tmp:

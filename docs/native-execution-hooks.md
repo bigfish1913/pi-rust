@@ -624,9 +624,9 @@ for a nested call through a local CodeMode library.
 `register_agent_before_settle` registers an optional `agent_before_settle`
 callback using the existing execution hook ABI. This grant exposes the
 projected conversation and pending messages to the library. It also permits
-appending custom data, adding text to model context and requesting one extra
-continuation per run. That continuation can incur model charges and run tools
-under the normal permission and budget checks.
+appending custom data, adding text to model context and requesting one
+continuation per run by default. Each continuation can incur model charges
+and run tools under the normal permission and budget checks.
 
 Only grant trusted libraries. In the standalone CLI, put up to 32 unique
 canonical absolute library paths in `plugin-before-settle.json` in the user
@@ -655,9 +655,35 @@ or plugin replacement during the callback invalidates pending drafts.
 
 Only a normally completed assistant turn with runnable new user context may
 continue. A stop request, cancellation, exhausted turn budget, suspended run
-or terminating tool batch prevents continuation. The extra turn can settle
-again, but cannot request a second continuation. The local CLI contract test is
-`scripts/native-before-settle-smoke.py`.
+or terminating tool batch prevents continuation. The local CLI contract test
+is `scripts/native-before-settle-smoke.py`.
+
+### Allowing more than one continuation
+
+To authorize a library for additional continuations, also list its canonical
+absolute path in `plugin-continuations.json` in the user agent directory.
+
+```json
+[{"plugin":"/opt/rpi/plugins/libreview.so","maxContinuations":3}]
+```
+
+This example allows up to three continuations after the original turn. The
+number is a positive 32-bit unsigned integer. The policy accepts up to 32
+unique paths. A malformed file or duplicate path discards the extra policy.
+Removing the file and reloading resources restores the one-continuation limit.
+This file alone cannot enable a callback or grant context editing.
+
+`continuationsUsed` counts accepted continuations across all handlers in the
+current run. `maxContinuations` is the current registration's ceiling. Limits
+do not add together. A new run starts at zero. `context.canContinue` reflects
+both the staged context and the current handler's remaining allowance.
+An exhausted handler can still submit drafts for storage. It cannot request
+another turn or replace a pending continuation's drafts while keeping that
+request active. It can cancel an unprotected request with `"continue":false`.
+
+Use a small limit for trusted libraries. A continuation can itself involve
+multiple model requests and tool calls. `RPI_MAX_TURNS_PER_RUN` applies to the
+whole run, including its continuations.
 
 ### Editing projected context and proposing summaries
 

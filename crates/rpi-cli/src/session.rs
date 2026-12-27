@@ -3754,8 +3754,17 @@ fn activate_plugin_routes(
             warnings.push(format!("warning: plugin-context-drafts.json: {e}"));
             Vec::new()
         });
+        let continuations = load_plugin_routes::<rpi_extensions::ContinuationGrant>(
+            home,
+            "plugin-continuations.json",
+        )
+        .and_then(rpi_extensions::ContinuationPolicy::try_from)
+        .unwrap_or_else(|error| {
+            warnings.push(format!("warning: plugin-continuations.json: {error}"));
+            Default::default()
+        });
         if let Err(e) = load_plugin_routes(home, "plugin-before-settle.json").and_then(|grants| {
-            session.activate_before_settle_drafts(grants, drafts, context.clone())
+            session.activate_before_settle_policy(grants, drafts, continuations, context.clone())
         }) {
             warnings.push(format!("warning: plugin-before-settle.json: {e}"));
         }

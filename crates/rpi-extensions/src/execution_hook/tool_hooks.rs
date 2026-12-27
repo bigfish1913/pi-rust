@@ -11,6 +11,7 @@ pub(crate) use discovery::ToolRoutes;
 pub use discovery::{LoadoutGrant, ToolDiscoveryGrant};
 mod boundary;
 pub(crate) use boundary::BoundaryGrants;
+pub use boundary::{ContinuationGrant, ContinuationPolicy};
 
 #[derive(Clone)]
 pub(crate) struct ToolHook {

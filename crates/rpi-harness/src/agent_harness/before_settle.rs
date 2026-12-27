@@ -182,6 +182,7 @@ impl AgentHarness {
         outcome: &str,
         signal: &CancellationToken,
         allow_continue: bool,
+        continuations_used: u32,
         hooks: &Arc<dyn rpi_ai::ProviderHooks>,
     ) -> HarnessResult<Option<Vec<AgentMessage>>> {
         let binding = self.session.binding_id();
@@ -242,9 +243,13 @@ impl AgentHarness {
                 "kind": "agent_before_settle", "sessionId": branch.session_id, "lane": self.lane,
                 "runId": run_id, "handlerIndex": index, "outcome": outcome,
                 "entries": entries, "continue": resume,
+                "continuationsUsed": continuations_used,
+                // The native bridge substitutes each registration's limit. Other
+                // providers retain the original one-continuation preview.
+                "continuationEligible": runnable,
                 "context": {
                     "contextEntries": sources, "contextMessages": context, "llmMessages": llm,
-                    "pendingMessages": self.boundary_pending(), "canContinue": runnable
+                    "pendingMessages": self.boundary_pending(), "canContinue": runnable && continuations_used == 0
                 }
             });
             let decision = hooks
@@ -261,6 +266,16 @@ impl AgentHarness {
             // it or trigger a continuation on the advanced handler's behalf.
             let advanced = value["contextDrafts"] == true;
             if protected && !advanced {
+                continue;
+            }
+            // The host envelope, never the plugin patch, sets the per-handler
+            // ceiling. All registrations compare against the same run count.
+            let limit = value["maxContinuations"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(1);
+            let may_resume = continuations_used < limit;
+            if resume && !may_resume && patch.entries.is_some() && patch.resume != Some(false) {
                 continue;
             }
             if let Some(drafts) = patch.entries {
@@ -305,7 +320,9 @@ impl AgentHarness {
                 staged = next;
             }
             if let Some(next) = patch.resume {
-                resume = next;
+                if !next || may_resume {
+                    resume = next;
+                }
             }
         }
         if staged.is_empty() {

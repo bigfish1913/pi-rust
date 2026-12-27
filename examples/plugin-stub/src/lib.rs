@@ -812,7 +812,7 @@ rpi_plugin_sdk::string_handler! {
                 let path=std::env::var_os("RPI_PLUGIN_STUB_BOUNDARY_LOG").unwrap();
                 let mut file=std::fs::OpenOptions::new().append(true).create(true).open(path).unwrap();
                 let last=event["context"]["llmMessages"].as_array().unwrap().last().unwrap();
-                writeln!(file,"{}",json!({"runId":event["runId"],"outcome":event["outcome"],"last":last["role"],"contextDrafts":event["contextDrafts"]})).unwrap();
+                writeln!(file,"{}",json!({"runId":event["runId"],"outcome":event["outcome"],"last":last["role"],"contextDrafts":event["contextDrafts"],"limit":event["maxContinuations"],"used":event["continuationsUsed"]})).unwrap();
                 if let Ok(mode)=std::env::var("RPI_PLUGIN_STUB_CONTEXT_DRAFT"){
                     let sources=event["context"]["contextEntries"].as_array().unwrap();
                     let target=&sources[0]["sourceEntry"]["id"];

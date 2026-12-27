@@ -10,7 +10,9 @@ use tokio_util::sync::CancellationToken;
 mod tool_hooks;
 pub(crate) use tool_hooks::ToolRoutes;
 pub(crate) use tool_hooks::{BoundaryGrants, MessageEditGrants, OutcomeGrants, ToolHook};
-pub use tool_hooks::{LoadoutGrant, ToolDiscoveryGrant, ToolOutcomeGrant};
+pub use tool_hooks::{
+    ContinuationGrant, ContinuationPolicy, LoadoutGrant, ToolDiscoveryGrant, ToolOutcomeGrant,
+};
 
 fn source_name(kind: &str) -> Option<&str> {
     kind.strip_prefix("context_source:").filter(|s| {
