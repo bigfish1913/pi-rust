@@ -1044,9 +1044,18 @@ impl RuntimeActionHost for HarnessActionHost {
             .as_ref()
             .filter(|s| s.is_active())
             .and_then(|snapshot| {
-                let transport = snapshot.providers().iter().find(|p| {
-                    p.provider_id == model.provider && p.api_style == model.api.as_str()
-                })?;
+                // Prefer the protocol-matched route; a models.json provider may
+                // override the API, so keep the provider-id fallback for it.
+                let transport = snapshot
+                    .providers()
+                    .iter()
+                    .find(|p| p.provider_id == model.provider && p.api_style == model.api.as_str())
+                    .or_else(|| {
+                        snapshot
+                            .providers()
+                            .iter()
+                            .find(|p| p.provider_id == model.provider)
+                    })?;
                 let manifest = snapshot.provider_manifest(&model.provider);
                 Some(serde_json::json!({
                     "streaming":transport.stream_fn.is_some(),
