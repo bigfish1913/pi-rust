@@ -2446,9 +2446,9 @@ async fn content_parts_count_and_duplicate_expansion_budget() {
 
 /// A named tool alone is not a program binding. The host decides which
 /// registration is entitled to the extra catalog.
-struct CodeEntry(Program, Option<rpi_agent::ToolReachability>);
+struct ScopedProgram<const CODE: bool>(Program, Option<rpi_agent::ToolReachability>);
 #[async_trait::async_trait]
-impl AgentTool for CodeEntry {
+impl<const CODE: bool> AgentTool for ScopedProgram<CODE> {
     fn schema(&self) -> &Tool {
         self.0.schema()
     }
@@ -2462,7 +2462,7 @@ impl AgentTool for CodeEntry {
         self.1.as_ref()
     }
     fn is_codemode_entry(&self) -> bool {
-        true
+        CODE
     }
     async fn execute(
         &self,
@@ -2578,8 +2578,8 @@ async fn code_only_tools_require_the_recognized_root_and_each_childs_approval() 
     );
     run_tools(
         vec![
-            Arc::new(CodeEntry(parent, None)),
-            Arc::new(CodeEntry(program("other", blocked), None)),
+            Arc::new(ScopedProgram::<true>(parent, None)),
+            Arc::new(ScopedProgram::<true>(program("other", blocked), None)),
             effect,
         ],
         cfg,
@@ -2609,7 +2609,7 @@ async fn nested_programs_can_only_narrow_their_ancestors_scope() {
     ] {
         let count = Arc::new(AtomicUsize::new(0));
         let entry = |name, reach, body: Body| -> Arc<dyn AgentTool> {
-            Arc::new(CodeEntry(
+            Arc::new(ScopedProgram::<true>(
                 Program {
                     schema: schema(name),
                     mode: ToolExecutionMode::Sequential,
@@ -2766,7 +2766,7 @@ async fn namespace_queries_and_nested_calls_use_the_same_visible_tools() {
     };
     run_tools(
         vec![
-            Arc::new(CodeEntry(
+            Arc::new(ScopedProgram::<true>(
                 restricted,
                 Some(rpi_agent::ToolReachability::Names(vec!["one".into()])),
             )),
@@ -2778,7 +2778,7 @@ async fn namespace_queries_and_nested_calls_use_the_same_visible_tools() {
     .await;
     run_tools(
         vec![
-            Arc::new(CodeEntry(parent, None)),
+            Arc::new(ScopedProgram::<true>(parent, None)),
             grouped("one", LiveToolExposure::Direct),
             grouped("two", LiveToolExposure::CodeMode),
             grouped("model", LiveToolExposure::ModelOnly),
@@ -2864,6 +2864,78 @@ async fn waiting_is_bounded_cancellable_and_does_not_follow_reconnects() {
         })
     });
     run_tools(vec![pending_program(body, true)], common::base_config()).await;
+}
+
+#[tokio::test]
+async fn input_hints_do_not_expose_wait_handles_or_follow_a_reconnect() {
+    use rpi_agent::tool_program::{PendingNamespace, Publication};
+    let body: Body = Arc::new(|p| {
+        Box::pin(async move {
+            let state = Arc::new(Mutex::new(PendingNamespace {
+                owner: 7,
+                generation: 1,
+                namespace: rpi_agent::ToolNamespace {
+                    name: "docs".into(),
+                    aliases: vec!["d".into()],
+                    ..Default::default()
+                },
+                publication: Publication::Connecting,
+            }));
+            p.bind_live_catalog(Arc::new(|| {
+                panic!("a replacement never satisfies the original wait")
+            }));
+            let source = state.clone();
+            p.capture_pending_hints(Arc::new(move || vec![source.lock().unwrap().clone()]));
+            assert!(p
+                .handle(json!({"op":"list"}))
+                .await
+                .unwrap()
+                .get("pendingNamespaces")
+                .is_none());
+            assert!(p
+                .handle(json!({"op":"wait_namespace","name":"docs","generation":1}))
+                .await
+                .is_err());
+            for invalid in [
+                json!("docs"),
+                json!([""]),
+                json!(["d\n"]),
+                json!(["x".repeat(201)]),
+                json!(vec!["d"; 257]),
+            ] {
+                assert!(p.await_hints(&invalid).await.is_err());
+            }
+            let unrelated = json!(["docs-extra", "different"]);
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                p.await_hints(&unrelated),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            {
+                let mut next = state.lock().unwrap();
+                next.generation += 1;
+                next.publication = Publication::Ready(vec![12]);
+            }
+            p.await_hints(&json!(["d"])).await.unwrap();
+            assert!(!p.active_tool_names().contains(&"docs__read".to_string()));
+        })
+    });
+    run_tools(
+        vec![Arc::new(ScopedProgram::<false>(
+            Program {
+                schema: schema("codemode"),
+                mode: ToolExecutionMode::Sequential,
+                body,
+            },
+            Some(rpi_agent::ToolReachability::Names(
+                vec!["docs__read".into()],
+            )),
+        ))],
+        common::base_config(),
+    )
+    .await;
 }
 
 #[tokio::test]

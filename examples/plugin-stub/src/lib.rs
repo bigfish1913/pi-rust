@@ -96,6 +96,31 @@ rpi_plugin_sdk::execute_handler! {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        if std::env::var_os("RPI_PLUGIN_STUB_HINTS").is_some() {
+            use rpi_plugin_sdk::{call_action,RuntimeActionId};
+            use serde_json::{json,Value};
+            let Some((api,_))=*LIVE_FIXTURE.lock().unwrap() else{return std::ptr::null_mut()};
+            let action=|args:Value| call_action!(&api,RuntimeActionId::ToolProgram,&args.to_string());
+            let (rc,body)=action(json!({"op":"list"}));
+            let page:Value=serde_json::from_str(&body).unwrap_or_default();
+            let names=page["tools"].as_array().into_iter().flatten().map(|t|t["name"].clone()).collect::<Vec<_>>();
+            let denied=action(json!({"op":"start","name":"mcp__demo__outside","arguments":{}})).0 != 0;
+            if value == "call" {
+                let (rc,reply)=action(json!({"op":"start","name":"mcp__demo__echo","arguments":{}}));
+                if rc!=0 {return std::ptr::null_mut()}
+                let request:Value=serde_json::from_str(&reply).unwrap_or_default();
+                let mut completed=false;
+                for _ in 0..500 {
+                    let (_,reply)=action(json!({"op":"poll","requestId":request["requestId"]}));
+                    let frame:Value=serde_json::from_str(&reply).unwrap_or_default();
+                    if frame["status"]!="running" {completed=frame["isError"]==false;break;}
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if !completed {return std::ptr::null_mut()}
+            }
+            let text=json!({"rc":rc,"names":names,"pending":page.get("pendingNamespaces").is_some(),"outsideDenied":denied}).to_string();
+            return ECHO_DRIVES.insert(EchoDrive {text,context:None,polls:0});
+        }
         let mut identity = None;
         if let Some(op) = parsed.get("liveFixture").and_then(|v| v.as_str()) {
             if let Some((api, tokens)) = LIVE_FIXTURE.lock().unwrap().as_mut() {
@@ -765,6 +790,12 @@ rpi_plugin_sdk::string_handler! {
                 let Some(index)=sources.iter().rposition(|s|s["role"]=="user") else{return 1;};
                 json!({"action":"replace","value":{"systemPrompt":"temporary system prompt","userText":[{"index":index,"block":0,"text":"temporary user text"}]}})
             }
+            "reaches_tools"=>{
+                if event.as_object().map(|obj|obj.len())!=Some(3) || event["toolName"]!="echo" { return 1; }
+                let words=match event["input"]["text"].as_str(){Some("all")=>json!("all"),Some("call")=>json!(["demo"]),Some("none")=>json!([]),Some(word)=>json!([word]),_=>return 1};
+                if let Some(file)=std::env::var_os("RPI_PLUGIN_STUB_HINTS") { let _=std::fs::write(file, b"called"); }
+                json!({"action":"replace","value":words})
+            }
             "agent_before_settle"=>{
                 use std::io::Write;
                 let path=std::env::var_os("RPI_PLUGIN_STUB_BOUNDARY_LOG").unwrap();
@@ -945,6 +976,12 @@ rpi_plugin_sdk::export_plugin!(|api| {
             }
         }
     }
+    if std::env::var_os("RPI_PLUGIN_STUB_HINTS").is_some() {
+        *LIVE_FIXTURE.lock().unwrap() = Some((*api, [0; 2]));
+        if rpi_plugin_sdk::register_reaches_tools(api, fixture_policy, std::ptr::null_mut()) != 0 {
+            return 1;
+        }
+    }
     if std::env::var_os("RPI_PLUGIN_STUB_LIVE_FIXTURE").is_some() {
         *LIVE_FIXTURE.lock().unwrap() = Some((*api, [0; 2]));
     }
@@ -982,6 +1019,8 @@ rpi_plugin_sdk::export_plugin!(|api| {
         parameters: StbString::from_string(
             if !contract && std::env::var_os("RPI_PLUGIN_STUB_DORMANT").is_some() {
                 serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-default-active":false}).to_string()
+            } else if std::env::var_os("RPI_PLUGIN_STUB_HINTS").is_some() {
+                serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-execution-mode":"sequential","x-rpi-reaches-tools":["mcp__demo__echo"]}).to_string()
             } else if let Ok(exposure) = std::env::var("RPI_PLUGIN_STUB_STATIC_EXPOSURE") {
                 serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-execution-mode":"sequential","x-rpi-exposure":exposure,"x-rpi-reaches-tools":["read"],"x-rpi-namespace":{"name":"demo","aliases":["sample"],"description":"Example tools","instructions":"Fixture usage notes"}}).to_string()
             } else if contract {

@@ -2456,6 +2456,17 @@ pub fn register_prepare_arguments(
     register_execution_hook(api, "prepare_arguments", handler, data)
 }
 
+/// Select pending namespaces to await from this registration's prepared input.
+/// Return a replacement of `"all"` or namespace names, aliases or qualified names. This callback
+/// never grants access to a tool. Requires a separate discovery policy.
+pub fn register_reaches_tools(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "reaches_tools", handler, data)
+}
+
 /// Register an editor for unsigned generated assistant and tool-result text.
 /// Requires plugin-generated-edits.json on hosts supporting scoped edits.
 pub fn register_message_end(
