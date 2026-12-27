@@ -8,8 +8,8 @@ use std::{ffi::c_void, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 mod tool_hooks;
-pub use tool_hooks::ToolOutcomeGrant;
 pub(crate) use tool_hooks::{BoundaryGrants, MessageEditGrants, OutcomeGrants, ToolHook};
+pub use tool_hooks::{ContinuationGrant, ContinuationPolicy, ToolOutcomeGrant};
 
 fn source_name(kind: &str) -> Option<&str> {
     kind.strip_prefix("context_source:").filter(|s| {

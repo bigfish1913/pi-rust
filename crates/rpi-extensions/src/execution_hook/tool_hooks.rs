@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 mod boundary;
 pub(crate) use boundary::BoundaryGrants;
+pub use boundary::{ContinuationGrant, ContinuationPolicy};
 
 #[derive(Clone)]
 pub(crate) struct ToolHook {

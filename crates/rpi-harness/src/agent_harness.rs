@@ -6716,7 +6716,7 @@ impl AgentHarness {
                 && !self.has_exact_resources()
                 && hooks.has_execution_hook("agent_before_settle")
         });
-        let mut boundary_continued = false;
+        let mut continuations_used = 0u32;
         let result = loop {
             // An attempt owns its history. A retry reloads the durable branch
             // below, so retaining a deep copy of these messages is unnecessary.
@@ -6725,7 +6725,7 @@ impl AgentHarness {
                 messages: std::mem::take(&mut agent_context.messages),
                 tools: agent_context.tools.clone(),
             };
-            if retry_attempt > 0 || boundary_continued {
+            if retry_attempt > 0 || continuations_used > 0 {
                 if let Some(run) = &discovery {
                     run.restore(&mut attempt_context);
                 }
@@ -6854,9 +6854,8 @@ impl AgentHarness {
                         settle_state
                             .release_pending_agent_end(frame_recorder.as_ref())
                             .await;
-                        let allow_continue = !from_assistant
-                            && !boundary_continued
-                            && last.stop_reason == StopReason::Stop;
+                        let allow_continue =
+                            !from_assistant && last.stop_reason == StopReason::Stop;
                         let outcome = if last.stop_reason == StopReason::Error {
                             "error"
                         } else {
@@ -6869,11 +6868,12 @@ impl AgentHarness {
                                 outcome,
                                 &signal,
                                 allow_continue,
+                                continuations_used,
                                 hooks,
                             )
                             .await?
                         {
-                            boundary_continued = true;
+                            continuations_used += 1;
                             settle_state.set_attempt(retry_attempt);
                             post_compaction_cut.store(0, Ordering::Release);
                             agent_context.messages = context;
