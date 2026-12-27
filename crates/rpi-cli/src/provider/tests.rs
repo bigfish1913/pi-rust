@@ -758,6 +758,14 @@ mod multi_api_provider {
     use serde_json::json;
     use std::sync::Arc;
 
+    static REQUESTS: std::sync::Mutex<Vec<serde_json::Value>> = std::sync::Mutex::new(Vec::new());
+
+    fn record(request: StbStringRef) {
+        // SAFETY: the host keeps this request alive until the callback returns.
+        let body = serde_json::from_str(unsafe { request.as_str() }).unwrap_or_default();
+        REQUESTS.lock().unwrap().push(body);
+    }
+
     fn reply(out: *mut StbString, api: &str, model: &str, text: &str) {
         let body = json!({
             "role": "assistant",
@@ -776,19 +784,21 @@ mod multi_api_provider {
     }
 
     extern "C" fn anthropic_provider(
-        _: StbStringRef,
+        request: StbStringRef,
         out: *mut StbString,
         _: *mut std::ffi::c_void,
     ) -> i32 {
+        record(request);
         reply(out, "anthropic-messages", "claude-model", "anthropic route");
         0
     }
 
     extern "C" fn completions_provider(
-        _: StbStringRef,
+        request: StbStringRef,
         out: *mut StbString,
         _: *mut std::ffi::c_void,
     ) -> i32 {
+        record(request);
         reply(
             out,
             "openai-completions",
@@ -798,26 +808,29 @@ mod multi_api_provider {
         0
     }
 
-    fn session() -> ExtensionSession {
+    fn session(reverse: bool, requires_auth: bool) -> ExtensionSession {
         let mut registry = ExtensionRegistry::new();
-        let models = [
+        let mut models = [
             Model::new(
                 "claude-model",
                 "Claude",
                 rpi_ai::Api::AnthropicMessages,
                 "acme",
-                "http://127.0.0.1:9",
+                "https://anthropic.example",
             ),
             Model::new(
                 "openai-model",
                 "OpenAI",
                 rpi_ai::Api::OpenaiCompletions,
                 "acme",
-                "http://127.0.0.1:9",
+                "https://completions.example",
             ),
         ];
+        if reverse {
+            models.reverse();
+        }
         assert!(registry.apply_declaration_json(
-            &json!({"providers": [{"id": "acme", "requiresAuth": false, "models": models}]})
+            &json!({"providers": [{"id": "acme", "requiresAuth": requires_auth, "models": models}]})
                 .to_string()
         ));
         for (style, request_fn) in [
@@ -868,7 +881,7 @@ mod multi_api_provider {
     #[tokio::test(flavor = "multi_thread")]
     async fn one_provider_id_routes_models_by_api_style() {
         let _env = TestEnv::new();
-        let session = session();
+        let session = session(false, false);
         assert_eq!(manifests_from_session(&session).len(), 1);
 
         let anthropic = resolve(&session, "claude-model");
@@ -910,5 +923,47 @@ mod multi_api_provider {
             rpi_ai::types::Content::text_only(&message.content, ""),
             "completions route"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn authenticated_routes_keep_their_own_endpoints_in_either_order() {
+        let _env = TestEnv::new();
+        std::fs::write(
+            config::models_path().unwrap(),
+            r#"{"providers":{"acme":{"apiKey":"fixture-key"}}}"#,
+        )
+        .unwrap();
+        for reverse in [false, true] {
+            let session = session(reverse, true);
+            let resolved = resolve(&session, "claude-model");
+            let models = available_catalog(&resolved);
+            assert_eq!(models.len(), 2);
+            for model in models {
+                let endpoint = match model.id.as_str() {
+                    "claude-model" => "https://anthropic.example",
+                    "openai-model" => "https://completions.example",
+                    _ => panic!("unexpected model"),
+                };
+                assert_eq!(model.base_url, endpoint);
+                assert!(model.headers.is_none());
+                REQUESTS.lock().unwrap().clear();
+                let message = resolved
+                    .provider
+                    .stream_simple(
+                        &model,
+                        &rpi_ai::Context::default(),
+                        &rpi_ai::SimpleStreamOptions::default(),
+                    )
+                    .await
+                    .result()
+                    .await
+                    .unwrap();
+                assert_eq!(message.api, model.api);
+                let requests = REQUESTS.lock().unwrap();
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0]["model"]["baseUrl"], endpoint);
+                assert_eq!(requests[0]["options"]["apiKey"], "fixture-key");
+            }
+        }
     }
 }

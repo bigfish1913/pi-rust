@@ -77,6 +77,8 @@ provider ID 归首个实现它的插件所有：该插件可按不同 `api_style
 保留第一个），因此一个 provider ID 可以同时提供多种 wire API 的模型。其他插件不能再向该 ID 追加
 路由，也不能覆盖目录与认证策略；声明必须与 provider 注册属于同一插件，不拼接其他插件的声明。
 声明可以早于或晚于 provider 注册。
+同一 ID 的各协议共用该 ID 的认证来源，各模型保留声明中的 `baseUrl`。在 `models.json` 中显式填写
+provider 的 `baseUrl` 会覆盖全部协议的声明端点，单个自定义模型的 `baseUrl` 优先级更高。
 没有目录声明的旧插件仍可配合 `models.json` 工作。
 
 ## Factory 与执行绑定

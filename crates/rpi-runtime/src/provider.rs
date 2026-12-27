@@ -880,7 +880,7 @@ fn apply_manifest_defaults(
             let first = manifest.models.first();
             let config = serde_json::from_value(serde_json::json!({
                 "api": first.map(|model| model.api.as_str()),
-                "baseUrl": first.map(|model| model.base_url.as_str()), "models":[]
+                "models":[]
             }))
             .expect("provider config defaults");
             models_cfg.providers.insert(manifest.id.clone(), config);
@@ -889,12 +889,21 @@ fn apply_manifest_defaults(
             manifest.models.first(),
             models_cfg.providers.get_mut(&manifest.id),
         ) {
-            config
+            let api = config
                 .api
                 .get_or_insert_with(|| default.api.as_str().to_string());
-            config
-                .base_url
-                .get_or_insert_with(|| default.base_url.clone());
+            // A package endpoint is a default for user-defined models only.
+            // Storing it on the provider would redirect every declared route.
+            if config.base_url.is_none() {
+                let route = manifest
+                    .models
+                    .iter()
+                    .find(|model| model.api.as_str() == api)
+                    .unwrap_or(default);
+                for model in &mut config.models {
+                    model.base_url.get_or_insert_with(|| route.base_url.clone());
+                }
+            }
         }
     }
 }
@@ -1014,7 +1023,14 @@ fn resolve_anthropic_credentials_with(
 ) -> AnthropicCredentials {
     let mut provider_ids = vec![DEFAULT_PROVIDER_ID.to_string()];
     for (provider_id, provider_cfg) in &cfg.providers {
-        if config::provider_is_anthropic_compatible(provider_cfg)
+        let has_anthropic_route = manifests.iter().any(|manifest| {
+            manifest.id == *provider_id
+                && manifest
+                    .models
+                    .iter()
+                    .any(|model| model.api == rpi_ai::Api::AnthropicMessages)
+        });
+        if (config::provider_is_anthropic_compatible(provider_cfg) || has_anthropic_route)
             && !provider_ids.iter().any(|known| known == provider_id)
         {
             provider_ids.push(provider_id.clone());
@@ -1106,7 +1122,13 @@ fn resolve_openai_credentials_with(
         );
         // Anthropic keys are represented by their own map, preserving bearer vs
         // x-api-key semantics. Anonymous declarations apply to every protocol.
-        if provider_cfg.is_some_and(config::provider_is_anthropic_compatible) {
+        let has_other_route = manifest.is_some_and(|manifest| {
+            manifest
+                .models
+                .iter()
+                .any(|model| model.api != rpi_ai::Api::AnthropicMessages)
+        });
+        if provider_cfg.is_some_and(config::provider_is_anthropic_compatible) && !has_other_route {
             if matches!(
                 resolved.source,
                 crate::credentials::CredentialSource::Anonymous
