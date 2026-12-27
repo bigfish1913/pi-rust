@@ -744,9 +744,11 @@ pub struct PluginToolAdapter {
     requested: bool,
     schema: Tool,
     deferred_schema: Option<Tool>,
+    allows_pending: bool,
     output_schema: Option<rpi_ai::schema::ToolOutputSchema>,
     annotations: Option<rpi_agent::agent_tool::ToolAnnotations>,
     namespace: Option<rpi_agent::agent_tool::ToolNamespace>,
+    reaches_tools: Option<rpi_agent::ToolReachability>,
     exposure: rpi_agent::agent_tool::LiveToolExposure,
     live_registration: Option<(Arc<crate::LiveToolTable>, i32)>,
     live_owner: Option<u64>,
@@ -772,11 +774,23 @@ impl PluginToolAdapter {
     /// Build an adapter from the registered schema + handle + the session's
     /// keepalive. `label` defaults to the tool name. The keepalive clone keeps
     /// the owning cdylib mapped for the adapter's lifetime.
-    pub fn new(
+    pub fn new(schema: Tool, handle: PluginToolHandle, keepalive: Arc<PluginKeepalive>) -> Self {
+        Self::from_schema(schema, handle, keepalive, None)
+    }
+
+    fn from_schema(
         mut schema: Tool,
         handle: PluginToolHandle,
         keepalive: Arc<PluginKeepalive>,
+        validated_reach: Option<&rpi_agent::ToolReachability>,
     ) -> Self {
+        // Capture before private schema keywords are stripped. Restricted
+        // orchestrators must keep their initial catalog even on an older host.
+        let allows_pending = schema
+            .parameters
+            .as_value()
+            .get("x-rpi-reaches-tools")
+            .is_none_or(|v| v == "all");
         // Lazy lookup must still compare the full registration, including host keywords.
         let deferred_schema = matches!(handle.0, ToolSource::Deferred(_)).then(|| schema.clone());
         // Only a validated registration can supply a presentation. Strip the
@@ -784,6 +798,19 @@ impl PluginToolAdapter {
         if let Some(fields) = schema.parameters.0.as_object_mut() {
             fields.remove(rpi_plugin_sdk::TOOL_RENDERER_KEY);
         }
+        // Raw adapters lack a fallible registration step. Never widen an
+        // invalid restriction or forward this host keyword to the provider.
+        let declaration = schema
+            .parameters
+            .0
+            .as_object_mut()
+            .and_then(|fields| fields.remove(rpi_plugin_sdk::TOOL_REACHES_TOOLS_KEY));
+        let reaches_tools = validated_reach.cloned().or_else(|| {
+            declaration.map(|v| {
+                rpi_agent::ToolReachability::from_json(&v)
+                    .unwrap_or_else(|| rpi_agent::ToolReachability::Names(Vec::new()))
+            })
+        });
         let mode = schema
             .parameters
             .0
@@ -799,6 +826,7 @@ impl PluginToolAdapter {
         Self {
             schema,
             deferred_schema,
+            allows_pending,
             renderer: None,
             execution_mode,
             prompt: Default::default(),
@@ -807,6 +835,7 @@ impl PluginToolAdapter {
             output_schema: None,
             annotations: None,
             namespace: None,
+            reaches_tools,
             exposure: rpi_agent::agent_tool::LiveToolExposure::Direct,
             label,
             handle,
@@ -825,7 +854,12 @@ impl PluginToolAdapter {
         tool: &crate::registry::ExtensionTool,
         keepalive: Arc<PluginKeepalive>,
     ) -> Self {
-        let mut adapter = Self::new(tool.tool.clone(), tool.handle(), keepalive);
+        let mut adapter = Self::from_schema(
+            tool.tool.clone(),
+            tool.handle(),
+            keepalive,
+            tool.contract.reaches_tools.as_ref(),
+        );
         if let Some(mode) = tool.contract.execution_mode {
             adapter.execution_mode = mode;
         }
@@ -961,6 +995,9 @@ impl AgentTool for PluginToolAdapter {
     fn namespace(&self) -> Option<&rpi_agent::agent_tool::ToolNamespace> {
         self.namespace.as_ref()
     }
+    fn reaches_tools(&self) -> Option<&rpi_agent::ToolReachability> {
+        self.reaches_tools.as_ref()
+    }
     fn exposure(&self) -> rpi_agent::agent_tool::LiveToolExposure {
         self.exposure
     }
@@ -1002,6 +1039,9 @@ impl AgentTool for PluginToolAdapter {
         } else {
             "extension"
         }
+    }
+    fn live_registration_token(&self) -> Option<i32> {
+        self.live_registration.as_ref().map(|(_, token)| *token)
     }
     fn live_registration_owner(&self) -> Option<u64> {
         self.live_owner
@@ -1083,6 +1123,20 @@ impl AgentTool for PluginToolAdapter {
                 }
             }
         };
+        if self.is_codemode_entry()
+            && self.allows_pending
+            && !rpi_agent::tool_execution_scope::is_child_execution()
+        {
+            if let (Some(program), Some(bridge)) = (
+                rpi_agent::tool_program::current(),
+                functions
+                    .runtime_handle
+                    .and_then(crate::ActionBridge::resolve_handle),
+            ) {
+                let table = bridge.live_tools().clone();
+                program.set_pending_namespace_provider(Arc::new(move || table.pending_snapshot()));
+            }
+        }
         if functions.set_waker_fn.is_some() {
             return self
                 .execute_wake(functions, tool_call_id, params, signal, on_update)
@@ -1494,6 +1548,18 @@ mod tests {
             constrained_sampling: None,
         };
         PluginToolAdapter::new(tool, stub_handle(), PluginKeepalive::empty())
+    }
+
+    #[test]
+    fn malformed_raw_reachability_is_private_and_allows_no_children() {
+        let mut schema = echo_adapter().schema.clone();
+        schema.parameters.0[rpi_plugin_sdk::TOOL_REACHES_TOOLS_KEY] = Value::Null;
+        let adapter = PluginToolAdapter::new(schema, stub_handle(), PluginKeepalive::empty());
+        assert!(!adapter.reaches_tools().unwrap().permits("read"));
+        assert_eq!(
+            adapter.schema().parameters.as_value(),
+            &serde_json::json!({})
+        );
     }
 
     #[test]

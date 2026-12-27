@@ -317,3 +317,87 @@ async fn basic_handler_cannot_override_an_edit_before_a_later_compaction() {
         assert!(!preview.contains("original"));
     }
 }
+
+/// The first handler has two continuations. The second only has the default one.
+struct LimitsProbe {
+    cancel: bool,
+    observed: Mutex<Vec<(u64, u64)>>,
+}
+impl rpi_ai::ProviderHooks for LimitsProbe {
+    fn has_execution_hook(&self, kind: &str) -> bool {
+        kind == "agent_before_settle"
+    }
+    fn execution_hook<'a>(
+        &'a self,
+        _: &'static str,
+        event: Value,
+        _: CancellationToken,
+    ) -> rpi_ai::provider::ProviderHookFuture<'a, Result<Option<Value>, String>> {
+        Box::pin(async move {
+            let used = event["continuationsUsed"].as_u64().unwrap();
+            let index = event["handlerIndex"].as_u64().unwrap();
+            self.observed.lock().unwrap().push((used, index));
+            let draft = |text: &str| json!({"type":"custom_message","customType":"fixture.next","content":text,"display":true});
+            let patch = match (index, used) {
+                (0, 0 | 1) => json!({"entries":[draft("authorized")],"continue":true}),
+                (0, _) => {
+                    json!({"entries":[draft("forged")],"continue":true,"maxContinuations":99})
+                }
+                (1, 0) => json!({}),
+                (1, 1) if self.cancel => json!({"continue":false}),
+                (1, 1) => json!({"entries":[draft("borrowed")]}),
+                _ => json!({"continue":true}),
+            };
+            Ok(Some(
+                json!({"patch":patch,"more":index==0,"maxContinuations":if index==0 {2} else {1}}),
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn limits_do_not_stack_or_allow_replacing_another_handlers_continuation() {
+    for cancel in [false, true] {
+        let probe = Arc::new(LimitsProbe {
+            cancel,
+            observed: Mutex::new(Vec::new()),
+        });
+        let script = FauxScript::new();
+        script.set_responses(vec![
+            FauxStep::text("first"),
+            FauxStep::text("second"),
+            FauxStep::text("third"),
+        ]);
+        let provider = FauxProvider::new(script);
+        let h = AgentHarness::create(AgentHarnessOptions {
+            model: provider.default_model().clone(),
+            models: vec![provider],
+            provider_hooks: Some(probe.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let result = h.prompt_text("input", vec![]).await.unwrap();
+        let HarnessRunOutcome::Completed { final_message, .. } = result.outcome else {
+            panic!("unexpected run result")
+        };
+        let last = if cancel { "second" } else { "third" };
+        assert!(serde_json::to_string(&final_message)
+            .unwrap()
+            .contains(last));
+        let history = serde_json::to_string(
+            &h.session()
+                .find_entries(&EntryQuery::default())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(history.matches("authorized").count(), 2);
+        assert!(!history.contains("borrowed") && !history.contains("forged"));
+        let mut expected = vec![(0, 0), (0, 1), (1, 0), (1, 1)];
+        if !cancel {
+            expected.extend([(2, 0), (2, 1)]);
+        }
+        assert_eq!(*probe.observed.lock().unwrap(), expected);
+    }
+}

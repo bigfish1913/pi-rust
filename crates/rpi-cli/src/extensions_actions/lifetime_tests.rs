@@ -461,3 +461,91 @@ async fn background_discovery_requires_an_active_anchor_and_current_project_appr
     drop(parent);
     assert!(host.live_discovery_context("tool_search").is_none());
 }
+
+#[tokio::test]
+async fn set_model_accepts_provider_qualified_id() {
+    let catalog = vec![
+        rpi_ai::Model::new(
+            "shared",
+            "Shared Alpha",
+            rpi_ai::Api::OpenaiCompletions,
+            "alpha",
+            "https://alpha.example/v1",
+        ),
+        rpi_ai::Model::new(
+            "shared",
+            "Shared Beta",
+            rpi_ai::Api::OpenaiCompletions,
+            "beta",
+            "https://beta.example/v1",
+        ),
+    ];
+    let (host, cell) = HarnessActionHost::new_empty(
+        catalog,
+        std::env::temp_dir(),
+        Handle::current(),
+        BTreeMap::new(),
+        rpi_extensions::ToolCallContext::default(),
+    );
+    let provider = FauxProvider::new(FauxScript::new().with_text("ok"));
+    let harness = AgentHarness::create(AgentHarnessOptions {
+        model: provider.default_model().clone(),
+        models: vec![provider],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    HarnessActionHost::set_harness(&cell, Arc::new(harness.clone()));
+
+    let result = host
+        .set_model(json!({"model": "beta/shared"}))
+        .await
+        .unwrap();
+    assert_eq!(result["model"], "shared");
+    let current = harness.lane("main").get_model().await.unwrap();
+    assert_eq!(current.provider, "beta");
+    assert_eq!(current.base_url, "https://beta.example/v1");
+
+    assert_eq!(
+        host.resolve_model("ALPHA/SHARED").unwrap().provider,
+        "alpha"
+    );
+    assert_eq!(host.resolve_model("shared").unwrap().provider, "alpha");
+    assert_eq!(host.resolve_model("hare").unwrap().provider, "alpha");
+    assert!(host.resolve_model("gamma/shared").is_none());
+}
+
+#[tokio::test]
+async fn qualified_model_distinguishes_case_variants_and_preserves_slash_ids() {
+    let model = |provider: &str, id: &str| {
+        rpi_ai::Model::new(
+            id,
+            id,
+            rpi_ai::Api::OpenaiCompletions,
+            provider,
+            "http://127.0.0.1:9/v1",
+        )
+    };
+    let (host, _) = HarnessActionHost::new_empty(
+        vec![
+            model("Beta", "shared"),
+            model("beta", "shared"),
+            model("alpha", "vendor/other"),
+            model("gamma", "beta/shared"),
+        ],
+        std::env::temp_dir(),
+        Handle::current(),
+        BTreeMap::new(),
+        rpi_extensions::ToolCallContext::default(),
+    );
+    assert_eq!(host.resolve_model("beta/shared").unwrap().provider, "beta");
+    assert!(host.resolve_model("BETA/shared").is_none());
+    assert_eq!(
+        host.resolve_model("alpha/vendor/other").unwrap().id,
+        "vendor/other"
+    );
+    assert_eq!(
+        host.resolve_model("vendor/other").unwrap().provider,
+        "alpha"
+    );
+}

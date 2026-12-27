@@ -3801,11 +3801,7 @@ fn rpc_get_auth_status(
     let store = home.read_auth().unwrap_or_default();
     let models = home.models_config().unwrap_or_default();
     let manifests = oauth_snapshot.map_or_else(Vec::new, |snapshot| {
-        snapshot
-            .providers()
-            .iter()
-            .filter_map(|provider| snapshot.provider_manifest(&provider.provider_id).cloned())
-            .collect()
+        crate::provider::manifests_from_snapshot(snapshot)
     });
     let auth_states = crate::credentials::statuses(&models, &store, &manifests);
     let mut provider_ids = rpc_auth_provider_ids(model_catalog, home);
@@ -4279,29 +4275,14 @@ pub(crate) fn rpc_resolve_model<'a>(
 ) -> Result<&'a rpi_ai::Model, String> {
     let id = rpc_model_id(msg).ok_or("set_model requires `modelId`")?;
     let provider = msg.get("provider").and_then(serde_json::Value::as_str);
-    let mut matches = catalog.iter().filter(|model| {
-        model.id.eq_ignore_ascii_case(id)
-            && provider.is_none_or(|name| model.provider.eq_ignore_ascii_case(name))
-    });
-    let first = matches
-        .next()
-        .ok_or_else(|| format!("unknown model: {id}"))?;
     // Unqualified RPC requests historically select the first matching id.
-    let Some(provider) = provider else {
-        return Ok(first);
+    let model = match provider {
+        Some(provider) => crate::provider::qualified_model(catalog, provider, id)?,
+        None => catalog
+            .iter()
+            .find(|model| model.id.eq_ignore_ascii_case(id)),
     };
-    if matches.next().is_none() {
-        return Ok(first);
-    }
-    // Case variants can refer to distinct endpoints. Only an exact pair
-    // can disambiguate them, including when the model ids also differ in case.
-    let mut exact = catalog
-        .iter()
-        .filter(|model| model.provider == provider && model.id == id);
-    match (exact.next(), exact.next()) {
-        (Some(model), None) => Ok(model),
-        _ => Err(format!("ambiguous model: {provider}/{id}")),
-    }
+    model.ok_or_else(|| format!("unknown model: {id}"))
 }
 
 async fn rpc_set_model(

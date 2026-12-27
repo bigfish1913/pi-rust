@@ -19,7 +19,8 @@ def exercise(runtime, plugin, root):
     provider = {'api': 'openai-completions', 'baseUrl': 'http://127.0.0.1:1/v1',
                 'apiKey': 'offline-fixture', 'models': [{'id': 'local', 'name': 'local'}]}
     (agent / 'models.json').write_text(json.dumps({'providers': {'fixture': provider}}), encoding='utf-8')
-    env = dict(PATH=os.environ['PATH'], HOME=str(root), TMPDIR=str(root),
+    pending_log = root / 'pending.jsonl'
+    env = dict(RPI_PLUGIN_STUB_PENDING_LOG=str(pending_log), PATH=os.environ['PATH'], HOME=str(root), TMPDIR=str(root),
                RPI_CODING_AGENT_DIR=str(agent), RPI_PLUGIN_STUB_TOOL_CONTRACT='1',
                RPI_PLUGIN_STUB_LAZY_TOOLS='0')
     command = [str(runtime), '--mode', 'rpc', '--no-session', '--no-context-files', '--no-approve',
@@ -36,6 +37,7 @@ def exercise(runtime, plugin, root):
             assert entry['outputSchema']['required'] == ['echo']
             assert entry['namespace']['name'] == 'mcp__fixture'
             assert entry['namespace']['aliases'] == ['fixture']
+            assert entry['reachesTools'] == ['read']
             assert not any(key.startswith('x-rpi-') for key in entry['parameters'])
             def call(args):
                 return host.call('call_session_tool', name='echo', callId=str(uuid.uuid4()),
@@ -76,6 +78,18 @@ def exercise(runtime, plugin, root):
         policy.unlink()
         host.call('reload_resources')
         probe(False)
+        registrations = pending_log.read_text(encoding='utf-8').splitlines()
+        assert len(registrations) >= 2
+        previous = 0
+        for registration in registrations:
+            assert 'private' not in registration and 'owner' not in registration
+            start, listing, end, after = json.loads(registration)
+            item, = listing['namespaces']
+            assert item['namespace'] == {'name': 'fixture', 'aliases': ['alias']}
+            assert start['generation'] == item['generation'] == end['generation'] > previous
+            assert start['status'] == item['status'] == 'connecting'
+            assert end['status'] == 'failed' and after['namespaces'] == []
+            previous = start['generation']
         host.call('stop')
         host.exit_ok()
     finally:

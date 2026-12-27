@@ -22,6 +22,8 @@ struct Definition {
     #[serde(default)]
     namespace: Option<rpi_agent::agent_tool::ToolNamespace>,
     #[serde(default, deserialize_with = "read_field")]
+    reaches_tools: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "read_field")]
     annotations: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "read_field")]
     constrained_sampling: Option<serde_json::Value>,
@@ -112,6 +114,7 @@ impl LiveToolTable {
                         serde_json::to_value(namespace).expect("namespace serializes")
                     }),
                 ),
+                (rpi_plugin_sdk::TOOL_REACHES_TOOLS_KEY, def.reaches_tools),
                 (rpi_plugin_sdk::TOOL_ANNOTATIONS_KEY, def.annotations),
                 (rpi_plugin_sdk::TOOL_SAMPLING_KEY, def.constrained_sampling),
             ] {

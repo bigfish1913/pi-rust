@@ -378,6 +378,9 @@ pub const TOOL_OUTPUT_SCHEMA_KEY: &str = "x-rpi-output-schema";
 pub const TOOL_ANNOTATIONS_KEY: &str = "x-rpi-annotations";
 /// Optional data-only call and result presentation for RPC clients.
 pub const TOOL_RENDERER_KEY: &str = "x-rpi-renderer";
+/// Restrict nested ToolProgram calls to an exact array of tool names or `"all"`.
+/// Older hosts may ignore this metadata. It never grants access to a tool.
+pub const TOOL_REACHES_TOOLS_KEY: &str = "x-rpi-reaches-tools";
 /// Host scheduling hint. Accepted values are `sequential` and `parallel`.
 pub const TOOL_EXECUTION_MODE_KEY: &str = "x-rpi-execution-mode";
 /// Boolean registration preference, independent of tool exposure and grants.
@@ -1376,6 +1379,12 @@ pub enum RuntimeActionId {
     /// Read the current main session context estimate, window and compaction
     /// settings. Accepts `{}`. No messages, credentials or control handles.
     GetContextUsage = 35,
+    /// Declare a connecting namespace for this plugin registration.
+    RegisterPendingNamespace = 36,
+    /// Settle a namespace with its name, generation and ready or failed status.
+    SettlePendingNamespace = 37,
+    /// List connecting namespaces owned by this registration.
+    GetPendingNamespaces = 38,
     /// Append a user-granted plugin usage adjustment. Host supplies identity.
     AppendUsage = 39,
     /// Read the effective non-secret session settings. Takes an empty object.
@@ -1437,6 +1446,9 @@ impl TryFrom<u32> for RuntimeActionId {
             33 => Ok(Self::IndependentRun),
             34 => Ok(Self::UiNotify),
             35 => Ok(Self::GetContextUsage),
+            36 => Ok(Self::RegisterPendingNamespace),
+            37 => Ok(Self::SettlePendingNamespace),
+            38 => Ok(Self::GetPendingNamespaces),
             39 => Ok(Self::AppendUsage),
             40 => Ok(Self::GetSettings),
             41 => Ok(Self::GetCapabilities),
@@ -1488,6 +1500,9 @@ impl RuntimeActionId {
         Self::IndependentRun,
         Self::UiNotify,
         Self::GetContextUsage,
+        Self::RegisterPendingNamespace,
+        Self::SettlePendingNamespace,
+        Self::GetPendingNamespaces,
         Self::AppendUsage,
         Self::GetSettings,
         Self::GetCapabilities,
@@ -2443,6 +2458,27 @@ pub fn register_prepare_arguments(
     register_execution_hook(api, "prepare_arguments", handler, data)
 }
 
+/// Select pending namespaces to await from this registration's prepared input.
+/// Return a replacement of `"all"` or namespace names, aliases or qualified names. This callback
+/// never grants access to a tool. Requires a separate discovery policy.
+pub fn register_reaches_tools(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "reaches_tools", handler, data)
+}
+
+/// Register a provider declaration callback. The host binds this callback to
+/// the granted tool and ignores changes outside the original declarations.
+pub fn register_prepare_loadout(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "prepare_loadout", handler, data)
+}
+
 /// Register an editor for unsigned generated assistant and tool-result text.
 /// Requires plugin-generated-edits.json on hosts supporting scoped edits.
 pub fn register_message_end(
@@ -2483,6 +2519,59 @@ pub fn register_tool_outcome(
     data: *mut c_void,
 ) -> i32 {
     register_execution_hook(api, "tool_outcome", handler, data)
+}
+
+/// Declare a namespace whose tools are still connecting. The declaration is
+/// owned by this plugin registration and disappears on reload.
+#[cfg(feature = "json")]
+pub fn register_pending_namespace(
+    api: &PluginApi,
+    namespace: &serde_json::Value,
+) -> Result<serde_json::Value, i32> {
+    let payload = serde_json::json!({"namespace":namespace});
+    let (rc, text) = call_action!(
+        api,
+        RuntimeActionId::RegisterPendingNamespace,
+        &payload.to_string()
+    );
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+
+/// Mark a pending namespace ready or failed.
+#[cfg(feature = "json")]
+pub fn settle_pending_namespace(
+    api: &PluginApi,
+    name: &str,
+    generation: u64,
+    status: &str,
+    error: Option<&str>,
+) -> Result<serde_json::Value, i32> {
+    let mut payload = serde_json::json!({"name":name,"generation":generation,"status":status});
+    if let Some(error) = error {
+        payload["error"] = serde_json::Value::String(error.into());
+    }
+    let (rc, text) = call_action!(
+        api,
+        RuntimeActionId::SettlePendingNamespace,
+        &payload.to_string()
+    );
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+
+/// Read pending namespaces for this plugin registration.
+#[cfg(feature = "json")]
+pub fn get_pending_namespaces(api: &PluginApi) -> Result<serde_json::Value, i32> {
+    let (rc, text) = call_action!(api, RuntimeActionId::GetPendingNamespaces, "{}");
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
 }
 
 /// Supply request-local system text from a named context source. The callback
@@ -3438,6 +3527,9 @@ mod tests {
             RuntimeActionId::IndependentRun,
             RuntimeActionId::UiNotify,
             RuntimeActionId::GetContextUsage,
+            RuntimeActionId::RegisterPendingNamespace,
+            RuntimeActionId::SettlePendingNamespace,
+            RuntimeActionId::GetPendingNamespaces,
             RuntimeActionId::AppendUsage,
             RuntimeActionId::GetSettings,
             RuntimeActionId::GetCapabilities,
@@ -3470,12 +3562,9 @@ mod tests {
         assert_eq!(u32::from(RuntimeActionId::IndependentRun), 33);
         assert_eq!(u32::from(RuntimeActionId::UiNotify), 34);
         assert_eq!(u32::from(RuntimeActionId::GetContextUsage), 35);
-        for reserved in 36..=38 {
-            assert_eq!(
-                RuntimeActionId::try_from(reserved),
-                Err(UnknownRuntimeActionId(reserved))
-            );
-        }
+        assert_eq!(u32::from(RuntimeActionId::RegisterPendingNamespace), 36);
+        assert_eq!(u32::from(RuntimeActionId::SettlePendingNamespace), 37);
+        assert_eq!(u32::from(RuntimeActionId::GetPendingNamespaces), 38);
         assert_eq!(
             RuntimeActionId::try_from(42),
             Err(UnknownRuntimeActionId(42))
@@ -3505,6 +3594,15 @@ mod tests {
         }
         let mut api = entrypoint_test_api();
         api.runtime_action = old_host;
+        assert_eq!(
+            register_pending_namespace(&api, &serde_json::json!({"name":"docs"})),
+            Err(2)
+        );
+        assert_eq!(
+            settle_pending_namespace(&api, "docs", 1, "ready", None),
+            Err(2)
+        );
+        assert_eq!(get_pending_namespaces(&api), Err(2));
         assert_eq!(get_settings(&api), Err(2));
         assert_eq!(get_capabilities(&api), Err(2));
         assert_eq!(

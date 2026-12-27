@@ -31,6 +31,9 @@ impl AgentTool for Program {
     fn label(&self) -> &str {
         "program"
     }
+    fn is_codemode_entry(&self) -> bool {
+        self.schema.name == "codemode" && self.schema.parameters.as_value()["x-rpi-codemode"] == 1
+    }
     fn execution_mode(&self) -> rpi_agent::ToolExecutionMode {
         self.mode
     }
@@ -2443,9 +2446,9 @@ async fn content_parts_count_and_duplicate_expansion_budget() {
 
 /// A named tool alone is not a program binding. The host decides which
 /// registration is entitled to the extra catalog.
-struct CodeEntry(Program);
+struct ScopedProgram<const CODE: bool>(Program, Option<rpi_agent::ToolReachability>);
 #[async_trait::async_trait]
-impl AgentTool for CodeEntry {
+impl<const CODE: bool> AgentTool for ScopedProgram<CODE> {
     fn schema(&self) -> &Tool {
         self.0.schema()
     }
@@ -2455,8 +2458,11 @@ impl AgentTool for CodeEntry {
     fn execution_mode(&self) -> ToolExecutionMode {
         ToolExecutionMode::Sequential
     }
+    fn reaches_tools(&self) -> Option<&rpi_agent::ToolReachability> {
+        self.1.as_ref()
+    }
     fn is_codemode_entry(&self) -> bool {
-        true
+        CODE
     }
     async fn execute(
         &self,
@@ -2572,8 +2578,8 @@ async fn code_only_tools_require_the_recognized_root_and_each_childs_approval() 
     );
     run_tools(
         vec![
-            Arc::new(CodeEntry(parent)),
-            Arc::new(CodeEntry(program("other", blocked))),
+            Arc::new(ScopedProgram::<true>(parent, None)),
+            Arc::new(ScopedProgram::<true>(program("other", blocked), None)),
             effect,
         ],
         cfg,
@@ -2581,6 +2587,84 @@ async fn code_only_tools_require_the_recognized_root_and_each_childs_approval() 
     .await;
     assert_eq!(approvals.load(Ordering::SeqCst), 2);
     assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn nested_programs_can_only_narrow_their_ancestors_scope() {
+    use rpi_agent::ToolReachability::{All, Names};
+    for (root, child, allowed) in [
+        (Names(vec!["bridge".into()]), None, false),
+        (Names(vec!["bridge".into()]), Some(All), false),
+        (
+            Names(vec!["bridge".into()]),
+            Some(Names(vec!["effect".into()])),
+            false,
+        ),
+        (All, Some(Names(vec![])), false),
+        (
+            Names(vec!["bridge".into(), "effect".into()]),
+            Some(Names(vec!["effect".into()])),
+            true,
+        ),
+    ] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let entry = |name, reach, body: Body| -> Arc<dyn AgentTool> {
+            Arc::new(ScopedProgram::<true>(
+                Program {
+                    schema: schema(name),
+                    mode: ToolExecutionMode::Sequential,
+                    body,
+                },
+                reach,
+            ))
+        };
+        let expected = child.as_ref().map(|c| c.to_json());
+        let outer = entry(
+            "codemode",
+            Some(root),
+            Arc::new(move |p| {
+                let expected = expected.clone();
+                Box::pin(async move {
+                    let page = p.handle(json!({"op":"list"})).await.unwrap();
+                    assert_eq!(page["tools"][0]["name"], "bridge");
+                    assert_eq!(page["tools"][0].get("reachesTools"), expected.as_ref());
+                    let reply = p
+                        .handle(json!({"op":"start","name":"bridge","arguments":{"value":"ok"}}))
+                        .await
+                        .unwrap();
+                    assert_eq!(poll(&p, &reply["requestId"]).await["isError"], false);
+                })
+            }),
+        );
+        let bridge = entry(
+            "bridge",
+            child,
+            Arc::new(move |p| {
+                Box::pin(async move {
+                    assert_eq!(p.active_tool_names().contains(&"effect".into()), allowed);
+                    let list = p.handle(json!({"op":"list"})).await.unwrap();
+                    assert_eq!(
+                        list["tools"].as_array().unwrap().len(),
+                        usize::from(allowed)
+                    );
+                    if allowed {
+                        let id = start(&p).await;
+                        assert_eq!(poll(&p, &id).await["isError"], false);
+                    } else {
+                        assert!(start_result(&p).await.is_err());
+                    }
+                })
+            }),
+        );
+        let effect = Arc::new(Effect {
+            schema: schema("effect"),
+            count: count.clone(),
+            delay: 0,
+            sequential: true,
+        });
+        run_tools(vec![outer, bridge, effect], common::base_config()).await;
+        assert_eq!(count.load(Ordering::SeqCst), usize::from(allowed));
+    }
 }
 
 #[tokio::test]
@@ -2659,9 +2743,42 @@ async fn namespace_queries_and_nested_calls_use_the_same_visible_tools() {
             })
         }),
     };
+    let restricted = Program {
+        schema: schema("codemode"),
+        mode: ToolExecutionMode::Sequential,
+        body: Arc::new(|p| {
+            Box::pin(async move {
+                let ns = p
+                    .handle(json!({"op":"describe_namespace","name":"shared"}))
+                    .await
+                    .unwrap();
+                assert_eq!(ns["namespace"]["name"], "ns_one");
+                assert!(p
+                    .handle(json!({"op":"describe_namespace","name":"alias_two"}))
+                    .await
+                    .is_err());
+                assert!(p
+                    .handle(json!({"op":"start","name":"two","arguments":{"value":"x"}}))
+                    .await
+                    .is_err());
+            })
+        }),
+    };
     run_tools(
         vec![
-            Arc::new(CodeEntry(parent)),
+            Arc::new(ScopedProgram::<true>(
+                restricted,
+                Some(rpi_agent::ToolReachability::Names(vec!["one".into()])),
+            )),
+            grouped("one", LiveToolExposure::Direct),
+            grouped("two", LiveToolExposure::CodeMode),
+        ],
+        common::base_config(),
+    )
+    .await;
+    run_tools(
+        vec![
+            Arc::new(ScopedProgram::<true>(parent, None)),
             grouped("one", LiveToolExposure::Direct),
             grouped("two", LiveToolExposure::CodeMode),
             grouped("model", LiveToolExposure::ModelOnly),
@@ -2670,4 +2787,271 @@ async fn namespace_queries_and_nested_calls_use_the_same_visible_tools() {
         common::base_config(),
     )
     .await;
+}
+
+fn pending_program(body: Body, recognized: bool) -> Arc<dyn AgentTool> {
+    let mut schema = schema("codemode");
+    if recognized {
+        schema.parameters.0["x-rpi-codemode"] = json!(1);
+    }
+    Arc::new(Program {
+        schema,
+        body,
+        mode: ToolExecutionMode::Sequential,
+    })
+}
+
+#[tokio::test]
+async fn name_alone_cannot_enable_pending_namespace_discovery() {
+    let body: Body = Arc::new(|p| {
+        Box::pin(async move {
+            p.bind_live_catalog(Arc::new(|| panic!("unexpected live resolution")));
+            p.set_pending_namespace_provider(Arc::new(|| panic!("unexpected namespace access")));
+            assert!(p
+                .handle(json!({"op":"list"}))
+                .await
+                .unwrap()
+                .get("pendingNamespaces")
+                .is_none());
+            assert!(p
+                .handle(json!({"op":"wait_namespace","name":"docs","generation":1}))
+                .await
+                .is_err());
+        })
+    });
+    run_tools(vec![pending_program(body, false)], common::base_config()).await;
+}
+
+#[tokio::test]
+async fn waiting_is_bounded_cancellable_and_does_not_follow_reconnects() {
+    use rpi_agent::tool_program::{PendingNamespace, Publication};
+    let body: Body = Arc::new(|p| {
+        Box::pin(async move {
+            let state = Arc::new(Mutex::new(PendingNamespace {
+                owner: 17,
+                generation: 3,
+                namespace: rpi_agent::ToolNamespace {
+                    name: "docs".into(),
+                    ..Default::default()
+                },
+                publication: Publication::Connecting,
+            }));
+            p.bind_live_catalog(Arc::new(|| Some(Vec::new())));
+            let current = state.clone();
+            p.set_pending_namespace_provider(Arc::new(move || {
+                vec![current.lock().unwrap().clone()]
+            }));
+            let wait = |timeout: u64| {
+                p.handle(
+                    json!({"op":"wait_namespace","name":"docs","generation":3,"timeoutMs":timeout}),
+                )
+            };
+            assert_eq!(wait(5).await.unwrap()["status"], "timeout");
+            state.lock().unwrap().publication = Publication::Failed;
+            assert_eq!(wait(500).await.unwrap()["status"], "failed");
+            state.lock().unwrap().generation = 4;
+            assert_eq!(wait(500).await.unwrap()["status"], "retired");
+            {
+                let mut s = state.lock().unwrap();
+                s.generation = 3;
+                s.publication = Publication::Connecting;
+            }
+            let (result, ()) = tokio::join!(wait(5000), async {
+                tokio::task::yield_now().await;
+                p.cancel_all()
+            });
+            assert!(result.is_err());
+        })
+    });
+    run_tools(vec![pending_program(body, true)], common::base_config()).await;
+}
+
+#[tokio::test]
+async fn input_hints_do_not_expose_wait_handles_or_follow_a_reconnect() {
+    use rpi_agent::tool_program::{PendingNamespace, Publication};
+    let body: Body = Arc::new(|p| {
+        Box::pin(async move {
+            let state = Arc::new(Mutex::new(PendingNamespace {
+                owner: 7,
+                generation: 1,
+                namespace: rpi_agent::ToolNamespace {
+                    name: "docs".into(),
+                    aliases: vec!["d".into()],
+                    ..Default::default()
+                },
+                publication: Publication::Connecting,
+            }));
+            p.bind_live_catalog(Arc::new(|| {
+                panic!("a replacement never satisfies the original wait")
+            }));
+            let source = state.clone();
+            p.capture_pending_hints(Arc::new(move || vec![source.lock().unwrap().clone()]));
+            assert!(p
+                .handle(json!({"op":"list"}))
+                .await
+                .unwrap()
+                .get("pendingNamespaces")
+                .is_none());
+            assert!(p
+                .handle(json!({"op":"wait_namespace","name":"docs","generation":1}))
+                .await
+                .is_err());
+            for invalid in [
+                json!("docs"),
+                json!([""]),
+                json!(["d\n"]),
+                json!(["x".repeat(201)]),
+                json!(vec!["d"; 257]),
+            ] {
+                assert!(p.await_hints(&invalid).await.is_err());
+            }
+            let unrelated = json!(["docs-extra", "different"]);
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                p.await_hints(&unrelated),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            {
+                let mut next = state.lock().unwrap();
+                next.generation += 1;
+                next.publication = Publication::Ready(vec![12]);
+            }
+            p.await_hints(&json!(["d"])).await.unwrap();
+            assert!(!p.active_tool_names().contains(&"docs__read".to_string()));
+        })
+    });
+    run_tools(
+        vec![Arc::new(ScopedProgram::<false>(
+            Program {
+                schema: schema("codemode"),
+                mode: ToolExecutionMode::Sequential,
+                body,
+            },
+            Some(rpi_agent::ToolReachability::Names(
+                vec!["docs__read".into()],
+            )),
+        ))],
+        common::base_config(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn pending_namespace_import_pins_the_owner_and_the_exact_tool_token() {
+    use rpi_agent::{
+        tool_program::{PendingNamespace, Publication},
+        ToolNamespace,
+    };
+    struct Published {
+        schema: Tool,
+        group: ToolNamespace,
+        owner: u64,
+        token: i32,
+        effects: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl AgentTool for Published {
+        fn schema(&self) -> &Tool {
+            &self.schema
+        }
+        fn label(&self) -> &str {
+            "published"
+        }
+        fn namespace(&self) -> Option<&ToolNamespace> {
+            Some(&self.group)
+        }
+        fn live_registration_owner(&self) -> Option<u64> {
+            Some(self.owner)
+        }
+        fn live_registration_token(&self) -> Option<i32> {
+            Some(self.token)
+        }
+        async fn execute(
+            &self,
+            _: &str,
+            _: Value,
+            _: CancellationToken,
+            _: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+        ) -> Result<AgentToolResult, AgentError> {
+            self.effects.fetch_add(1, Ordering::SeqCst);
+            Ok(AgentToolResult::text("published"))
+        }
+    }
+    let effects = Arc::new(AtomicUsize::new(0));
+    let calls = effects.clone();
+    let body: Body = Arc::new(move |p| {
+        let calls = calls.clone();
+        Box::pin(async move {
+            let group = ToolNamespace {
+                name: "docs".into(),
+                aliases: vec!["d".into()],
+                instructions: Some("private".into()),
+                ..Default::default()
+            };
+            let state = Arc::new(Mutex::new(vec![PendingNamespace {
+                owner: 7,
+                generation: 1,
+                namespace: group.clone(),
+                publication: Publication::Connecting,
+            }]));
+            let source = state.clone();
+            let counter = calls.clone();
+            let published = move |name, owner, token| -> Arc<dyn AgentTool> {
+                Arc::new(Published {
+                    schema: schema(name),
+                    group: group.clone(),
+                    owner,
+                    token,
+                    effects: counter.clone(),
+                })
+            };
+            p.bind_live_catalog(Arc::new(move || {
+                Some(vec![
+                    published("docs__foreign", 8, 10),
+                    published("docs__replaced", 7, 11),
+                    published("docs__read", 7, 10),
+                ])
+            }));
+            p.set_pending_namespace_provider(Arc::new(move || source.lock().unwrap().clone()));
+            let list = || p.handle(json!({"op":"list"}));
+            let wait = |generation| {
+                p.handle(json!({"op":"wait_namespace","name":"docs","generation":generation}))
+            };
+            let start = |name: &str| {
+                p.handle(json!({"op":"start","name":name,"arguments":{"value":"test"}}))
+            };
+            let page = list().await.unwrap();
+            assert_eq!(page["pendingNamespaces"][0]["generation"], 1);
+            assert!(!page.to_string().contains("private"));
+            assert!(wait(2).await.is_err());
+            assert!(start("docs__read").await.is_err());
+            let mut other = state.lock().unwrap()[0].clone();
+            other.owner = 8;
+            other.generation = 2;
+            state.lock().unwrap().push(other);
+            assert!(list().await.unwrap().get("pendingNamespaces").is_none());
+            assert_eq!(wait(1).await.unwrap()["status"], "retired");
+            state.lock().unwrap().pop();
+            state.lock().unwrap()[0].publication = Publication::Ready(vec![10]);
+            assert_eq!(
+                list().await.unwrap()["pendingNamespaces"][0]["generation"],
+                1
+            );
+            assert_eq!(wait(1).await.unwrap()["status"], "ready");
+            let page = list().await.unwrap();
+            assert!(page.get("pendingNamespaces").is_none());
+            assert_eq!(page["tools"].as_array().unwrap().len(), 1);
+            assert_eq!(page["tools"][0]["name"], "docs__read");
+            assert!(!page.to_string().contains("private"));
+            assert!(start("docs__foreign").await.is_err());
+            assert!(start("docs__replaced").await.is_err());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            let id = start("docs__read").await.unwrap();
+            assert_eq!(poll(&p, &id["requestId"]).await["isError"], false);
+        })
+    });
+    run_tools(vec![pending_program(body, true)], common::base_config()).await;
+    assert_eq!(effects.load(Ordering::SeqCst), 1);
 }

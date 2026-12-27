@@ -8,8 +8,11 @@ use std::{ffi::c_void, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 mod tool_hooks;
-pub use tool_hooks::ToolOutcomeGrant;
+pub(crate) use tool_hooks::ToolRoutes;
 pub(crate) use tool_hooks::{BoundaryGrants, MessageEditGrants, OutcomeGrants, ToolHook};
+pub use tool_hooks::{
+    ContinuationGrant, ContinuationPolicy, LoadoutGrant, ToolDiscoveryGrant, ToolOutcomeGrant,
+};
 
 fn source_name(kind: &str) -> Option<&str> {
     kind.strip_prefix("context_source:").filter(|s| {
@@ -38,6 +41,8 @@ pub(crate) extern "C" fn register(
         if matches!(
             kind,
             "prepare_arguments"
+                | "reaches_tools"
+                | "prepare_loadout"
                 | "tool_outcome"
                 | "message_end_input"
                 | "message_end_edit"
@@ -105,6 +110,12 @@ impl RegistrySnapshot {
     pub fn has_execution_hook(&self, kind: &str) -> bool {
         match kind {
             "prepare_arguments" => self.tool_hooks.iter().any(|h| h.kind == kind),
+            "prepare_loadout" => {
+                self.is_active() && self.loadout_grants.get().is_some_and(ToolRoutes::active)
+            }
+            "reaches_tools" => {
+                self.is_active() && self.discovery_grants.get().is_some_and(ToolRoutes::active)
+            }
             "tool_outcome" => self.outcome_grants.get().is_some_and(|g| !g.is_empty()),
             "agent_before_settle" => {
                 self.is_active()
@@ -176,6 +187,11 @@ pub(crate) async fn apply(
     if !tool_hooks::matches(&snapshot, kind, &event) {
         return Ok(None);
     }
+    if kind == "reaches_tools" {
+        if let Some(grants) = snapshot.discovery_grants.get() {
+            grants.capture();
+        }
+    }
     event["kind"] = json!(kind);
     let cancel = signal.child_token();
     let worker_cancel = cancel.clone();
@@ -206,7 +222,12 @@ pub(crate) async fn apply(
         }
         if matches!(
             kind,
-            "prepare_arguments" | "tool_outcome" | "message_end_input" | "message_end_edit"
+            "prepare_arguments"
+                | "reaches_tools"
+                | "prepare_loadout"
+                | "tool_outcome"
+                | "message_end_input"
+                | "message_end_edit"
         ) {
             return tool_hooks::apply(&snapshot, &worker_cancel, kind, event, binding);
         }
