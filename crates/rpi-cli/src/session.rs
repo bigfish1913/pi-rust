@@ -1837,6 +1837,33 @@ pub async fn build_prepared(
         harness_cell: Arc::clone(&harness_cell),
         applied: Mutex::new(applied),
     });
+    let catalog = Arc::new(std::sync::RwLock::new(catalog));
+    let provider_refresher = Arc::new(ProviderCatalogRefresher {
+        extension_session: Arc::clone(&extension_session_cell),
+        harness_cell: Arc::clone(&harness_cell),
+        action_host: Arc::clone(&action_host),
+        providers: Arc::clone(&providers),
+        catalog: Arc::clone(&catalog),
+        home: home.clone(),
+        args: reload_args.clone(),
+        cwd: cwd.to_path_buf(),
+        project_trusted,
+        resolved_model: resolved.model.clone(),
+        runtime: runtime.clone(),
+        running: tokio::sync::Mutex::new(()),
+        #[cfg(test)]
+        before_publish: std::sync::Mutex::new(None),
+    });
+    let weak_refresher = Arc::downgrade(&provider_refresher);
+    action_host.set_models_refresh(Arc::new(move || {
+        let weak = weak_refresher.clone();
+        Box::pin(async move {
+            let refresher = weak
+                .upgrade()
+                .ok_or_else(|| "model refresher is unavailable".to_string())?;
+            refresher.run().await
+        })
+    }));
 
     let reload_context = ReloadContext {
         plugin_cleanup,
@@ -1849,7 +1876,7 @@ pub async fn build_prepared(
         tool_context,
         file_io,
         execution_env: Arc::clone(&execution_env_cell),
-        catalog: Arc::new(std::sync::RwLock::new(catalog)),
+        catalog: Arc::clone(&catalog),
         providers,
         runtime: runtime.clone(),
         cwd: cwd.to_path_buf(),
@@ -1867,6 +1894,7 @@ pub async fn build_prepared(
         dev_extension: None,
         startup_notices: Vec::new(),
         live_refresher: Arc::clone(&live_refresher),
+        provider_refresher: Arc::clone(&provider_refresher),
     };
 
     if !harness.has_exact_resources() || reviewed {
@@ -1982,6 +2010,115 @@ impl LiveToolRefresher {
             .map_err(|e| e.to_string())?;
         *applied = Some(next);
         Ok(())
+    }
+}
+
+/// Re-resolve providers/models without touching the extension registry or emitter.
+pub(crate) struct ProviderCatalogRefresher {
+    extension_session: ExtensionSessionCell,
+    harness_cell: Arc<std::sync::OnceLock<rpi_harness::agent_harness::WeakAgentHarness>>,
+    action_host: Arc<crate::extensions_actions::HarnessActionHost>,
+    providers: Arc<std::sync::RwLock<Vec<Arc<dyn Provider>>>>,
+    catalog: Arc<std::sync::RwLock<Vec<rpi_ai::Model>>>,
+    home: crate::config::AgentHome,
+    args: Args,
+    cwd: PathBuf,
+    project_trusted: bool,
+    resolved_model: rpi_ai::Model,
+    runtime: tokio::runtime::Handle,
+    running: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    before_publish: std::sync::Mutex<Option<ProviderRefreshTestHook>>,
+}
+
+#[cfg(test)]
+type ProviderRefreshTestHook = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+/// Re-resolutions allowed while a concurrent model switch keeps winning.
+const PROVIDER_REFRESH_ATTEMPTS: usize = 8;
+
+impl ProviderCatalogRefresher {
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.running.lock().await
+    }
+
+    async fn run(&self) -> Result<usize, String> {
+        let _guard = self.lock().await;
+        let Some(harness) = self.harness_cell.get().and_then(|cell| cell.upgrade()) else {
+            return Err("session harness is unavailable".into());
+        };
+        let session = self
+            .extension_session
+            .lock()
+            .map_err(|_| "extension session lock poisoned".to_string())?
+            .clone();
+        let mut attempts = 0;
+        loop {
+            let current = harness
+                .lane("main")
+                .get_model()
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut args = self.args.clone();
+            args.provider = Some(current.provider.clone());
+            args.model = Some(current.id.clone());
+            if current.provider != self.resolved_model.provider {
+                args.api_key = None;
+                args.base_url = None;
+            }
+            let resolved = crate::provider::resolve_with_extensions_for_api(
+                &self.home,
+                &args,
+                &self.cwd,
+                self.project_trusted,
+                &session,
+                Some(&current.api),
+            )
+            .map_err(|error| error.to_string())?;
+            let models = build_models_with_extensions_for_reload(
+                &resolved.providers,
+                &session,
+                self.runtime.clone(),
+            );
+            let catalog = crate::provider::authenticated_catalog(&resolved);
+            #[cfg(test)]
+            {
+                let hook = self
+                    .before_publish
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone();
+                if let Some(hook) = hook {
+                    hook().await;
+                }
+            }
+            match harness
+                .refresh_models_and_model(&current, models, resolved.model.clone())
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                rpi_harness::agent_harness::ModelsRefreshOutcome::Published => {
+                    *self
+                        .providers
+                        .write()
+                        .unwrap_or_else(|error| error.into_inner()) = resolved.providers.clone();
+                    self.action_host.set_catalog(catalog.clone());
+                    *self
+                        .catalog
+                        .write()
+                        .unwrap_or_else(|error| error.into_inner()) = catalog.clone();
+                    return Ok(catalog.len());
+                }
+                rpi_harness::agent_harness::ModelsRefreshOutcome::ModelChanged(_) => {
+                    attempts += 1;
+                    if attempts >= PROVIDER_REFRESH_ATTEMPTS {
+                        return Err("active model changed while refreshing providers".into());
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2254,6 +2391,8 @@ pub type ActionBridgeCell = Arc<Mutex<Option<Arc<rpi_extensions::ActionBridge>>>
 pub struct ReloadContext {
     /// Live-tool refresher; the action host holds only a `Weak` to this.
     pub(crate) live_refresher: Arc<LiveToolRefresher>,
+    /// Keeps the provider-catalog refresher alive; the action host holds a `Weak`.
+    provider_refresher: Arc<ProviderCatalogRefresher>,
     /// Non-owning evidence includes failed candidates and every reload generation.
     pub(crate) plugin_cleanup: Arc<crate::host::cli_cleanup::PluginCleanupLedger>,
     pub(crate) plugin_resources: Arc<crate::host::cli_resources::CliPluginResources>,
@@ -2542,6 +2681,9 @@ where
             project_trusted: None,
         };
     }
+    // Serialize against live provider-catalog refreshes so a refresh cannot
+    // commit stale bindings across the session swap or overwrite the reload.
+    let _provider_refresh = ctx.provider_refresher.lock().await;
     // Fence the whole candidate preparation, including dev builds and rejected
     // candidates; cleanup must not seal receipts while any reload can still load.
     let Some(reload_permit) = ctx.plugin_resources.begin_reload().await else {
@@ -6245,6 +6387,362 @@ mod tests {
                 "legacy tool {legacy} should not be registered by default"
             );
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reload_models_refreshes_catalog_without_reloading_extensions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join("agent");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let home = crate::config::AgentHome::from_option(Some(agent.clone())).unwrap();
+        let write_models = |base: &str, ids: &[&str]| {
+            let models: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
+            std::fs::write(
+                agent.join("models.json"),
+                serde_json::json!({"providers":{"local":{
+                    "baseUrl":base,"apiKey":"reload-key","models":models
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_models("http://127.0.0.1:9/v1", &["first"]);
+        let resolved =
+            crate::provider::resolve(&home, Some("local"), Some("first"), None, None, None)
+                .unwrap();
+        let args = Args {
+            no_session: true,
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_context_files: true,
+            ..Args::default()
+        };
+        let (harness, _events, context) =
+            build(&home, &resolved, &args, &cwd, false).await.unwrap();
+        assert!(!context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.id == "second"));
+
+        write_models("http://127.0.0.1:10/v1", &["first", "second"]);
+        let result = rpi_extensions::RuntimeActionHost::reload_models(
+            &*context.action_host,
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["models"], 2);
+        assert!(context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.provider == "local"
+                && model.id == "second"
+                && model.base_url == "http://127.0.0.1:10/v1"));
+        let current = harness.lane("main").get_model().await.unwrap();
+        assert_eq!(current.id, "first");
+        assert_eq!(current.base_url, "http://127.0.0.1:10/v1");
+        let selected = rpi_extensions::RuntimeActionHost::set_model(
+            &*context.action_host,
+            serde_json::json!({"model": "second"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected["model"], "second");
+        assert_eq!(harness.lane("main").get_model().await.unwrap().id, "second");
+
+        std::fs::write(agent.join("models.json"), "{ malformed").unwrap();
+        assert!(rpi_extensions::RuntimeActionHost::reload_models(
+            &*context.action_host,
+            serde_json::json!({}),
+        )
+        .await
+        .is_err());
+        assert_eq!(harness.lane("main").get_model().await.unwrap().id, "second");
+        assert!(context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.id == "second"));
+    }
+
+    struct RefreshGate {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        used: std::sync::atomic::AtomicBool,
+    }
+
+    impl RefreshGate {
+        fn install(refresher: &ProviderCatalogRefresher) -> Arc<Self> {
+            let gate = Arc::new(Self {
+                entered: Arc::new(tokio::sync::Notify::new()),
+                release: Arc::new(tokio::sync::Notify::new()),
+                used: std::sync::atomic::AtomicBool::new(false),
+            });
+            let hook_gate = Arc::clone(&gate);
+            *refresher
+                .before_publish
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(move || {
+                let gate = Arc::clone(&hook_gate);
+                Box::pin(async move {
+                    if gate.used.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                })
+            }));
+            gate
+        }
+
+        async fn entered(&self) {
+            self.entered.notified().await;
+        }
+
+        fn release(&self) {
+            self.release.notify_one();
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reload_models_preserves_a_model_switch_made_during_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join("agent");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let home = crate::config::AgentHome::from_option(Some(agent.clone())).unwrap();
+        let write_models = |base: &str, ids: &[&str]| {
+            let models: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
+            std::fs::write(
+                agent.join("models.json"),
+                serde_json::json!({"providers":{"local":{
+                    "baseUrl":base,"apiKey":"reload-key","models":models
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_models("http://127.0.0.1:9/v1", &["first", "other"]);
+        let resolved =
+            crate::provider::resolve(&home, Some("local"), Some("first"), None, None, None)
+                .unwrap();
+        let args = Args {
+            no_session: true,
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_context_files: true,
+            ..Args::default()
+        };
+        let (harness, _events, context) =
+            build(&home, &resolved, &args, &cwd, false).await.unwrap();
+        write_models("http://127.0.0.1:10/v1", &["first", "other", "second"]);
+
+        let gate = RefreshGate::install(&context.provider_refresher);
+        let host = Arc::clone(&context.action_host);
+        let refresh = tokio::spawn(async move {
+            rpi_extensions::RuntimeActionHost::reload_models(&*host, serde_json::json!({})).await
+        });
+        gate.entered().await;
+        let selected = rpi_extensions::RuntimeActionHost::set_model(
+            &*context.action_host,
+            serde_json::json!({"model": "other"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected["model"], "other");
+        gate.release();
+
+        let result = refresh.await.unwrap().unwrap();
+        assert_eq!(result["models"], 3);
+        let current = harness.lane("main").get_model().await.unwrap();
+        assert_eq!(current.id, "other");
+        assert_eq!(current.base_url, "http://127.0.0.1:10/v1");
+        assert!(context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.provider == "local"
+                && model.id == "second"
+                && model.base_url == "http://127.0.0.1:10/v1"));
+    }
+
+    async fn accept_openai_request(
+        listener: tokio::net::TcpListener,
+        generation: &'static str,
+        recorded: Arc<std::sync::Mutex<Vec<(&'static str, String, serde_json::Value)>>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let header_end = loop {
+                let mut chunk = [0u8; 4096];
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(count, 0);
+                bytes.extend_from_slice(&chunk[..count]);
+                if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break index + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&bytes[..header_end]).to_string();
+            let mut lines = headers.lines();
+            let path = lines
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap()
+                .to_string();
+            let authorization = lines
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim().to_string())
+                })
+                .unwrap_or_default();
+            let length: usize = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().unwrap())
+                })
+                .unwrap_or(0);
+            while bytes.len() < header_end + length {
+                let mut chunk = [0u8; 4096];
+                let count = socket.read(&mut chunk).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..count]);
+            }
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
+            assert_eq!(path, "/v1/chat/completions");
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            recorded
+                .lock()
+                .unwrap()
+                .push((generation, authorization, body));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admitted_prompt_during_refresh_never_sees_a_mixed_generation() {
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let old_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_addr = old_listener.local_addr().unwrap();
+        let new_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new_addr = new_listener.local_addr().unwrap();
+        let old_server = tokio::spawn(accept_openai_request(
+            old_listener,
+            "old",
+            Arc::clone(&recorded),
+        ));
+        let new_server = tokio::spawn(accept_openai_request(
+            new_listener,
+            "new",
+            Arc::clone(&recorded),
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join("agent");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let home = crate::config::AgentHome::from_option(Some(agent.clone())).unwrap();
+        let write_models = |base: &str, key: &str| {
+            std::fs::write(
+                agent.join("models.json"),
+                serde_json::json!({"providers":{"local":{
+                    "baseUrl":base,"apiKey":key,"api":"openai-completions",
+                    "models":[{"id":"first","contextWindow":32768,"maxTokens":1024}]
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_models(&format!("http://{old_addr}/v1"), "old-key");
+        let resolved =
+            crate::provider::resolve(&home, Some("local"), Some("first"), None, None, None)
+                .unwrap();
+        let args = Args {
+            no_session: true,
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_context_files: true,
+            ..Args::default()
+        };
+        let (harness, _events, context) =
+            build(&home, &resolved, &args, &cwd, false).await.unwrap();
+        write_models(&format!("http://{new_addr}/v1"), "new-key");
+
+        let gate = RefreshGate::install(&context.provider_refresher);
+        let host = Arc::clone(&context.action_host);
+        let refresh = tokio::spawn(async move {
+            rpi_extensions::RuntimeActionHost::reload_models(&*host, serde_json::json!({})).await
+        });
+        gate.entered().await;
+        let message = || {
+            rpi_agent::AgentMessage::User(rpi_ai::UserMessage::new(
+                rpi_ai::UserContent::Text("hello".into()),
+                0,
+            ))
+        };
+        let (_run_id, admitted) = harness.admit_idle_prompt(message()).await.unwrap();
+        gate.release();
+
+        let (run, refreshed) = tokio::join!(admitted, refresh);
+        assert!(
+            matches!(
+                run.unwrap().outcome,
+                rpi_harness::agent_harness::HarnessRunOutcome::Completed { .. }
+            ),
+            "the admitted run must finish against one consistent generation"
+        );
+        assert_eq!(refreshed.unwrap().unwrap()["models"], 1);
+        {
+            let recorded = recorded.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            let (generation, authorization, body) = &recorded[0];
+            assert_eq!(*generation == "old", authorization == "Bearer old-key");
+            assert_eq!(*generation == "new", authorization == "Bearer new-key");
+            assert_eq!(body["model"], "first");
+        }
+
+        let lane = harness.lane("main");
+        let run = lane.prompt_text("after refresh", vec![]).await.unwrap();
+        assert!(matches!(
+            run.outcome,
+            rpi_harness::agent_harness::HarnessRunOutcome::Completed { .. }
+        ));
+        {
+            let recorded = recorded.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            let (generation, authorization, _) = &recorded[1];
+            assert_eq!(*generation, "new");
+            assert_eq!(authorization, "Bearer new-key");
+        }
+        old_server.abort();
+        new_server.abort();
     }
 
     #[test]
