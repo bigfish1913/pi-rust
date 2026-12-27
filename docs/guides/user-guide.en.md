@@ -371,6 +371,14 @@ Implement `rpi-agent::AgentTool` for a custom tool and `rpi-ai::Provider` for a 
 
 ## 8. Troubleshooting
 
+### Images and request size
+
+Set `RPI_MAX_REQUEST_BYTES` in the native host environment to a positive byte count. The default is 100 MiB (104857600 bytes), also used for zero or invalid values. Leave room for protocol overhead when configuring a smaller gateway limit.
+
+Automatic compaction considers estimated request bytes at 80% of this budget and targets half the budget for recent history, keeping tool calls and results together. Request preflight also runs with compaction disabled. It can replace old images, large tool output and oversized earlier inputs in the outgoing copy. The transcript and latest user input stay intact.
+
+Built-in HTTP providers also check the final encoded JSON body. Plugin providers receive the bounded context and may add protocol fields. A gateway HTTP 413 before output can trigger one smaller request. After successful recovery the session uses the rejected size as a hint for that model. If the request still cannot fit, reduce attachments or tool output, run `/compact`, or start a new session.
+
 ### Model or endpoint errors
 
 Run `rpi auth check`, verify the provider name, model id, `models.json`, environment variables, and `baseUrl`. Use an explicit `provider/model` pattern to avoid ambiguity. Check authentication headers and endpoint compatibility before changing Agent code.

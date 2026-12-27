@@ -56,9 +56,10 @@ use rpi_ai::types::{
 };
 use rpi_ai::{Model, Provider as AiProvider};
 
+use crate::compaction::bytes::should_compact_request;
 use crate::compaction::tokens::estimate_default_context_tokens;
 use crate::compaction::{
-    compact, estimate_context_tokens, prepare_compaction, should_compact, CompactionLlmOptions,
+    compact, estimate_context_tokens, prepare_compaction, CompactionLlmOptions,
 };
 use crate::error::{SessionError, SessionErrorCode};
 use crate::events::{HarnessEvent, HarnessEventBus, RunEndEvent, RunEndOutcome, RunStartEvent};
@@ -806,10 +807,20 @@ pub struct ToolRegistrySnapshot {
 /// Render a host-generated base prompt from the current model-visible tool names.
 pub type ToolPromptGenerator = Arc<dyn Fn(&[String]) -> String + Send + Sync>;
 
+// A soft ceiling only. A large current input still gets its first attempt.
+struct RequestSizeHint {
+    binding: String,
+    lane: String,
+    provider: String,
+    model: String,
+    bytes: usize,
+}
+
 /// Shared mutable state. Cloned out (field-by-field) at the start of each
 /// operation so the loop sees a consistent snapshot; setters replace fields
 /// in place.
 struct HarnessInner {
+    request_size_hint: Option<RequestSizeHint>,
     tool_prompt_generator: Option<ToolPromptGenerator>,
     // The final harness owner cancels children even if weak runtime bindings
     // still retain the public session/event facades.
@@ -1506,6 +1517,7 @@ impl AgentHarness {
 
         let child_scope = Arc::new(Mutex::new(CancellationToken::new()));
         let inner = HarnessInner {
+            request_size_hint: None,
             tool_prompt_generator: None,
             child_scope: child_scope.clone(),
             execution_observer: None,
@@ -2111,6 +2123,28 @@ impl AgentHarness {
             .experimental_durable
             .as_ref()
             .map(|policy| policy.epoch_id().to_owned())
+    }
+
+    pub(crate) fn request_size_hint(&self, model: &Model) -> Option<usize> {
+        let binding = self.session.binding_id();
+        let guard = self.inner.lock().unwrap();
+        let hint = guard.request_size_hint.as_ref()?;
+        (hint.binding == binding
+            && hint.lane == self.lane
+            && hint.provider == model.provider
+            && hint.model == model.id)
+            .then_some(hint.bytes)
+    }
+
+    pub(crate) fn remember_request_size(&self, model: &Model, rejected: usize) {
+        let binding = self.session.binding_id();
+        self.inner.lock().unwrap().request_size_hint = Some(RequestSizeHint {
+            binding,
+            lane: self.lane.clone(),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            bytes: rejected - rejected / 5,
+        });
     }
 
     /// The harness's bound lane name ("main" for a top-level harness).
@@ -6178,13 +6212,36 @@ impl AgentHarness {
             return Ok(RunResult { run_id, outcome });
         }
 
+        let mut system_prompt = Self::compose_prompt(
+            snap.system_prompt.as_deref(),
+            snap.client_prompt_append.as_deref(),
+            &snap.resources,
+            &snap.active_tool_names,
+        );
+        if snap.live_prompts {
+            discovery::append_prompt(
+                &mut system_prompt,
+                snap.tools.iter().filter(|t| {
+                    !discovery::deferred(t)
+                        && snap.active_tool_names.contains(&t.tool.schema().name)
+                }),
+            );
+        }
+        let mut tools = Self::active_tools(&snap.tools, &snap.active_tool_names);
+        let discovery = discovery::prepare(
+            &mut tools,
+            &snap.tools,
+            &snap.active_tool_names,
+            snap.live_prompts,
+        );
+
         let compacted_this_run = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Pre-run compaction evaluation. Build the same context that the run
         // will use, but retain it when no compaction is needed. The old path
         // loaded and projected the complete branch here and then rebuilt it
         // again immediately below.
         let mut prebuilt_context: Option<crate::session::context::SessionContext> = None;
-        if snap.compaction.enabled && snap.model.context_window > 0 {
+        if snap.compaction.enabled {
             let ctx = if build_opts.entry_transforms.is_empty()
                 && build_opts.entry_projectors.is_empty()
             {
@@ -6200,7 +6257,15 @@ impl AgentHarness {
             }
             .tokens;
             let window = snap.model.context_window as i64;
-            if !should_compact(ctx_tokens, window, &snap.compaction) {
+            if !should_compact_request(
+                &ctx.messages,
+                &system_prompt,
+                &tools,
+                ctx_tokens,
+                window,
+                &snap.compaction,
+                rpi_ai::request_budget::max_request_bytes(),
+            ) {
                 if build_opts.entry_transforms.is_empty() && build_opts.entry_projectors.is_empty()
                 {
                     prebuilt_context = Some(ctx);
@@ -6292,29 +6357,6 @@ impl AgentHarness {
             let path = self.branch_path_oldest_first(None).await?;
             build_session_context_owned(path, &build_opts)
         };
-        let mut system_prompt = Self::compose_prompt(
-            snap.system_prompt.as_deref(),
-            snap.client_prompt_append.as_deref(),
-            &snap.resources,
-            &snap.active_tool_names,
-        );
-        if snap.live_prompts {
-            discovery::append_prompt(
-                &mut system_prompt,
-                snap.tools.iter().filter(|t| {
-                    !discovery::deferred(t)
-                        && snap.active_tool_names.contains(&t.tool.schema().name)
-                }),
-            );
-        }
-        let mut tools = Self::active_tools(&snap.tools, &snap.active_tool_names);
-        let discovery = discovery::prepare(
-            &mut tools,
-            &snap.tools,
-            &snap.active_tool_names,
-            snap.live_prompts,
-        );
-
         let mut agent_context = AgentContext {
             system_prompt,
             messages: ctx.messages,
@@ -6506,11 +6548,15 @@ impl AgentHarness {
                 let compacted = Arc::clone(&compacted_this_run);
                 let compaction_error = Arc::clone(&context_write_error);
                 let rejection = Arc::clone(&summary_rejection);
-                if enabled && model.context_window > 0 && provider.is_some() {
+                if enabled && provider.is_some() {
                     let cut_for_hook = Arc::clone(&post_compaction_cut);
                     Some(Arc::new(move |ctx: ShouldStopAfterTurnContext<'_>| -> BoxFuture<'static, Option<rpi_agent::AgentLoopTurnUpdate>> {
                         let tokens = estimate_usage(&ctx.context.messages).tokens;
-                        if !should_compact(tokens, model.context_window as i64, &settings) {
+                        if !should_compact_request(
+                            &ctx.context.messages, &ctx.context.system_prompt, &ctx.context.tools,
+                            tokens, model.context_window as i64, &settings,
+                            rpi_ai::request_budget::max_request_bytes(),
+                        ) {
                             return Box::pin(async { None });
                         }
                         let harness = harness.clone();
