@@ -2183,6 +2183,24 @@ where
             _ => {}
         }
 
+        // A plugin can refresh models independently of reload_resources. Read
+        // the session catalog and keep selection atomic with its publication.
+        let model_selection = if let Some(context) = reload.as_ref().filter(|_| {
+            matches!(
+                kind.as_str(),
+                "get_available_models" | "get_auth_status" | "set_model" | "set_model_defaults"
+            )
+        }) {
+            let selection = context.action_host.model_selection.lock().await;
+            model_catalog = context
+                .catalog
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            Some(selection)
+        } else {
+            None
+        };
         let result = match kind.as_str() {
             "stop_run" => {
                 // Fence a pending admission before inspecting the active slot.
@@ -2514,6 +2532,7 @@ where
             other => Err(format!("unknown command type: {other}")),
         };
 
+        drop(model_selection);
         let response = rpc_protocol::response(Some(id.clone()), &kind, result.map(Some));
         write_line(&stdout, &response).await;
     }
@@ -4834,6 +4853,39 @@ mod tests {
             drop(self.client);
             assert_eq!(self.task.await.unwrap(), 0);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_observes_reload_models_without_replacing_the_bridge() {
+        let mut rpc = ReloadRpc::start().await;
+        rpc.command(1, serde_json::json!({"type":"ping"})).await;
+        let host = rpc.original_bridge.clone_host();
+        std::fs::write(rpc._temp.path().join("agent/models.json"), serde_json::json!({"providers":{
+            "anthropic":{"apiKey":"test-key"},
+            "local":{"apiKey":"local-key","baseUrl":"http://127.0.0.1:9","models":[{"id":"new-model"}]}
+        }}).to_string()).unwrap();
+        let result = host.reload_models(serde_json::json!({})).await.unwrap();
+        let available = rpc
+            .command(2, serde_json::json!({"type":"get_available_models"}))
+            .await;
+        let models = available["data"]["models"].as_array().unwrap();
+        assert_eq!(result["models"], models.len());
+        assert!(models
+            .iter()
+            .any(|m| m["provider"] == "local" && m["id"] == "new-model"));
+        let selected = rpc
+            .command(
+                3,
+                serde_json::json!({"type":"set_model", "provider":"local", "modelId":"new-model"}),
+            )
+            .await;
+        assert_eq!(selected["success"], true, "{selected}");
+        assert!(rpc.original_bridge.is_active());
+        assert!(Arc::ptr_eq(
+            &rpc.original_bridge,
+            rpc.bridge.lock().unwrap().as_ref().unwrap()
+        ));
+        rpc.finish().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
