@@ -409,6 +409,11 @@ pub trait ProviderHooks: Send + Sync {
         false
     }
 
+    /// Check a registration before serializing any request or registry metadata.
+    fn prepares_loadout(&self, _owner: u64, _tool: &str) -> bool {
+        false
+    }
+
     /// Apply an opted-in operation policy. A rejection must prevent the operation.
     fn execution_hook<'a>(
         &'a self,

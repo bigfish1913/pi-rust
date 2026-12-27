@@ -380,6 +380,54 @@ Only active, default-enabled direct tools within the original reachability
 scope can join the current invocation. A hint starts no tool. Child execution
 still checks session binding, current registrations, selection and approval.
 
+### Projecting declarations for one model request
+
+`register_prepare_loadout` lets a declared tool propose a description or
+omit declarations from an outgoing model request. In the standalone CLI,
+grant the exact library and tool in the user agent directory's
+`plugin-loadout.json`.
+
+```json
+[{"plugin":"/opt/rpi/plugins/libreview.so","tool":"review"}]
+```
+
+Use up to 32 unique pairs of canonical absolute paths and tool names.
+The policy is independent of `plugin-discovery.json`. Remove a grant and
+reload resources to revoke it. Shared Host sessions, sealed resources and
+independent child runs do not activate these projections.
+
+Only grant trusted libraries. The callback can inspect schemas and metadata
+for the registered catalog, including inactive and hidden tools. It can also
+change the presentation of other declared tools. It receives `kind`, `toolName`
+and three ordered lists with the original descriptions.
+
+* `declared` contains the tools declared for this request before projection.
+* `callable` contains eligible children of the granted tool within the run's
+  current exposure and reachability restrictions. Normal approval still applies.
+* `registered` contains the session's current registrations. Entries include
+  exposure, namespace summaries and prompt guidelines. Namespace instructions,
+  registration handles and conversation messages are omitted.
+
+A recognized CodeMode entry following the registry without a restricted name
+list can also receive `pendingNamespaces` for connecting groups. Return `{}`
+for no changes or a replacement such as the following.
+
+```json
+{"action":"replace","value":{"descriptions":{"review":"Check the current changes."},"hiddenDeclarations":["read"]}}
+```
+
+Descriptions must be nonblank and at most 8192 UTF-8 bytes. Unknown targets,
+unknown fields and invalid descriptions discard the entire handler response.
+Later descriptions take precedence and hidden names accumulate. The host
+ignores stale responses after cancellation, session switch or registry change.
+
+The native hook runs per model request after system prompt generation. A hidden
+tool can still appear in the system prompt and remains callable under its
+existing permissions. To disable a tool, change the selection or access policy.
+The projection leaves schemas, history and the active registry unchanged.
+`scripts/native-loadout-smoke.py` checks the actual model request and calls an
+omitted tool through the Session Tools API.
+
 ## Declarative tool presentation
 
 A tool registration may include `x-rpi-renderer` in its parameter schema.

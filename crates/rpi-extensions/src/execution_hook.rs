@@ -8,9 +8,9 @@ use std::{ffi::c_void, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 mod tool_hooks;
-pub(crate) use tool_hooks::DiscoveryGrants;
+pub(crate) use tool_hooks::ToolRoutes;
 pub(crate) use tool_hooks::{BoundaryGrants, MessageEditGrants, OutcomeGrants, ToolHook};
-pub use tool_hooks::{ToolDiscoveryGrant, ToolOutcomeGrant};
+pub use tool_hooks::{LoadoutGrant, ToolDiscoveryGrant, ToolOutcomeGrant};
 
 fn source_name(kind: &str) -> Option<&str> {
     kind.strip_prefix("context_source:").filter(|s| {
@@ -40,6 +40,7 @@ pub(crate) extern "C" fn register(
             kind,
             "prepare_arguments"
                 | "reaches_tools"
+                | "prepare_loadout"
                 | "tool_outcome"
                 | "message_end_input"
                 | "message_end_edit"
@@ -107,12 +108,11 @@ impl RegistrySnapshot {
     pub fn has_execution_hook(&self, kind: &str) -> bool {
         match kind {
             "prepare_arguments" => self.tool_hooks.iter().any(|h| h.kind == kind),
+            "prepare_loadout" => {
+                self.is_active() && self.loadout_grants.get().is_some_and(ToolRoutes::active)
+            }
             "reaches_tools" => {
-                self.is_active()
-                    && self
-                        .discovery_grants
-                        .get()
-                        .is_some_and(DiscoveryGrants::active)
+                self.is_active() && self.discovery_grants.get().is_some_and(ToolRoutes::active)
             }
             "tool_outcome" => self.outcome_grants.get().is_some_and(|g| !g.is_empty()),
             "agent_before_settle" => {
@@ -222,6 +222,7 @@ pub(crate) async fn apply(
             kind,
             "prepare_arguments"
                 | "reaches_tools"
+                | "prepare_loadout"
                 | "tool_outcome"
                 | "message_end_input"
                 | "message_end_edit"

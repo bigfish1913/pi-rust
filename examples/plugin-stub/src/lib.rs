@@ -796,6 +796,17 @@ rpi_plugin_sdk::string_handler! {
                 if let Some(file)=std::env::var_os("RPI_PLUGIN_STUB_HINTS") { let _=std::fs::write(file, b"called"); }
                 json!({"action":"replace","value":words})
             }
+            "prepare_loadout"=>{
+                use std::io::Write;
+                let Some(path) = std::env::var_os("RPI_PLUGIN_STUB_LOADOUT") else {return 1;};
+                if std::fs::OpenOptions::new().create(true).append(true).open(path)
+                    .and_then(|mut file| writeln!(file,"{event}")).is_err() {return 1;}
+                if event.get("owner").is_some() || event["toolName"]!="echo"{return 1;}
+                let Some(tools)=event["declared"].as_array() else{return 1;};
+                if !tools.iter().any(|t|t["name"]=="echo"){return 1;}
+                let hidden=if std::env::var_os("RPI_PLUGIN_STUB_BAD_LOADOUT").is_some(){"unregistered"}else{"read"};
+                json!({"action":"replace","value":{"descriptions":{"echo":"runtime echo declaration"},"hiddenDeclarations":[hidden]}})
+            }
             "agent_before_settle"=>{
                 use std::io::Write;
                 let path=std::env::var_os("RPI_PLUGIN_STUB_BOUNDARY_LOG").unwrap();
@@ -936,6 +947,11 @@ rpi_plugin_sdk::export_plugin!(|api| {
         {
             return 1;
         }
+    }
+    if std::env::var_os("RPI_PLUGIN_STUB_LOADOUT").is_some()
+        && rpi_plugin_sdk::register_prepare_loadout(api, fixture_policy, std::ptr::null_mut()) != 0
+    {
+        return 1;
     }
     if std::env::var_os("RPI_PLUGIN_STUB_BOUNDARY_LOG").is_some()
         && rpi_plugin_sdk::register_agent_before_settle(api, fixture_policy, std::ptr::null_mut())
