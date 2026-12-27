@@ -178,6 +178,7 @@ ANTHROPIC_AUTH_TOKEN=token
 --exclude-tools <list>  禁用指定工具
 --no-tools              禁用所有工具
 --no-builtin-tools      禁用内置工具（read/bash/edit/write/docs）
+--exclude-skills <list> 按名称排除技能，多个名称用逗号分隔
 --no-skills             跳过技能发现
 --no-prompt-templates   跳过 prompt-template 发现
 --no-context-files      跳过 AGENTS.md/CLAUDE.md 发现
@@ -199,6 +200,8 @@ ANTHROPIC_AUTH_TOKEN=token
 --connect <host:port>   远程客户端 TUI（零本地资源）
 --token <token>         远程认证 token（也支持环境变量 RPI_SERVER_TOKEN）
 ```
+
+`rpi --exclude-skills mail,goal --exclude-skills=resume` 会从本次会话的系统提示词和技能命令中移除指定技能。名称区分大小写，须完整匹配，未找到的名称会被忽略。正常发现并去重后才执行过滤，包括通过 `--skill` 添加的技能。重载时会再次过滤。工具、扩展、提示模板和上下文文件仍按原规则加载。`--no-skills` 会跳过全部技能发现。`--exclude-skills` 与 RPC 精确资源选择参数 `--resource-config`、`--resource-transition` 互斥。
 
 按名称查找已保存的会话时，优先匹配完整会话 ID。会话 ID 前缀或文件名片段必须只匹配一场会话。若匹配到多场，请传入准确的 JSONL 文件路径。相对路径以启动目录为基准。`--session` 的文件须位于配置的会话目录下，`--fork` 也可以读取该目录之外的会话文件。
 

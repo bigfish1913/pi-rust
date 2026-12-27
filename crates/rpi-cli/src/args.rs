@@ -22,7 +22,7 @@
 //! - `--print`/`-p` may consume a following positional as its prompt (the TS
 //!   parser's `next !== undefined && !startsWith('@')` heuristic) — preserved.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -223,6 +223,8 @@ pub struct Args {
     /// `--no-skills`/`-ns`: skip skill discovery + the `<available_skills>`
     /// system-prompt listing.
     pub no_skills: bool,
+    /// Exact skill names to remove after discovery and precedence resolution.
+    pub exclude_skills: BTreeSet<String>,
     /// `--no-prompt-templates`/`-np`: skip prompt-template discovery (templates
     /// are on-demand only; this suppresses populating the resource registry).
     pub no_prompt_templates: bool,
@@ -423,6 +425,7 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
                 | "--fork-position"
                 | "--provider"
                 | "--model"
+                | "--exclude-skills"
                 | "--resource-config"
                 | "--resource-transition"
                 | "--permission-gate"
@@ -587,6 +590,17 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
                 }
             }
             "--no-skills" | "-ns" => result.no_skills = true,
+            "--exclude-skills" => {
+                if let Some(value) = take_value(&mut result, &flag_key) {
+                    let names = split_csv(&value);
+                    if names.is_empty() {
+                        result
+                            .errors
+                            .push("--exclude-skills requires at least one name".into());
+                    }
+                    result.exclude_skills.extend(names);
+                }
+            }
             "--no-prompt-templates" | "-np" => result.no_prompt_templates = true,
             "--no-context-files" | "-nc" => result.no_context_files = true,
             "--no-extensions" | "-ne" => result.no_extensions = true,
@@ -1044,6 +1058,7 @@ pub fn print_help() {
   --no-native-durable            Temporary escape hatch: use legacy session behavior
   --experimental-durable-epoch <id>
                                 With native durable enabled: bounded v2 ledger, explicit same epoch on reopen; no migration
+  --exclude-skills <name,...>    Remove named skills after discovery (repeatable)
   --no-skills, -ns               Skip skill discovery (no <available_skills> block)
   --no-prompt-templates, -np     Skip prompt-template discovery (/expand templates)
   --no-context-files, -nc        Skip AGENTS.md/CLAUDE.md discovery (no <project_context>)
@@ -1751,6 +1766,31 @@ mod tests {
             a.fork_position,
             Some(rpi_harness::session::types::ForkPosition::Before)
         );
+    }
+
+    #[test]
+    fn exclude_skills_combines_exact_names_and_requires_a_value() {
+        let args = parse_args(&s(&[
+            "--exclude-skills",
+            " mail, goal, ,mail",
+            "--exclude-skills=Review",
+            "--skill",
+            "extra",
+        ]));
+        assert!(args.errors.is_empty());
+        assert!(args.unknown_flags.is_empty());
+        assert_eq!(
+            args.exclude_skills,
+            BTreeSet::from(["mail".into(), "goal".into(), "Review".into()])
+        );
+        assert_eq!(args.skill, [PathBuf::from("extra")]);
+        for flags in [
+            vec!["--exclude-skills"],
+            vec!["--exclude-skills= ,"],
+            vec!["--exclude-skills", "--no-skills"],
+        ] {
+            assert!(!parse_args(&s(&flags)).errors.is_empty());
+        }
     }
 
     #[test]

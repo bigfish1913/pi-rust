@@ -5,6 +5,7 @@ use super::{
 use crate::args::RpcMessageUpdates;
 use rpi_harness::session::types::ForkPosition;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -23,6 +24,8 @@ pub(super) struct Request {
     fork: Option<String>,
     fork_entry: Option<String>,
     fork_at: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    exclude_skills: BTreeSet<String>,
     resource_config: Option<PathBuf>,
     resource_transition: Option<PathBuf>,
     trust_override: Option<bool>,
@@ -44,6 +47,7 @@ impl Request {
             fork: args.fork,
             fork_entry: args.fork_entry,
             fork_at: args.fork_position.map(|pos| pos == ForkPosition::At),
+            exclude_skills: args.exclude_skills,
             resource_config: args.resource_config,
             resource_transition: args.resource_transition,
             trust_override: args.trust_override,
@@ -77,6 +81,7 @@ impl Request {
                 ForkPosition::Before
             }
         });
+        args.exclude_skills.extend(self.exclude_skills);
         args.resource_config = self.resource_config.map(|path| cwd.join(path));
         args.resource_transition = self.resource_transition.map(|path| cwd.join(path));
         args.trust_override = self.trust_override;

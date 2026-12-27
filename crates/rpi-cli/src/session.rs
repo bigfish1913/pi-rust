@@ -969,6 +969,20 @@ pub async fn build(
     build_prepared(home, resolved, args, cwd, project_trusted, prepared).await
 }
 
+/// Apply the session filter after deduplication so no lower-priority copy
+/// can reappear. Preserve discovery diagnostics on startup and reload.
+async fn load_session_skills(
+    env: &Arc<dyn rpi_tools::ExecutionEnv>,
+    dirs: &[PathBuf],
+    excluded: &BTreeSet<String>,
+) -> rpi_harness::skills::LoadSkillsResult {
+    let mut result = load_skills_with_precedence(env, dirs).await;
+    result
+        .skills
+        .retain(|skill| !excluded.contains(&skill.name));
+    result
+}
+
 /// The three resource families that share the same project/global/trust
 /// selection ladder. Keeping one implementation prevents a new family (themes,
 /// packages) from silently missing the explicit home on one of the three call
@@ -1280,7 +1294,7 @@ pub async fn build_prepared(
         let mut dirs =
             resource_root_dirs(home, args, cwd, project_trusted, ResourceRootKind::Skills);
         dirs.extend(discovered.skill_paths.iter().map(PathBuf::from));
-        let result = load_skills_with_precedence(&env_dyn, &dirs).await;
+        let result = load_session_skills(&env_dyn, &dirs, &args.exclude_skills).await;
         skills = result.skills;
         skill_diags = result.diagnostics;
         resource_diags.extend(result.resource_diagnostics);
@@ -2894,7 +2908,7 @@ where
             js_paths,
             package_paths,
         );
-        let result = load_skills_with_precedence(&env_dyn, &dirs).await;
+        let result = load_session_skills(&env_dyn, &dirs, &effective_args.exclude_skills).await;
         skills = result.skills;
         skill_diags = result.diagnostics;
         resource_diags.extend(result.resource_diagnostics);
