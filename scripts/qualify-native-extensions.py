@@ -47,6 +47,7 @@ def main():
     ]
     for mode in ('--deferred', '--exact', '--automatic'):
         cases.append((tests / 'live_native_smoke.py', host, mcp, mode))
+    cases.append((tests / 'live_native_smoke.py', host, mcp, '--pending-codemode', code))
     for options in [('--automatic',), ('--restricted',), ('--mixed',), ('--automatic', '--exact'), ('--structured',)]:
         cases.append((tests / 'codemode_smoke.py', host, mcp, code, *options))
     cases.append((extensions / 'rpi-workflow/tests/native_workflow_smoke.py', '--rpi', host,

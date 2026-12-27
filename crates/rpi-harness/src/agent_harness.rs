@@ -6472,6 +6472,7 @@ impl AgentHarness {
             .into_iter()
             .map(|tool| {
                 Arc::new(crate::tool_execution::ToolExecutionBarrier {
+                    late_binding: None,
                     tool,
                     harness: self.clone(),
                     settle: Arc::clone(&settle_state),
