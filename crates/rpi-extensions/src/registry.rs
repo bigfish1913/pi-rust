@@ -1265,22 +1265,30 @@ impl ExtensionRegistry {
                 self.argument_suggesters.push(suggester);
             }
         }
+        // The first library to register a provider id owns it: that library
+        // may contribute several wire-API routes, but later libraries cannot
+        // add routes to the id or bind their own policy to its callback.
+        let owned: std::collections::BTreeSet<String> = self
+            .providers
+            .iter()
+            .map(|provider| provider.provider_id.clone())
+            .collect();
+        let mut adopted = std::collections::BTreeSet::new();
         for p in other.providers.drain(..) {
-            if self
-                .providers
-                .iter()
-                .any(|x| x.provider_id == p.provider_id && x.api_style == p.api_style)
-            {
+            if owned.contains(&p.provider_id) {
                 continue;
             }
-            let first_for_id = !self
-                .providers
-                .iter()
-                .any(|x| x.provider_id == p.provider_id);
-            if first_for_id && !self.provider_manifests.contains_key(&p.provider_id) {
-                if let Some(manifest) = other.provider_manifests.remove(&p.provider_id) {
-                    self.provider_manifests
-                        .insert(p.provider_id.clone(), manifest);
+            if adopted.insert(p.provider_id.clone()) {
+                // Only the owning library's declaration describes this id; an
+                // earlier library's unbound declaration must not bind to it.
+                match other.provider_manifests.remove(&p.provider_id) {
+                    Some(manifest) => {
+                        self.provider_manifests
+                            .insert(p.provider_id.clone(), manifest);
+                    }
+                    None => {
+                        self.provider_manifests.remove(&p.provider_id);
+                    }
                 }
             }
             self.providers.push(p);
@@ -1964,7 +1972,25 @@ mod provider_manifest_tests {
     }
 
     #[test]
-    fn absorb_does_not_adopt_a_manifest_for_an_existing_implementer() {
+    fn absorb_drops_another_librarys_route_for_an_owned_provider_id() {
+        let mut first = ExtensionRegistry::new();
+        assert!(first.apply_declaration_json(&declaration("package", "first")));
+        first.register_provider(record_for("openai-completions"));
+        let mut second = ExtensionRegistry::new();
+        assert!(second.apply_declaration_json(&declaration("package", "second")));
+        assert!(!second.register_provider(record_for("anthropic-messages")));
+        first.absorb(second);
+        let snapshot = first.snapshot();
+        assert_eq!(snapshot.providers().len(), 1);
+        assert_eq!(snapshot.providers()[0].api_style, "openai-completions");
+        assert_eq!(
+            snapshot.provider_manifest("package").unwrap().models[0].id,
+            "first"
+        );
+    }
+
+    #[test]
+    fn absorb_does_not_bind_an_unbound_declaration_to_a_later_implementer() {
         let mut first = ExtensionRegistry::new();
         first.register_provider(record_for("openai-completions"));
         let mut second = ExtensionRegistry::new();
@@ -1972,24 +1998,58 @@ mod provider_manifest_tests {
         second.register_provider(record_for("anthropic-messages"));
         first.absorb(second);
         let snapshot = first.snapshot();
-        assert_eq!(snapshot.providers().len(), 2);
+        assert_eq!(snapshot.providers().len(), 1);
         assert!(snapshot.provider_manifest("package").is_none());
     }
 
     #[test]
-    fn absorb_preserves_multiple_apis_per_provider_id_and_first_catalog() {
+    fn absorb_drops_an_unbound_declaration_when_a_later_library_implements_the_id() {
         let mut first = ExtensionRegistry::new();
-        assert!(first.apply_declaration_json(&declaration("package", "first")));
-        first.register_provider(record_for("openai-completions"));
+        assert!(first.apply_declaration_json(&declaration("package", "unbound")));
         let mut second = ExtensionRegistry::new();
-        second.apply_declaration_json(&declaration("package", "second"));
-        second.register_provider(record_for("anthropic-messages"));
+        assert!(!second.register_provider(record_for("anthropic-messages")));
         first.absorb(second);
         let snapshot = first.snapshot();
+        assert_eq!(snapshot.providers().len(), 1);
+        assert!(snapshot.provider_manifest("package").is_none());
+    }
+
+    #[test]
+    fn absorb_keeps_multiple_apis_from_the_owning_library() {
+        let mut owner = ExtensionRegistry::new();
+        let models = [
+            rpi_ai::Model::new(
+                "openai-model",
+                "OpenAI",
+                rpi_ai::Api::OpenaiCompletions,
+                "package",
+                "http://localhost",
+            ),
+            rpi_ai::Model::new(
+                "anthropic-model",
+                "Anthropic",
+                rpi_ai::Api::AnthropicMessages,
+                "package",
+                "http://localhost",
+            ),
+        ];
+        assert!(owner.apply_declaration_json(
+            &serde_json::json!({"providers":[{"id":"package","models":models}]}).to_string()
+        ));
+        assert!(!owner.register_provider(record_for("openai-completions")));
+        assert!(!owner.register_provider(record_for("anthropic-messages")));
+        let mut session = ExtensionRegistry::new();
+        session.absorb(owner);
+        let snapshot = session.snapshot();
         assert_eq!(snapshot.providers().len(), 2);
+        let manifest = snapshot.provider_manifest("package").unwrap();
         assert_eq!(
-            snapshot.provider_manifest("package").unwrap().models[0].id,
-            "first"
+            manifest
+                .models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            ["openai-model", "anthropic-model"]
         );
     }
 }
