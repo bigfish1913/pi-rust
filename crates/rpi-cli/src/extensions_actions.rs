@@ -345,10 +345,22 @@ impl HarnessActionHost {
         Ok(send_message_result(result))
     }
 
-    /// Resolve `id` (case-insensitive exact, then substring) against the
+    /// Resolve `id` (exact `provider/id`, exact id, then substring) against the
     /// catalog. Mirrors the resolver's exact-id-first fallback.
     fn resolve_model(&self, id: &str) -> Option<rpi_ai::Model> {
         let catalog = self.catalog.read().ok()?;
+        if let Some((provider, model_id)) = id
+            .split_once('/')
+            .filter(|(provider, model_id)| !provider.is_empty() && !model_id.is_empty())
+        {
+            // A slash can also be part of a bare wire ID. Fall back only if
+            // no qualified pair matches, never if the pair is ambiguous.
+            if let Some(model) =
+                crate::provider::qualified_model(&catalog, provider, model_id).ok()?
+            {
+                return Some(model.clone());
+            }
+        }
         catalog
             .iter()
             .find(|m| m.id.eq_ignore_ascii_case(id))
