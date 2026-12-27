@@ -210,6 +210,62 @@ async fn awaited_message_boundaries_backpressure_without_consuming_release_capac
 }
 
 #[tokio::test]
+async fn cancelling_compaction_while_progress_is_full_never_leaves_a_lone_start() {
+    let failed = CancellationToken::new();
+    let (observer, mut events) = ExecutionObserver::channel(4, failed.clone());
+    let lease = ExecutionLease::new(observer.clone(), "main");
+    observer.publish(ExecutionEvent::SessionProgress(tool_partial()));
+    let mut start =
+        Box::pin(observer.compaction_started(lease.identity.clone(), "run".into(), false));
+    assert!(futures::poll!(&mut start).is_pending());
+    drop(start);
+    lease.release("run".into(), false);
+    let mut flags = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let ExecutionEvent::CompactionProgress { active, .. } = event {
+            flags.push(active);
+        }
+    }
+    assert!(flags.is_empty(), "{flags:?}");
+    assert!(!failed.is_cancelled());
+}
+
+#[tokio::test]
+async fn compaction_minimum_queue_pairs_cancellation_before_release() {
+    let failed = CancellationToken::new();
+    let (observer, mut events) = ExecutionObserver::channel(3, failed.clone());
+    let lease = ExecutionLease::new(observer.clone(), "main");
+    let mut cancelled =
+        Box::pin(observer.compaction_started(lease.identity.clone(), "run".into(), false));
+    assert!(futures::poll!(&mut cancelled).is_pending());
+    drop(cancelled);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(ExecutionEvent::Started { .. })
+    ));
+    assert!(events.try_recv().is_err());
+    let span = tokio::time::timeout(
+        Duration::from_secs(1),
+        observer.compaction_started(lease.identity.clone(), "run".into(), false),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(span);
+    lease.release("run".into(), false);
+    for expected in [true, false] {
+        assert!(
+            matches!(events.try_recv(),Ok(ExecutionEvent::CompactionProgress {active,manual:false,..}) if active==expected)
+        );
+    }
+    assert!(matches!(
+        events.try_recv(),
+        Ok(ExecutionEvent::Released { .. })
+    ));
+    assert!(!failed.is_cancelled());
+}
+
+#[tokio::test]
 async fn compaction_stop_keeps_its_slot_when_the_queue_is_full() {
     let failed = CancellationToken::new();
     let (observer, mut events) = ExecutionObserver::channel(4, failed.clone());
@@ -241,15 +297,15 @@ async fn compaction_stop_keeps_its_slot_when_the_queue_is_full() {
 async fn compaction_start_waits_for_a_slow_reader_and_stops_on_reader_loss() {
     let failed = CancellationToken::new();
     let (observer, mut events) = ExecutionObserver::channel(3, failed.clone());
-    let identity = ExecutionIdentity {
-        execution_id: "execution".into(),
-        request_id: None,
-        lane: "main".into(),
-    };
+    let lease = ExecutionLease::new(observer.clone(), "main");
+    let identity = lease.identity.clone();
     let mut start = Box::pin(observer.compaction_started(identity.clone(), "run".into(), false));
     assert!(futures::poll!(&mut start).is_pending());
     assert!(!failed.is_cancelled());
-    assert!(events.recv().await.is_some());
+    assert!(matches!(
+        events.recv().await,
+        Some(ExecutionEvent::Started { .. })
+    ));
     let span = tokio::time::timeout(Duration::from_secs(1), start)
         .await
         .unwrap();

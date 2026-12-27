@@ -91,10 +91,8 @@ pub enum ExecutionEvent {
         pending_resume: bool,
     },
     SessionProgress(AgentEvent),
-    /// Summary generation started or stopped inside this execution. The stop is
-    /// sent on success, failure and unwind. It is missing only if the transport
-    /// fails or the caller is dropped before room for the stop was reserved;
-    /// `Released` then ends the execution.
+    /// Summary generation started or stopped inside this execution. A visible
+    /// start always has a reserved stop, including on cancellation or unwind.
     CompactionProgress {
         identity: ExecutionIdentity,
         run_id: String,
@@ -245,26 +243,34 @@ impl ExecutionObserver {
             }
         }
     }
-    /// Report a compaction start and reserve room for its stop. Both waits apply
-    /// backpressure, so a slow reader never turns this into a transport failure
-    /// and the synchronous stop cannot be lost to a full queue.
+    /// Reserve the stop before publishing a start. Cancellation at any await
+    /// releases all reservations without exposing half a pair.
     pub(crate) async fn compaction_started(
         &self,
         identity: ExecutionIdentity,
         run_id: String,
         manual: bool,
     ) -> Option<CompactionSpan> {
-        let event = |active| ExecutionEvent::CompactionProgress {
-            identity: identity.clone(),
-            run_id: run_id.clone(),
-            manual,
-            active,
-        };
-        self.send(event(true)).await;
+        let minimum = self.sender.max_capacity() == 3;
         let reserve = async {
-            let progress = self.progress.clone().acquire_owned().await.ok()?;
-            let slot = self.sender.clone().reserve_owned().await.ok()?;
-            Some((slot, progress))
+            // Acquire the pair together so concurrent callers cannot each hold
+            // one progress permit while waiting for the other.
+            let mut budget = self
+                .progress
+                .clone()
+                .acquire_many_owned(if minimum { 1 } else { 2 })
+                .await
+                .ok()?;
+            let start_budget = if minimum { None } else { budget.split(1) };
+            let stop = self.sender.clone().reserve_owned().await.ok()?;
+            // A three-slot channel has just one progress permit. Keep it with
+            // the stop, wait for Started to drain, and leave room for Released.
+            let mut slots = self
+                .sender
+                .reserve_many(if minimum { 2 } else { 1 })
+                .await
+                .ok()?;
+            Some((slots.next()?, start_budget, stop, budget))
         };
         let reserved = tokio::select! {
             biased;
@@ -272,17 +278,19 @@ impl ExecutionObserver {
             _ = self.sender.closed() => None,
             reserved = reserve => reserved,
         };
-        let Some((slot, progress)) = reserved else {
+        let Some((start, start_budget, stop, stop_budget)) = reserved else {
             self.failed.cancel();
             return None;
         };
-        Some(CompactionSpan(Some((
-            slot,
-            QueuedEvent {
-                event: event(false),
-                _progress: Some(progress),
-            },
-        ))))
+        let event = |active| ExecutionEvent::CompactionProgress {
+            identity: identity.clone(),
+            run_id: run_id.clone(),
+            manual,
+            active,
+        };
+        let stopped = QueuedEvent::new(event(false), Some(stop_budget));
+        start.send(QueuedEvent::new(event(true), start_budget));
+        Some(CompactionSpan(Some((stop, stopped))))
     }
     pub async fn flush(&self) {
         let (done, drained) = oneshot::channel();

@@ -328,7 +328,7 @@ async fn production_stop_run_fences_compaction_before_admission() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compaction_progress_is_paired_and_precedes_settlement() {
-    for (fails, correlated) in [(false, true), (true, true), (false, false)] {
+    for (fails, correlated) in [(false, true), (true, true), (false, false), (true, false)] {
         let script = FauxScript::new();
         let mut summary = faux_assistant_message("## Goal\nSummary", rpi_ai::StopReason::Stop);
         if fails {
@@ -387,6 +387,7 @@ async fn compaction_progress_is_paired_and_precedes_settlement() {
                 assert!(event["executionId"].is_string());
             } else {
                 assert!(event.get("requestId").is_none());
+                assert!(event.get("executionId").is_none());
             }
         }
         let position = |kind: &str| messages.iter().rposition(|m| m["type"] == kind);
