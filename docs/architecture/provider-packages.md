@@ -73,9 +73,10 @@ serde_json::json!({
 ```
 
 每个模型的 `provider` 必须等于声明的 `id`，声明必须由同一个插件的实际 provider 注册支持。
-provider 实现按 `(provider_id, api_style)` 去重：同一组合按加载顺序保留第一个，不同 `api_style`
-作为独立路由共存，因此一个 provider ID 可以同时提供多种 wire API 的模型。目录与认证策略归首个
-实现该 ID 的插件，不拼接其他插件的声明。声明可以早于或晚于 provider 注册。
+provider ID 归首个实现它的插件所有：该插件可按不同 `api_style` 注册多条路由（同一组合按加载顺序
+保留第一个），因此一个 provider ID 可以同时提供多种 wire API 的模型。其他插件不能再向该 ID 追加
+路由，也不能覆盖目录与认证策略；声明必须与 provider 注册属于同一插件，不拼接其他插件的声明。
+声明可以早于或晚于 provider 注册。
 没有目录声明的旧插件仍可配合 `models.json` 工作。
 
 ## Factory 与执行绑定
