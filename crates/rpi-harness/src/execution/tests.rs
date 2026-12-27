@@ -212,7 +212,7 @@ async fn awaited_message_boundaries_backpressure_without_consuming_release_capac
 #[tokio::test]
 async fn compaction_stop_keeps_its_slot_when_the_queue_is_full() {
     let failed = CancellationToken::new();
-    let (observer, mut events) = ExecutionObserver::channel(4, failed.clone());
+    let (observer, mut events) = ExecutionObserver::channel(3, failed.clone());
     let lease = ExecutionLease::new(observer.clone(), "main");
     let span = observer
         .compaction_started(lease.identity.clone(), "run".into(), true)
@@ -240,7 +240,7 @@ async fn compaction_stop_keeps_its_slot_when_the_queue_is_full() {
 #[tokio::test]
 async fn compaction_start_waits_for_a_slow_reader_and_stops_on_reader_loss() {
     let failed = CancellationToken::new();
-    let (observer, mut events) = ExecutionObserver::channel(4, failed.clone());
+    let (observer, mut events) = ExecutionObserver::channel(3, failed.clone());
     let identity = ExecutionIdentity {
         execution_id: "execution".into(),
         request_id: None,
@@ -277,106 +277,188 @@ fn compaction_flags(events: &mut ExecutionReceiver) -> Vec<bool> {
 }
 
 #[tokio::test]
-async fn cancelled_compaction_start_never_delivers_an_unpaired_start() {
-    // Capacity 4 has two progress permits. Queue progress to run out of permits,
-    // or lifecycle events to run out of slots, then read some of them back so
-    // the caller is dropped at each point where it can wait.
-    for (progress, lifecycle, reads) in [(1, 0, 0), (2, 0, 0), (2, 0, 1), (0, 3, 0), (0, 4, 1)] {
-        let case = format!("progress={progress} lifecycle={lifecycle} reads={reads}");
-        let failed = CancellationToken::new();
-        let (observer, mut events) = ExecutionObserver::channel(4, failed.clone());
+async fn the_smallest_queue_delivers_compaction_start_and_stop_to_a_draining_reader() {
+    let failed = CancellationToken::new();
+    let (observer, mut events) = ExecutionObserver::channel(3, failed.clone());
+    let reader = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Some(event) = events.recv().await {
+            if let ExecutionEvent::CompactionProgress { run_id, active, .. } = event {
+                seen.push((run_id, active));
+            }
+        }
+        seen
+    });
+    let start = |run: &str| {
         let identity = ExecutionIdentity {
-            execution_id: "execution".into(),
+            execution_id: run.into(),
             request_id: None,
-            lane: "main".into(),
+            lane: run.into(),
         };
-        for _ in 0..progress {
-            observer.publish(ExecutionEvent::SessionProgress(tool_partial()));
-        }
-        for _ in 0..lifecycle {
-            observer.publish(ExecutionEvent::Started {
-                identity: identity.clone(),
-            });
-        }
-        let mut start =
-            Box::pin(observer.compaction_started(identity.clone(), "run".into(), false));
-        assert!(futures::poll!(&mut start).is_pending(), "{case}");
-        for _ in 0..reads {
-            assert!(events.try_recv().is_ok(), "{case}");
-            assert!(futures::poll!(&mut start).is_pending(), "{case}");
-        }
-        drop(start);
-        assert!(compaction_flags(&mut events).is_empty(), "{case}");
-
-        // The abandoned wait returned its permits and slots.
-        let span = tokio::time::timeout(
+        tokio::time::timeout(
             Duration::from_secs(1),
-            observer.compaction_started(identity, "run".into(), false),
+            observer.compaction_started(identity, run.into(), false),
         )
+    };
+    // An open compaction on one lane does not block a start on another.
+    let first = start("first").await.unwrap();
+    let second = start("second").await.unwrap();
+    drop(first);
+    drop(second);
+    drop(observer);
+    let seen = tokio::time::timeout(Duration::from_secs(1), reader)
         .await
+        .unwrap()
         .unwrap();
-        assert!(span.is_some(), "{case}");
-        drop(span);
-        assert_eq!(compaction_flags(&mut events), [true, false], "{case}");
-        assert!(!failed.is_cancelled(), "{case}");
+    let expected = [
+        ("first", true),
+        ("second", true),
+        ("first", false),
+        ("second", false),
+    ];
+    assert_eq!(
+        seen,
+        expected.map(|(run, active)| (run.to_string(), active))
+    );
+    assert!(!failed.is_cancelled());
+}
+
+#[tokio::test]
+async fn cancelled_compaction_start_never_delivers_an_unpaired_start() {
+    // Fill the progress budget, or every slot with lifecycle events. Then drop
+    // the caller while it waits, after a read made room that it has not used
+    // yet, or after it used that room.
+    for capacity in [3, 4] {
+        for fill_progress in [true, false] {
+            for (read, resume) in [(false, false), (true, false), (true, true)] {
+                let case = format!(
+                    "capacity={capacity} progress={fill_progress} read={read} resume={resume}"
+                );
+                let failed = CancellationToken::new();
+                let (observer, mut events) = ExecutionObserver::channel(capacity, failed.clone());
+                let identity = ExecutionIdentity {
+                    execution_id: "execution".into(),
+                    request_id: None,
+                    lane: "main".into(),
+                };
+                let fill = if fill_progress {
+                    capacity - 2
+                } else {
+                    capacity
+                };
+                for _ in 0..fill {
+                    observer.publish(if fill_progress {
+                        ExecutionEvent::SessionProgress(tool_partial())
+                    } else {
+                        ExecutionEvent::Started {
+                            identity: identity.clone(),
+                        }
+                    });
+                }
+                let mut start =
+                    Box::pin(observer.compaction_started(identity.clone(), "run".into(), false));
+                assert!(futures::poll!(&mut start).is_pending(), "{case}");
+                if read {
+                    assert!(events.try_recv().is_ok(), "{case}");
+                }
+                if resume {
+                    // The future owns nothing once it is ready: this drops the span.
+                    assert!(futures::poll!(&mut start).is_ready(), "{case}");
+                }
+                drop(start);
+                let flags = compaction_flags(&mut events);
+                if resume {
+                    assert_eq!(flags, [true, false], "{case}");
+                } else {
+                    assert!(flags.is_empty(), "{case}");
+                }
+
+                // The abandoned wait returned its room.
+                let span = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    observer.compaction_started(identity, "run".into(), false),
+                )
+                .await
+                .unwrap();
+                assert!(span.is_some(), "{case}");
+                drop(span);
+                assert_eq!(compaction_flags(&mut events), [true, false], "{case}");
+                assert!(!failed.is_cancelled(), "{case}");
+            }
+        }
     }
 }
 
 #[tokio::test]
 async fn dropped_compaction_caller_leaves_a_slow_client_without_an_unpaired_start() {
-    let provider = FauxProvider::new(FauxScript::new().with_text("## Goal\nSummary"));
-    let harness = AgentHarness::create(AgentHarnessOptions {
-        model: provider.default_model().clone(),
-        models: vec![provider],
-        compaction: crate::types::CompactionSettings {
-            enabled: false,
-            reserve_tokens: 100,
-            keep_recent_tokens: 20,
-        },
-        ..Default::default()
-    })
-    .await
-    .unwrap();
-    for n in 0..12 {
-        harness
-            .append_message(
-                rpi_ai::UserMessage::new(format!("turn {n}: {}", "words ".repeat(40)), n).into(),
-            )
-            .await
-            .unwrap();
-    }
-    let failed = CancellationToken::new();
-    let (observer, mut events) = ExecutionObserver::channel(4, failed.clone());
-    harness.set_execution_observer(Some(observer.clone()));
-    // The client reads nothing: one permit is left, enough for the start alone.
-    observer.publish(ExecutionEvent::SessionProgress(tool_partial()));
-    let compacting = CancellationToken::new();
-    let signal = compacting.clone();
-    let mut watch = harness.events().watch(|| ());
-    watch.start(Arc::new(move |event| {
-        if matches!(event, crate::events::HarnessEvent::CompactionProgress(progress) if progress.active)
-        {
-            signal.cancel();
-        }
-    }));
-    {
-        // No request scope, as for an uncorrelated client. The listener runs in
-        // the same poll that then waits for the queue.
-        let lane = harness.lane("main");
-        let compact = lane.compact(None);
-        tokio::pin!(compact);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::select! {
-                biased;
-                _ = &mut compact => panic!("compaction must wait for the slow client"),
-                _ = compacting.cancelled() => {}
-            }
+    for queued in [1, 2] {
+        let provider = FauxProvider::new(
+            FauxScript::new()
+                .with_text("## Goal\nSummary")
+                .with_tokens_per_second(0.1),
+        );
+        let harness = AgentHarness::create(AgentHarnessOptions {
+            model: provider.default_model().clone(),
+            models: vec![provider],
+            compaction: crate::types::CompactionSettings {
+                enabled: false,
+                reserve_tokens: 100,
+                keep_recent_tokens: 20,
+            },
+            ..Default::default()
         })
         .await
         .unwrap();
+        for n in 0..12 {
+            harness
+                .append_message(
+                    rpi_ai::UserMessage::new(format!("turn {n}: {}", "words ".repeat(40)), n)
+                        .into(),
+                )
+                .await
+                .unwrap();
+        }
+        let failed = CancellationToken::new();
+        let (observer, mut events) = ExecutionObserver::channel(4, failed.clone());
+        harness.set_execution_observer(Some(observer.clone()));
+        // The client reads nothing. With one permit left the start is queued and
+        // the summary runs; with none left the caller waits to queue the start.
+        for _ in 0..queued {
+            observer.publish(ExecutionEvent::SessionProgress(tool_partial()));
+        }
+        let compacting = CancellationToken::new();
+        let signal = compacting.clone();
+        let mut watch = harness.events().watch(|| ());
+        watch.start(Arc::new(move |event| {
+            use crate::events::HarnessEvent::CompactionProgress;
+            if matches!(event, CompactionProgress(progress) if progress.active) {
+                signal.cancel();
+            }
+        }));
+        {
+            // No request scope, as for an uncorrelated client. The listener runs in
+            // the same poll that then waits for the queue or the summary.
+            let lane = harness.lane("main");
+            let compact = lane.compact(None);
+            tokio::pin!(compact);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    biased;
+                    _ = &mut compact => panic!("compaction must still be waiting"),
+                    _ = compacting.cancelled() => {}
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let flags = compaction_flags(&mut events);
+        if queued == 1 {
+            assert_eq!(flags, [true, false]);
+        } else {
+            assert!(flags.is_empty());
+        }
+        assert!(!failed.is_cancelled());
     }
-    assert!(compaction_flags(&mut events).is_empty());
-    assert!(!failed.is_cancelled());
 }
 
 #[tokio::test]
