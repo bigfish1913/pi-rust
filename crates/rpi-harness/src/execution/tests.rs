@@ -324,6 +324,51 @@ async fn the_smallest_queue_delivers_compaction_start_and_stop_to_a_draining_rea
 }
 
 #[tokio::test]
+async fn outstanding_compaction_stops_are_bounded_without_using_lifecycle_slots() {
+    let failed = CancellationToken::new();
+    let (observer, mut events) = ExecutionObserver::channel(3, failed.clone());
+    let lease = ExecutionLease::new(observer.clone(), "main");
+    assert!(matches!(
+        events.try_recv(),
+        Ok(ExecutionEvent::Started { .. })
+    ));
+    let start = || observer.compaction_started(lease.identity.clone(), "run".into(), false);
+    let mut spans = Vec::new();
+    for _ in 0..3 {
+        spans.push(
+            tokio::time::timeout(Duration::from_secs(1), start())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(compaction_flags(&mut events), [true]);
+    }
+    let mut waiting = Box::pin(start());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    drop(spans);
+    assert!(futures::poll!(&mut waiting).is_pending());
+    drop(waiting);
+    observer.publish(ExecutionEvent::SessionProgress(tool_partial()));
+    lease.release("run".into(), false);
+    for _ in 0..3 {
+        assert!(matches!(
+            events.try_recv(),
+            Ok(ExecutionEvent::CompactionProgress { active: false, .. })
+        ));
+    }
+    assert!(matches!(
+        events.try_recv(),
+        Ok(ExecutionEvent::SessionProgress(_))
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(ExecutionEvent::Released { .. })
+    ));
+    assert!(events.try_recv().is_err());
+    assert!(!failed.is_cancelled());
+}
+
+#[tokio::test]
 async fn cancelled_compaction_start_never_delivers_an_unpaired_start() {
     // Fill the progress budget, or every slot with lifecycle events. Then drop
     // the caller after it used the room made by a read, before it used that

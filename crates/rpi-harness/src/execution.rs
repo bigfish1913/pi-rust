@@ -113,12 +113,12 @@ struct Room {
 struct QueuedEvent {
     event: ExecutionEvent,
     presentation: Option<Value>,
-    // Held until the reader takes the event. Only a compaction stop has none.
-    _room: Option<Room>,
+    // Held until the reader takes the event, including a compaction stop.
+    _room: Room,
 }
 
 impl QueuedEvent {
-    fn new(event: ExecutionEvent, room: Option<Room>) -> Self {
+    fn new(event: ExecutionEvent, room: Room) -> Self {
         // Project after acquiring capacity, so dropped updates do no rendering work.
         let presentation = match &event {
             ExecutionEvent::Progress { event, .. } => {
@@ -134,7 +134,7 @@ impl QueuedEvent {
     }
 }
 
-pub struct ExecutionReceiver(mpsc::UnboundedReceiver<QueuedEvent>);
+pub struct ExecutionReceiver(mpsc::Receiver<QueuedEvent>);
 impl ExecutionReceiver {
     /// Receive an event with optional, transient tool presentation metadata.
     pub async fn recv_with_presentation(&mut self) -> Option<(ExecutionEvent, Option<Value>)> {
@@ -160,9 +160,10 @@ impl ExecutionReceiver {
 
 #[derive(Clone)]
 pub struct ExecutionObserver {
-    // Bounded by `slots`, not by the channel, so that a compaction stop can
-    // always follow its start.
-    sender: mpsc::UnboundedSender<QueuedEvent>,
+    // Ordinary traffic and outstanding compaction stops each have a separate
+    // bound. Both travel through the same FIFO to preserve release ordering.
+    sender: mpsc::Sender<QueuedEvent>,
+    stops: Arc<Semaphore>,
     slots: Arc<Semaphore>,
     progress: Arc<Semaphore>,
     dropped_progress: Arc<AtomicU64>,
@@ -174,10 +175,11 @@ impl ExecutionObserver {
             capacity >= 3,
             "execution queue needs two lifecycle slots plus progress"
         );
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::channel(capacity * 2);
         (
             Self {
                 sender,
+                stops: Arc::new(Semaphore::new(capacity)),
                 slots: Arc::new(Semaphore::new(capacity)),
                 progress: Arc::new(Semaphore::new(capacity.saturating_sub(2))),
                 dropped_progress: Default::default(),
@@ -238,11 +240,7 @@ impl ExecutionObserver {
         self.enqueue(event, room);
     }
     fn enqueue(&self, event: ExecutionEvent, room: Room) {
-        if self
-            .sender
-            .send(QueuedEvent::new(event, Some(room)))
-            .is_err()
-        {
+        if self.sender.try_send(QueuedEvent::new(event, room)).is_err() {
             self.failed.cancel();
         }
     }
@@ -281,16 +279,21 @@ impl ExecutionObserver {
     /// queued: a caller dropped here leaves either no event or a span that sends
     /// the stop.
     ///
-    /// The stop takes no queue room, so it needs no reservation and cannot use a
-    /// lifecycle slot. Starts do take room, which bounds the unread stops: each
-    /// belongs to an unread start or to a compaction that was still running when
-    /// its start was read.
+    /// Reserve a stop separately from normal progress. Once a start is read,
+    /// another lane can start even on a three-slot queue. A stalled reader
+    /// backpressures new spans when all stop permits are outstanding.
     pub(crate) async fn compaction_started(
         &self,
         identity: ExecutionIdentity,
         run_id: String,
         manual: bool,
     ) -> Option<CompactionSpan> {
+        let stop_slot = tokio::select! {
+            biased;
+            _ = self.failed.cancelled() => return None,
+            _ = self.sender.closed() => { self.failed.cancel(); return None; },
+            permit = self.stops.clone().acquire_owned() => permit.ok()?,
+        };
         let room = self.reserve(true).await?;
         let event = |active| ExecutionEvent::CompactionProgress {
             identity: identity.clone(),
@@ -298,9 +301,13 @@ impl ExecutionObserver {
             manual,
             active,
         };
-        let stop = QueuedEvent::new(event(false), None);
+        let stop = Room {
+            _slot: stop_slot,
+            _progress: None,
+        };
+        let span = CompactionSpan(Some((self.clone(), event(false), stop)));
         self.enqueue(event(true), room);
-        Some(CompactionSpan(Some((self.sender.clone(), stop))))
+        Some(span)
     }
     pub async fn flush(&self) {
         let (done, drained) = oneshot::channel();
@@ -321,12 +328,11 @@ impl ExecutionObserver {
 }
 
 /// Queues the compaction stop when dropped.
-pub(crate) struct CompactionSpan(Option<(mpsc::UnboundedSender<QueuedEvent>, QueuedEvent)>);
+pub(crate) struct CompactionSpan(Option<(ExecutionObserver, ExecutionEvent, Room)>);
 impl Drop for CompactionSpan {
     fn drop(&mut self) {
-        if let Some((sender, stop)) = self.0.take() {
-            // Reader loss is reported by the next event that needs room.
-            let _ = sender.send(stop);
+        if let Some((observer, stop, room)) = self.0.take() {
+            observer.enqueue(stop, room);
         }
     }
 }

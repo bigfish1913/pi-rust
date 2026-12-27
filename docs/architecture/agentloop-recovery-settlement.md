@@ -218,10 +218,13 @@ skipped poll lease and acquire another lease for the same request.
 RPC emits `compaction_progress` when a summary starts and ends. The two frames
 carry the same `lane`, `runId` and `manual` flag, with `active` first `true` and
 then `false`. Manual `compact` requests set `manual` to `true`. Automatic
-pre-run and mid-run compactions set it to `false`. With `correlated-v1`, both
+pre-run, mid-run and context overflow recovery compactions set it to `false`.
+With `correlated-v1`, both
 frames include `executionId` and `requestId`.
 
-The observer reserves space for the stop before sending a start. Cancellation
+The observer reserves space for the stop before sending a start. A separate
+stop budget equal to the normal queue capacity lets other lanes make progress
+while a summary runs. Both budgets share one FIFO. Cancellation
 while waiting emits neither frame. After a start, the stop precedes release and
 settlement even on summary failure or cancellation, provided the transport
 remains connected. A declined compaction emits neither frame.
