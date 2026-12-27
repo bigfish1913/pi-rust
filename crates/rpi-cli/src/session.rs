@@ -2116,6 +2116,7 @@ impl ProviderCatalogRefresher {
                         .providers
                         .write()
                         .unwrap_or_else(|error| error.into_inner()) = resolved.providers.clone();
+                    session.commit_provider_catalog();
                     let count = catalog.len();
                     self.action_host.set_catalog(catalog);
                     *self
@@ -2872,10 +2873,11 @@ where
 
     let has_package_providers = |session: &ExtensionSession| {
         session.snapshot().is_some_and(|snapshot| {
-            snapshot
-                .providers()
-                .iter()
-                .any(|provider| snapshot.provider_manifest(&provider.provider_id).is_some())
+            snapshot.providers().iter().any(|provider| {
+                snapshot
+                    .effective_provider_manifest(&provider.provider_id)
+                    .is_some()
+            })
         })
     };
     let packaged = has_package_providers(&extension_session)
@@ -2906,7 +2908,11 @@ where
                 .lock()
                 .unwrap()
                 .snapshot()
-                .is_some_and(|snapshot| snapshot.provider_manifest(&current.provider).is_some());
+                .is_some_and(|snapshot| {
+                    snapshot
+                        .effective_provider_manifest(&current.provider)
+                        .is_some()
+                });
             let has_replacement = extension_session.snapshot().is_some_and(|snapshot| {
                 snapshot
                     .providers()
@@ -3661,10 +3667,11 @@ fn build_models_with_extensions_for_reload(
         // Declared packages must enter through credential-bound factories.
         // Falling back to a raw adapter would reintroduce packages rejected by
         // auth filtering and would discard their configured model snapshot.
-        if extension_session
-            .snapshot()
-            .is_some_and(|snapshot| snapshot.provider_manifest(provider.id()).is_some())
-        {
+        if extension_session.snapshot().is_some_and(|snapshot| {
+            snapshot
+                .effective_provider_manifest(provider.id())
+                .is_some()
+        }) {
             continue;
         }
         if !models.iter().any(|known| known.id() == provider.id()) {
@@ -3989,6 +3996,12 @@ fn activate_plugin_routes(
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     if !session.is_empty() {
+        if let Err(error) = home
+            .provider_catalog_grants()
+            .and_then(|grants| session.activate_provider_catalogs(&grants))
+        {
+            warnings.push(format!("warning: liveProviderCatalogs: {error}"));
+        }
         if let Err(e) = load_plugin_routes(home, "plugin-usage.json")
             .and_then(|grants| session.activate_plugin_usage(&grants, context.clone()))
         {
