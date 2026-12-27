@@ -1028,9 +1028,6 @@ impl HarnessInner {
 // branch path, persists entries/records, emits RunStart/RunEnd.
 // ===========================================================================
 
-/// The harness created by [`AgentHarness::create`] is bound to `"main"`.
-/// [`AgentHarness::lane`] creates another lane-bound runner. Cheap to clone;
-/// clones share the same session, event bus, and inner state.
 /// Outcome of [`AgentHarness::refresh_models_and_model`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelsRefreshOutcome {
@@ -1038,9 +1035,12 @@ pub enum ModelsRefreshOutcome {
     /// together.
     Published,
     /// Another model change won first; nothing was replaced.
-    ModelChanged(Model),
+    ModelChanged,
 }
 
+/// The harness created by [`AgentHarness::create`] is bound to `"main"`.
+/// [`AgentHarness::lane`] creates another lane-bound runner. Cheap to clone;
+/// clones share the same session, event bus, and inner state.
 #[derive(Clone)]
 pub struct AgentHarness {
     session: Session,
@@ -3955,8 +3955,7 @@ impl AgentHarness {
     /// admission is held off, so an admitted run snapshots either the previous
     /// pair or the refreshed pair. The swap is skipped when the active model is
     /// no longer `expected`, preserving a concurrent model choice for the
-    /// caller to re-resolve. Rejects a model whose provider is missing from
-    /// `models` without changing state.
+    /// caller to re-resolve. Rejects a descriptor missing from the new catalog.
     pub async fn refresh_models_and_model(
         &self,
         expected: &Model,
@@ -3965,10 +3964,10 @@ impl AgentHarness {
     ) -> HarnessResult<ModelsRefreshOutcome> {
         if !models
             .iter()
-            .any(|provider| provider.id() == model.provider)
+            .any(|provider| provider.id() == model.provider && provider.models().contains(&model))
         {
             return Err(HarnessError::agent(format!(
-                "No provider registered for model provider '{}'",
+                "No matching model registered for provider '{}'",
                 model.provider
             )));
         }
@@ -3978,7 +3977,7 @@ impl AgentHarness {
             return Err(HarnessError::closed());
         }
         if inner.model != *expected {
-            return Ok(ModelsRefreshOutcome::ModelChanged(inner.model.clone()));
+            return Ok(ModelsRefreshOutcome::ModelChanged);
         }
         inner.models = models;
         inner.model = model;

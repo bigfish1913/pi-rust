@@ -17,9 +17,8 @@
 //!   parsed by the TUI when selected via settings or `--theme`.**
 //!   Project resources load by default without a prompt. `--no-approve` or a
 //!   stored negative `trust.json` decision disables them explicitly.
-//! - **No `ModelRuntime`/multi-provider registry.** The resolver supports the
-//!   built-in Anthropic/OpenAI-compatible providers and `models.json`, but
-//!   runtime catalog mutation remains outside this layer.
+//! - **Model catalog.** `ReloadModels` refreshes configured providers and the
+//!   selected descriptor while retaining the extension session and emitter.
 //! - **Built-in tools**: `read`, `bash`, `edit`, `write`, and the read-only
 //!   `docs` lookup tool. Windows also registers `powershell`.
 //! - **Session restore (`-c`/`-r`/`--session`)** opens the selected JSONL
@@ -1071,7 +1070,7 @@ pub async fn build_prepared(
     let shared_host = host_plugin_images.is_some();
     let build_tools = StartupSpan::start(Phase::BuildTools);
     let catalog = crate::provider::authenticated_catalog(resolved);
-    action_host.set_catalog(catalog.clone());
+    action_host.set_catalog(catalog);
 
     // ---- Execution env + tools ----
     let env = Arc::new(execution_env(home, cwd));
@@ -1837,20 +1836,21 @@ pub async fn build_prepared(
         harness_cell: Arc::clone(&harness_cell),
         applied: Mutex::new(applied),
     });
-    let catalog = Arc::new(std::sync::RwLock::new(catalog));
+    let catalog = Arc::clone(&action_host.catalog);
+    let models_json_snapshot = Arc::new(Mutex::new(ModelsSnapshot::initial(home)));
     let provider_refresher = Arc::new(ProviderCatalogRefresher {
         extension_session: Arc::clone(&extension_session_cell),
         harness_cell: Arc::clone(&harness_cell),
         action_host: Arc::clone(&action_host),
         providers: Arc::clone(&providers),
-        catalog: Arc::clone(&catalog),
+        models_json_snapshot: Arc::clone(&models_json_snapshot),
         home: home.clone(),
         args: reload_args.clone(),
         cwd: cwd.to_path_buf(),
         project_trusted,
         resolved_model: resolved.model.clone(),
         runtime: runtime.clone(),
-        running: tokio::sync::Mutex::new(()),
+        resources: Arc::clone(&plugin_resources),
         #[cfg(test)]
         before_publish: std::sync::Mutex::new(None),
     });
@@ -1876,7 +1876,7 @@ pub async fn build_prepared(
         tool_context,
         file_io,
         execution_env: Arc::clone(&execution_env_cell),
-        catalog: Arc::clone(&catalog),
+        catalog,
         providers,
         runtime: runtime.clone(),
         cwd: cwd.to_path_buf(),
@@ -1885,7 +1885,7 @@ pub async fn build_prepared(
         args: reload_args,
         home: home.clone(),
         resolved_model: resolved.model.clone(),
-        models_json_snapshot: Arc::new(Mutex::new(ModelsSnapshot::initial(home))),
+        models_json_snapshot,
         broadcast: broadcast_for_context,
         mailbox: reload_mailbox,
         ui_dialog: ui_dialog_mailbox,
@@ -1894,7 +1894,7 @@ pub async fn build_prepared(
         dev_extension: None,
         startup_notices: Vec::new(),
         live_refresher: Arc::clone(&live_refresher),
-        provider_refresher: Arc::clone(&provider_refresher),
+        _provider_refresher: provider_refresher,
     };
 
     if !harness.has_exact_resources() || reviewed {
@@ -2019,14 +2019,14 @@ pub(crate) struct ProviderCatalogRefresher {
     harness_cell: Arc<std::sync::OnceLock<rpi_harness::agent_harness::WeakAgentHarness>>,
     action_host: Arc<crate::extensions_actions::HarnessActionHost>,
     providers: Arc<std::sync::RwLock<Vec<Arc<dyn Provider>>>>,
-    catalog: Arc<std::sync::RwLock<Vec<rpi_ai::Model>>>,
+    models_json_snapshot: Arc<Mutex<ModelsSnapshot>>,
     home: crate::config::AgentHome,
     args: Args,
     cwd: PathBuf,
     project_trusted: bool,
     resolved_model: rpi_ai::Model,
     runtime: tokio::runtime::Handle,
-    running: tokio::sync::Mutex<()>,
+    resources: Arc<crate::host::cli_resources::CliPluginResources>,
     #[cfg(test)]
     before_publish: std::sync::Mutex<Option<ProviderRefreshTestHook>>,
 }
@@ -2040,15 +2040,19 @@ type ProviderRefreshTestHook = std::sync::Arc<
 const PROVIDER_REFRESH_ATTEMPTS: usize = 8;
 
 impl ProviderCatalogRefresher {
-    async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.running.lock().await
-    }
-
     async fn run(&self) -> Result<usize, String> {
-        let _guard = self.lock().await;
+        let _permit = self.resources.try_begin_model_refresh().ok_or_else(|| {
+            "session resources are reloading or retiring, retry model refresh".to_string()
+        })?;
         let Some(harness) = self.harness_cell.get().and_then(|cell| cell.upgrade()) else {
             return Err("session harness is unavailable".into());
         };
+        if harness.has_exact_resources()
+            || self.args.resource_config.is_some()
+            || self.args.resource_transition.is_some()
+        {
+            return Err("exact resource selection requires a restart".into());
+        }
         let session = self
             .extension_session
             .lock()
@@ -2062,22 +2066,26 @@ impl ProviderCatalogRefresher {
                 .await
                 .map_err(|error| error.to_string())?;
             let mut args = self.args.clone();
-            args.provider = Some(current.provider.clone());
-            args.model = Some(current.id.clone());
-            if current.provider != self.resolved_model.provider {
-                args.api_key = None;
-                args.base_url = None;
-            }
+            target_current_model(&mut args, &self.resolved_model, &current);
+            let (snapshot, config) = ModelsSnapshot::read(&self.home).map_err(|e| e.to_string())?;
+            let trusted =
+                self.project_trusted && resolve_project_trust_for(&self.home, &args, &self.cwd);
             let resolved = crate::provider::resolve_with_extensions_for_api(
                 &self.home,
                 &args,
                 &self.cwd,
-                self.project_trusted,
+                trusted,
                 &session,
                 Some(&current.api),
-                self.home.models_config().map_err(|error| error.to_string())?,
+                config,
             )
             .map_err(|error| error.to_string())?;
+            if resolved.model.provider != current.provider
+                || resolved.model.api != current.api
+                || resolved.model.id != current.id
+            {
+                return Err("the active model no longer resolves exactly".into());
+            }
             let models = build_models_with_extensions_for_reload(
                 &resolved.providers,
                 &session,
@@ -2095,6 +2103,9 @@ impl ProviderCatalogRefresher {
                     hook().await;
                 }
             }
+            // Resolution may be slow. Let a model switch win until publication,
+            // then exclude stale catalog selections through the entire swap.
+            let _selection = self.action_host.model_selection.lock().await;
             match harness
                 .refresh_models_and_model(&current, models, resolved.model.clone())
                 .await
@@ -2105,14 +2116,15 @@ impl ProviderCatalogRefresher {
                         .providers
                         .write()
                         .unwrap_or_else(|error| error.into_inner()) = resolved.providers.clone();
-                    self.action_host.set_catalog(catalog.clone());
+                    let count = catalog.len();
+                    self.action_host.set_catalog(catalog);
                     *self
-                        .catalog
-                        .write()
-                        .unwrap_or_else(|error| error.into_inner()) = catalog.clone();
-                    return Ok(catalog.len());
+                        .models_json_snapshot
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()) = snapshot;
+                    return Ok(count);
                 }
-                rpi_harness::agent_harness::ModelsRefreshOutcome::ModelChanged(_) => {
+                rpi_harness::agent_harness::ModelsRefreshOutcome::ModelChanged => {
                     attempts += 1;
                     if attempts >= PROVIDER_REFRESH_ATTEMPTS {
                         return Err("active model changed while refreshing providers".into());
@@ -2393,7 +2405,7 @@ pub struct ReloadContext {
     /// Live-tool refresher; the action host holds only a `Weak` to this.
     pub(crate) live_refresher: Arc<LiveToolRefresher>,
     /// Keeps the provider-catalog refresher alive; the action host holds a `Weak`.
-    provider_refresher: Arc<ProviderCatalogRefresher>,
+    _provider_refresher: Arc<ProviderCatalogRefresher>,
     /// Non-owning evidence includes failed candidates and every reload generation.
     pub(crate) plugin_cleanup: Arc<crate::host::cli_cleanup::PluginCleanupLedger>,
     pub(crate) plugin_resources: Arc<crate::host::cli_resources::CliPluginResources>,
@@ -2705,9 +2717,6 @@ where
             project_trusted: None,
         };
     }
-    // Serialize against live provider-catalog refreshes so a refresh cannot
-    // commit stale bindings across the session swap or overwrite the reload.
-    let _provider_refresh = ctx.provider_refresher.lock().await;
     // Fence the whole candidate preparation, including dev builds and rejected
     // candidates; cleanup must not seal receipts while any reload can still load.
     let Some(reload_permit) = ctx.plugin_resources.begin_reload().await else {
@@ -3274,10 +3283,7 @@ where
             .write()
             .unwrap_or_else(|error| error.into_inner()) = resolved.providers.clone();
         let catalog = crate::provider::authenticated_catalog(resolved);
-        ctx.action_host.set_catalog(catalog.clone());
-        *ctx.catalog
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = catalog;
+        ctx.action_host.set_catalog(catalog);
         // Refresh the public descriptor. Credentials remain in the newly bound
         // provider instances installed above and never enter the lane model.
         if let Err(error) = harness.lane("main").set_model(resolved.model.clone()).await {
@@ -6628,7 +6634,7 @@ mod tests {
             build(&home, &resolved, &args, &cwd, false).await.unwrap();
         write_models("http://127.0.0.1:10/v1", &["first", "other", "second"]);
 
-        let gate = RefreshGate::install(&context.provider_refresher);
+        let gate = RefreshGate::install(&context._provider_refresher);
         let host = Arc::clone(&context.action_host);
         let refresh = tokio::spawn(async move {
             rpi_extensions::RuntimeActionHost::reload_models(&*host, serde_json::json!({})).await
@@ -6776,7 +6782,7 @@ mod tests {
             build(&home, &resolved, &args, &cwd, false).await.unwrap();
         write_models(&format!("http://{new_addr}/v1"), "new-key");
 
-        let gate = RefreshGate::install(&context.provider_refresher);
+        let gate = RefreshGate::install(&context._provider_refresher);
         let host = Arc::clone(&context.action_host);
         let refresh = tokio::spawn(async move {
             rpi_extensions::RuntimeActionHost::reload_models(&*host, serde_json::json!({})).await
@@ -6973,6 +6979,45 @@ mod tests {
         };
         let (h, _, ctx) = build(&home, &resolved, &args, &cwd, false).await.unwrap();
         (h, ctx)
+    }
+
+    #[tokio::test]
+    async fn reload_models_keeps_wire_identity_and_shares_the_full_reload_snapshot() {
+        use rpi_extensions::RuntimeActionHost;
+        let tmp = tempfile::tempdir().unwrap();
+        let (harness, ctx) = local_model_session(&tmp, true).await;
+        let refresh = || ctx.action_host.reload_models(serde_json::json!({}));
+        let lane = harness.lane("main");
+        assert!(!reload_extension_resources(&harness, &ctx).await.had_errors);
+        let permit = ctx.plugin_resources.begin_reload().await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), refresh())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        drop(permit);
+        write_local_models(&ctx.home, 11, &["first", "local/first", "third"]);
+        assert_eq!(refresh().await.unwrap()["models"], 3);
+        let current = lane.get_model().await.unwrap();
+        assert_eq!(current.id, "local/first");
+        assert_eq!(current.base_url, "http://127.0.0.1:11/v1");
+        let published = ctx.providers.read().unwrap()[0].clone();
+        assert!(!reload_extension_resources(&harness, &ctx).await.had_errors);
+        assert!(Arc::ptr_eq(&published, &ctx.providers.read().unwrap()[0]));
+        write_local_models(&ctx.home, 12, &["first", "LOCAL/FIRST"]);
+        assert!(refresh().await.is_err());
+        assert_eq!(lane.get_model().await.unwrap(), current);
+        assert!(Arc::ptr_eq(&published, &ctx.providers.read().unwrap()[0]));
+        // Restore exactly the earlier file. The intervening catalog-only
+        // publication must invalidate the earlier full reload fingerprint.
+        write_local_models(&ctx.home, 10, &["first", "local/first"]);
+        assert!(!reload_extension_resources(&harness, &ctx).await.had_errors);
+        assert_eq!(
+            lane.get_model().await.unwrap().base_url,
+            "http://127.0.0.1:10/v1"
+        );
+        assert_eq!(ctx.catalog.read().unwrap().len(), 2);
     }
 
     #[tokio::test(flavor = "current_thread")]

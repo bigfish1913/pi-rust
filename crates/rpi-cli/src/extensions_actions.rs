@@ -142,7 +142,9 @@ pub struct HarnessActionHost {
     harness: Arc<OnceLock<WeakAgentHarness>>,
     /// The auth-filtered catalog (the same list the TUI `/model` selector
     /// shows). `set_model(id)` resolves an id against this.
-    catalog: RwLock<Vec<rpi_ai::Model>>,
+    pub(crate) catalog: Arc<RwLock<Vec<rpi_ai::Model>>>,
+    /// Serialize catalog selection through the lane write with publication.
+    pub(crate) model_selection: tokio::sync::Mutex<()>,
     /// The session cwd — `new_session`/`fork`/`switch_session` need it to
     /// locate the session dir.
     cwd: PathBuf,
@@ -209,7 +211,8 @@ impl HarnessActionHost {
         (
             Self {
                 harness: Arc::clone(&harness),
-                catalog: RwLock::new(catalog),
+                catalog: Arc::new(RwLock::new(catalog)),
+                model_selection: tokio::sync::Mutex::new(()),
                 session_dir: default_session_dir(&cwd),
                 ephemeral_sessions_only: false,
                 publish_process_identity: true,
@@ -1200,6 +1203,7 @@ impl RuntimeActionHost for HarnessActionHost {
 
     async fn set_model(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
         let id = arg_str(&args, "model")?;
+        let _selection = self.model_selection.lock().await;
         let model = self
             .resolve_model(&id)
             .ok_or_else(|| format!("model `{id}` not in catalog"))?;

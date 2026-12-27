@@ -65,7 +65,7 @@ async fn refresh_models_and_model_preserves_a_concurrent_model_choice() {
             .refresh_models_and_model(&model1, models2, model2.clone())
             .await
             .unwrap(),
-        ModelsRefreshOutcome::ModelChanged(model0.clone())
+        ModelsRefreshOutcome::ModelChanged
     );
     assert_eq!(harness.lane("main").get_model().await.unwrap(), model0);
     assert_eq!(
@@ -76,6 +76,11 @@ async fn refresh_models_and_model_preserves_a_concurrent_model_choice() {
 
     // A model whose provider is missing from the refreshed registry is rejected.
     let (_, model3) = generation("gen3");
+    let (mismatched, _) = generation("gen4");
+    assert!(harness
+        .refresh_models_and_model(&model0, mismatched, model3.clone())
+        .await
+        .is_err());
     assert!(harness
         .refresh_models_and_model(&model0, Vec::new(), model3)
         .await
@@ -101,10 +106,12 @@ async fn refresh_models_and_model_swaps_providers_and_model_atomically() {
     );
 
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (ready, started) = tokio::sync::oneshot::channel();
     let reader = {
         let harness = Arc::clone(&harness);
         let stop = Arc::clone(&stop);
         tokio::spawn(async move {
+            let mut ready = Some(ready);
             let mut observations = 0usize;
             while !stop.load(Ordering::Relaxed) {
                 let snap = harness.snapshot_config().unwrap();
@@ -119,12 +126,16 @@ async fn refresh_models_and_model_swaps_providers_and_model_atomically() {
                     "an admitted run must never see a new provider list with an old model"
                 );
                 observations += 1;
+                if let Some(ready) = ready.take() {
+                    ready.send(()).unwrap();
+                }
                 tokio::task::yield_now().await;
             }
             observations
         })
     };
 
+    started.await.unwrap();
     let mut current = model0;
     for n in 1..=200u32 {
         let (models, model) = generation(&format!("gen{n}"));
