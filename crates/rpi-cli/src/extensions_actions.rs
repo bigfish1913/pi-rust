@@ -1210,6 +1210,9 @@ impl RuntimeActionHost for HarnessActionHost {
         // the call instead of applying only the model.
         let combined = args.get("modelAndThinking");
         let id = arg_str(combined.unwrap_or(&args), "model")?;
+        if combined.is_some() && (args.get("model").is_some() || id.trim().is_empty()) {
+            return Err("modelAndThinking requires a nonempty model and no top-level model".into());
+        }
         let _selection = self.model_selection.lock().await;
         let model = self
             .resolve_model(&id)

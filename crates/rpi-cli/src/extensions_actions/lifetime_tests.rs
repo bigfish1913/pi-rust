@@ -56,6 +56,16 @@ async fn combined_model_and_thinking_request_applies_both_or_neither() {
         assert_eq!(lane.get_thinking_level().await.unwrap(), ThinkingLevel::Low);
     }
 
+    // A blank substring would otherwise select the first catalog entry.
+    for invalid in [
+        json!({"modelAndThinking":{"model":"", "level":"high"}}),
+        json!({"model":"original", "modelAndThinking":{"model":"candidate", "level":"turbo"}}),
+    ] {
+        assert!(host.set_model(invalid).await.is_err());
+        assert_eq!(lane.get_model().await.unwrap().id, "original");
+        assert_eq!(lane.get_thinking_level().await.unwrap(), ThinkingLevel::Low);
+    }
+
     let result = host
         .set_model(json!({"modelAndThinking": {"model": "candidate", "level": "turbo"}}))
         .await
