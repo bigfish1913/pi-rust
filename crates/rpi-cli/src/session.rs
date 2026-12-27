@@ -2773,14 +2773,7 @@ where
                     project_trusted: None,
                 };
             }
-            args.provider = Some(current.provider.clone());
-            // A wire ID may itself start with the provider prefix. Qualify
-            // once so the resolver strips only the prefix we supplied.
-            args.model = Some(format!("{}/{}", current.provider, current.id));
-            if current.provider != ctx.resolved_model.provider {
-                args.api_key = None;
-                args.base_url = None;
-            }
+            target_current_model(&mut args, &ctx.resolved_model, current);
         }
         match crate::provider::resolve_with_extensions_for_api(
             &ctx.home,
@@ -3491,6 +3484,17 @@ where
         skill_base_dirs,
         prompt_base_dirs,
     })
+}
+
+fn target_current_model(args: &mut Args, startup: &rpi_ai::Model, current: &rpi_ai::Model) {
+    args.provider = Some(current.provider.clone());
+    // Qualify once so a provider prefix in the wire ID survives resolution.
+    args.model = Some(format!("{}/{}", current.provider, current.id));
+    // The startup resolver binds CLI overrides to one provider/API pair.
+    if current.provider != startup.provider || current.api != startup.api {
+        args.api_key = None;
+        args.base_url = None;
+    }
 }
 
 /// `build_models_with_extensions` for the reload path: the resolved provider
@@ -6404,6 +6408,30 @@ mod tests {
             "{:?}",
             outcome.details
         );
+    }
+
+    #[test]
+    fn reload_scopes_cli_overrides_to_the_startup_provider_and_api() {
+        let startup = rpi_ai::Model::new(
+            "first",
+            "First",
+            rpi_ai::Api::AnthropicMessages,
+            "demo",
+            "https://first.example",
+        );
+        let mut current = startup.clone();
+        current.id = "demo/second".into();
+        let mut args = Args {
+            api_key: Some("startup-key".into()),
+            base_url: Some("https://override.example".into()),
+            ..Default::default()
+        };
+        target_current_model(&mut args, &startup, &current);
+        assert_eq!(args.model.as_deref(), Some("demo/demo/second"));
+        assert!(args.api_key.is_some() && args.base_url.is_some());
+        current.api = rpi_ai::Api::OpenaiCompletions;
+        target_current_model(&mut args, &startup, &current);
+        assert!(args.api_key.is_none() && args.base_url.is_none());
     }
 
     fn write_local_models(home: &crate::config::AgentHome, port: u16, ids: &[&str]) {

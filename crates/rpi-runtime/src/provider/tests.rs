@@ -90,6 +90,57 @@ fn extension_api_defaults_are_resolved_before_compat_diagnostics() {
     assert_eq!(compat.requires_reasoning_content, Some(true));
 }
 
+#[test]
+fn package_endpoints_are_per_route_unless_explicitly_overridden() {
+    let manifest = crate::ProviderDeclaration {
+        id: "proxy".into(),
+        models: vec![
+            Model::new(
+                "a",
+                "A",
+                rpi_ai::Api::AnthropicMessages,
+                "proxy",
+                "https://a.example",
+            ),
+            Model::new(
+                "b",
+                "B",
+                rpi_ai::Api::OpenaiCompletions,
+                "proxy",
+                "https://b.example",
+            ),
+        ],
+        api_key_env: None,
+        requires_auth: false,
+    };
+    for base in [None, Some("https://override.example")] {
+        let cfg = serde_json::from_value(serde_json::json!({"providers":{"proxy":{
+            "api":"openai-completions", "baseUrl":base,
+            "models":[{"id":"c"},{"id":"d","baseUrl":"https://d.example"}]
+        }}}))
+        .unwrap();
+        let (catalog, _) = super::catalog_with_diagnostics(
+            cfg,
+            std::slice::from_ref(&manifest),
+            &crate::test_host::TestValues,
+        );
+        let urls: Vec<_> = catalog
+            .iter()
+            .filter(|model| model.provider == "proxy")
+            .map(|model| model.base_url.as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                base.unwrap_or("https://a.example"),
+                base.unwrap_or("https://b.example"),
+                base.unwrap_or("https://b.example"),
+                "https://d.example"
+            ]
+        );
+    }
+}
+
 async fn capture_responses_request(listener: &tokio::net::TcpListener) -> serde_json::Value {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 

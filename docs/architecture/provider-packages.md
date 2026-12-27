@@ -73,7 +73,13 @@ serde_json::json!({
 ```
 
 每个模型的 `provider` 必须等于声明的 `id`，声明必须由同一个插件的实际 provider 注册支持。
-同名 provider 按加载顺序保留第一个，其目录也随该实现一起保留。声明可以早于或晚于 provider 注册。
+provider ID 归首个实现它的插件所有：该插件可按不同 `api_style` 注册多条路由（同一组合按加载顺序
+保留第一个），因此一个 provider ID 可以同时提供多种 wire API 的模型。其他插件不能再向该 ID 追加
+路由，也不能覆盖目录与认证策略；声明必须与 provider 注册属于同一插件，不拼接其他插件的声明。
+声明可以早于或晚于 provider 注册。
+同一 ID 的各协议共用该 ID 的认证来源，各模型保留声明中的 `baseUrl`。在 `models.json` 中显式填写
+provider 的 `baseUrl` 会覆盖全部协议的声明端点，单个自定义模型的 `baseUrl` 优先级更高。
+切换协议后执行 `/reload`，新协议使用自己的配置，启动时的 `--api-key` 与 `--base-url` 仅适用于原 provider 和原协议。
 没有目录声明的旧插件仍可配合 `models.json` 工作。
 
 ## Factory 与执行绑定
