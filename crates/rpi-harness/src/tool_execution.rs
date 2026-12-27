@@ -10,9 +10,18 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{agent_harness::AgentHarness, settle::SettleState};
 
+/// Keep the root registration pinned when a program imports a live child.
+pub(crate) struct LateBinding {
+    session: String,
+    root_name: String,
+    root_owner: Option<u64>,
+    root_token: Option<i32>,
+    code: bool,
+}
+
 pub(crate) struct ToolExecutionBarrier {
     /// Late publications must still belong to the original session at execution.
-    pub(crate) late_binding: Option<String>,
+    pub(crate) late_binding: Option<Arc<LateBinding>>,
     pub(crate) tool: Arc<dyn AgentTool>,
     pub(crate) harness: AgentHarness,
     pub(crate) settle: Arc<SettleState>,
@@ -73,13 +82,20 @@ impl AgentTool for ToolExecutionBarrier {
     fn is_current(&self) -> bool {
         self.tool.is_current()
             && self.late_binding.as_ref().is_none_or(|binding| {
-                self.harness.session().binding_id() == *binding
+                self.harness.session().binding_id() == binding.session
                     && self.harness.tool_registry_snapshot().is_ok_and(|snapshot| {
                         snapshot.follows_registry
                             && snapshot.effective.contains(&self.tool.schema().name)
                             && snapshot.tools.iter().any(|t| {
-                                t.tool.is_codemode_entry()
+                                t.tool.schema().name == binding.root_name
+                                    && t.tool.is_current()
+                                    && t.tool.is_codemode_entry() == binding.code
+                                    && t.tool.preparation_owner() == binding.root_owner
+                                    && t.tool.live_registration_token() == binding.root_token
                                     && snapshot.effective.contains(&t.tool.schema().name)
+                                    && t.tool
+                                        .reaches_tools()
+                                        .is_none_or(|scope| scope.permits(&self.tool.schema().name))
                             })
                             && snapshot.tools.iter().any(|t| {
                                 t.tool.live_registration_token()
@@ -116,7 +132,11 @@ impl AgentTool for ToolExecutionBarrier {
         if signal.is_cancelled() || self.signal.is_cancelled() {
             return Err(AgentError::Abort);
         }
-        if self.tool.is_codemode_entry()
+        let parent = rpi_agent::tool_program::nested_parent();
+        let code = self.tool.is_codemode_entry();
+        let mut discovery = None;
+        if parent.is_none()
+            && (code || self.tool.reaches_tools().is_some())
             && !rpi_agent::tool_execution_scope::is_child_execution()
             && self
                 .harness
@@ -128,12 +148,23 @@ impl AgentTool for ToolExecutionBarrier {
                 let settle = self.settle.clone();
                 let write_error = self.write_error.clone();
                 let run_signal = self.signal.clone();
-                let binding = harness.session().binding_id();
+                let binding = Arc::new(LateBinding {
+                    session: harness.session().binding_id(),
+                    root_name: self.tool.schema().name.clone(),
+                    root_owner: self.tool.preparation_owner(),
+                    root_token: self.tool.live_registration_token(),
+                    code,
+                });
+                if !code {
+                    discovery = binding
+                        .root_owner
+                        .map(|owner| (program.clone(), owner, binding.session.clone()));
+                }
                 program.bind_live_catalog(Arc::new(move || {
                     let snapshot = harness.tool_registry_snapshot().ok()?;
                     if !snapshot.follows_registry
                         || run_signal.is_cancelled()
-                        || harness.session().binding_id() != binding
+                        || harness.session().binding_id() != binding.session
                     {
                         return None;
                     }
@@ -161,7 +192,6 @@ impl AgentTool for ToolExecutionBarrier {
                 }));
             }
         }
-        let parent = rpi_agent::tool_program::nested_parent();
         if parent.is_some()
             && serde_json::to_vec(&params).map_or(true, |bytes| bytes.len() > 1024 * 1024)
         {
@@ -219,12 +249,38 @@ impl AgentTool for ToolExecutionBarrier {
         if signal.is_cancelled() || self.signal.is_cancelled() {
             return Err(AgentError::Abort);
         }
+        if let Some((program, owner, session)) = discovery {
+            if session != self.harness.session().binding_id() || !self.tool.is_current() {
+                return Err(AgentError::tool("discovery root retired"));
+            }
+            let event = serde_json::json!({"owner": owner, "toolName": self.tool.schema().name, "input": params});
+            if let Some(hints) = self
+                .harness
+                .check_operation("reaches_tools", event, signal.clone())
+                .await
+                .map_err(|e| AgentError::tool(e.to_string()))?
+            {
+                program
+                    .await_hints(&hints)
+                    .await
+                    .map_err(AgentError::tool)?;
+                if session != self.harness.session().binding_id()
+                    || self.tool.preparation_owner() != Some(owner)
+                    || !self.tool.is_current()
+                {
+                    return Err(AgentError::tool("discovery root retired"));
+                }
+            }
+            if signal.is_cancelled() || self.signal.is_cancelled() {
+                return Err(AgentError::Abort);
+            }
+        }
         // A user can disable either binding while an approval or checkpoint is pending.
         // Recheck both right before the native effect without widening the run snapshot.
         let result = if (self.late_binding.is_some() && !self.is_current())
             || (self.tool.codemode_only() && !self.harness.codemode_admits(self.tool.as_ref()))
         {
-            Err(AgentError::tool("CodeMode access was withdrawn"))
+            Err(AgentError::tool("nested tool access was withdrawn"))
         } else {
             self.tool
                 .execute(tool_call_id, params, signal, on_update)
