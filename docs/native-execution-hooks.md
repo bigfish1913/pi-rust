@@ -267,8 +267,8 @@ Controller catalogs report the declared `reachesTools` separately from model
 parameters. The declaration does not restrict other top-level model calls or
 sandbox native code. Older hosts may ignore it.
 
-This static restriction is separate from Pi's input-dependent discovery hints.
-It does not wait for pending namespaces or trigger new registrations.
+Static restrictions alone do not wait for pending registrations. The host
+requires a separate grant for input-dependent discovery.
 
 ### Scheduling and prompt metadata
 
@@ -343,6 +343,42 @@ name or alias. Waiting starts no tool. Only active, default-enabled direct or
 CodeMode tools with matching owner and publication tokens may join the current
 invocation. Existing names keep their original bindings. Normal validation,
 approval, execution checkpoints, image handling and cancellation still apply.
+
+### Input-dependent discovery for native tools
+
+A plugin can register one `register_reaches_tools` callback to identify
+connections needed by its own top-level tools. The user must grant each tool
+separately in `plugin-discovery.json` in the user agent directory. Use at most
+32 unique pairs of an absolute library path and an exact tool name.
+
+```json
+[{"plugin":"/absolute/path/to/runner.so","tool":"runner"}]
+```
+
+The tool must declare its static reachability and follow the live registry.
+Explicit selections and nested programs keep their initial catalogs. CodeMode
+continues to use `wait_namespace` separately. Removing a grant and reloading
+revokes the callback for subsequent invocations.
+
+After approval and the execution checkpoint, the callback receives `kind`
+(`reaches_tools`), `toolName` and the prepared `input`. It receives no pending
+list, registration IDs or wait handle. Return `{}` to skip waiting or return a
+replacement such as the following.
+
+```json
+{"action":"replace","value":["demo","mcp__docs__lookup"]}
+```
+
+Use exact namespace names, aliases or canonical names such as
+`mcp__demo__echo`. An array can contain up to 256 nonempty strings of at most
+200 UTF-8 bytes each. `[]` skips waiting. The string `"all"` selects every
+eligible connection. Invalid responses fail the tool call. The host captures
+connecting generations before calling the plugin. Matching connections share a
+five-second deadline. A failed, retired or timed-out connection adds nothing.
+
+Only active, default-enabled direct tools within the original reachability
+scope can join the current invocation. A hint starts no tool. Child execution
+still checks session binding, current registrations, selection and approval.
 
 ## Declarative tool presentation
 

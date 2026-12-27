@@ -130,7 +130,9 @@ mod editor_text;
 mod event_log;
 mod execution_hook;
 mod grant_path;
-pub use execution_hook::{ContinuationGrant, ContinuationPolicy, ToolOutcomeGrant};
+pub use execution_hook::{
+    ContinuationGrant, ContinuationPolicy, ToolDiscoveryGrant, ToolOutcomeGrant,
+};
 mod plugin_events;
 mod plugin_services;
 pub use plugin_events::PluginEventRoute;

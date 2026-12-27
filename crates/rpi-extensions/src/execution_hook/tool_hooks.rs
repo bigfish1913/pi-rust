@@ -6,6 +6,9 @@ use serde_json::{json, Value};
 use std::{collections::HashSet, path::PathBuf};
 use tokio_util::sync::CancellationToken;
 
+mod discovery;
+pub(crate) use discovery::DiscoveryGrants;
+pub use discovery::ToolDiscoveryGrant;
 mod boundary;
 pub(crate) use boundary::BoundaryGrants;
 pub use boundary::{ContinuationGrant, ContinuationPolicy};
@@ -240,6 +243,10 @@ fn valid_usage(value: &Value) -> bool {
 
 pub(super) fn matches(snapshot: &RegistrySnapshot, kind: &str, event: &Value) -> bool {
     match kind {
+        "reaches_tools" => snapshot
+            .discovery_grants
+            .get()
+            .is_some_and(|g| g.handler(event).is_some()),
         "prepare_arguments" => snapshot
             .tool_hooks
             .iter()
@@ -264,6 +271,9 @@ pub(super) fn matches(snapshot: &RegistrySnapshot, kind: &str, event: &Value) ->
 }
 
 pub(super) fn binding(snapshot: &RegistrySnapshot, kind: &str) -> Option<(String, u64)> {
+    if kind == "reaches_tools" {
+        return snapshot.discovery_grants.get()?.binding();
+    }
     if let Some(grants) = snapshot.message_edit_grants(kind) {
         return grants.context.event_session();
     }
@@ -281,6 +291,13 @@ pub(super) fn apply(
     mut event: Value,
     binding: Option<(String, u64)>,
 ) -> Result<Option<Value>, String> {
+    if kind == "reaches_tools" {
+        return snapshot
+            .discovery_grants
+            .get()
+            .ok_or("discovery unavailable")?
+            .apply(snapshot, cancel, event, binding);
+    }
     if matches!(kind, "message_end_input" | "message_end_edit") {
         let grants = snapshot
             .message_edit_grants(kind)

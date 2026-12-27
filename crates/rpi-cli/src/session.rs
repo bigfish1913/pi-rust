@@ -3778,6 +3778,11 @@ fn activate_plugin_routes(
         {
             warnings.push(format!("warning: plugin-input-edits.json: {e}"));
         }
+        if let Err(e) = load_plugin_routes(home, "plugin-discovery.json")
+            .and_then(|grants| session.activate_tool_discovery(&grants, context.clone()))
+        {
+            warnings.push(format!("warning: plugin-discovery.json: {e}"));
+        }
         if let Err(e) = load_plugin_routes(home, "plugin-tool-outcomes.json")
             .and_then(|grants| session.activate_tool_outcomes(&grants, context.clone()))
         {

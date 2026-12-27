@@ -43,6 +43,7 @@ def main():
         (scripts / 'native-contract-matrix.py', '--artifacts', native),
         (scripts / 'native-cache-controls-smoke.py', host, stub, '--provider', library(packages, 'rpi_provider')),
         (scripts / 'native-exposure-smoke.py', host, stub, '--codemode', code),
+        (scripts / 'native-discovery-hints-smoke.py', host, stub, mcp),
         (scripts / 'native-usage-smoke.py', host, stub, '--codemode', code),
     ]
     for mode in ('--deferred', '--exact', '--automatic'):

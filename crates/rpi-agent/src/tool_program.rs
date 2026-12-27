@@ -118,6 +118,7 @@ pub struct ToolProgram {
     ordered: bool,
     model_only_root: bool,
     code_entry: bool,
+    input_discovery: bool,
     discovery: pending::Discovery,
     code_child: bool,
     reachable: Option<Arc<HashSet<String>>>,
@@ -200,6 +201,9 @@ impl ToolProgram {
             // Only a top-level, host-recognized entry gets the code-only tools.
             // A nested program (even another CodeMode invocation) cannot inherit them.
             model_only_root: previous.is_none() && selected.model_only(),
+            input_discovery: previous.is_none()
+                && !selected.is_codemode_entry()
+                && selected.reaches_tools().is_some(),
             discovery: Default::default(),
             code_entry: previous.is_none() && selected.is_codemode_entry(),
             code_child: previous.as_ref().is_some_and(|parent| parent.code_entry)
@@ -323,7 +327,7 @@ impl ToolProgram {
                 bounded(&response)?;
                 Ok(response)
             }
-            "wait_namespace" => self.wait_namespace(&args).await,
+            "wait_namespace" if self.code_entry => self.wait_namespace(&args).await,
             "describe_namespace" => {
                 let name = args["name"].as_str().ok_or("missing namespace")?;
                 let context = self.effective_context();

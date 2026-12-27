@@ -27,7 +27,7 @@ mcp="$out/mcp/target/debug/librpi_mcp_adapter.dylib"
 python3 -B scripts/qualify-native-extensions.py "$ext" --mcp-preview "$mcp"
 ```
 
-若使用自定义 Cargo 输出目录，加上 `--native-artifacts` 和 `--extension-artifacts`，分别指定包含 `rpi` 和扩展动态库的目录。脚本在启动前检查所有输入文件，每次调用使用独立的临时主目录。任一检查失败或超时都会以非零状态退出。默认完成 14 组检查。只运行宿主夹具可用 `python3 -B scripts/native-contract-matrix.py`。
+若使用自定义 Cargo 输出目录，加上 `--native-artifacts` 和 `--extension-artifacts`，分别指定包含 `rpi` 和扩展动态库的目录。脚本在启动前检查所有输入文件，每次调用使用独立的临时主目录。任一检查失败或超时都会以非零状态退出。默认完成 15 组检查。只运行宿主夹具可用 `python3 -B scripts/native-contract-matrix.py`。
 
 ## 可选的双终端验证
 
@@ -41,7 +41,7 @@ python3 -B scripts/qualify-native-extensions.py "$ext" --mcp-preview "$mcp" \
   --installer-tests "$installer"
 ```
 
-第 15 组分别启动独立 `rpi-tui` 和安装扩展后的普通 `rpi`，核对工具选择、终端状态事件、屏幕内容和模型请求。两条路径都要通过。
+第 16 组分别启动独立 `rpi-tui` 和安装扩展后的普通 `rpi`，核对工具选择、终端状态事件、屏幕内容和模型请求。两条路径都要通过。
 
 ## 验收范围
 
@@ -51,8 +51,9 @@ python3 -B scripts/qualify-native-extensions.py "$ext" --mcp-preview "$mcp" \
 | `native-cache-controls-smoke.py --provider` | 实际 Provider 库声明模型、重载注册、敏感字段隔离和三类协议的本地缓存请求 |
 | `native-exposure-smoke.py --codemode`、`native-usage-smoke.py --codemode` | 五种工具暴露模式、嵌套调用、父子用量归属和撤权 |
 | `live_native_smoke.py` | 延迟发现、受限会话的显式授权与撤销、自动连接和重连，失败调用不重放 |
+| `native-discovery-hints-smoke.py` | 输入提示的独立授权、显式选择、按名称与别名匹配、同一批发布中的范围外工具拒绝和真实子调用 |
 | `live_native_smoke.py --pending-codemode` | 等待超时与取消、重连代次、同一次 CodeMode 调用内按别名查找、工具单次执行和重载隔离 |
 | `codemode_smoke.py` | 自动发现、工具白名单、混合暴露、精确授权和结构化输出 |
 | `native_workflow_smoke.py --contract-stub` | Workflow 与 Todo 跨扩展执行、结构化步骤、检查点和分支恢复 |
 
-[Pi v1.10.0](https://github.com/earendil-works/pi/tree/v1.10.0) 是协议对照版本。当前宿主支持的能力和授权方式见[原生执行钩子](../native-execution-hooks.md)。动态 MCP 工具的自动连接与命名空间等待是两项不同能力。当前联调不覆盖动态发现提示或依赖 `register_prepare_loadout` 的 CodeMode 描述预览。Web 浏览器测试和发布验收也需单独进行。
+[Pi v1.10.0](https://github.com/earendil-works/pi/tree/v1.10.0) 是协议对照版本。当前宿主支持的能力和授权方式见[原生执行钩子](../native-execution-hooks.md)。动态 MCP 工具的自动连接与命名空间等待是两项不同能力。当前联调不覆盖依赖 `register_prepare_loadout` 的 CodeMode 描述预览。Web 浏览器测试和发布验收也需单独进行。
