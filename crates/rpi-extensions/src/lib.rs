@@ -131,7 +131,7 @@ mod event_log;
 mod execution_hook;
 mod grant_path;
 pub use execution_hook::{
-    ContinuationGrant, ContinuationPolicy, ToolDiscoveryGrant, ToolOutcomeGrant,
+    ContinuationGrant, ContinuationPolicy, LoadoutGrant, ToolDiscoveryGrant, ToolOutcomeGrant,
 };
 mod plugin_events;
 mod plugin_services;

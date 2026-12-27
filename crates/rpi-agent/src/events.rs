@@ -148,6 +148,17 @@ pub trait AgentEmitter: Send + Sync {
         None
     }
 
+    /// Optional request-only projection after prompt generation. Implementations
+    /// receive a private copy of the outgoing declarations, never the transcript.
+    fn project_tool_declarations<'a>(
+        &'a self,
+        _tools: &'a [Arc<dyn crate::AgentTool>],
+        _declarations: &'a mut Vec<rpi_ai::types::Tool>,
+        _hooks: &'a Arc<dyn rpi_ai::ProviderHooks>,
+    ) -> Option<futures::future::BoxFuture<'a, ()>> {
+        None
+    }
+
     /// Optional native child observation; ordinary emitters remain unchanged.
     fn tool_program_observer(
         &self,

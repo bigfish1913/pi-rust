@@ -1248,6 +1248,20 @@ impl AgentEmitter for SettlingEmitter {
         Some(generate(&names))
     }
 
+    fn project_tool_declarations<'a>(
+        &'a self,
+        tools: &'a [Arc<dyn rpi_agent::AgentTool>],
+        declarations: &'a mut Vec<rpi_ai::types::Tool>,
+        hooks: &'a Arc<dyn rpi_ai::ProviderHooks>,
+    ) -> Option<BoxFuture<'a, ()>> {
+        Some(Box::pin(self.harness.prepare_loadout(
+            tools,
+            declarations,
+            hooks,
+            &self.signal,
+        )))
+    }
+
     fn tool_program_observer(
         &self,
     ) -> Option<Arc<dyn rpi_agent::tool_program_observation::ToolProgramObserver>> {
