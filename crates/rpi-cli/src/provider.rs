@@ -207,7 +207,7 @@ pub fn manifests_from_snapshot(
         .iter()
         .filter_map(|provider| {
             seen.insert(provider.provider_id.as_str())
-                .then(|| snapshot.provider_manifest(&provider.provider_id).cloned())
+                .then(|| snapshot.effective_provider_manifest(&provider.provider_id))
                 .flatten()
         })
         .collect()
