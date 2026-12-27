@@ -326,11 +326,12 @@ async fn the_smallest_queue_delivers_compaction_start_and_stop_to_a_draining_rea
 #[tokio::test]
 async fn cancelled_compaction_start_never_delivers_an_unpaired_start() {
     // Fill the progress budget, or every slot with lifecycle events. Then drop
-    // the caller while it waits, after a read made room that it has not used
-    // yet, or after it used that room.
+    // the caller after it used the room made by a read, before it used that
+    // room, or while it waits. The first case comes first because it is the one
+    // where a start can be queued without its stop.
     for capacity in [3, 4] {
         for fill_progress in [true, false] {
-            for (read, resume) in [(false, false), (true, false), (true, true)] {
+            for (read, resume) in [(true, true), (true, false), (false, false)] {
                 let case = format!(
                     "capacity={capacity} progress={fill_progress} read={read} resume={resume}"
                 );
@@ -361,10 +362,8 @@ async fn cancelled_compaction_start_never_delivers_an_unpaired_start() {
                 if read {
                     assert!(events.try_recv().is_ok(), "{case}");
                 }
-                if resume {
-                    // The future owns nothing once it is ready: this drops the span.
-                    assert!(futures::poll!(&mut start).is_ready(), "{case}");
-                }
+                // Drops the span, if any, before the caller is dropped.
+                let started = resume && futures::poll!(&mut start).is_ready();
                 drop(start);
                 let flags = compaction_flags(&mut events);
                 if resume {
@@ -372,6 +371,7 @@ async fn cancelled_compaction_start_never_delivers_an_unpaired_start() {
                 } else {
                     assert!(flags.is_empty(), "{case}");
                 }
+                assert_eq!(started, resume, "{case}");
 
                 // The abandoned wait returned its room.
                 let span = tokio::time::timeout(
