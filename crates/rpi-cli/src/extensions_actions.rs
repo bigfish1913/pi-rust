@@ -353,10 +353,11 @@ impl HarnessActionHost {
             .split_once('/')
             .filter(|(provider, model_id)| !provider.is_empty() && !model_id.is_empty())
         {
-            if let Some(model) = catalog.iter().find(|model| {
-                model.provider.eq_ignore_ascii_case(provider)
-                    && model.id.eq_ignore_ascii_case(model_id)
-            }) {
+            // A slash can also be part of a bare wire ID. Fall back only if
+            // no qualified pair matches, never if the pair is ambiguous.
+            if let Some(model) =
+                crate::provider::qualified_model(&catalog, provider, model_id).ok()?
+            {
                 return Some(model.clone());
             }
         }

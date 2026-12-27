@@ -1858,7 +1858,7 @@ pub async fn build_prepared(
         args: reload_args,
         home: home.clone(),
         resolved_model: resolved.model.clone(),
-        models_json_snapshot: Arc::new(std::sync::Mutex::new(models_json_snapshot(home))),
+        models_json_snapshot: Arc::new(Mutex::new(ModelsSnapshot::initial(home))),
         broadcast: broadcast_for_context,
         mailbox: reload_mailbox,
         ui_dialog: ui_dialog_mailbox,
@@ -2287,7 +2287,7 @@ pub struct ReloadContext {
     /// user bubble renders as usual.
     pub editor_text: rpi_extensions::EditorTextMailbox,
     /// Shared authenticated model catalog for runtime actions and the TUI.
-    /// Provider-package reloads replace it together with the runtime bindings.
+    /// Provider and models.json reloads replace it with the runtime bindings.
     pub catalog: Arc<std::sync::RwLock<Vec<rpi_ai::Model>>>,
     /// Current configured provider runtimes. Replaced after package reload so
     /// subsequent reloads cannot recover stale plugin snapshots.
@@ -2317,12 +2317,10 @@ pub struct ReloadContext {
     /// The session's agent home. `/reload` must re-read resources and settings
     /// from this value, never from a startup snapshot or the process home.
     pub home: crate::config::AgentHome,
-    /// The resolved model + thinking level (the harness's active model stays
-    /// unless `set_model` changed it; reload does not touch the model).
+    /// Startup model, used to scope command-line overrides across model switches.
     pub resolved_model: rpi_ai::Model,
-    /// Last `models.json` bytes read for provider resolution. A reload that
-    /// observes different bytes re-resolves providers without a package change.
-    models_json_snapshot: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    /// A fingerprint of the configuration used by the last successful refresh.
+    models_json_snapshot: Arc<Mutex<ModelsSnapshot>>,
     /// The broadcast emitter the harness was built with. Reload rebuilds the
     /// `TeeEmitter` over the fresh `ExtensionEmitter` (the old tee's extension
     /// child is dropped, unsubscribing from the old registry). The broadcast
@@ -2484,10 +2482,35 @@ fn append_reload_resource_paths(
     paths
 }
 
-/// Raw `models.json` bytes for change detection; missing or unreadable maps to None.
-fn models_json_snapshot(home: &crate::config::AgentHome) -> Option<Vec<u8>> {
-    let path = home.models_path().ok()?;
-    std::fs::read(path).ok()
+// Do not retain a second copy of model credentials in the reload context.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelsSnapshot {
+    Unverified,
+    Missing,
+    Loaded([u8; 32]),
+}
+
+impl ModelsSnapshot {
+    fn initial(home: &crate::config::AgentHome) -> Self {
+        // Resolution precedes harness construction. A file observed here may
+        // already differ from the one used to build the startup providers.
+        match home.models_path().map(|p| p.try_exists()) {
+            Ok(Ok(false)) => Self::Missing,
+            _ => Self::Unverified,
+        }
+    }
+
+    fn read(
+        home: &crate::config::AgentHome,
+    ) -> Result<(Self, crate::config::ModelsConfig), crate::config::ConfigError> {
+        use sha2::{Digest, Sha256};
+        let (models, text) = crate::config::read_models_config(home.explicit_path())?;
+        let snapshot = match text {
+            Some(text) => Self::Loaded(Sha256::digest(text.as_bytes()).into()),
+            None => Self::Missing,
+        };
+        Ok((snapshot, models))
+    }
 }
 
 /// Re-run extension + resource discovery and push the rebuilt state into the
@@ -2705,7 +2728,18 @@ where
     };
     let packaged = has_package_providers(&extension_session)
         || has_package_providers(&ctx.extension_session.lock().unwrap());
-    let current_models_json = models_json_snapshot(&ctx.home);
+    let (current_models_json, models) = match ModelsSnapshot::read(&ctx.home) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return ReloadOutcome {
+                summary: "Reload failed while reading models.json".into(),
+                had_warnings: true,
+                details: vec![error.to_string()],
+                had_errors: true,
+                project_trusted: None,
+            }
+        }
+    };
     let models_json_changed = *ctx
         .models_json_snapshot
         .lock()
@@ -2713,9 +2747,8 @@ where
         != current_models_json;
     let refreshed = if packaged || models_json_changed {
         let mut args = effective_args.clone();
-        let mut current_api = None;
-        if let Ok(current) = harness.lane("main").get_model().await {
-            current_api = Some(current.api.clone());
+        let current = harness.lane("main").get_model().await.ok();
+        if let Some(current) = &current {
             let was_package = ctx
                 .extension_session
                 .lock()
@@ -2741,7 +2774,9 @@ where
                 };
             }
             args.provider = Some(current.provider.clone());
-            args.model = Some(current.id);
+            // A wire ID may itself start with the provider prefix. Qualify
+            // once so the resolver strips only the prefix we supplied.
+            args.model = Some(format!("{}/{}", current.provider, current.id));
             if current.provider != ctx.resolved_model.provider {
                 args.api_key = None;
                 args.base_url = None;
@@ -2751,10 +2786,26 @@ where
             &ctx.home,
             &args,
             &ctx.cwd,
-            ctx.project_trusted,
+            project_trusted,
             &extension_session,
-            current_api.as_ref(),
+            current.as_ref().map(|m| &m.api),
+            models,
         ) {
+            // The startup resolver accepts aliases and thinking suffixes. A
+            // refresh must never silently switch to a different active model.
+            Ok(resolved)
+                if current.as_ref().is_some_and(|m| {
+                    m.provider != resolved.model.provider || m.id != resolved.model.id
+                }) =>
+            {
+                return ReloadOutcome {
+                    summary: "Reload failed while resolving providers".into(),
+                    had_warnings: true,
+                    details: vec!["The active model no longer resolves exactly".into()],
+                    had_errors: true,
+                    project_trusted: None,
+                }
+            }
             Ok(resolved) => Some(resolved),
             Err(error) => {
                 return ReloadOutcome {
@@ -3002,11 +3053,14 @@ where
     };
     let prompt_tools = declared_prompt_names(&tools, &prompt_tools);
     let prompt_metadata = extension_tool_prompt_metadata(&extension_session);
-    let current_model = harness
-        .lane("main")
-        .get_model()
-        .await
-        .unwrap_or_else(|_| ctx.resolved_model.clone());
+    let current_model = match &refreshed {
+        Some(resolved) => resolved.model.clone(),
+        None => harness
+            .lane("main")
+            .get_model()
+            .await
+            .unwrap_or_else(|_| ctx.resolved_model.clone()),
+    };
     let prior_reasoning_replayed = rpi_ai::model::prior_reasoning_is_replayed(&current_model);
     let mut prompt_sources = PromptSources::resolve(
         &ctx.home,
@@ -3090,9 +3144,17 @@ where
             .unwrap_or_else(|error| error.into_inner()) = catalog;
         // Refresh the public descriptor. Credentials remain in the newly bound
         // provider instances installed above and never enter the lane model.
-        let _ = harness.lane("main").set_model(resolved.model.clone()).await;
-        // Commit the observed bytes only after the refreshed bindings are live;
-        // a rejected reload must retry against the same file on the next attempt.
+        if let Err(error) = harness.lane("main").set_model(resolved.model.clone()).await {
+            return ReloadOutcome {
+                summary: format!("Could not update the active model: {error}"),
+                had_warnings: warnings,
+                details,
+                had_errors: true,
+                project_trusted: Some(project_trusted),
+            };
+        }
+        // Record the fingerprint only after publishing the provider, catalog
+        // and model so rejected candidates are retried on the next reload.
         *ctx.models_json_snapshot
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = current_models_json;
@@ -6344,102 +6406,120 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn reload_refreshes_models_json_without_extension_packages() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn write_local_models(home: &crate::config::AgentHome, port: u16, ids: &[&str]) {
+        let models: Vec<_> = ids.iter().map(|id| serde_json::json!({"id":id})).collect();
+        let config = serde_json::json!({"providers":{"local":{
+            "baseUrl":format!("http://127.0.0.1:{port}/v1"),"apiKey":"reload-key","models":models
+        }}});
+        std::fs::write(home.models_path().unwrap(), config.to_string()).unwrap();
+    }
+
+    async fn local_model_session(
+        tmp: &tempfile::TempDir,
+        save_during_startup: bool,
+    ) -> (AgentHarness, ReloadContext) {
         let agent = tmp.path().join("agent");
         let cwd = tmp.path().join("project");
         std::fs::create_dir_all(&agent).unwrap();
         std::fs::create_dir_all(&cwd).unwrap();
-        let home = crate::config::AgentHome::from_option(Some(agent.clone())).unwrap();
-        let write_models = |base: &str, ids: &[&str]| {
-            let models: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
-            std::fs::write(
-                agent.join("models.json"),
-                serde_json::json!({"providers":{"local":{
-                    "baseUrl":base,"apiKey":"reload-key","models":models
-                }}})
-                .to_string(),
-            )
-            .unwrap();
+        let home = crate::config::AgentHome::from_option(Some(agent)).unwrap();
+        let ids = ["first", "local/first"];
+        write_local_models(&home, 9, &ids);
+        let id = if save_during_startup {
+            "local/local/first"
+        } else {
+            "first"
         };
-        write_models("http://127.0.0.1:9/v1", &["first"]);
         let resolved =
-            crate::provider::resolve(&home, Some("local"), Some("first"), None, None, None)
-                .unwrap();
+            crate::provider::resolve(&home, Some("local"), Some(id), None, None, None).unwrap();
+        if save_during_startup {
+            assert_eq!(resolved.model.id, "local/first");
+            write_local_models(&home, 10, &ids);
+        }
         let args = Args {
             no_session: true,
             no_extensions: true,
+            no_context_files: true,
             no_skills: true,
             no_prompt_templates: true,
-            no_context_files: true,
-            ..Args::default()
+            ..Default::default()
         };
-        let (harness, _events, context) =
-            build(&home, &resolved, &args, &cwd, false).await.unwrap();
-        assert!(!context
-            .catalog
-            .read()
-            .unwrap()
-            .iter()
-            .any(|model| model.id == "second"));
+        let (h, _, ctx) = build(&home, &resolved, &args, &cwd, false).await.unwrap();
+        (h, ctx)
+    }
 
-        write_models("http://127.0.0.1:10/v1", &["first", "second"]);
-        let outcome = reload_extension_resources(&harness, &context).await;
+    #[tokio::test(flavor = "current_thread")]
+    async fn reload_refreshes_models_json_without_extension_packages() {
+        use rpi_extensions::RuntimeActionHost;
+        let tmp = tempfile::tempdir().unwrap();
+        let (h, ctx) = local_model_session(&tmp, false).await;
+        let lane = h.lane("main");
+        assert!(!ctx.catalog.read().unwrap().iter().any(|m| m.id == "second"));
+        write_local_models(&ctx.home, 10, &["first", "second"]);
+        let outcome = reload_extension_resources(&h, &ctx).await;
         assert!(
             !outcome.had_errors,
             "{} {:?}",
             outcome.summary, outcome.details
         );
-        assert!(context
+        let current = lane.get_model().await.unwrap();
+        assert_eq!(current.provider, "local");
+        assert_eq!(current.id, "first");
+        assert_eq!(current.base_url, "http://127.0.0.1:10/v1");
+        assert!(ctx
             .catalog
             .read()
             .unwrap()
             .iter()
-            .any(|model| model.provider == "local"
-                && model.id == "second"
-                && model.base_url == "http://127.0.0.1:10/v1"));
-        let current = harness.lane("main").get_model().await.unwrap();
-        assert_eq!(current.provider, "local");
-        assert_eq!(current.id, "first");
+            .any(|m| m.id == "second" && m.base_url == current.base_url));
+        ctx.action_host
+            .set_model(serde_json::json!({"model":"local/second"}))
+            .await
+            .unwrap();
+        assert_eq!(lane.get_model().await.unwrap().id, "second");
+        let published = ctx.providers.read().unwrap()[0].clone();
+        assert!(!reload_extension_resources(&h, &ctx).await.had_errors);
+        assert!(Arc::ptr_eq(&published, &ctx.providers.read().unwrap()[0]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reload_preserves_active_wire_id_and_retries_invalid_model_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (h, ctx) = local_model_session(&tmp, true).await;
+        let path = ctx.home.models_path().unwrap();
+        let lane = h.lane("main");
+        let reload = || reload_extension_resources(&h, &ctx);
+        assert!(!reload().await.had_errors);
+        let current = lane.get_model().await.unwrap();
         assert_eq!(current.base_url, "http://127.0.0.1:10/v1");
+        assert_eq!(current.id, "local/first");
+        std::fs::write(&path, "{invalid").unwrap();
+        assert!(reload().await.had_errors);
+        assert!(reload().await.had_errors);
+        assert_eq!(lane.get_model().await.unwrap(), current);
+        std::fs::remove_file(&path).unwrap();
+        assert!(reload().await.had_errors);
+        write_local_models(&ctx.home, 11, &["first", "local/local/first"]);
+        assert!(reload().await.had_errors);
+        assert_eq!(lane.get_model().await.unwrap(), current);
+        write_local_models(&ctx.home, 11, &["first", "local/first"]);
+        assert!(!reload().await.had_errors);
+        let changed = lane.get_model().await.unwrap();
+        assert_eq!(changed.id, "local/first");
+        assert_eq!(changed.base_url, "http://127.0.0.1:11/v1");
+        assert!(changed.headers.is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn rejected_reload_retries_the_models_json_refresh_on_the_next_attempt() {
         let tmp = tempfile::tempdir().unwrap();
-        let agent = tmp.path().join("agent");
-        let cwd = tmp.path().join("project");
-        std::fs::create_dir_all(&agent).unwrap();
-        std::fs::create_dir_all(&cwd).unwrap();
-        let home = crate::config::AgentHome::from_option(Some(agent.clone())).unwrap();
-        let write_models = |base: &str, ids: &[&str]| {
-            let models: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
-            std::fs::write(
-                agent.join("models.json"),
-                serde_json::json!({"providers":{"local":{
-                    "baseUrl":base,"apiKey":"reload-key","models":models
-                }}})
-                .to_string(),
-            )
-            .unwrap();
-        };
-        write_models("http://127.0.0.1:9/v1", &["first"]);
-        let resolved =
-            crate::provider::resolve(&home, Some("local"), Some("first"), None, None, None)
-                .unwrap();
-        let args = Args {
-            no_session: true,
-            no_extensions: true,
-            no_skills: true,
-            no_prompt_templates: true,
-            no_context_files: true,
-            ..Args::default()
-        };
-        let (harness, _events, context) =
-            build(&home, &resolved, &args, &cwd, false).await.unwrap();
-
-        write_models("http://127.0.0.1:10/v1", &["first", "second"]);
+        let (harness, context) = local_model_session(&tmp, false).await;
+        assert!(
+            !reload_extension_resources(&harness, &context)
+                .await
+                .had_errors
+        );
+        write_local_models(&context.home, 10, &["first", "second"]);
         let controller: Vec<String> = harness
             .tool_registry_snapshot()
             .unwrap()

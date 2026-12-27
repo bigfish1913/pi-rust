@@ -98,8 +98,10 @@ factory 负责提供协议实现，不读取环境变量、不决定凭据优先
 调用者传入的模型必须匹配已注册的 provider / API / model ID，不能通过改写描述中的端点或请求头重定向已绑定凭据。
 每次请求的 `SimpleStreamOptions` 仍可以按既有规则提供显式 API key 或额外请求头。
 
-涉及 provider package 的 `/reload` 会重新解析配置并构建新的执行绑定，随后替换 provider 实例和公开目录；
-凭据不再通过当前模型的 headers 传递。仅内置 provider 的会话保留既有的资源重载行为。
+`/reload` 和 RPC `reload_resources` 会读取当前会话的 `models.json`。使用 provider package、
+首次重载已有配置文件或文件内容变化时，宿主重新构建执行绑定，更新模型目录和当前模型描述。
+解析失败或原模型已移除时，重载会返回错误并保留当前绑定。修正文件后可以直接重试。
+宿主只为变更检测保存文件摘要，当前模型的 headers 不携带凭据。
 当前 package 被移除时，重载会在切换前失败并保留旧会话，避免把同名配置静默转交给另一个协议实现。
 完整重载仍包含多个对象的更新，单一代次快照的原子切换属于后续生命周期改进。
 
@@ -155,7 +157,8 @@ rpi auth check --provider openrouter --extension /path/to/provider.dll --json
 环境变量：安装统一的 `rpi-providers`（其中分别声明 `apiKeyEnv`），或在 models.json 显式填写 `apiKey: "$VENDOR_API_KEY"`。
 已有 auth.json 和显式 apiKey 配置无需迁移，package 默认模型由其目录提供。
 
-涉及 provider package 的 `/reload` 重新绑定 fresh plugin runtime、私有执行配置和公开模型目录，同时更新 `/model` 选择器和插件的 `set_model`。
+插件的 `SetModel` 优先按 `provider/id` 匹配，模型 ID 本身可以包含 `/`。若仅大小写有差异的组合指向不同端点，需要精确指定大小写。未匹配到组合时，仍按原规则查找完整 ID 和子串。
+RPC `set_model` 继续使用独立的 `provider` 和 `modelId` 字段。
 `/provider` 每次打开时读取重载后的 package 声明。
 如果当前模型所属的 package 消失或无法重新解析，reload 返回错误并保留原会话，先切换模型再移除该 package。
 取消立即结束宿主请求；插件桥接会取消自己的网络任务，DLL 引用保持到同步请求真正退出。

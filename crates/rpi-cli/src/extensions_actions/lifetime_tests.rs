@@ -452,3 +452,38 @@ async fn set_model_accepts_provider_qualified_id() {
     assert_eq!(host.resolve_model("hare").unwrap().provider, "alpha");
     assert!(host.resolve_model("gamma/shared").is_none());
 }
+
+#[tokio::test]
+async fn qualified_model_distinguishes_case_variants_and_preserves_slash_ids() {
+    let model = |provider: &str, id: &str| {
+        rpi_ai::Model::new(
+            id,
+            id,
+            rpi_ai::Api::OpenaiCompletions,
+            provider,
+            "http://127.0.0.1:9/v1",
+        )
+    };
+    let (host, _) = HarnessActionHost::new_empty(
+        vec![
+            model("Beta", "shared"),
+            model("beta", "shared"),
+            model("alpha", "vendor/other"),
+            model("gamma", "beta/shared"),
+        ],
+        std::env::temp_dir(),
+        Handle::current(),
+        BTreeMap::new(),
+        rpi_extensions::ToolCallContext::default(),
+    );
+    assert_eq!(host.resolve_model("beta/shared").unwrap().provider, "beta");
+    assert!(host.resolve_model("BETA/shared").is_none());
+    assert_eq!(
+        host.resolve_model("alpha/vendor/other").unwrap().id,
+        "vendor/other"
+    );
+    assert_eq!(
+        host.resolve_model("vendor/other").unwrap().provider,
+        "alpha"
+    );
+}
