@@ -2755,12 +2755,7 @@ where
             &extension_session,
             current_api.as_ref(),
         ) {
-            Ok(resolved) => {
-                *ctx.models_json_snapshot
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = current_models_json;
-                Some(resolved)
-            }
+            Ok(resolved) => Some(resolved),
             Err(error) => {
                 return ReloadOutcome {
                     summary: "Reload failed while resolving providers".into(),
@@ -3096,6 +3091,11 @@ where
         // Refresh the public descriptor. Credentials remain in the newly bound
         // provider instances installed above and never enter the lane model.
         let _ = harness.lane("main").set_model(resolved.model.clone()).await;
+        // Commit the observed bytes only after the refreshed bindings are live;
+        // a rejected reload must retry against the same file on the next attempt.
+        *ctx.models_json_snapshot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = current_models_json;
     }
 
     if let Err(error) = harness
@@ -6389,6 +6389,88 @@ mod tests {
         assert_eq!(current.provider, "local");
         assert_eq!(current.id, "first");
         assert_eq!(current.base_url, "http://127.0.0.1:10/v1");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rejected_reload_retries_the_models_json_refresh_on_the_next_attempt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join("agent");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let home = crate::config::AgentHome::from_option(Some(agent.clone())).unwrap();
+        let write_models = |base: &str, ids: &[&str]| {
+            let models: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
+            std::fs::write(
+                agent.join("models.json"),
+                serde_json::json!({"providers":{"local":{
+                    "baseUrl":base,"apiKey":"reload-key","models":models
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_models("http://127.0.0.1:9/v1", &["first"]);
+        let resolved =
+            crate::provider::resolve(&home, Some("local"), Some("first"), None, None, None)
+                .unwrap();
+        let args = Args {
+            no_session: true,
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_context_files: true,
+            ..Args::default()
+        };
+        let (harness, _events, context) =
+            build(&home, &resolved, &args, &cwd, false).await.unwrap();
+
+        write_models("http://127.0.0.1:10/v1", &["first", "second"]);
+        let controller: Vec<String> = harness
+            .tool_registry_snapshot()
+            .unwrap()
+            .tools
+            .iter()
+            .map(|tool| tool.tool.schema().name.clone())
+            .take(1)
+            .collect();
+        assert!(!controller.is_empty());
+        let rejected = reload_extension_resources_preserving(&harness, &context, &controller).await;
+        assert!(rejected.had_errors);
+        assert!(
+            rejected.summary.contains("already used by the controller"),
+            "{}",
+            rejected.summary
+        );
+        assert!(!context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.id == "second"));
+        assert_eq!(
+            harness.lane("main").get_model().await.unwrap().base_url,
+            "http://127.0.0.1:9/v1"
+        );
+
+        let outcome = reload_extension_resources(&harness, &context).await;
+        assert!(
+            !outcome.had_errors,
+            "{} {:?}",
+            outcome.summary, outcome.details
+        );
+        assert!(context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.provider == "local"
+                && model.id == "second"
+                && model.base_url == "http://127.0.0.1:10/v1"));
+        assert_eq!(
+            harness.lane("main").get_model().await.unwrap().base_url,
+            "http://127.0.0.1:10/v1"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
