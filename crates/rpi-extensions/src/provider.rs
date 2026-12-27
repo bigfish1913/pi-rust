@@ -110,7 +110,7 @@ impl PluggableProvider {
     ) -> Arc<Self> {
         let api = api_from_style(&record.api_style);
         let models = snapshot
-            .provider_manifest(&record.provider_id)
+            .effective_provider_manifest(&record.provider_id)
             .map(|manifest| {
                 manifest
                     .models
@@ -1018,7 +1018,7 @@ fn error_message(record: &RegisteredProvider, message: &str) -> AssistantMessage
 /// Decode the registration's `api_style` into an [`Api`](rpi_ai::types::Api).
 /// Mirrors `Api`'s own `Deserialize` (including the `Other(..)` fallback) without
 /// needing a throwaway serde pass.
-fn api_from_style(style: &str) -> rpi_ai::types::Api {
+pub(crate) fn api_from_style(style: &str) -> rpi_ai::types::Api {
     serde_json::from_value::<rpi_ai::types::Api>(serde_json::Value::String(style.to_string()))
         .unwrap_or_else(|_| rpi_ai::types::Api::Other(style.to_string()))
 }
@@ -2453,6 +2453,75 @@ mod tests {
                 "{request}"
             );
         }
+    }
+
+    extern "C" fn noop_request(_: StbStringRef, _: *mut StbString, _: *mut c_void) -> i32 {
+        1
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pluggable_provider_reads_live_provider_catalog() {
+        let registry = {
+            let mut registry = ExtensionRegistry::new();
+            let model = Model::new(
+                "first",
+                "First",
+                rpi_ai::types::Api::Faux,
+                "live",
+                "https://example",
+            );
+            assert!(registry.apply_declaration_json(
+                &serde_json::json!({"providers":[{"id":"live","models":[model]}]}).to_string()
+            ));
+            registry.register_provider(RegisteredProvider {
+                provider_id: "live".into(),
+                base_url: "https://example".into(),
+                api_style: "faux".into(),
+                request_fn: noop_request,
+                stream_fn: None,
+                plugin_free_string: stub_free,
+                user_data: std::ptr::null_mut(),
+            });
+            registry
+        };
+        let snapshot = Arc::new(registry.snapshot());
+        let table = Arc::new(crate::live_provider_catalog::LiveProviderCatalogTable::new());
+        snapshot.attach_live_provider_catalogs(table.clone());
+        table.install(
+            &snapshot,
+            std::collections::BTreeMap::from([("live".to_string(), 1)]),
+        );
+        let record = snapshot.providers()[0].clone();
+        let models = serde_json::to_string(&[
+            Model::new(
+                "first",
+                "First",
+                rpi_ai::types::Api::Faux,
+                "live",
+                "https://example",
+            ),
+            Model::new(
+                "second",
+                "Second",
+                rpi_ai::types::Api::Faux,
+                "live",
+                "https://example",
+            ),
+        ])
+        .unwrap();
+        assert_eq!(table.update(1, "live", models.as_bytes()), 0);
+        let provider = PluggableProvider::new(
+            record,
+            snapshot,
+            PluginKeepalive::empty(),
+            Handle::current(),
+        );
+        let ids: Vec<&str> = provider
+            .models()
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect();
+        assert_eq!(ids, ["first", "second"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

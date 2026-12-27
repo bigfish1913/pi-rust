@@ -1024,6 +1024,13 @@ impl ExtensionRegistry {
             .find(|s| s.command == command)
     }
 
+    pub(crate) fn provider_ids(&self) -> Vec<String> {
+        self.providers
+            .iter()
+            .map(|provider| provider.provider_id.clone())
+            .collect()
+    }
+
     /// Register a custom provider (B5c). First-registration-wins per
     /// `(provider_id, api_style)` pair (a later duplicate is dropped, mirroring
     /// tool/command first-wins). One provider id may register distinct wire APIs
@@ -1141,6 +1148,7 @@ impl ExtensionRegistry {
         }
         RegistrySnapshot {
             live_commands: Default::default(),
+            live_provider_catalogs: std::sync::RwLock::new(Vec::new()),
             tools: self.tools.clone(),
             commands: self.commands.clone(),
             flags: self.flags.clone(),
@@ -1352,6 +1360,8 @@ pub struct RegistrySnapshot {
     pub(crate) loadout_grants: std::sync::OnceLock<crate::execution_hook::ToolRoutes>,
     pub(crate) discovery_grants: std::sync::OnceLock<crate::execution_hook::ToolRoutes>,
     pub(crate) outcome_grants: std::sync::OnceLock<crate::execution_hook::OutcomeGrants>,
+    live_provider_catalogs:
+        std::sync::RwLock<Vec<Arc<crate::live_provider_catalog::LiveProviderCatalogTable>>>,
     pub(crate) boundary_grants: std::sync::OnceLock<crate::execution_hook::BoundaryGrants>,
     pub(crate) input_edit_grants: std::sync::OnceLock<crate::execution_hook::MessageEditGrants>,
     pub(crate) generated_edit_grants: std::sync::OnceLock<crate::execution_hook::MessageEditGrants>,
@@ -1508,6 +1518,36 @@ impl RegistrySnapshot {
             .any(|provider| provider.provider_id == id)
             .then(|| self.provider_manifests.get(id))
             .flatten()
+    }
+
+    pub(crate) fn provider_manifests_map(
+        &self,
+    ) -> &std::collections::BTreeMap<String, ProviderManifest> {
+        &self.provider_manifests
+    }
+
+    pub(crate) fn attach_live_provider_catalogs(
+        &self,
+        table: Arc<crate::live_provider_catalog::LiveProviderCatalogTable>,
+    ) {
+        self.live_provider_catalogs
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(table);
+    }
+
+    /// Effective manifest after applying any owner-published live catalog.
+    pub fn effective_provider_manifest(&self, id: &str) -> Option<ProviderManifest> {
+        let tables = self
+            .live_provider_catalogs
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        for table in tables.iter() {
+            if let Some(manifest) = table.manifest(id) {
+                return Some(manifest);
+            }
+        }
+        self.provider_manifest(id).cloned()
     }
 
     /// All registered renderers (B5c), registration order, across all three
