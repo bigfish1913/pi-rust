@@ -91,10 +91,9 @@ pub enum ExecutionEvent {
         pending_resume: bool,
     },
     SessionProgress(AgentEvent),
-    /// Summary generation started or stopped inside this execution. The stop is
-    /// sent on success, failure and unwind. It is missing only if the transport
-    /// fails or the caller is dropped before room for the stop was reserved;
-    /// `Released` then ends the execution.
+    /// Summary generation started or stopped inside this execution. Every start
+    /// is followed by its stop on success, failure, unwind and cancellation,
+    /// unless the transport itself fails.
     CompactionProgress {
         identity: ExecutionIdentity,
         run_id: String,
@@ -216,26 +215,30 @@ impl ExecutionObserver {
             }
         }
     }
-    /// Report a compaction start and reserve room for its stop. Both waits apply
-    /// backpressure, so a slow reader never turns this into a transport failure
-    /// and the synchronous stop cannot be lost to a full queue.
+    /// Report a compaction start. Room for the start AND its stop is reserved
+    /// before the start is queued, and nothing awaits after that, so a caller
+    /// dropped here leaves either no event or a span that sends the stop. The
+    /// waits apply backpressure: a slow reader is not a transport failure.
+    ///
+    /// Both progress permits are taken at once, so concurrent starts cannot each
+    /// hold one and wait for the other. The slots cannot deadlock either: permit
+    /// holders never outnumber the slots left after the two lifecycle slots. A
+    /// queue of three has one progress permit and cannot hold the pair; it
+    /// carries no compaction progress.
     pub(crate) async fn compaction_started(
         &self,
         identity: ExecutionIdentity,
         run_id: String,
         manual: bool,
     ) -> Option<CompactionSpan> {
-        let event = |active| ExecutionEvent::CompactionProgress {
-            identity: identity.clone(),
-            run_id: run_id.clone(),
-            manual,
-            active,
-        };
-        self.send(event(true)).await;
+        if self.sender.max_capacity() < 4 {
+            return None;
+        }
         let reserve = async {
-            let progress = self.progress.clone().acquire_owned().await.ok()?;
-            let slot = self.sender.clone().reserve_owned().await.ok()?;
-            Some((slot, progress))
+            let progress = self.progress.clone().acquire_many_owned(2).await.ok()?;
+            let stop_slot = self.sender.clone().reserve_owned().await.ok()?;
+            let start_slot = self.sender.reserve().await.ok()?;
+            Some((progress, start_slot, stop_slot))
         };
         let reserved = tokio::select! {
             biased;
@@ -243,17 +246,24 @@ impl ExecutionObserver {
             _ = self.sender.closed() => None,
             reserved = reserve => reserved,
         };
-        let Some((slot, progress)) = reserved else {
+        let Some((mut progress, start_slot, stop_slot)) = reserved else {
             self.failed.cancel();
             return None;
         };
-        Some(CompactionSpan(Some((
-            slot,
-            QueuedEvent {
-                event: event(false),
-                _progress: Some(progress),
+        // Each event keeps its own permit until the reader takes it.
+        let start_progress = progress.split(1);
+        let queued = |active, progress| QueuedEvent {
+            event: ExecutionEvent::CompactionProgress {
+                identity: identity.clone(),
+                run_id: run_id.clone(),
+                manual,
+                active,
             },
-        ))))
+            _progress: progress,
+        };
+        let span = CompactionSpan(Some((stop_slot, queued(false, Some(progress)))));
+        start_slot.send(queued(true, start_progress));
+        Some(span)
     }
     pub async fn flush(&self) {
         let (done, drained) = oneshot::channel();
