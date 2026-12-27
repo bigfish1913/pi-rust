@@ -260,6 +260,26 @@ Current working directory: {cwd}"
     )
 }
 
+/// Keep only the generated prefix replaceable. Explicit prompts never opt in,
+/// and appended instructions and project files remain byte-for-byte intact.
+fn tool_prompt_generator(
+    sources: &PromptSources,
+    composed: &str,
+    cwd: &str,
+    replayed: bool,
+    metadata: BTreeMap<String, ToolPromptMetadata>,
+) -> Option<rpi_harness::agent_harness::ToolPromptGenerator> {
+    if !sources.generated {
+        return None;
+    }
+    let suffix = composed.strip_prefix(sources.base.trim())?.to_owned();
+    let cwd = cwd.to_owned();
+    Some(Arc::new(move |names| {
+        let base = default_system_prompt_with_tool_prompts(&cwd, replayed, names, &metadata);
+        format!("{}{suffix}", base.trim())
+    }))
+}
+
 /// Take metadata from the same winning extension definitions used for tool
 /// merging, including empty metadata for overrides. Called on startup/reload.
 fn extension_tool_prompt_metadata(
@@ -665,10 +685,22 @@ fn prepare_extensions_inner(
 ) -> Result<PreparedExtensions, BuildError> {
     let shared_host = host_plugin_images.is_some();
     crate::native_durable::experimental_epoch::policy(args).map_err(BuildError::HarnessCreate)?;
-    let resource_leases = crate::resource_management::host_leases_for(home, cwd)
-        .map_err(BuildError::HarnessCreate)?;
-    let publication_leases = crate::resource_management::startup_publication_leases(home, cwd)
-        .map_err(BuildError::HarnessCreate)?;
+    // An isolated print run has no project resources to discover or reload.
+    // Do not introduce .rpi lock files into the model's working directory.
+    // Existing scopes (including transaction journals) still take both locks.
+    let isolated_print = !shared_host
+        && args.print
+        && args.mode != crate::args::Mode::Rpc
+        && args.no_session
+        && args.no_extensions
+        && args.no_skills
+        && args.no_prompt_templates
+        && args.no_context_files
+        && args.resource_config.is_none()
+        && args.resource_transition.is_none();
+    let (resource_leases, publication_leases) =
+        crate::resource_management::session_startup_leases(home, cwd, isolated_print)
+            .map_err(BuildError::HarnessCreate)?;
     let preflight_prepare = StartupSpan::start(Phase::PreflightPrepare);
     let (
         resource_selection,
@@ -1049,8 +1081,9 @@ pub async fn build_prepared(
     // `env_dyn` is shared between the tool context (moved in) and the resource
     // loaders below (borrowed); clone one branch so both hold a reference.
     let file_io = Arc::new(rpi_tools::file_io::FileIORouter::new());
-    let ctx =
-        ExecutionToolContext::new(env_dyn.clone(), Some(mut_env)).with_file_io(file_io.clone());
+    let ctx = ExecutionToolContext::new(env_dyn.clone(), Some(mut_env))
+        .with_bash_labels(!args.print || args.mode == crate::args::Mode::Rpc)
+        .with_file_io(file_io.clone());
 
     validate_durable_extensions(&extension_session).map_err(BuildError::HarnessCreate)?;
     let durable_binding = Arc::new(std::sync::OnceLock::new());
@@ -1319,6 +1352,13 @@ pub async fn build_prepared(
     }
 
     let system_prompt = prompt_sources.compose(&context_block);
+    let prompt_generator = tool_prompt_generator(
+        &prompt_sources,
+        &system_prompt,
+        &cwd_str,
+        prior_reasoning_replayed,
+        prompt_metadata,
+    );
 
     // ---- Debug: dump the resolved system-prompt sections (verification) ----
     // A verification affordance for Part-A resource discovery: prints the
@@ -1542,6 +1582,10 @@ pub async fn build_prepared(
         ),
         require_native_durable: args.native_durable,
         stream_options: AgentHarnessStreamOptions {
+            cache_retention: saved_settings
+                .cache_retention
+                .clone()
+                .and_then(|value| serde_json::from_value(value).ok()),
             timeout: args.timeout,
             stream_idle_timeout: args.stream_idle_timeout.or_else(|| {
                 saved_settings
@@ -1605,7 +1649,9 @@ pub async fn build_prepared(
         None => AgentHarness::create(options).await,
     }
     .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
-    harness.enable_live_prompts(prompt_sources.generated);
+    harness
+        .set_tool_prompt_generator(prompt_generator)
+        .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
     harness
         .set_follow_tool_registry(resource_selection.is_none())
         .map_err(|e| BuildError::HarnessCreate(e.to_string()))?;
@@ -1812,6 +1858,7 @@ pub async fn build_prepared(
         args: reload_args,
         home: home.clone(),
         resolved_model: resolved.model.clone(),
+        models_json_snapshot: Arc::new(Mutex::new(ModelsSnapshot::initial(home))),
         broadcast: broadcast_for_context,
         mailbox: reload_mailbox,
         ui_dialog: ui_dialog_mailbox,
@@ -2240,7 +2287,7 @@ pub struct ReloadContext {
     /// user bubble renders as usual.
     pub editor_text: rpi_extensions::EditorTextMailbox,
     /// Shared authenticated model catalog for runtime actions and the TUI.
-    /// Provider-package reloads replace it together with the runtime bindings.
+    /// Provider and models.json reloads replace it with the runtime bindings.
     pub catalog: Arc<std::sync::RwLock<Vec<rpi_ai::Model>>>,
     /// Current configured provider runtimes. Replaced after package reload so
     /// subsequent reloads cannot recover stale plugin snapshots.
@@ -2270,9 +2317,10 @@ pub struct ReloadContext {
     /// The session's agent home. `/reload` must re-read resources and settings
     /// from this value, never from a startup snapshot or the process home.
     pub home: crate::config::AgentHome,
-    /// The resolved model + thinking level (the harness's active model stays
-    /// unless `set_model` changed it; reload does not touch the model).
+    /// Startup model, used to scope command-line overrides across model switches.
     pub resolved_model: rpi_ai::Model,
+    /// A fingerprint of the configuration used by the last successful refresh.
+    models_json_snapshot: Arc<Mutex<ModelsSnapshot>>,
     /// The broadcast emitter the harness was built with. Reload rebuilds the
     /// `TeeEmitter` over the fresh `ExtensionEmitter` (the old tee's extension
     /// child is dropped, unsubscribing from the old registry). The broadcast
@@ -2432,6 +2480,37 @@ fn append_reload_resource_paths(
     paths.extend(js_paths.iter().cloned());
     paths.extend(package_paths.iter().cloned());
     paths
+}
+
+// Do not retain a second copy of model credentials in the reload context.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelsSnapshot {
+    Unverified,
+    Missing,
+    Loaded([u8; 32]),
+}
+
+impl ModelsSnapshot {
+    fn initial(home: &crate::config::AgentHome) -> Self {
+        // Resolution precedes harness construction. A file observed here may
+        // already differ from the one used to build the startup providers.
+        match home.models_path().map(|p| p.try_exists()) {
+            Ok(Ok(false)) => Self::Missing,
+            _ => Self::Unverified,
+        }
+    }
+
+    fn read(
+        home: &crate::config::AgentHome,
+    ) -> Result<(Self, crate::config::ModelsConfig), crate::config::ConfigError> {
+        use sha2::{Digest, Sha256};
+        let (models, text) = crate::config::read_models_config(home.explicit_path())?;
+        let snapshot = match text {
+            Some(text) => Self::Loaded(Sha256::digest(text.as_bytes()).into()),
+            None => Self::Missing,
+        };
+        Ok((snapshot, models))
+    }
 }
 
 /// Re-run extension + resource discovery and push the rebuilt state into the
@@ -2649,9 +2728,27 @@ where
     };
     let packaged = has_package_providers(&extension_session)
         || has_package_providers(&ctx.extension_session.lock().unwrap());
-    let refreshed = if packaged {
+    let (current_models_json, models) = match ModelsSnapshot::read(&ctx.home) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return ReloadOutcome {
+                summary: "Reload failed while reading models.json".into(),
+                had_warnings: true,
+                details: vec![error.to_string()],
+                had_errors: true,
+                project_trusted: None,
+            }
+        }
+    };
+    let models_json_changed = *ctx
+        .models_json_snapshot
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        != current_models_json;
+    let refreshed = if packaged || models_json_changed {
         let mut args = effective_args.clone();
-        if let Ok(current) = harness.lane("main").get_model().await {
+        let current = harness.lane("main").get_model().await.ok();
+        if let Some(current) = &current {
             let was_package = ctx
                 .extension_session
                 .lock()
@@ -2666,7 +2763,7 @@ where
             });
             if was_package && !has_replacement {
                 return ReloadOutcome {
-                    summary: "Reload failed while resolving provider packages".into(),
+                    summary: "Reload failed while resolving providers".into(),
                     had_warnings: true,
                     details: vec![format!(
                         "active provider package '{}' is no longer loaded",
@@ -2676,24 +2773,36 @@ where
                     project_trusted: None,
                 };
             }
-            args.provider = Some(current.provider.clone());
-            args.model = Some(current.id);
-            if current.provider != ctx.resolved_model.provider {
-                args.api_key = None;
-                args.base_url = None;
-            }
+            target_current_model(&mut args, &ctx.resolved_model, current);
         }
-        match crate::provider::resolve_with_extensions(
+        match crate::provider::resolve_with_extensions_for_api(
             &ctx.home,
             &args,
             &ctx.cwd,
-            ctx.project_trusted,
+            project_trusted,
             &extension_session,
+            current.as_ref().map(|m| &m.api),
+            models,
         ) {
+            // The startup resolver accepts aliases and thinking suffixes. A
+            // refresh must never silently switch to a different active model.
+            Ok(resolved)
+                if current.as_ref().is_some_and(|m| {
+                    m.provider != resolved.model.provider || m.id != resolved.model.id
+                }) =>
+            {
+                return ReloadOutcome {
+                    summary: "Reload failed while resolving providers".into(),
+                    had_warnings: true,
+                    details: vec!["The active model no longer resolves exactly".into()],
+                    had_errors: true,
+                    project_trusted: None,
+                }
+            }
             Ok(resolved) => Some(resolved),
             Err(error) => {
                 return ReloadOutcome {
-                    summary: "Reload failed while resolving provider packages".into(),
+                    summary: "Reload failed while resolving providers".into(),
                     had_warnings: true,
                     details: vec![error.to_string()],
                     had_errors: true,
@@ -2711,6 +2820,7 @@ where
     let env_dyn: Arc<dyn rpi_tools::ExecutionEnv> = env.clone();
     let mut_env: Arc<dyn rpi_tools::MutatingEnv> = env.clone();
     let tool_ctx = rpi_tools::ExecutionToolContext::new(env_dyn.clone(), Some(mut_env))
+        .with_bash_labels(!effective_args.print || effective_args.mode == crate::args::Mode::Rpc)
         .with_file_io(ctx.file_io.clone());
     // Reuse the binding installed in the durable context hook at startup;
     // constructing a fresh OnceLock here would register a durable tool that
@@ -2936,7 +3046,15 @@ where
     };
     let prompt_tools = declared_prompt_names(&tools, &prompt_tools);
     let prompt_metadata = extension_tool_prompt_metadata(&extension_session);
-    let prior_reasoning_replayed = rpi_ai::model::prior_reasoning_is_replayed(&ctx.resolved_model);
+    let current_model = match &refreshed {
+        Some(resolved) => resolved.model.clone(),
+        None => harness
+            .lane("main")
+            .get_model()
+            .await
+            .unwrap_or_else(|_| ctx.resolved_model.clone()),
+    };
+    let prior_reasoning_replayed = rpi_ai::model::prior_reasoning_is_replayed(&current_model);
     let mut prompt_sources = PromptSources::resolve(
         &ctx.home,
         &effective_args,
@@ -2954,6 +3072,13 @@ where
     );
     prompt_sources.record_context_files(&context_files);
     let system_prompt = prompt_sources.compose(&context_block);
+    let prompt_generator = tool_prompt_generator(
+        &prompt_sources,
+        &system_prompt,
+        &cwd_str,
+        prior_reasoning_replayed,
+        prompt_metadata,
+    );
 
     // ---- Rebuild the emitter (TeeEmitter over fresh ExtensionEmitter) ----
     let emitter: Arc<dyn rpi_agent::AgentEmitter> = match extension_session.snapshot_arc() {
@@ -2978,7 +3103,6 @@ where
             Some(prompt_templates.clone())
         },
     };
-    let _ = harness.set_resources(resources).await;
     let _ = harness.set_agent_emitter(Some(emitter)).await;
     let _ = harness
         .set_models(build_models_with_extensions_for_reload(
@@ -3013,16 +3137,31 @@ where
             .unwrap_or_else(|error| error.into_inner()) = catalog;
         // Refresh the public descriptor. Credentials remain in the newly bound
         // provider instances installed above and never enter the lane model.
-        let _ = harness.lane("main").set_model(resolved.model.clone()).await;
+        if let Err(error) = harness.lane("main").set_model(resolved.model.clone()).await {
+            return ReloadOutcome {
+                summary: format!("Could not update the active model: {error}"),
+                had_warnings: warnings,
+                details,
+                had_errors: true,
+                project_trusted: Some(project_trusted),
+            };
+        }
+        // Record the fingerprint only after publishing the provider, catalog
+        // and model so rejected candidates are retried on the next reload.
+        *ctx.models_json_snapshot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = current_models_json;
     }
 
     if let Err(error) = harness
-        .set_tools_and_prompt_with_continuations(
+        .install_tool_prompt(
             tools,
             reload_selection.active,
             Some(system_prompt),
             prompt_sources.generated,
             &reload_selection.continue_live_selections,
+            prompt_generator,
+            Some(resources),
         )
         .await
     {
@@ -3345,6 +3484,17 @@ where
         skill_base_dirs,
         prompt_base_dirs,
     })
+}
+
+fn target_current_model(args: &mut Args, startup: &rpi_ai::Model, current: &rpi_ai::Model) {
+    args.provider = Some(current.provider.clone());
+    // Qualify once so a provider prefix in the wire ID survives resolution.
+    args.model = Some(format!("{}/{}", current.provider, current.id));
+    // The startup resolver binds CLI overrides to one provider/API pair.
+    if current.provider != startup.provider || current.api != startup.api {
+        args.api_key = None;
+        args.base_url = None;
+    }
 }
 
 /// `build_models_with_extensions` for the reload path: the resolved provider
@@ -3690,6 +3840,49 @@ fn activate_plugin_routes(
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     if !session.is_empty() {
+        if let Err(e) = load_plugin_routes(home, "plugin-usage.json")
+            .and_then(|grants| session.activate_plugin_usage(&grants, context.clone()))
+        {
+            warnings.push(format!("warning: plugin-usage.json: {e}"));
+        }
+        let drafts = load_plugin_routes(home, "plugin-context-drafts.json").unwrap_or_else(|e| {
+            warnings.push(format!("warning: plugin-context-drafts.json: {e}"));
+            Vec::new()
+        });
+        let continuations = load_plugin_routes::<rpi_extensions::ContinuationGrant>(
+            home,
+            "plugin-continuations.json",
+        )
+        .and_then(rpi_extensions::ContinuationPolicy::try_from)
+        .unwrap_or_else(|error| {
+            warnings.push(format!("warning: plugin-continuations.json: {error}"));
+            Default::default()
+        });
+        if let Err(e) = load_plugin_routes(home, "plugin-before-settle.json").and_then(|grants| {
+            session.activate_before_settle_policy(grants, drafts, continuations, context.clone())
+        }) {
+            warnings.push(format!("warning: plugin-before-settle.json: {e}"));
+        }
+        if let Err(e) = load_plugin_routes(home, "plugin-generated-edits.json")
+            .and_then(|grants| session.activate_generated_edits(&grants, context.clone()))
+        {
+            warnings.push(format!("warning: plugin-generated-edits.json: {e}"));
+        }
+        if let Err(e) = load_plugin_routes(home, "plugin-input-edits.json")
+            .and_then(|grants| session.activate_input_edits(&grants, context.clone()))
+        {
+            warnings.push(format!("warning: plugin-input-edits.json: {e}"));
+        }
+        if let Err(e) = load_plugin_routes(home, "plugin-loadout.json")
+            .and_then(|grants| session.activate_tool_loadout(&grants, context.clone()))
+        {
+            warnings.push(format!("warning: plugin-loadout.json: {e}"));
+        }
+        if let Err(e) = load_plugin_routes(home, "plugin-discovery.json")
+            .and_then(|grants| session.activate_tool_discovery(&grants, context.clone()))
+        {
+            warnings.push(format!("warning: plugin-discovery.json: {e}"));
+        }
         if let Err(e) = load_plugin_routes(home, "plugin-tool-outcomes.json")
             .and_then(|grants| session.activate_tool_outcomes(&grants, context.clone()))
         {
@@ -4816,6 +5009,50 @@ mod runtime_session_tests;
 mod tests {
     use super::*;
     use rpi_harness::types::ToolReplay;
+
+    #[tokio::test]
+    async fn isolated_print_leaves_clean_projects_untouched_and_respects_existing_locks() {
+        use crate::resource_management::mutation_lease;
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().canonicalize().unwrap();
+        let global = cwd.join("agent");
+        let project = cwd.join(".rpi");
+        let home = crate::config::AgentHome::from_option(Some(global.clone())).unwrap();
+        let mut args = Args {
+            print: true,
+            mode: crate::args::Mode::Json,
+            no_session: true,
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_context_files: true,
+            ..Args::default()
+        };
+        let prepared = prepare_extensions(&home, &args, &cwd, true).unwrap();
+        assert!(!project.exists());
+        assert!(mutation_lease(&global).is_err());
+        drop(prepared);
+        assert!(mutation_lease(&global).is_ok());
+        assert!(!project.exists());
+
+        args.no_skills = false;
+        let prepared = prepare_extensions(&home, &args, &cwd, true).unwrap();
+        assert!(project.join(".resource-lease").exists());
+        assert!(project
+            .join(crate::install::NATIVE_PACKAGES_LOCK_FILE)
+            .exists());
+        assert!(mutation_lease(&project).is_err());
+        drop(prepared);
+
+        args.no_skills = true;
+        let exclusive = mutation_lease(&project).unwrap();
+        assert!(prepare_extensions(&home, &args, &cwd, true).is_err());
+        drop(exclusive);
+        let prepared = prepare_extensions(&home, &args, &cwd, true).unwrap();
+        assert!(mutation_lease(&project).is_err());
+        drop(prepared);
+        assert!(mutation_lease(&project).is_ok());
+    }
 
     #[tokio::test]
     async fn shell_path_follows_each_explicit_home_at_startup_and_reload() {
@@ -6170,6 +6407,191 @@ mod tests {
                 .any(|line| line.contains("skipped plugin") && line.contains(&filename)),
             "{:?}",
             outcome.details
+        );
+    }
+
+    #[test]
+    fn reload_scopes_cli_overrides_to_the_startup_provider_and_api() {
+        let startup = rpi_ai::Model::new(
+            "first",
+            "First",
+            rpi_ai::Api::AnthropicMessages,
+            "demo",
+            "https://first.example",
+        );
+        let mut current = startup.clone();
+        current.id = "demo/second".into();
+        let mut args = Args {
+            api_key: Some("startup-key".into()),
+            base_url: Some("https://override.example".into()),
+            ..Default::default()
+        };
+        target_current_model(&mut args, &startup, &current);
+        assert_eq!(args.model.as_deref(), Some("demo/demo/second"));
+        assert!(args.api_key.is_some() && args.base_url.is_some());
+        current.api = rpi_ai::Api::OpenaiCompletions;
+        target_current_model(&mut args, &startup, &current);
+        assert!(args.api_key.is_none() && args.base_url.is_none());
+    }
+
+    fn write_local_models(home: &crate::config::AgentHome, port: u16, ids: &[&str]) {
+        let models: Vec<_> = ids.iter().map(|id| serde_json::json!({"id":id})).collect();
+        let config = serde_json::json!({"providers":{"local":{
+            "baseUrl":format!("http://127.0.0.1:{port}/v1"),"apiKey":"reload-key","models":models
+        }}});
+        std::fs::write(home.models_path().unwrap(), config.to_string()).unwrap();
+    }
+
+    async fn local_model_session(
+        tmp: &tempfile::TempDir,
+        save_during_startup: bool,
+    ) -> (AgentHarness, ReloadContext) {
+        let agent = tmp.path().join("agent");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let home = crate::config::AgentHome::from_option(Some(agent)).unwrap();
+        let ids = ["first", "local/first"];
+        write_local_models(&home, 9, &ids);
+        let id = if save_during_startup {
+            "local/local/first"
+        } else {
+            "first"
+        };
+        let resolved =
+            crate::provider::resolve(&home, Some("local"), Some(id), None, None, None).unwrap();
+        if save_during_startup {
+            assert_eq!(resolved.model.id, "local/first");
+            write_local_models(&home, 10, &ids);
+        }
+        let args = Args {
+            no_session: true,
+            no_extensions: true,
+            no_context_files: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            ..Default::default()
+        };
+        let (h, _, ctx) = build(&home, &resolved, &args, &cwd, false).await.unwrap();
+        (h, ctx)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reload_refreshes_models_json_without_extension_packages() {
+        use rpi_extensions::RuntimeActionHost;
+        let tmp = tempfile::tempdir().unwrap();
+        let (h, ctx) = local_model_session(&tmp, false).await;
+        let lane = h.lane("main");
+        assert!(!ctx.catalog.read().unwrap().iter().any(|m| m.id == "second"));
+        write_local_models(&ctx.home, 10, &["first", "second"]);
+        let outcome = reload_extension_resources(&h, &ctx).await;
+        assert!(
+            !outcome.had_errors,
+            "{} {:?}",
+            outcome.summary, outcome.details
+        );
+        let current = lane.get_model().await.unwrap();
+        assert_eq!(current.provider, "local");
+        assert_eq!(current.id, "first");
+        assert_eq!(current.base_url, "http://127.0.0.1:10/v1");
+        assert!(ctx
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|m| m.id == "second" && m.base_url == current.base_url));
+        ctx.action_host
+            .set_model(serde_json::json!({"model":"local/second"}))
+            .await
+            .unwrap();
+        assert_eq!(lane.get_model().await.unwrap().id, "second");
+        let published = ctx.providers.read().unwrap()[0].clone();
+        assert!(!reload_extension_resources(&h, &ctx).await.had_errors);
+        assert!(Arc::ptr_eq(&published, &ctx.providers.read().unwrap()[0]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reload_preserves_active_wire_id_and_retries_invalid_model_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (h, ctx) = local_model_session(&tmp, true).await;
+        let path = ctx.home.models_path().unwrap();
+        let lane = h.lane("main");
+        let reload = || reload_extension_resources(&h, &ctx);
+        assert!(!reload().await.had_errors);
+        let current = lane.get_model().await.unwrap();
+        assert_eq!(current.base_url, "http://127.0.0.1:10/v1");
+        assert_eq!(current.id, "local/first");
+        std::fs::write(&path, "{invalid").unwrap();
+        assert!(reload().await.had_errors);
+        assert!(reload().await.had_errors);
+        assert_eq!(lane.get_model().await.unwrap(), current);
+        std::fs::remove_file(&path).unwrap();
+        assert!(reload().await.had_errors);
+        write_local_models(&ctx.home, 11, &["first", "local/local/first"]);
+        assert!(reload().await.had_errors);
+        assert_eq!(lane.get_model().await.unwrap(), current);
+        write_local_models(&ctx.home, 11, &["first", "local/first"]);
+        assert!(!reload().await.had_errors);
+        let changed = lane.get_model().await.unwrap();
+        assert_eq!(changed.id, "local/first");
+        assert_eq!(changed.base_url, "http://127.0.0.1:11/v1");
+        assert!(changed.headers.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rejected_reload_retries_the_models_json_refresh_on_the_next_attempt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (harness, context) = local_model_session(&tmp, false).await;
+        assert!(
+            !reload_extension_resources(&harness, &context)
+                .await
+                .had_errors
+        );
+        write_local_models(&context.home, 10, &["first", "second"]);
+        let controller: Vec<String> = harness
+            .tool_registry_snapshot()
+            .unwrap()
+            .tools
+            .iter()
+            .map(|tool| tool.tool.schema().name.clone())
+            .take(1)
+            .collect();
+        assert!(!controller.is_empty());
+        let rejected = reload_extension_resources_preserving(&harness, &context, &controller).await;
+        assert!(rejected.had_errors);
+        assert!(
+            rejected.summary.contains("already used by the controller"),
+            "{}",
+            rejected.summary
+        );
+        assert!(!context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.id == "second"));
+        assert_eq!(
+            harness.lane("main").get_model().await.unwrap().base_url,
+            "http://127.0.0.1:9/v1"
+        );
+
+        let outcome = reload_extension_resources(&harness, &context).await;
+        assert!(
+            !outcome.had_errors,
+            "{} {:?}",
+            outcome.summary, outcome.details
+        );
+        assert!(context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.provider == "local"
+                && model.id == "second"
+                && model.base_url == "http://127.0.0.1:10/v1"));
+        assert_eq!(
+            harness.lane("main").get_model().await.unwrap().base_url,
+            "http://127.0.0.1:10/v1"
         );
     }
 

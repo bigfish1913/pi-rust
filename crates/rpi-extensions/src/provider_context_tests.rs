@@ -338,3 +338,24 @@ fn header_only_plugins_chain_per_request_and_keep_observer_approval_separate() {
     }
     assert_eq!(opts.headers.unwrap()["X-Trace"], "old");
 }
+
+#[tokio::test]
+async fn scoped_hooks_never_relabel_another_sessions_payload() {
+    for session_id in [None, Some("bound".to_string())] {
+        let hook = hooks(
+            registry(),
+            ExtensionProviderContext {
+                session_id,
+                ..Default::default()
+            },
+        );
+        for event in [json!({}), json!({"sessionId":"other"})] {
+            for kind in ["message_end_edit", "prepare_loadout"] {
+                assert!(hook
+                    .execution_hook(kind, event.clone(), Default::default())
+                    .await
+                    .is_err());
+            }
+        }
+    }
+}

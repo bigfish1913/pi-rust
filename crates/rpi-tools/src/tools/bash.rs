@@ -38,17 +38,12 @@ const BASH_UPDATE_THROTTLE_MS: u64 = 2_000;
 /// Default Bash deadline when neither the caller nor the host specifies one.
 pub const DEFAULT_BASH_TIMEOUT_SECONDS: f64 = 120.0;
 
-// Input for the bash tool. Mirrors TS `BashToolInput` plus a host-side
-// extension: `description` (optional) lets the model state the command's
-// intent in 5–10 words. Collapsed tool rows show it instead of the raw
-// command (ZCode's Bash row reads `input.description` the same way).
+// Mirrors TS `BashToolInput` with an optional label for existing UI clients.
 #[derive(Debug, Clone, JsonSchema, Deserialize)]
 pub struct BashInput {
-    /// Bash command to execute.
+    /// Shell command to execute.
     pub command: String,
-    /// Brief description of what this command does (5–10 words), shown to the
-    /// user in the collapsed tool row. Optional; the host falls back to the
-    /// command text when omitted.
+    /// Optional command summary for the collapsed tool row.
     #[serde(default)]
     pub description: Option<String>,
     /// Timeout in seconds (optional; uses the host default, otherwise 120 seconds).
@@ -126,23 +121,23 @@ pub struct BashTool {
 }
 
 impl BashTool {
-    fn schema(default_timeout: f64) -> Tool {
-        let mut params = serde_json::to_value(schemars::schema_for!(BashInput)).unwrap_or_default();
+    fn schema(default_timeout: f64, labels: bool) -> Tool {
+        let mut params = super::coding_parameters::<BashInput>();
         params["properties"]["timeout"]["description"] =
-            format!("Timeout in seconds (optional, defaults to {default_timeout} seconds).").into();
+            format!("Timeout in seconds (defaults to {default_timeout} seconds).").into();
+        // Keep recorded calls with labels valid even when the UI field is hidden.
+        if !labels {
+            if let Some(fields) = params["properties"].as_object_mut() {
+                fields.remove("description");
+            }
+        }
         Tool {
             name: "bash".to_string(),
             description: format!(
-                "Execute a Bash command in the current working directory using Bash/POSIX syntax, even on Windows. PowerShell cmdlets (Get-ChildItem, Select-Object, Select-String) are not valid here; use ls, find, rg, and POSIX pipelines instead. Returns stdout and \
-                 stderr. Output is truncated to last {DEFAULT_MAX_LINES} lines or {kb}KB \
-                 (whichever is hit first). If truncated, full output is saved to a temp file. \
-                 Defaults to a {default_timeout}-second timeout; provide timeout in seconds to override it. \
-                 A non-zero exit code is a command result: probe commands such as grep (no match) or \
-                 git config --get (missing key) legitimately return 1. Read the output before deciding \
-                 whether to retry; details carries exit_code and failure_kind. \
-                 Always pass `description`: a concise 5-10 word summary of the command's purpose \
-                 (e.g. \"Run the test suite\"); hosts show it in the collapsed tool row.",
-                kb = DEFAULT_MAX_BYTES / 1024
+                "Execute a bash command in the current working directory. Returns stdout and stderr. \
+                 Output is truncated to last {DEFAULT_MAX_LINES} lines or {kb}KB (whichever is hit first). \
+                 If truncated, full output is saved to a temp file. Defaults to a {default_timeout}-second timeout.",
+                kb = DEFAULT_MAX_BYTES / 1024,
             ),
             parameters: rpi_ai::types::Schema::new(params),
             constrained_sampling: Some(ConstrainedSamplingConfig::JsonSchema {
@@ -163,6 +158,7 @@ pub fn create_bash_tool(
             options
                 .default_timeout
                 .unwrap_or(DEFAULT_BASH_TIMEOUT_SECONDS),
+            context.bash_labels,
         ),
         env: context.env().clone(),
         options,

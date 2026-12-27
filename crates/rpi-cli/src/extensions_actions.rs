@@ -345,10 +345,22 @@ impl HarnessActionHost {
         Ok(send_message_result(result))
     }
 
-    /// Resolve `id` (case-insensitive exact, then substring) against the
+    /// Resolve `id` (exact `provider/id`, exact id, then substring) against the
     /// catalog. Mirrors the resolver's exact-id-first fallback.
     fn resolve_model(&self, id: &str) -> Option<rpi_ai::Model> {
         let catalog = self.catalog.read().ok()?;
+        if let Some((provider, model_id)) = id
+            .split_once('/')
+            .filter(|(provider, model_id)| !provider.is_empty() && !model_id.is_empty())
+        {
+            // A slash can also be part of a bare wire ID. Fall back only if
+            // no qualified pair matches, never if the pair is ambiguous.
+            if let Some(model) =
+                crate::provider::qualified_model(&catalog, provider, model_id).ok()?
+            {
+                return Some(model.clone());
+            }
+        }
         catalog
             .iter()
             .find(|m| m.id.eq_ignore_ascii_case(id))
@@ -948,6 +960,126 @@ impl RuntimeActionHost for HarnessActionHost {
             .await
             .map_err(|e| e.to_string())?;
         Ok(serde_json::json!({ "entryId": id }))
+    }
+
+    async fn append_usage(
+        &self,
+        mut args: serde_json::Value,
+        current: Box<dyn FnOnce(String) -> bool + Send>,
+    ) -> Result<serde_json::Value, String> {
+        let usage: rpi_ai::types::Usage =
+            serde_json::from_value(args["usage"].take()).map_err(|_| "invalid usage")?;
+        let values = [
+            usage.input,
+            usage.output,
+            usage.cache_read,
+            usage.cache_write,
+            usage.total_tokens,
+            usage.reasoning.unwrap_or(0),
+            usage.cache_write_1h.unwrap_or(0),
+        ];
+        if values
+            .iter()
+            .any(|value| *value < 0 || *value > u32::MAX as i64)
+            || usage.reasoning.unwrap_or(0) > usage.output
+            || usage.cache_write_1h.unwrap_or(0) > usage.cache_write
+            || [
+                usage.cost.input,
+                usage.cost.output,
+                usage.cost.cache_read,
+                usage.cost.cache_write,
+                usage.cost.total,
+            ]
+            .iter()
+            .any(|value| !value.is_finite() || *value < 0.0)
+        {
+            return Err("usage is outside host limits".into());
+        }
+        self.harness()?
+            .record_plugin_usage(usage, args["details"].take(), current)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({"recorded":true}))
+    }
+
+    async fn get_settings(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        if !args.as_object().is_some_and(|object| object.is_empty()) {
+            return Err("GetSettings expects an empty object".into());
+        }
+        let harness = self.harness()?;
+        let binding = harness.session().binding_id();
+        let config = harness.compaction_settings();
+        // Keep this query allowlisted and independent of the tool catalog.
+        let mut result = serde_json::json!({"cacheRetention":harness.cache_retention()});
+        result["compaction"] = serde_json::json!({"enabled":config.enabled,"reserveTokens":config.reserve_tokens,"keepRecentTokens":config.keep_recent_tokens});
+        result["projectResourcesAllowed"] =
+            self.tool_context.to_json().unwrap_or_default()["projectResourcesAllowed"].clone();
+        result["projectStartupApproved"] = serde_json::json!(
+            result["projectResourcesAllowed"] == true
+                && self
+                    .project_startup_approved
+                    .load(std::sync::atomic::Ordering::Acquire)
+        );
+        result["nativeDurable"] = self.native_durable.into();
+        result["ephemeralSessionsOnly"] = self.ephemeral_sessions_only.into();
+        if binding != harness.session().binding_id() {
+            return Err("session changed during settings lookup".into());
+        }
+        Ok(result)
+    }
+
+    async fn get_capabilities(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        if !args.as_object().is_some_and(|object| object.is_empty()) {
+            return Err("GetCapabilities expects an empty object".into());
+        }
+        let harness = self.harness()?;
+        let binding = harness.session().binding_id();
+        let model = harness
+            .lane("main")
+            .get_model()
+            .await
+            .map_err(|e| e.to_string())?;
+        let registry = self.registry_snapshot();
+        let native = registry
+            .as_ref()
+            .filter(|s| s.is_active())
+            .and_then(|snapshot| {
+                // Prefer the protocol-matched route; a models.json provider may
+                // override the API, so keep the provider-id fallback for it.
+                let transport = snapshot
+                    .providers()
+                    .iter()
+                    .find(|p| p.provider_id == model.provider && p.api_style == model.api.as_str())
+                    .or_else(|| {
+                        snapshot
+                            .providers()
+                            .iter()
+                            .find(|p| p.provider_id == model.provider)
+                    })?;
+                let manifest = snapshot.provider_manifest(&model.provider);
+                Some(serde_json::json!({
+                    "streaming":transport.stream_fn.is_some(),
+                    "declaredModels":manifest.map_or(0,|m|m.models.len()),
+                    "oauth":snapshot.oauth_provider(&model.provider).is_some(),
+                }))
+            });
+        if binding != harness.session().binding_id()
+            || registry.as_ref().is_some_and(|r| !r.is_active())
+        {
+            return Err("session or registry changed during capability lookup".into());
+        }
+        Ok(serde_json::json!({
+            "runtimeActions": rpi_plugin_sdk::RuntimeActionId::ALL.iter().map(|id| u32::from(*id)).collect::<Vec<_>>(),
+            "toolProgram": true, "sessionToolsVersion": 1,
+            "provider": {
+                "id": model.provider, "model": model.id, "api": model.api,
+                "input": model.input, "reasoning": model.reasoning, "maxTokens": model.max_tokens,
+                "contextWindow": model.context_window, "supportedThinkingLevels": model.supported_thinking_levels(),
+                "cache": model.cache_capabilities(harness.cache_retention()), "nativeRegistration": native,
+            },
+            "liveTools": registry.as_ref().is_some_and(|snapshot|snapshot.is_active()) && !harness.has_exact_resources(),
+            "extensionEvents": true,
+        }))
     }
 
     async fn get_context_usage(

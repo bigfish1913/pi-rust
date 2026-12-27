@@ -464,3 +464,53 @@ async fn context_usage_matches_canonical_usage_components_stop_reasons_and_negat
         }
     }
 }
+
+#[tokio::test]
+async fn context_edits_invalidate_prior_usage_only_on_the_edited_branch() {
+    let mut f = Fixture::default();
+    f.push(user("original"), "main", false);
+    f.push(message(assistant(100_000, StopReason::Stop)), "main", false);
+    f.lane("sibling", Some("e2"));
+    f.push(
+        Entry::Custom(CustomEntry {
+            base: base("custom"),
+            custom_type: crate::session::context_edits::TYPE.into(),
+            data: Some(serde_json::json!({"editId":"e4","targetId":"e1","text":"edited"})),
+        }),
+        "main",
+        false,
+    );
+    let projected = f
+        .cold
+        .edited_usage_plan("main")
+        .unwrap()
+        .unwrap()
+        .read()
+        .await
+        .unwrap();
+    let eager = f
+        .eager
+        .context_on_branch(&BranchBounds::default(), "e4")
+        .unwrap();
+    assert_eq!(projected.messages, eager.messages);
+    assert!(serde_json::to_string(&projected.messages)
+        .unwrap()
+        .contains("edited"));
+    assert_eq!(projected.estimated_usage(), eager.estimated_usage());
+    assert_eq!(projected.estimated_usage().last_usage_index, None);
+    assert!(projected.estimated_usage().tokens < 100);
+    assert!(f.cold.edited_usage_plan("sibling").unwrap().is_none());
+    assert_eq!(f.compare("sibling").await.tokens, 100_000);
+    f.push(message(assistant(321, StopReason::Stop)), "main", false);
+    let measured = f
+        .cold
+        .edited_usage_plan("main")
+        .unwrap()
+        .unwrap()
+        .read()
+        .await
+        .unwrap();
+    assert_eq!(measured.estimated_usage().tokens, 321);
+    f.push(compaction(vec![]), "main", false);
+    assert!(f.cold.edited_usage_plan("main").unwrap().is_none());
+}

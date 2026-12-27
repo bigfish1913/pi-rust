@@ -496,6 +496,7 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
             body.insert(name.clone(), value.clone());
         }
     }
+    crate::cache::apply(model, opts, &mut body);
     Value::Object(body)
 }
 

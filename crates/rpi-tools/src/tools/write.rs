@@ -43,15 +43,13 @@ pub struct WriteTool {
 
 impl WriteTool {
     fn schema() -> Tool {
-        let params = schemars::schema_for!(WriteInput);
+        let params = super::coding_parameters::<WriteInput>();
         Tool {
             name: "write".to_string(),
             description: "Write content to a file. Creates the file if it doesn't exist, \
                           overwrites if it does. Automatically creates parent directories."
                 .to_string(),
-            parameters: rpi_ai::types::Schema::new(
-                serde_json::to_value(params).unwrap_or_default(),
-            ),
+            parameters: rpi_ai::types::Schema::new(params),
             constrained_sampling: Some(ConstrainedSamplingConfig::JsonSchema {
                 strict: ConstrainedStrictness::Prefer,
             }),

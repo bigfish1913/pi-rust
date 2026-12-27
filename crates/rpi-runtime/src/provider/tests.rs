@@ -90,6 +90,57 @@ fn extension_api_defaults_are_resolved_before_compat_diagnostics() {
     assert_eq!(compat.requires_reasoning_content, Some(true));
 }
 
+#[test]
+fn package_endpoints_are_per_route_unless_explicitly_overridden() {
+    let manifest = crate::ProviderDeclaration {
+        id: "proxy".into(),
+        models: vec![
+            Model::new(
+                "a",
+                "A",
+                rpi_ai::Api::AnthropicMessages,
+                "proxy",
+                "https://a.example",
+            ),
+            Model::new(
+                "b",
+                "B",
+                rpi_ai::Api::OpenaiCompletions,
+                "proxy",
+                "https://b.example",
+            ),
+        ],
+        api_key_env: None,
+        requires_auth: false,
+    };
+    for base in [None, Some("https://override.example")] {
+        let cfg = serde_json::from_value(serde_json::json!({"providers":{"proxy":{
+            "api":"openai-completions", "baseUrl":base,
+            "models":[{"id":"c"},{"id":"d","baseUrl":"https://d.example"}]
+        }}}))
+        .unwrap();
+        let (catalog, _) = super::catalog_with_diagnostics(
+            cfg,
+            std::slice::from_ref(&manifest),
+            &crate::test_host::TestValues,
+        );
+        let urls: Vec<_> = catalog
+            .iter()
+            .filter(|model| model.provider == "proxy")
+            .map(|model| model.base_url.as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                base.unwrap_or("https://a.example"),
+                base.unwrap_or("https://b.example"),
+                base.unwrap_or("https://b.example"),
+                "https://d.example"
+            ]
+        );
+    }
+}
+
 async fn capture_responses_request(listener: &tokio::net::TcpListener) -> serde_json::Value {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -646,6 +697,36 @@ fn thinking_suffix_in_model() {
     let r = resolve_with_key(None, Some("claude-sonnet-5:high"), None).unwrap();
     assert_eq!(r.model.id, "claude-sonnet-5");
     assert_eq!(r.thinking_level, ThinkingLevel::High);
+}
+
+#[test]
+fn declared_effort_fallback_warns_for_defaults_and_explicit_requests() {
+    let _env = TestEnv::new();
+    std::fs::write(
+        config::models_path().unwrap(),
+        r#"{"providers":{"gateway":{"api":"openai-responses","apiKey":"fixture","models":[
+            {"id":"limited","reasoning":true,"supportedThinkingLevels":["max"]},
+            {"id":"standard","reasoning":true,"supportedThinkingLevels":["medium","max"]}
+        ]}}}"#,
+    )
+    .unwrap();
+    for requested in [None, Some(ThinkingLevel::Medium)] {
+        let resolved = resolve(None, Some("gateway/limited"), requested, None, None).unwrap();
+        assert_eq!(resolved.selection().effective_thinking, ThinkingLevel::Max);
+        assert_eq!(resolved.compat_warnings.len(), 1);
+        let warning = &resolved.compat_warnings[0];
+        for expected in ["supportedThinkingLevels", "medium", "max"] {
+            assert!(warning.contains(expected));
+        }
+    }
+    for id in [
+        "gateway/limited:max",
+        "gateway/standard",
+        "gateway/standard:max",
+    ] {
+        let resolved = resolve(None, Some(id), None, None, None).unwrap();
+        assert!(resolved.compat_warnings.is_empty());
+    }
 }
 
 #[test]

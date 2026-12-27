@@ -40,7 +40,7 @@ class Provider(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def exercise(args, server, root, exposure, live, selection=None):
+def exercise(args, server, root, exposure, live, selection=None, explicit=False):
     (root / 'workspace').mkdir()
     agent = root / 'agent'
     agent.mkdir()
@@ -53,7 +53,7 @@ def exercise(args, server, root, exposure, live, selection=None):
     if live:
         env.update(RPI_PLUGIN_STUB_LIVE_FIXTURE='1', RPI_PLUGIN_STUB_LIVE_EXPOSURE=exposure)
     else:
-        env['RPI_PLUGIN_STUB_STATIC_EXPOSURE'] = exposure
+        env.update(RPI_PLUGIN_STUB_STATIC_EXPOSURE=exposure, RPI_PLUGIN_STUB_LIVE_FIXTURE='1')
     name = 'live_echo' if live else 'echo'
     command = [str(args.runtime.resolve(strict=True)), '--mode', 'rpc', '--no-session', '--no-approve',
                '--no-context-files', '--no-skills', '--no-prompt-templates', '--local-only', '--extension',
@@ -82,6 +82,18 @@ def exercise(args, server, root, exposure, live, selection=None):
                    '--resource-config', str(config), '--session-id', 'activation']
     elif args.codemode:
         command += ['--extension', str(args.codemode.resolve(strict=True))]
+    if explicit:
+        command += ['--system-prompt', 'Custom system prompt.']
+    if selection == 'dormant' and not live:
+        # Only this disposable fixture loads a project instruction file.
+        command[command.index('--no-approve')] = '--approve'
+        command.remove('--no-context-files')
+        command.remove('--no-skills')
+        (root / 'workspace' / 'AGENTS.md').write_text('Context sentinel.')
+        skill = agent / 'skills' / 'visible-skill'
+        skill.mkdir(parents=True)
+        (skill / 'SKILL.md').write_text('---\nname: visible-skill\ndescription: Skill sentinel\n---\nbody')
+        command += ['--append-system-prompt', 'Appendix sentinel.']
     host = resource.Host(command, root, env, timeout=20)
 
     def run(*plan):
@@ -91,8 +103,27 @@ def exercise(args, server, root, exposure, live, selection=None):
         assert len(server.requests) == len(plan) + 1
         for request in server.requests:
             definitions = json.dumps(request.get('tools', []))
-            for field in ('x-rpi-execution-mode', 'executionMode', 'promptSnippet', 'promptGuidelines'):
+            for field in ('x-rpi-execution-mode', 'executionMode', 'promptSnippet', 'promptGuidelines',
+                          'x-rpi-reaches-tools', 'reachesTools'):
                 assert field not in definitions, field
+            names = {tool['function']['name'] for tool in request.get('tools', [])}
+            prompt = resource.text(request['messages'][0]['content'])
+            if selection == 'dormant' and not live:
+                assert prompt.count('Context sentinel.') == 1, prompt
+                assert prompt.count('Appendix sentinel.') == 1, prompt
+                assert ('<name>visible-skill</name>' in prompt) == ('read' in names), prompt
+            if explicit:
+                assert prompt.startswith('Custom system prompt.'), prompt
+                for generated in ('Available tools:', 'Echo the supplied text', 'Use echo only when an echo is requested'):
+                    assert generated not in prompt, prompt
+                continue
+            for tool_name, snippet, rule in (
+                ('echo', 'Echo the supplied text', 'Use echo only when an echo is requested'),
+                ('live_echo', 'Echo a live value', 'Use live echo carefully'),
+            ):
+                for hint in (snippet, rule):
+                    assert prompt.count(hint) == int(tool_name in names), (selection, exposure, names, hint, prompt)
+            assert ('- read ' in prompt) == ('read' in names), (names, prompt)
         return [{t['function']['name'] for t in r.get('tools', [])} for r in server.requests]
 
     try:
@@ -149,7 +180,7 @@ def exercise(args, server, root, exposure, live, selection=None):
                 verify(False)
             host.call('stop')
             host.exit_ok()
-            print('PASS defaultActive', name, selection)
+            print('PASS defaultActive', name, selection, 'explicit prompt' if explicit else 'generated prompt')
             return
         assert (name in state['selectableTools']) == (exposure != 'hidden')
         assert name in state['loadout']['registered']
@@ -173,6 +204,20 @@ def exercise(args, server, root, exposure, live, selection=None):
         assert 'x-rpi-exposure' not in json.dumps(server.requests[0].get('tools', []))
         assert 'Fixture usage notes' not in json.dumps(server.requests[0])
         assert log.exists() == declared, (exposure, server.requests[-1]['messages'][-1])
+        if exposure == 'direct':
+            # The same normally active builtin is permitted by the static
+            # registration and excluded by the live batch's explicit empty set.
+            expected = [] if live else ['read']
+            assert 'read' in initial and entry['reachesTools'] == expected, entry
+            assert 'x-rpi-reaches-tools' not in entry['parameters']
+            (root / 'workspace/probe.txt').write_text('nested read sentinel')
+            run((name, {'text': 'probe', 'liveFixture': 'probe_reach'}))
+            body = resource.text(server.requests[-1]['messages'][-1]['content'])
+            probe = json.loads(body.removeprefix('echo: '))
+            assert probe['names'] == expected and [t['name'] for t in probe['tools']] == expected, probe
+            assert probe['started'] == (not live), probe
+            if not live:
+                assert probe['reply']['isError'] is False and 'nested read sentinel' in str(probe['reply']), probe
         if exposure == 'deferred':
             search = {'query': name, 'limit': 1}
             if not live:
@@ -229,6 +274,8 @@ if __name__ == '__main__':
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
+            with tempfile.TemporaryDirectory() as tmp:
+                exercise(args, server, Path(tmp).resolve(), 'direct', False, 'dormant', explicit=True)
             for selection in ('exact-default', 'exact-only', 'exact-none'):
                 with tempfile.TemporaryDirectory() as tmp:
                     exercise(args, server, Path(tmp).resolve(), 'direct', False, selection)

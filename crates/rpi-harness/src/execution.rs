@@ -107,11 +107,43 @@ pub enum ExecutionEvent {
 // available for Started/Released even when a synchronous tool floods updates.
 struct QueuedEvent {
     event: ExecutionEvent,
+    presentation: Option<Value>,
     _progress: Option<OwnedSemaphorePermit>,
+}
+
+impl QueuedEvent {
+    fn new(event: ExecutionEvent, progress: Option<OwnedSemaphorePermit>) -> Self {
+        // Project after acquiring capacity, so dropped updates do no rendering work.
+        let presentation = match &event {
+            ExecutionEvent::Progress { event, .. } => {
+                rpi_agent::presentation::current_projection(event)
+            }
+            _ => None,
+        };
+        Self {
+            event,
+            presentation,
+            _progress: progress,
+        }
+    }
 }
 
 pub struct ExecutionReceiver(mpsc::Receiver<QueuedEvent>);
 impl ExecutionReceiver {
+    /// Receive an event with optional, transient tool presentation metadata.
+    pub async fn recv_with_presentation(&mut self) -> Option<(ExecutionEvent, Option<Value>)> {
+        self.0
+            .recv()
+            .await
+            .map(|queued| (queued.event, queued.presentation))
+    }
+    pub fn try_recv_with_presentation(
+        &mut self,
+    ) -> Result<(ExecutionEvent, Option<Value>), mpsc::error::TryRecvError> {
+        self.0
+            .try_recv()
+            .map(|queued| (queued.event, queued.presentation))
+    }
     pub async fn recv(&mut self) -> Option<ExecutionEvent> {
         self.0.recv().await.map(|queued| queued.event)
     }
@@ -187,10 +219,7 @@ impl ExecutionObserver {
         };
         if self
             .sender
-            .try_send(QueuedEvent {
-                event,
-                _progress: progress,
-            })
+            .try_send(QueuedEvent::new(event, progress))
             .is_err()
         {
             self.failed.cancel();
@@ -210,7 +239,7 @@ impl ExecutionObserver {
         tokio::select! {
             biased;
             _ = self.failed.cancelled() => {},
-            sent = self.sender.send(QueuedEvent { event, _progress: progress }) => {
+            sent = self.sender.send(QueuedEvent::new(event, progress)) => {
                 if sent.is_err() { self.failed.cancel(); }
             }
         }
@@ -252,14 +281,14 @@ impl ExecutionObserver {
         };
         // Each event keeps its own permit until the reader takes it.
         let start_progress = progress.split(1);
-        let queued = |active, progress| QueuedEvent {
-            event: ExecutionEvent::CompactionProgress {
+        let queued = |active, progress| {
+            let event = ExecutionEvent::CompactionProgress {
                 identity: identity.clone(),
                 run_id: run_id.clone(),
                 manual,
                 active,
-            },
-            _progress: progress,
+            };
+            QueuedEvent::new(event, progress)
         };
         let span = CompactionSpan(Some((stop_slot, queued(false, Some(progress)))));
         start_slot.send(queued(true, start_progress));

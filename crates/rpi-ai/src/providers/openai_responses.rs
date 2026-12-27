@@ -6,7 +6,7 @@ use crate::event_stream::{
 };
 use crate::json_parse::{parse_final_tool_arguments, parse_streaming_json_preview};
 use crate::model::{Model, StreamingProtocolCompat};
-use crate::provider::{CacheRetention, Provider, SimpleStreamOptions};
+use crate::provider::{Provider, SimpleStreamOptions};
 use crate::providers::anthropic::cost::calculate_cost;
 use crate::providers::anthropic::retry::retry_provider_request;
 use crate::providers::anthropic::sse::SseEventStream;
@@ -47,6 +47,7 @@ pub fn openai_responses_models() -> Vec<Model> {
             supports_long_cache_retention: Some(true),
             supports_strict_mode: Some(true),
             supports_openai_grammar_tools: Some(true),
+            ..Default::default()
         },
     ));
     vec![model]
@@ -120,6 +121,7 @@ where
             crate::provider::set_http_header(&mut headers, name, Some(value));
         }
     }
+    crate::http::ensure_user_agent(&mut headers);
     let key = resolve_api_key(provider_key, opts, allow_env_api_key);
     apply_api_key(&mut headers, key);
     if !headers.keys().any(|name| {
@@ -1920,13 +1922,6 @@ fn build_request_with_summary(
     if let Some(s) = &ctx.system_prompt {
         body["instructions"] = Value::String(s.clone());
     }
-    // OpenAI routes cached prefixes by this key; without it, consecutive turns
-    // of one session can land on hosts that never saw the prefix and miss.
-    if !matches!(opts.cache_retention, CacheRetention::None) {
-        if let Some(session_id) = &opts.session_id {
-            body["prompt_cache_key"] = Value::String(session_id.clone());
-        }
-    }
     let max = opts.max_tokens.unwrap_or(model.max_tokens);
     if max > 0 {
         // OpenAI rejects Responses requests with max_output_tokens < 16.
@@ -1985,6 +1980,9 @@ fn build_request_with_summary(
                 map.insert(k.clone(), v.clone());
             }
         }
+    }
+    if let Some(map) = body.as_object_mut() {
+        crate::cache::apply(model, opts, map);
     }
     body
 }
@@ -2637,6 +2635,40 @@ mod tests {
             },
         ));
         model
+    }
+
+    #[test]
+    fn prepared_request_defaults_user_agent_and_preserves_overrides() {
+        let default = crate::http::user_agent();
+        for (model_agent, caller_agent, expected) in [
+            (None, None, default.as_str()),
+            (Some("model"), None, "model"),
+            (Some("model"), Some("caller"), "caller"),
+        ] {
+            let mut model = model();
+            model.headers =
+                model_agent.map(|ua| BTreeMap::from([("User-Agent".into(), ua.into())]));
+            let opts = SimpleStreamOptions {
+                headers: caller_agent.map(|ua| BTreeMap::from([("USER-AGENT".into(), ua.into())])),
+                ..Default::default()
+            };
+            let prepared = prepare_request(
+                &model,
+                &Context::default(),
+                &opts,
+                &Some("fixture-key".into()),
+                false,
+                build_request,
+            )
+            .unwrap();
+            let agents: Vec<_> = prepared
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(agents, [expected]);
+        }
     }
 
     #[tokio::test]
@@ -3299,7 +3331,7 @@ mod tests {
         assert_eq!(key(&opts), None);
         opts.session_id = Some("sess-1".into());
         assert_eq!(key(&opts), Some(json!("sess-1")));
-        opts.cache_retention = CacheRetention::None;
+        opts.cache_retention = crate::CacheRetention::None;
         assert_eq!(key(&opts), None);
     }
 

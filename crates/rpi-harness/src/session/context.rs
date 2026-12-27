@@ -36,10 +36,23 @@ use crate::session::types::{
 /// Mirrors TS `SessionContext`. `model` carries `(provider, model_id)`.
 #[derive(Debug, Clone, Default)]
 pub struct SessionContext {
+    /// An edit after the latest compaction can invalidate a measured token count.
+    pub usage_invalidated: bool,
     pub messages: Vec<AgentMessage>,
     pub thinking_level: String,
     pub model: Option<(String, String)>,
     pub active_tool_names: Option<Vec<String>>,
+}
+
+impl SessionContext {
+    /// Estimate model-visible context while preserving the transcript's original usage.
+    pub fn estimated_usage(&self) -> crate::compaction::ContextUsageEstimate {
+        if self.usage_invalidated {
+            crate::compaction::tokens::estimate_stored_context(&self.messages)
+        } else {
+            crate::compaction::estimate_context_tokens(&self.messages)
+        }
+    }
 }
 
 /// `ContextEntryTransform` — a caller-supplied transform applied to the context
@@ -79,11 +92,7 @@ impl std::fmt::Debug for SessionContextBuildOptions {
 /// after it; if no compaction, keep all entries. Mirrors
 /// `defaultContextEntryTransform`.
 pub fn default_context_entry_transform(path_entries: &[Entry]) -> Vec<Entry> {
-    default_context_entries(path_entries)
-        .iter()
-        .filter(|entry| !is_body_entry(entry))
-        .cloned()
-        .collect()
+    context_entries(path_entries, &Default::default()).into_owned()
 }
 
 fn default_context_entries(path_entries: &[Entry]) -> &[Entry] {
@@ -116,6 +125,9 @@ fn context_entries<'a>(
     } else {
         std::borrow::Cow::Borrowed(slice)
     };
+    if entries.iter().any(super::context_edits::is_edit) {
+        super::context_edits::project(entries.to_mut());
+    }
     for transform in &options.entry_transforms {
         let mut transformed = transform(&entries);
         transformed.retain(|entry| !is_body_entry(entry));
@@ -140,7 +152,12 @@ pub(crate) fn build_session_context_owned(
     // A transform or projector receives entry references and can inspect indexes
     // and the complete slice. Keep the borrowed implementation for those cases;
     // this also ensures stateful hook output is never cached or otherwise reused.
-    if !options.entry_transforms.is_empty() || !options.entry_projectors.is_empty() {
+    if !options.entry_transforms.is_empty()
+        || !options.entry_projectors.is_empty()
+        || default_context_entries(&path_entries)
+            .iter()
+            .any(super::context_edits::is_edit)
+    {
         return build_session_context(&path_entries, options);
     }
 
@@ -193,6 +210,24 @@ pub(crate) fn build_session_context_from_borrowed(path_entries: &[&Entry]) -> Se
         .iter()
         .rposition(|entry| matches!(entry, Entry::Compaction(_)))
         .unwrap_or(0);
+    if path_entries[start..]
+        .iter()
+        .any(|e| super::context_edits::is_edit(e))
+    {
+        let mut entries: Vec<_> = path_entries[start..]
+            .iter()
+            .copied()
+            .filter(|e| !is_body_entry(e))
+            .cloned()
+            .collect();
+        super::context_edits::project(&mut entries);
+        ctx.usage_invalidated =
+            super::context_edits::invalidates_usage(path_entries.iter().rev().copied());
+        for entry in &entries {
+            append_borrowed_context_messages(entry, &mut ctx.messages);
+        }
+        return ctx;
+    }
     let mut messages = Vec::new();
     for entry in path_entries.iter().skip(start).copied() {
         append_borrowed_context_messages(entry, &mut messages);
@@ -317,6 +352,7 @@ fn derive_session_context_state<'a>(
         }
     }
     SessionContext {
+        usage_invalidated: false,
         messages: Vec::new(),
         thinking_level: thinking_level.unwrap_or_else(|| "off".to_string()),
         model,
@@ -334,6 +370,7 @@ pub fn build_session_context(
     let diagnostics = std::env::var_os("RPI_AGENT_DIAGNOSTICS").is_some_and(|value| value != "0");
     let started = diagnostics.then(Instant::now);
     let mut ctx = derive_session_context_state(path_entries.iter().rev());
+    ctx.usage_invalidated = super::context_edits::invalidates_usage(path_entries.iter().rev());
     let context_entries = context_entries(path_entries, options);
     let context_entry_count = context_entries.len();
     let mut messages = Vec::new();

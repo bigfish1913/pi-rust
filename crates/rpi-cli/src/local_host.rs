@@ -36,6 +36,7 @@ const VERSION: u32 = 1;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const DEFAULT_MAX_AGENTS: usize = 32;
+const DEFAULT_IDLE_TIMEOUT_SECONDS: u32 = 900;
 const MAX_CONFIGURED_AGENTS: usize = 256;
 const MAX_CAPACITY_REJECTIONS: usize = 8;
 const SHORT_SOCKET_ROOT: &str = "/tmp";
@@ -47,14 +48,31 @@ struct HostConfig {
     areas: BTreeMap<String, AreaConfig>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct AreaConfig {
     provider: Option<String>,
     model: Option<String>,
     tools: Option<Vec<String>>,
     max_agents: Option<usize>,
+    #[serde(default = "default_idle_timeout_seconds")]
     idle_timeout_seconds: u32,
+}
+
+fn default_idle_timeout_seconds() -> u32 {
+    DEFAULT_IDLE_TIMEOUT_SECONDS
+}
+
+impl Default for AreaConfig {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            model: None,
+            tools: None,
+            max_agents: None,
+            idle_timeout_seconds: DEFAULT_IDLE_TIMEOUT_SECONDS,
+        }
+    }
 }
 
 impl HostConfig {

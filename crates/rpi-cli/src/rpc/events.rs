@@ -27,7 +27,7 @@ pub(crate) fn encode(
     else {
         return serde_json::to_vec(&project(event));
     };
-    let (index, delta, partial) = match assistant_message_event.as_ref() {
+    let (index, delta, partial, output_tokens) = match assistant_message_event.as_ref() {
         AssistantMessageEvent::TextDelta {
             content_index,
             delta,
@@ -42,7 +42,14 @@ pub(crate) fn encode(
             content_index,
             delta,
             partial,
-        } => (content_index, delta, partial),
+        } => (
+            content_index,
+            delta,
+            partial,
+            u64::try_from(partial.usage.output)
+                .ok()
+                .filter(|tokens| *tokens > 0),
+        ),
         _ => return serde_json::to_vec(&project(event)),
     };
     if mode == crate::args::RpcMessageUpdates::CompactDeltas {
@@ -67,6 +74,9 @@ pub(crate) fn encode(
             "contentIndex": index,
             "delta": delta,
         });
+        if let Some(tokens) = output_tokens {
+            value["outputTokens"] = serde_json::json!(tokens);
+        }
         if let Some(id) = message_id {
             value["messageId"] = serde_json::json!(id);
         }
@@ -101,6 +111,10 @@ pub(crate) fn encode(
     out.extend_from_slice(&index);
     out.extend_from_slice(br#", "delta":"#);
     out.extend_from_slice(&delta);
+    if let Some(tokens) = output_tokens {
+        out.extend_from_slice(br#", "outputTokens":"#);
+        out.extend_from_slice(&serde_json::to_vec(&tokens)?);
+    }
     if let Some(id) = message_id {
         out.extend_from_slice(br#","messageId":"#);
         out.extend_from_slice(&serde_json::to_vec(id)?);

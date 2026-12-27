@@ -24,6 +24,7 @@ pub struct ExecutionToolContext {
     env: Arc<dyn ExecutionEnv>,
     mutating_env: Option<Arc<dyn MutatingEnv>>,
     file_io: Option<Arc<FileIORouter>>,
+    pub(super) bash_labels: bool,
 }
 
 impl ExecutionToolContext {
@@ -36,7 +37,15 @@ impl ExecutionToolContext {
             env,
             mutating_env,
             file_io: None,
+            bash_labels: true,
         }
+    }
+
+    /// Advertise the optional Bash command label only when a UI will show it.
+    /// Existing calls that supply a label remain valid in either mode.
+    pub fn with_bash_labels(mut self, enabled: bool) -> Self {
+        self.bash_labels = enabled;
+        self
     }
 
     /// Attach optional neutral text delegation. The shared router starts local;

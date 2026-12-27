@@ -140,8 +140,14 @@ impl AgentTool for DirectBinding {
     fn namespace(&self) -> Option<&rpi_agent::agent_tool::ToolNamespace> {
         self.inner.namespace()
     }
+    fn reaches_tools(&self) -> Option<&rpi_agent::agent_tool::ToolReachability> {
+        self.inner.reaches_tools()
+    }
     fn preparation_owner(&self) -> Option<u64> {
         self.inner.preparation_owner()
+    }
+    fn renderer(&self) -> Option<&rpi_agent::presentation::ToolRenderer> {
+        self.inner.renderer()
     }
     fn prompt_snippet(&self) -> Option<&str> {
         self.inner.prompt_snippet()

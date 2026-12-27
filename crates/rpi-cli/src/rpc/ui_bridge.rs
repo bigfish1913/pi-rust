@@ -2,7 +2,7 @@
 
 mod completion;
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rpi_extensions::{EditorTextMailbox, EditorTextMode, ExtensionStatusMailbox};
@@ -20,6 +20,7 @@ const COMMANDS: u8 = 8;
 pub(crate) struct CommandChanges {
     snapshot: Option<std::sync::Weak<rpi_extensions::RegistrySnapshot>>,
     revision: (u64, u64),
+    reloads: u64,
 }
 impl CommandChanges {
     pub(crate) fn changed(
@@ -30,13 +31,17 @@ impl CommandChanges {
         if ui.subscriptions.load(Ordering::Acquire) & COMMANDS == 0 {
             return false;
         }
+        let reloads = ui.reloads.load(Ordering::Acquire);
+        let reloaded = std::mem::replace(&mut self.reloads, reloads) != reloads;
         let current = cell.and_then(|cell| cell.lock().ok()?.snapshot_arc());
         let Some(snapshot) = current else {
-            return self.snapshot.take().is_some();
+            return self.snapshot.take().is_some() || reloaded;
         };
         let revision = snapshot.live_command_revision();
         let weak = Arc::downgrade(&snapshot);
-        if self.snapshot.as_ref().is_some_and(|old| old.ptr_eq(&weak)) && self.revision == revision
+        if !reloaded
+            && self.snapshot.as_ref().is_some_and(|old| old.ptr_eq(&weak))
+            && self.revision == revision
         {
             return false;
         }
@@ -63,6 +68,7 @@ pub(crate) struct ExtensionUi {
     started: std::time::Instant,
     editor: EditorTextMailbox,
     subscriptions: AtomicU8,
+    reloads: AtomicU64,
     paths: OnceLock<rpi_tui::FilePathAutocompleteProvider>,
     prompt: Mutex<Option<Arc<rpi_extensions::RegistrySnapshot>>>,
 }
@@ -74,9 +80,18 @@ impl ExtensionUi {
             started: std::time::Instant::now(),
             editor,
             subscriptions: AtomicU8::new(0),
+            reloads: AtomicU64::new(0),
             paths: OnceLock::new(),
             prompt: Mutex::new(None),
         }
+    }
+
+    /// Report a command change once a reload has settled. Without plugins there
+    /// is no registry snapshot to compare, so a skills-only reload would go
+    /// unreported. With plugins, the registry is swapped before skills and
+    /// prompts are installed, so the first change can precede them.
+    pub(crate) fn reload_finished(&self) {
+        self.reloads.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn configure(
@@ -87,11 +102,12 @@ impl ExtensionUi {
     ) -> Value {
         let status = request["status"] == true;
         let draft = request["draft"] == true;
+        let command_changes = request["commandChanges"] == true;
         self.subscriptions.store(
             (u8::from(status) * STATUS)
                 | (u8::from(draft) * DRAFT)
                 | (u8::from(owned && request["workspace"] == true) * WORKSPACE)
-                | (u8::from(owned && request["commandChanges"] == true) * COMMANDS),
+                | (u8::from(command_changes) * COMMANDS),
             Ordering::Release,
         );
         if !draft {
@@ -106,7 +122,7 @@ impl ExtensionUi {
             .flat_map(|s| s.shortcuts())
             .map(|s| s.key.as_str())
             .collect::<Vec<_>>();
-        json!({"status":status,"draft":draft,"shortcuts":shortcuts,"markdown":owned && snapshot.is_some_and(|s| !s.renderers_of(rpi_extensions::RegisteredRendererKind::Markdown).is_empty())})
+        json!({"status":status,"draft":draft,"commandChanges":command_changes,"shortcuts":shortcuts,"markdown":owned && snapshot.is_some_and(|s| !s.renderers_of(rpi_extensions::RegisteredRendererKind::Markdown).is_empty())})
     }
 
     pub(crate) fn workspace_enabled(&self) -> bool {
@@ -387,9 +403,13 @@ mod tests {
         let mut changes = CommandChanges::default();
         let request = json!({"commandChanges":true});
         assert!(!changes.changed(&ui, Some(&cell)));
-        ui.configure(&request, None, false);
+        // Neither a local shell nor any other owned surface is required.
+        let configured = ui.configure(&request, None, false);
+        assert_eq!(configured["commandChanges"], true);
+        assert!(changes.changed(&ui, Some(&cell)));
         assert!(!changes.changed(&ui, Some(&cell)));
-        ui.configure(&request, None, true);
+        // A finished reload counts even when the registry is unchanged.
+        ui.reload_finished();
         assert!(changes.changed(&ui, Some(&cell)));
         assert!(!changes.changed(&ui, Some(&cell)));
         *cell.lock().unwrap() = session();

@@ -371,7 +371,7 @@ async fn run_loop(
             if !tool_calls.is_empty() {
                 let batch = if matches!(message.stop_reason, StopReason::Length) {
                     // Truncate-fail invariant: Length → fail ALL without executing.
-                    fail_tool_calls_from_truncated_message(&tool_calls, emit).await?
+                    fail_tool_calls_from_truncated_message(&tool_calls, config, emit).await?
                 } else {
                     execute_tool_calls(current_context, &message, &tool_calls, config, emit).await?
                 };
@@ -738,20 +738,30 @@ async fn stream_assistant_response(
     diagnostics.llm_messages = llm_messages.len();
 
     let context_build_started = diagnostics.enabled.then(Instant::now);
+    let tools: Vec<_> = context
+        .tools
+        .iter()
+        .filter(|t| t.is_current() && !t.codemode_only() && !t.hidden())
+        .map(|t| t.schema().clone())
+        .collect();
     let mut llm_context = rpi_ai::types::Context {
-        system_prompt: if context.system_prompt.is_empty() {
-            None
-        } else {
-            Some(context.system_prompt.clone())
-        },
+        system_prompt: emit
+            .project_tool_prompt(&tools)
+            .or_else(|| (!context.system_prompt.is_empty()).then(|| context.system_prompt.clone())),
         messages: llm_messages,
-        tools: context
-            .tools
-            .iter()
-            .filter(|t| t.is_current() && !t.codemode_only() && !t.hidden())
-            .map(|t| t.schema().clone())
-            .collect(),
+        tools,
     };
+    if let Some(hooks) = config
+        .provider_hooks
+        .as_ref()
+        .filter(|h| h.has_execution_hook("prepare_loadout"))
+    {
+        if let Some(project) =
+            emit.project_tool_declarations(&context.tools, &mut llm_context.tools, hooks)
+        {
+            project.await;
+        }
+    }
     if let Some(started) = context_build_started {
         diagnostics.context_build_ns = AssistantRequestDiagnostics::elapsed_ns(started);
     }
@@ -852,46 +862,10 @@ async fn stream_assistant_response(
                 }
             }
             AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. } => {
-                let final_message = response.result().await.map_err(|_| {
-                    AgentError::Provider(
-                        "assistant-message event stream ended without a terminal event".into(),
-                    )
-                })?;
-                let am = AgentMessage::Assistant(Box::new(final_message.clone()));
-                if added_partial {
-                    if let Some(last) = context.messages.last_mut() {
-                        *last = am.clone();
-                    }
-                } else {
-                    context.messages.push(am.clone());
-                    diagnostics
-                        .emit_agent_event(
-                            emit,
-                            AgentEvent::MessageStart {
-                                message_id: None,
-                                message: am.clone(),
-                            },
-                        )
-                        .await;
-                }
-                if let Some(hooks) = &config.provider_hooks {
-                    hooks
-                        .after_response_async(&config.model, &final_message)
-                        .await;
-                }
-                diagnostics
-                    .emit_agent_event(
-                        emit,
-                        AgentEvent::MessageEnd {
-                            message_id: None,
-                            message: am,
-                        },
-                    )
-                    .await;
                 if let Some(started) = event_started {
                     diagnostics.fold_ns += AssistantRequestDiagnostics::elapsed_ns(started);
                 }
-                return Ok(final_message);
+                break;
             }
         }
         if let Some(started) = event_started {
@@ -899,24 +873,19 @@ async fn stream_assistant_response(
         }
     }
 
-    // Stream ended without a terminal event — finalize from result() (TS has the
-    // same fallback).
+    // Both terminal events and streams with only a retained result settle here.
     let final_message = response.result().await.map_err(|_| {
         AgentError::Provider("assistant-message event stream ended without a terminal event".into())
     })?;
-    let am = AgentMessage::Assistant(Box::new(final_message.clone()));
-    if added_partial {
-        if let Some(last) = context.messages.last_mut() {
-            *last = am.clone();
-        }
-    } else {
-        context.messages.push(am.clone());
+    // MessageStart and the provider callback describe the original response.
+    // Publish one edited final value to MessageEnd, history and the caller.
+    if !added_partial {
         diagnostics
             .emit_agent_event(
                 emit,
                 AgentEvent::MessageStart {
                     message_id: None,
-                    message: am.clone(),
+                    message: AgentMessage::Assistant(Box::new(final_message.clone())),
                 },
             )
             .await;
@@ -926,16 +895,25 @@ async fn stream_assistant_response(
             .after_response_async(&config.model, &final_message)
             .await;
     }
+    let mut am = AgentMessage::Assistant(Box::new(final_message));
+    crate::message_end::apply(config, &mut am).await;
+    if added_partial {
+        if let Some(last) = context.messages.last_mut() {
+            *last = am.clone();
+        }
+    } else {
+        context.messages.push(am.clone());
+    }
     diagnostics
         .emit_agent_event(
             emit,
             AgentEvent::MessageEnd {
                 message_id: None,
-                message: am,
+                message: am.clone(),
             },
         )
         .await;
-    Ok(final_message)
+    Ok(am.into_assistant().expect("final assistant role"))
 }
 
 // ----------------------------------------------------------------------------
@@ -947,6 +925,7 @@ async fn stream_assistant_response(
 /// reservations, even if one of its calls would be rejected independently.
 async fn reject_ambiguous_tool_batch(
     tool_calls: &[ToolCall],
+    config: &AgentLoopConfig,
     emit: &Arc<dyn AgentEmitter>,
 ) -> Option<ExecutedToolBatch> {
     let mut ids = std::collections::BTreeSet::new();
@@ -962,9 +941,9 @@ async fn reject_ambiguous_tool_batch(
             ),
             is_error: true,
         };
-        emit_tool_execution_end(emit, &finalized).await;
+        emit_tool_execution_end(emit, None, &finalized).await;
         let result = create_tool_result_message(call, &finalized.result, true);
-        emit_tool_result_message(emit, &result).await;
+        let result = emit_tool_result_message(emit, config, result).await;
         messages.push(result);
     }
     Some(ExecutedToolBatch {
@@ -979,9 +958,10 @@ async fn reject_ambiguous_tool_batch(
 /// but is *not* executed.
 async fn fail_tool_calls_from_truncated_message(
     tool_calls: &[ToolCall],
+    config: &AgentLoopConfig,
     emit: &Arc<dyn AgentEmitter>,
 ) -> Result<ExecutedToolBatch, AgentError> {
-    if let Some(rejected) = reject_ambiguous_tool_batch(tool_calls, emit).await {
+    if let Some(rejected) = reject_ambiguous_tool_batch(tool_calls, config, emit).await {
         return Ok(rejected);
     }
     let mut messages: Vec<ToolResultMessage> = Vec::new();
@@ -1011,7 +991,7 @@ async fn fail_tool_calls_from_truncated_message(
         )
         .await;
         let trm = create_tool_result_message(tool_call, &result, true);
-        emit_tool_result_message(emit, &trm).await;
+        let trm = emit_tool_result_message(emit, config, trm).await;
         messages.push(trm);
     }
     Ok(ExecutedToolBatch {
@@ -1034,7 +1014,7 @@ async fn execute_tool_calls(
     config: &AgentLoopConfig,
     emit: &Arc<dyn AgentEmitter>,
 ) -> Result<ExecutedToolBatch, AgentError> {
-    if let Some(rejected) = reject_ambiguous_tool_batch(tool_calls, emit).await {
+    if let Some(rejected) = reject_ambiguous_tool_batch(tool_calls, config, emit).await {
         return Ok(rejected);
     }
     let has_sequential = tool_calls.iter().any(|tc| {
@@ -1079,22 +1059,14 @@ async fn execute_tool_calls_sequential(
                 config,
             )
             .await;
-            emit_tool_execution_end(emit, &finalized).await;
+            emit_tool_execution_end(emit, Some(current_context), &finalized).await;
             let trm = create_tool_result_message(tool_call, &finalized.result, true);
-            emit_tool_result_message(emit, &trm).await;
+            let trm = emit_tool_result_message(emit, config, trm).await;
             messages.push(trm);
             finalized_calls.push(finalized);
             continue;
         }
-        emit_event(
-            emit,
-            AgentEvent::ToolExecutionStart {
-                tool_call_id: tool_call.id.clone(),
-                tool_name: tool_call.name.clone(),
-                args: tool_call.arguments.clone(),
-            },
-        )
-        .await;
+        emit_tool_execution_start(emit, current_context, tool_call).await;
 
         let finalized = run_one_tool_call(
             current_context,
@@ -1106,10 +1078,10 @@ async fn execute_tool_calls_sequential(
         )
         .await?;
 
-        emit_tool_execution_end(emit, &finalized).await;
+        emit_tool_execution_end(emit, Some(current_context), &finalized).await;
         let trm =
             create_tool_result_message(&finalized.tool_call, &finalized.result, finalized.is_error);
-        emit_tool_result_message(emit, &trm).await;
+        let trm = emit_tool_result_message(emit, config, trm).await;
         finalized_calls.push(finalized);
         messages.push(trm);
 
@@ -1162,15 +1134,7 @@ async fn execute_tool_calls_parallel(
                     run_result_hooks: true,
                 };
             }
-            emit_event(
-                emit,
-                AgentEvent::ToolExecutionStart {
-                    tool_call_id: tool_call.id.clone(),
-                    tool_name: tool_call.name.clone(),
-                    args: tool_call.arguments.clone(),
-                },
-            )
-            .await;
+            emit_tool_execution_start(emit, current_context, tool_call).await;
             prepare_tool_call(current_context, assistant_message, tool_call, config, None).await
         };
         // Preparation remains sequential, but ready peers must keep running
@@ -1200,7 +1164,7 @@ async fn execute_tool_calls_parallel(
                     }
                 };
                 drive_tool_calls_while(
-                    emit_tool_execution_end(emit, &finalized),
+                    emit_tool_execution_end(emit, Some(current_context), &finalized),
                     &mut running,
                     &mut completed,
                 )
@@ -1257,7 +1221,7 @@ async fn execute_tool_calls_parallel(
             break;
         };
         drive_tool_calls_while(
-            emit_tool_execution_end(emit, &finalized),
+            emit_tool_execution_end(emit, Some(current_context), &finalized),
             &mut running,
             &mut completed,
         )
@@ -1272,7 +1236,7 @@ async fn execute_tool_calls_parallel(
         let finalized = slot.expect("every tool call finalized");
         let trm =
             create_tool_result_message(&finalized.tool_call, &finalized.result, finalized.is_error);
-        emit_tool_result_message(emit, &trm).await;
+        let trm = emit_tool_result_message(emit, config, trm).await;
         messages.push(trm);
         finalized_calls.push(finalized);
     }
@@ -1789,6 +1753,7 @@ async fn execute_prepared_tool_call(
     let on_update: Arc<dyn Fn(crate::types::ToolResultPartial) + Send + Sync> = {
         let gate = Arc::clone(&accepting_updates);
         let update_signal = child_token.clone();
+        let binding = crate::presentation::binding(tool);
         Arc::new(move |partial: crate::types::ToolResultPartial| {
             if !gate.load(Ordering::SeqCst) || update_signal.is_cancelled() {
                 return;
@@ -1804,7 +1769,7 @@ async fn execute_prepared_tool_call(
             // awaits (it's an `Arc<dyn Fn>`, not an async). Late-update
             // suppression + ordering: update events interleave correctly because
             // they share the collector's mutex / the broadcast's channel.
-            emit_clone.try_emit(ev);
+            crate::presentation::CURRENT.sync_scope(binding.clone(), || emit_clone.try_emit(ev));
         })
     };
 
@@ -2063,10 +2028,54 @@ fn create_tool_result_message(
     }
 }
 
-/// Emit `tool_execution_end` for a finalized call.
-async fn emit_tool_execution_end(emit: &Arc<dyn AgentEmitter>, finalized: &FinalizedToolCall) {
-    emit_event(
+// Only use the immutable, effective context of this batch. In particular,
+// deferred tools are absent until a successful search has unlocked them.
+async fn emit_tool_event(
+    emit: &Arc<dyn AgentEmitter>,
+    context: Option<&AgentContext>,
+    call: &ToolCall,
+    event: AgentEvent,
+) {
+    let binding = context
+        .filter(|_| call.recorded.is_none() && invalid_tool_call_reason(call).is_none())
+        .and_then(|ctx| {
+            ctx.tools
+                .iter()
+                .find(|t| t.schema().name == call.name && !t.hidden() && !t.codemode_only())
+        })
+        .and_then(crate::presentation::binding);
+    crate::presentation::CURRENT
+        .scope(binding, emit_event(emit, event))
+        .await;
+}
+
+async fn emit_tool_execution_start(
+    emit: &Arc<dyn AgentEmitter>,
+    context: &AgentContext,
+    call: &ToolCall,
+) {
+    emit_tool_event(
         emit,
+        Some(context),
+        call,
+        AgentEvent::ToolExecutionStart {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            args: call.arguments.clone(),
+        },
+    )
+    .await;
+}
+
+async fn emit_tool_execution_end(
+    emit: &Arc<dyn AgentEmitter>,
+    context: Option<&AgentContext>,
+    finalized: &FinalizedToolCall,
+) {
+    emit_tool_event(
+        emit,
+        context,
+        &finalized.tool_call,
         AgentEvent::ToolExecutionEnd {
             tool_call_id: finalized.tool_call.id.clone(),
             tool_name: finalized.tool_call.name.clone(),
@@ -2079,8 +2088,12 @@ async fn emit_tool_execution_end(emit: &Arc<dyn AgentEmitter>, finalized: &Final
 
 /// Emit `message_start` + `message_end` for a tool-result message. Tool-result
 /// messages fire AFTER all `tool_execution_end`s, in source/ordinal order.
-async fn emit_tool_result_message(emit: &Arc<dyn AgentEmitter>, trm: &ToolResultMessage) {
-    let am = AgentMessage::ToolResult(Box::new(trm.clone()));
+async fn emit_tool_result_message(
+    emit: &Arc<dyn AgentEmitter>,
+    config: &AgentLoopConfig,
+    trm: ToolResultMessage,
+) -> ToolResultMessage {
+    let mut am = AgentMessage::ToolResult(Box::new(trm));
     emit_event(
         emit,
         AgentEvent::MessageStart {
@@ -2089,14 +2102,19 @@ async fn emit_tool_result_message(emit: &Arc<dyn AgentEmitter>, trm: &ToolResult
         },
     )
     .await;
+    crate::message_end::apply(config, &mut am).await;
     emit_event(
         emit,
         AgentEvent::MessageEnd {
             message_id: None,
-            message: am,
+            message: am.clone(),
         },
     )
     .await;
+    let AgentMessage::ToolResult(message) = am else {
+        unreachable!()
+    };
+    *message
 }
 
 /// Drain steering messages (empty vec if no hook).

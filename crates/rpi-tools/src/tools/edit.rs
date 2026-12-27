@@ -41,7 +41,8 @@ use crate::tools::tool_context::ExecutionToolContext;
 pub struct EditInput {
     /// Path to the file to edit (relative or absolute).
     pub path: String,
-    /// One or more targeted replacements.
+    /// One or more targeted replacements. Each edit matches the original file.
+    /// Edits must not overlap or nest.
     pub edits: Vec<ReplaceEditJson>,
 }
 
@@ -49,8 +50,7 @@ pub struct EditInput {
 #[derive(Debug, Clone, JsonSchema, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplaceEditJson {
-    /// Exact text for one targeted replacement. Must be unique in the original
-    /// file and must not overlap with any other edit's `oldText` in the same call.
+    /// Exact text to replace. Must be unique in the original file.
     pub old_text: String,
     /// Replacement text for this targeted edit.
     pub new_text: String,
@@ -74,13 +74,16 @@ pub struct EditTool {
 
 impl EditTool {
     fn schema() -> Tool {
-        let params = schemars::schema_for!(EditInput);
+        let params = super::coding_parameters::<EditInput>();
         Tool {
             name: "edit".to_string(),
-            description: "Edit a single file using exact text replacement. Before editing, use read to inspect the current target region and copy oldText from that output, preserving whitespace and excluding display line numbers or truncation markers. If matching fails, read the target region again and rebuild the edit from the current content before retrying. Every edits[].oldText must match a unique, non-overlapping region of the original file. Each edit is matched against the same original file snapshot, not incrementally after earlier edits. Do not include overlapping or nested edits. If two changes affect the same block or nearby lines, merge them into one edit. Choose enough surrounding lines from the read output to make each oldText occur exactly once in the entire file; do not use a repeated statement or short identifier alone. If multiple matches are reported, use their line numbers and context to expand oldText for the intended location before retrying. Use camelCase oldText/newText fields.".to_string(),
-            parameters: rpi_ai::types::Schema::new(
-                serde_json::to_value(params).unwrap_or_default(),
-            ),
+            description: "Edit a single file using exact text replacement. Every edits[].oldText \
+                          must match a unique, non-overlapping region of the original file. \
+                          If two changes affect the same block or nearby lines, merge them into \
+                          one edit instead of emitting overlapping edits. Do not include large \
+                          unchanged regions just to connect distant changes."
+                .to_string(),
+            parameters: rpi_ai::types::Schema::new(params),
             constrained_sampling: Some(ConstrainedSamplingConfig::JsonSchema {
                 strict: ConstrainedStrictness::Prefer,
             }),

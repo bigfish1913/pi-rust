@@ -31,7 +31,10 @@
 //! `RunOutcome::Suspended` (the operation stays open until `resume`). All
 //! rejections are `Result<T, HarnessError>`.
 
+mod before_settle;
 mod discovery;
+mod loadout;
+mod overflow;
 pub use discovery::{search_tool, SEARCH_NAME};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -800,10 +803,14 @@ pub struct ToolRegistrySnapshot {
     pub loadout: rpi_agent::ToolLoadout,
 }
 
+/// Render a host-generated base prompt from the current model-visible tool names.
+pub type ToolPromptGenerator = Arc<dyn Fn(&[String]) -> String + Send + Sync>;
+
 /// Shared mutable state. Cloned out (field-by-field) at the start of each
 /// operation so the loop sees a consistent snapshot; setters replace fields
 /// in place.
 struct HarnessInner {
+    tool_prompt_generator: Option<ToolPromptGenerator>,
     // The final harness owner cancels children even if weak runtime bindings
     // still retain the public session/event facades.
     child_scope: Arc<Mutex<CancellationToken>>,
@@ -905,6 +912,27 @@ impl HarnessInner {
             })
             .cloned()
             .collect()
+    }
+
+    fn tool_loadout(&self) -> (rpi_agent::ToolLoadout, Vec<String>) {
+        let names = self.effective_tool_names();
+        let registered = self.tools.iter().map(|t| Arc::clone(&t.tool)).collect();
+        let mut loadout = rpi_agent::ToolLoadout::from_tools(registered, &names);
+        let effective: Vec<_> = loadout
+            .registered
+            .iter()
+            .map(|t| &t.schema().name)
+            .filter(|name| names.contains(name))
+            .cloned()
+            .collect();
+        // Discovery removes the host search helper when it has no candidates.
+        if !loadout.registered.iter().any(|t| {
+            t.exposure() == rpi_agent::LiveToolExposure::Deferred
+                && effective.contains(&t.schema().name)
+        }) {
+            loadout.declared.retain(|t| t.tool_source() != "search");
+        }
+        (loadout, effective)
     }
 
     fn live_owners(tools: &[HarnessTool], names: &[String]) -> BTreeMap<String, u64> {
@@ -1113,6 +1141,91 @@ mod weak;
 pub use weak::WeakAgentHarness;
 
 impl AgentHarness {
+    /// Attribute an adjustment to the current leaf and open operation. The host
+    /// must recheck authorization for this session at admission under the write gate.
+    pub async fn record_plugin_usage(
+        &self,
+        usage: Usage,
+        details: JsonValue,
+        current: Box<dyn FnOnce(String) -> bool + Send>,
+    ) -> HarnessResult<RecordUsageResult> {
+        self.record_lane_usage(usage, None, Some(details), Some(current))
+            .await
+    }
+
+    async fn record_lane_usage(
+        &self,
+        usage: Usage,
+        entry_id: Option<&str>,
+        details: Option<JsonValue>,
+        plugin_guard: Option<Box<dyn FnOnce(String) -> bool + Send>>,
+    ) -> HarnessResult<RecordUsageResult> {
+        // Keep the operation association and write atomic with session swaps
+        // and operation_finished. End callbacks still hold admission, but no
+        // longer own an open durable operation to associate usage with.
+        let binding = self.session.binding_id();
+        let _gate = self.message_writes.lock().await;
+        if self.session.binding_id() != binding {
+            return Err(HarnessError::agent("usage binding changed"));
+        }
+        // Scope the !Send `std::sync::MutexGuard` before the `.await`.
+        let run_id = {
+            let inner = self.inner.lock().unwrap();
+            if inner.closed {
+                return Err(HarnessError::closed());
+            }
+            inner
+                .active_run
+                .as_ref()
+                .filter(|active| active.lane == self.lane && !active.finishing)
+                .map(|active| active.run_id.clone())
+        };
+        // Admission also covers preparation before operation_started is
+        // durable. Usage from that phase is a lane fact, not a run record.
+        let run_id = if let Some(run_id) = run_id {
+            self.session
+                .find_open_operations(&self.lane, None)
+                .await
+                .map_err(session_to_harness_err)?
+                .iter()
+                .any(|operation| operation.base.id == run_id)
+                .then_some(run_id)
+        } else {
+            None
+        };
+
+        let (cause, entry_id) = if let Some(current) = plugin_guard {
+            let leaf = self.get_leaf_id().await?;
+            if !current(self.session_id()) {
+                return Err(HarnessError::agent("plugin usage authorization expired"));
+            }
+            (UsageCause::Adjustment, leaf)
+        } else {
+            (UsageCause::Assistant, entry_id.map(str::to_owned))
+        };
+        let record = LaneRecord::Usage(UsageRecord {
+            base: RecordBase {
+                id: self.session.id_generator().next(),
+                seq: 0,
+                lane: self.lane.clone(),
+                timestamp: 0,
+            },
+            usage,
+            cause,
+            run_id,
+            entry_id,
+            attempt: None,
+            stop_reason: None,
+            tool_call_id: None,
+            details,
+        });
+        self.session
+            .append_record(record)
+            .await
+            .map_err(session_to_harness_err)?;
+        Ok(RecordUsageResult)
+    }
+
     /// Read-only startup gate for resource transitions. Application-level idle
     /// authorization remains the caller's responsibility.
     pub async fn validate_resource_transition_idle(session: &Session) -> HarnessResult<()> {
@@ -1393,6 +1506,7 @@ impl AgentHarness {
 
         let child_scope = Arc::new(Mutex::new(CancellationToken::new()));
         let inner = HarnessInner {
+            tool_prompt_generator: None,
             child_scope: child_scope.clone(),
             execution_observer: None,
             execution_scope: None,
@@ -1564,6 +1678,16 @@ impl AgentHarness {
             // A run with no resume data is the chain's origin.
             _ => (started.base.id.clone(), 0),
         }
+    }
+
+    /// Current non-secret cache preference for this session.
+    pub fn cache_retention(&self) -> rpi_ai::CacheRetention {
+        self.inner
+            .lock()
+            .unwrap()
+            .stream_options
+            .cache_retention
+            .unwrap_or_default()
     }
 
     /// The compaction budget in force for the currently active model, so a
@@ -1741,17 +1865,54 @@ impl AgentHarness {
         Ok((decision, Some(binding)))
     }
 
+    async fn edit_message_input(
+        &self,
+        message: &mut AgentMessage,
+        signal: &CancellationToken,
+    ) -> HarnessResult<Option<String>> {
+        let hooks = self.inner.lock().unwrap().provider_hooks.clone();
+        if !hooks.is_some_and(|h| h.has_execution_hook("message_end_input")) {
+            return Ok(None);
+        }
+        // Custom notices share the role `custom`. Only the payload identifies
+        // their type. Never send internal messages or other roles to editors.
+        let eligible = matches!(message, AgentMessage::User(_))
+            || crate::messages::custom_data(message).is_some_and(|data| {
+                !data.custom_type.starts_with("rpi.")
+                    && !matches!(data.custom_type.as_str(), "runBudget" | "runResume")
+            });
+        if !eligible {
+            return Ok(None);
+        }
+        let (decision, binding) = self
+            .check_bound_operation(
+                "message_end_input",
+                serde_json::json!({"message":message}),
+                signal.clone(),
+            )
+            .await?;
+        if signal.is_cancelled() {
+            return Err(HarnessError::agent("input edit cancelled"));
+        }
+        if let Some(replacement) = decision {
+            rpi_agent::message_end::edit_input(message, &replacement);
+        }
+        Ok(binding)
+    }
+
     async fn check_input(
         &self,
         mut message: AgentMessage,
         signal: &CancellationToken,
     ) -> HarnessResult<(AgentMessage, Option<String>)> {
+        let checked_binding = self.edit_message_input(&mut message, signal).await?;
         let hooks = self.inner.lock().unwrap().provider_hooks.clone();
         let Some(hooks) = hooks.filter(|h| h.has_execution_hook("before_input")) else {
-            return Ok((message, None));
+            return Ok((message, checked_binding));
         };
         if let AgentMessage::User(user) = &mut message {
-            let binding = self.session.binding_id();
+            let binding = checked_binding.unwrap_or_else(|| self.session.binding_id());
+            self.check_input_binding(Some(&binding))?;
             let session = self.session_id();
             let mut texts: Vec<&mut String> = match &mut user.content {
                 UserContent::Text(text) => vec![text],
@@ -1795,7 +1956,7 @@ impl AgentHarness {
             self.check_input_binding(Some(&binding))?;
             return Ok((message, Some(binding)));
         }
-        Ok((message, None))
+        Ok((message, checked_binding))
     }
 
     fn check_input_binding(&self, binding: Option<&str>) -> HarnessResult<()> {
@@ -2063,7 +2224,17 @@ impl AgentHarness {
     /// durably queued until a turn boundary. The returned id is reserved, so
     /// `get_entry` may return `None` until the message has been committed.
     pub async fn append_message(&self, message: AgentMessage) -> HarnessResult<String> {
+        let (message, binding) = self.check_input(message, &CancellationToken::new()).await?;
+        self.append_admitted_message(message, binding).await
+    }
+
+    async fn append_admitted_message(
+        &self,
+        message: AgentMessage,
+        binding: Option<String>,
+    ) -> HarnessResult<String> {
         let gate = self.message_writes.lock().await;
+        self.check_input_binding(binding.as_deref())?;
         let result = self.append_message_locked(message.clone()).await;
         drop(gate);
         let (id, _, appended) = match result {
@@ -2677,13 +2848,15 @@ impl AgentHarness {
     /// message. Returns `true` when the entry existed and was accepted.
     /// Mirrors the TS runtime accept step.
     pub async fn accept(&self, entry_id: &str) -> HarnessResult<bool> {
+        let binding = self.session.binding_id();
         let Some(entry) = self.get_entry(entry_id).await? else {
             return Ok(false);
         };
         let Entry::Message(me) = entry else {
             return Ok(false);
         };
-        self.append_message(me.message).await?;
+        self.append_admitted_message(me.message, Some(binding))
+            .await?;
         Ok(true)
     }
 
@@ -2996,6 +3169,7 @@ impl AgentHarness {
     /// The caller replaces the fresh default token with its admitted run token.
     fn deferred_stream_options(&self, snap: &ConfigSnapshot) -> rpi_ai::SimpleStreamOptions {
         rpi_ai::SimpleStreamOptions {
+            cache_retention: snap.stream_options.cache_retention.unwrap_or_default(),
             timeout: snap.stream_options.timeout,
             stream_idle_timeout: snap.stream_options.stream_idle_timeout,
             session_id: None,
@@ -3046,23 +3220,7 @@ impl AgentHarness {
         if inner.closed {
             return Err(HarnessError::closed());
         }
-        let names = inner.effective_tool_names();
-        let registered = inner.tools.iter().map(|t| Arc::clone(&t.tool)).collect();
-        let mut loadout = rpi_agent::ToolLoadout::from_tools(registered, &names);
-        let effective: Vec<_> = loadout
-            .registered
-            .iter()
-            .map(|t| &t.schema().name)
-            .filter(|name| names.contains(name))
-            .cloned()
-            .collect();
-        // Discovery removes the host search helper when it has no candidates.
-        if !loadout.registered.iter().any(|t| {
-            t.exposure() == rpi_agent::LiveToolExposure::Deferred
-                && effective.contains(&t.schema().name)
-        }) {
-            loadout.declared.retain(|t| t.tool_source() != "search");
-        }
+        let (loadout, effective) = inner.tool_loadout();
         Ok(ToolRegistrySnapshot {
             revision: inner.tool_revision.to_string(),
             tools: inner.tools.clone(),
@@ -3243,6 +3401,25 @@ impl AgentHarness {
         Ok(())
     }
 
+    /// Install the CLI's generated prompt renderer before the first run.
+    pub fn set_tool_prompt_generator(
+        &self,
+        generator: Option<ToolPromptGenerator>,
+    ) -> HarnessResult<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        if inner.exact_resources {
+            return Err(HarnessError::io("exact resources are restart-required"));
+        }
+        inner.live_prompts = generator.is_some();
+        let previous = std::mem::replace(&mut inner.tool_prompt_generator, generator);
+        drop(inner);
+        drop(previous);
+        Ok(())
+    }
+
     /// Opt into rendering plugin hints only with a host-generated base prompt.
     pub fn enable_live_prompts(&self, enabled: bool) {
         self.inner.lock().unwrap().live_prompts = enabled;
@@ -3288,6 +3465,29 @@ impl AgentHarness {
         live_prompts: bool,
         continue_live_selections: &[LiveSelectionContinuation],
     ) -> HarnessResult<()> {
+        self.install_tool_prompt(
+            tools,
+            active_names,
+            system_prompt,
+            live_prompts,
+            continue_live_selections,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Replace tool selection, generated prompt and optional resources together on reload.
+    pub async fn install_tool_prompt(
+        &self,
+        tools: Vec<HarnessTool>,
+        active_names: Option<Vec<String>>,
+        system_prompt: Option<String>,
+        live_prompts: bool,
+        continue_live_selections: &[LiveSelectionContinuation],
+        generator: Option<ToolPromptGenerator>,
+        resources: Option<AgentHarnessResources>,
+    ) -> HarnessResult<()> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err(HarnessError::closed());
@@ -3312,7 +3512,12 @@ impl AgentHarness {
         }
         inner.system_prompt = system_prompt;
         inner.live_prompts = live_prompts;
+        if let Some(resources) = resources {
+            inner.resources = resources;
+        }
+        let previous = std::mem::replace(&mut inner.tool_prompt_generator, generator);
         drop(inner);
+        drop(previous);
         drop(retired);
         Ok(())
     }
@@ -3627,7 +3832,29 @@ impl AgentHarness {
         if inner.closed {
             return Err(HarnessError::closed());
         }
-        Ok(inner.live_prompt())
+        let Some(generate) = inner
+            .tool_prompt_generator
+            .clone()
+            .filter(|_| inner.live_prompts)
+        else {
+            return Ok(inner.live_prompt());
+        };
+        let (loadout, _) = inner.tool_loadout();
+        let tools = inner.tools.clone();
+        drop(inner);
+        let names: Vec<_> = loadout
+            .declared
+            .iter()
+            .map(|t| t.schema().name.clone())
+            .collect();
+        let mut base = generate(&names);
+        discovery::append_prompt(
+            &mut base,
+            tools
+                .iter()
+                .filter(|t| names.contains(&t.tool.schema().name)),
+        );
+        Ok(Some(base))
     }
 
     // ---- B5d: reload mutation setters -------------------------------------
@@ -3659,6 +3886,9 @@ impl AgentHarness {
         }
         inner.system_prompt = prompt;
         inner.live_prompts = false;
+        let previous = inner.tool_prompt_generator.take();
+        drop(inner);
+        drop(previous);
         Ok(())
     }
 
@@ -4917,6 +5147,7 @@ impl AgentHarness {
             thinking_level: inner.model.clamp_thinking_level(inner.thinking_level),
             active_tool_names: inner.effective_tool_names(),
             live_prompts: inner.live_prompts,
+            tool_prompt_generator: inner.tool_prompt_generator.clone(),
             tools: inner.tools.clone(),
             system_prompt: inner.system_prompt.clone(),
             client_prompt_append: inner.client_prompt_append.clone(),
@@ -5977,6 +6208,7 @@ impl AgentHarness {
             return Ok(RunResult { run_id, outcome });
         }
 
+        let compacted_this_run = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Pre-run compaction evaluation. Build the same context that the run
         // will use, but retain it when no compaction is needed. The old path
         // loaded and projected the complete branch here and then rebuilt it
@@ -5991,7 +6223,12 @@ impl AgentHarness {
                 let path = self.branch_path_oldest_first(None).await?;
                 build_session_context(&path, &build_opts)
             };
-            let ctx_tokens = estimate_usage(&ctx.messages).tokens;
+            let ctx_tokens = if ctx.usage_invalidated {
+                crate::compaction::tokens::estimate_stored_context(&ctx.messages)
+            } else {
+                estimate_usage(&ctx.messages)
+            }
+            .tokens;
             let window = snap.model.context_window as i64;
             if !should_compact(ctx_tokens, window, &snap.compaction) {
                 if build_opts.entry_transforms.is_empty() && build_opts.entry_projectors.is_empty()
@@ -6048,6 +6285,7 @@ impl AgentHarness {
                                     )
                                     .await?;
                                 compaction_applied = true;
+                                compacted_this_run.store(true, Ordering::Release);
                             }
                             Err(e) => {
                                 let mut outcome = HarnessRunOutcome::Failed {
@@ -6130,7 +6368,7 @@ impl AgentHarness {
         // nothing bounds — one observed session ran 112 turns / 867s in a single
         // run (`docs/debugging/llm-repetition-forensics.md` §二). Upstream has no such
         // ceiling either, so this is **off unless** `RPI_MAX_TURNS_PER_RUN=<n>`
-        // asks for it; when off the hook stays `None` and the loop is unchanged.
+        // asks for it. StopRound remains available with the ceiling off.
         let run_budget = Arc::new(Mutex::new(match self.max_turns {
             Some(limit) => crate::run_budget::RunBudget::new(limit),
             None => crate::run_budget::RunBudget::from_env(),
@@ -6140,39 +6378,29 @@ impl AgentHarness {
         // being true ends the run at the turn boundary.
         //
         let stop_round_flag = Arc::clone(&self.stop_round);
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let budget_enabled = run_budget.lock().unwrap().is_enabled();
-        let should_stop_after_turn: Option<rpi_agent::ShouldStopAfterTurn> = if budget_enabled {
-            let budget = Arc::clone(&run_budget);
+        let should_stop_after_turn: Option<rpi_agent::ShouldStopAfterTurn> = {
+            let budget = run_budget.clone();
+            let stopped = stopped.clone();
             Some(Arc::new(
                 move |_ctx: ShouldStopAfterTurnContext<'_>| -> BoxFuture<'static, bool> {
-                    let budget = Arc::clone(&budget);
-                    let flag = Arc::clone(&stop_round_flag);
-                    Box::pin(async move {
-                        // The user's "stop after this round" wins and is
-                        // **one-shot**: consume the flag, or the next prompt
-                        // would stop immediately too.
-                        let requested = flag.swap(false, std::sync::atomic::Ordering::SeqCst);
-                        requested || budget.lock().unwrap().observe_turn().is_some()
-                    })
-                },
-            ))
-        } else {
-            // No turn ceiling, but the hook must still exist — without it
-            // `StopRound` has nowhere to take effect.
-            Some(Arc::new(
-                move |_ctx: ShouldStopAfterTurnContext<'_>| -> BoxFuture<'static, bool> {
-                    let flag = Arc::clone(&stop_round_flag);
-                    Box::pin(async move { flag.swap(false, std::sync::atomic::Ordering::SeqCst) })
+                    let requested = stop_round_flag.swap(false, Ordering::SeqCst);
+                    let stop = requested
+                        || (budget_enabled && budget.lock().unwrap().observe_turn().is_some());
+                    stopped.store(stop, Ordering::SeqCst);
+                    Box::pin(async move { stop })
                 },
             ))
         };
 
         let retry_policy = snap.retry.clone();
         let mut retry_attempt = 0u32;
+        let mut overflow_retried = false;
         // Commit-on-settle: persist an assistant message carrying tool calls as
         // soon as it is final, so the tools it calls can be recorded before they
         // run (`tool_started` requires the assistant entry to exist).
-        let settle_state = Arc::new(crate::settle::SettleState::new(
+        let mut settle_state = crate::settle::SettleState::new(
             run_id.clone(),
             retry_policy.enabled,
             retry_policy.max_retries,
@@ -6190,7 +6418,30 @@ impl AgentHarness {
                     (tool.tool.schema().name.clone(), replay)
                 })
                 .collect(),
-        ));
+        );
+        // Capture this run's resources and bindings. Discovery can change the
+        // declarations between requests, while reloads affect only later runs.
+        if let Some(generate) = snap.tool_prompt_generator.filter(|_| snap.live_prompts) {
+            let resources = snap.resources;
+            let client = snap.client_prompt_append;
+            let live: Vec<_> = snap
+                .tools
+                .into_iter()
+                .filter(|t| t.tool.live_metadata().is_some())
+                .collect();
+            settle_state.tool_prompt = Some(Arc::new(move |names| {
+                let base = generate(names);
+                let mut prompt =
+                    Self::compose_prompt(Some(&base), client.as_deref(), &resources, names);
+                discovery::append_prompt(
+                    &mut prompt,
+                    live.iter()
+                        .filter(|t| names.contains(&t.tool.schema().name)),
+                );
+                prompt
+            }));
+        }
+        let settle_state = Arc::new(settle_state);
         // A deferred poll's assistant is already history, but this fresh run
         // has not observed its MessageEnd. Seed call registrations from the
         // durable source entry, never by searching for matching text/content
@@ -6250,6 +6501,7 @@ impl AgentHarness {
             .into_iter()
             .map(|tool| {
                 Arc::new(crate::tool_execution::ToolExecutionBarrier {
+                    late_binding: None,
                     tool,
                     harness: self.clone(),
                     settle: Arc::clone(&settle_state),
@@ -6279,6 +6531,7 @@ impl AgentHarness {
                     .cloned();
                 let compaction_signal = signal.clone();
                 let compaction_run_id = run_id.clone();
+                let compacted = Arc::clone(&compacted_this_run);
                 let compaction_error = Arc::clone(&context_write_error);
                 let rejection = Arc::clone(&summary_rejection);
                 if enabled && model.context_window > 0 && provider.is_some() {
@@ -6297,6 +6550,7 @@ impl AgentHarness {
                         let compaction_run_id = compaction_run_id.clone();
                         let compaction_error = Arc::clone(&compaction_error);
                         let rejection=Arc::clone(&rejection);
+                        let compacted = Arc::clone(&compacted);
                         let context = ctx.context.clone();
                         let new_messages_len = ctx.new_messages.len();
                         Box::pin(async move {
@@ -6332,6 +6586,7 @@ impl AgentHarness {
                             // context over the threshold.
                             if harness.persist_compaction_entry(&compaction_run_id, &result, CompactionReason::Threshold).await.is_err() { return None; }
                             cut.store(new_messages_len, Ordering::Release);
+                            compacted.store(true, Ordering::Release);
                             let mut messages = Vec::with_capacity(result.retained_tail.len() + 1);
                             messages.push(create_context_compaction_summary(&result.summary, result.tokens_before, 0, result.retained_tail.len()));
                             messages.extend(result.retained_tail);
@@ -6485,6 +6740,12 @@ impl AgentHarness {
             self.clone(),
             signal.clone(),
         ));
+        let boundary_hooks = snap.provider_hooks.as_ref().filter(|hooks| {
+            !self.is_child
+                && !self.has_exact_resources()
+                && hooks.has_execution_hook("agent_before_settle")
+        });
+        let mut continuations_used = 0u32;
         let result = loop {
             // An attempt owns its history. A retry reloads the durable branch
             // below, so retaining a deep copy of these messages is unnecessary.
@@ -6493,7 +6754,7 @@ impl AgentHarness {
                 messages: std::mem::take(&mut agent_context.messages),
                 tools: agent_context.tools.clone(),
             };
-            if retry_attempt > 0 {
+            if retry_attempt > 0 || continuations_used > 0 {
                 if let Some(run) = &discovery {
                     run.restore(&mut attempt_context);
                 }
@@ -6523,6 +6784,57 @@ impl AgentHarness {
             if let Some(error) = settle_state.identity_error() {
                 return Err(HarnessError::io(error));
             }
+            if snap.compaction.enabled
+                && !from_assistant
+                && !signal.is_cancelled()
+                && !overflow_retried
+            {
+                if let Ok(messages) = &attempt_result {
+                    if let Some(AgentMessage::Assistant(assistant)) = messages.last() {
+                        let has_tool_call = assistant
+                            .content
+                            .iter()
+                            .any(|b| matches!(b, Content::ToolCall(_)));
+                        let can_recover =
+                            rpi_ai::overflow::needs_compaction(assistant, &snap.model)
+                                && !has_tool_call
+                                && (assistant.stop_reason != StopReason::Stop
+                                    || !compacted_this_run.load(Ordering::Acquire));
+                        if can_recover {
+                            let cut = post_compaction_cut
+                                .load(Ordering::Acquire)
+                                .min(messages.len());
+                            self.persist_new_messages(&messages[cut..], cut, &settle_state)
+                                .await?;
+                            settle_state
+                                .release_pending_agent_end(frame_recorder.as_ref())
+                                .await;
+                            if let Some(id) =
+                                settle_state.entry_at(messages.len().saturating_sub(1))
+                            {
+                                if self.recover_overflow(&run_id, &id, &signal).await? {
+                                    if assistant.stop_reason == StopReason::Stop {
+                                        break attempt_result;
+                                    }
+                                    overflow_retried = true;
+                                    settle_state.set_attempt(retry_attempt);
+                                    post_compaction_cut.store(0, Ordering::Release);
+                                    agent_context.messages =
+                                        if build_opts.entry_transforms.is_empty()
+                                            && build_opts.entry_projectors.is_empty()
+                                        {
+                                            self.branch_context_default().await?.messages
+                                        } else {
+                                            let path = self.branch_path_oldest_first(None).await?;
+                                            build_session_context_owned(path, &build_opts).messages
+                                        };
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let retry_error = attempt_result
                 .as_ref()
                 .ok()
@@ -6549,6 +6861,55 @@ impl AgentHarness {
                 // so retrying would run them a second time. One attempt only.
                 || from_assistant
             {
+                // A settlement continuation starts from the committed branch.
+                // Keep the attempt indices intact unless a new request will run.
+                if let (Some(hooks), Ok(messages)) = (boundary_hooks, &attempt_result) {
+                    let terminal = messages.last().and_then(AgentMessage::as_assistant);
+                    if let Some(last) = terminal.filter(|m| {
+                        matches!(
+                            m.stop_reason,
+                            StopReason::Stop | StopReason::Error | StopReason::Length
+                        ) && !m.content.iter().any(|b| matches!(b, Content::ToolCall(_)))
+                            && !signal.is_cancelled()
+                            && !stopped.load(Ordering::SeqCst)
+                            && context_write_error.lock().unwrap().is_none()
+                            && summary_rejection.lock().unwrap().is_none()
+                    }) {
+                        let cut = post_compaction_cut
+                            .load(Ordering::Acquire)
+                            .min(messages.len());
+                        self.persist_new_messages(&messages[cut..], cut, &settle_state)
+                            .await?;
+                        settle_state
+                            .release_pending_agent_end(frame_recorder.as_ref())
+                            .await;
+                        let allow_continue =
+                            !from_assistant && last.stop_reason == StopReason::Stop;
+                        let outcome = if last.stop_reason == StopReason::Error {
+                            "error"
+                        } else {
+                            "completed"
+                        };
+                        if let Some(context) = self
+                            .before_settle(
+                                &run_id,
+                                &build_opts,
+                                outcome,
+                                &signal,
+                                allow_continue,
+                                continuations_used,
+                                hooks,
+                            )
+                            .await?
+                        {
+                            continuations_used += 1;
+                            settle_state.set_attempt(retry_attempt);
+                            post_compaction_cut.store(0, Ordering::Release);
+                            agent_context.messages = context;
+                            continue;
+                        }
+                    }
+                }
                 break attempt_result;
             }
 
@@ -7032,6 +7393,7 @@ struct ConfigSnapshot {
     model: Model,
     thinking_level: ThinkingLevel,
     active_tool_names: Vec<String>,
+    tool_prompt_generator: Option<ToolPromptGenerator>,
     live_prompts: bool,
     tools: Vec<HarnessTool>,
     system_prompt: Option<String>,
@@ -7347,57 +7709,7 @@ impl AgentLane for AgentHarness {
         entry_id: Option<&str>,
         details: Option<JsonValue>,
     ) -> HarnessResult<RecordUsageResult> {
-        // Keep the operation association and write atomic with session swaps
-        // and operation_finished. End callbacks still hold admission, but no
-        // longer own an open durable operation to associate usage with.
-        let _gate = self.message_writes.lock().await;
-        // Scope the !Send `std::sync::MutexGuard` before the `.await`.
-        let run_id = {
-            let inner = self.inner.lock().unwrap();
-            if inner.closed {
-                return Err(HarnessError::closed());
-            }
-            inner
-                .active_run
-                .as_ref()
-                .filter(|active| active.lane == self.lane && !active.finishing)
-                .map(|active| active.run_id.clone())
-        };
-        // Admission also covers preparation before operation_started is
-        // durable. Usage from that phase is a lane fact, not a run record.
-        let run_id = if let Some(run_id) = run_id {
-            self.session
-                .find_open_operations(&self.lane, None)
-                .await
-                .map_err(session_to_harness_err)?
-                .iter()
-                .any(|operation| operation.base.id == run_id)
-                .then_some(run_id)
-        } else {
-            None
-        };
-
-        let record = LaneRecord::Usage(UsageRecord {
-            base: RecordBase {
-                id: self.session.id_generator().next(),
-                seq: 0,
-                lane: self.lane.clone(),
-                timestamp: 0,
-            },
-            usage,
-            cause: UsageCause::Assistant,
-            run_id,
-            entry_id: entry_id.map(|s| s.to_string()),
-            attempt: None,
-            stop_reason: None,
-            tool_call_id: None,
-            details,
-        });
-        self.session
-            .append_record(record)
-            .await
-            .map_err(session_to_harness_err)?;
-        Ok(RecordUsageResult)
+        self.record_lane_usage(usage, entry_id, details, None).await
     }
 
     async fn wait_for_idle(&self) -> HarnessResult<()> {

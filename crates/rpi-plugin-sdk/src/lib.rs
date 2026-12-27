@@ -376,6 +376,11 @@ pub struct StableToolSchema {
 pub const TOOL_OUTPUT_SCHEMA_KEY: &str = "x-rpi-output-schema";
 /// Optional unverified MCP-style boolean hints. No hint grants permission.
 pub const TOOL_ANNOTATIONS_KEY: &str = "x-rpi-annotations";
+/// Optional data-only call and result presentation for RPC clients.
+pub const TOOL_RENDERER_KEY: &str = "x-rpi-renderer";
+/// Restrict nested ToolProgram calls to an exact array of tool names or `"all"`.
+/// Older hosts may ignore this metadata. It never grants access to a tool.
+pub const TOOL_REACHES_TOOLS_KEY: &str = "x-rpi-reaches-tools";
 /// Host scheduling hint. Accepted values are `sequential` and `parallel`.
 pub const TOOL_EXECUTION_MODE_KEY: &str = "x-rpi-execution-mode";
 /// Boolean registration preference, independent of tool exposure and grants.
@@ -1372,6 +1377,18 @@ pub enum RuntimeActionId {
     /// Read the current main session context estimate, window and compaction
     /// settings. Accepts `{}`. No messages, credentials or control handles.
     GetContextUsage = 35,
+    /// Declare a connecting namespace for this plugin registration.
+    RegisterPendingNamespace = 36,
+    /// Settle a namespace with its name, generation and ready or failed status.
+    SettlePendingNamespace = 37,
+    /// List connecting namespaces owned by this registration.
+    GetPendingNamespaces = 38,
+    /// Append a user-granted plugin usage adjustment. Host supplies identity.
+    AppendUsage = 39,
+    /// Read the effective non-secret session settings. Takes an empty object.
+    GetSettings = 40,
+    /// Read the active model and protocol capabilities. Takes an empty object.
+    GetCapabilities = 41,
 }
 
 /// Error returned when a plugin passes a numeric runtime-action id that this
@@ -1427,6 +1444,12 @@ impl TryFrom<u32> for RuntimeActionId {
             33 => Ok(Self::IndependentRun),
             34 => Ok(Self::UiNotify),
             35 => Ok(Self::GetContextUsage),
+            36 => Ok(Self::RegisterPendingNamespace),
+            37 => Ok(Self::SettlePendingNamespace),
+            38 => Ok(Self::GetPendingNamespaces),
+            39 => Ok(Self::AppendUsage),
+            40 => Ok(Self::GetSettings),
+            41 => Ok(Self::GetCapabilities),
             other => Err(UnknownRuntimeActionId(other)),
         }
     }
@@ -1475,6 +1498,12 @@ impl RuntimeActionId {
         Self::IndependentRun,
         Self::UiNotify,
         Self::GetContextUsage,
+        Self::RegisterPendingNamespace,
+        Self::SettlePendingNamespace,
+        Self::GetPendingNamespaces,
+        Self::AppendUsage,
+        Self::GetSettings,
+        Self::GetCapabilities,
     ];
 
     /// The highest defined action id.
@@ -1494,6 +1523,79 @@ impl RuntimeActionId {
         }
         max
     };
+}
+
+/// Read the current session settings projection. Older hosts return status 2.
+#[cfg(feature = "json")]
+pub fn get_settings(api: &PluginApi) -> Result<serde_json::Value, i32> {
+    let (rc, text) = call_action!(api, RuntimeActionId::GetSettings, "{}");
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+/// Read protocol and live registration metadata without credentials or endpoints.
+#[cfg(feature = "json")]
+pub fn get_capabilities(api: &PluginApi) -> Result<serde_json::Value, i32> {
+    let (rc, text) = call_action!(api, RuntimeActionId::GetCapabilities, "{}");
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+
+/// A provider-independent usage adjustment. The host supplies identity and branch fields.
+#[cfg(feature = "json")]
+#[derive(Clone, Copy, Debug)]
+pub struct UsageRecord<'a> {
+    pub kind: &'a str,
+    pub usage: &'a serde_json::Value,
+    pub provider: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub note: Option<&'a str>,
+}
+
+#[cfg(feature = "json")]
+impl UsageRecord<'_> {
+    /// Submit once. Do not automatically retry an uncertain write.
+    pub fn append(&self, api: &PluginApi) -> Result<serde_json::Value, i32> {
+        append_usage(
+            api,
+            self.usage,
+            self.kind,
+            self.provider,
+            self.model,
+            self.note,
+        )
+    }
+}
+
+/// Submit a separate usage adjustment. Status 2 means the host lacks action 39.
+/// Never retry a write whose outcome is uncertain.
+#[cfg(feature = "json")]
+pub fn append_usage(
+    api: &PluginApi,
+    usage: &serde_json::Value,
+    kind: &str,
+    provider: Option<&str>,
+    model: Option<&str>,
+    note: Option<&str>,
+) -> Result<serde_json::Value, i32> {
+    let mut payload = serde_json::json!({"usage": usage, "kind": kind});
+    if let Some(value) = provider {
+        payload["provider"] = serde_json::Value::String(value.into());
+    }
+    if let Some(value) = model {
+        payload["model"] = serde_json::Value::String(value.into());
+    }
+    if let Some(value) = note {
+        payload["note"] = serde_json::Value::String(value.into());
+    }
+    let (rc, text) = call_action!(api, RuntimeActionId::AppendUsage, &payload.to_string());
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
 }
 
 impl From<RuntimeActionId> for u32 {
@@ -2308,9 +2410,10 @@ pub struct PluginApi {
 unsafe impl Send for PluginApi {}
 unsafe impl Sync for PluginApi {}
 
-/// Register during plugin initialization. `before_input`, `before_tool_call`,
-/// `before_user_bash`, `before_session_switch`, `before_session_fork`,
-/// `before_session_tree`, `before_compact` and `before_provider_request` receive
+/// Register during plugin initialization. `before_input`, `message_end_input`,
+/// `before_tool_call`, `before_user_bash`, `before_session_switch`,
+/// `before_session_fork`, `before_session_tree`, `before_compact` and
+/// `before_provider_request` receive
 /// an object with `kind`, `sessionId` and operation fields. Return `{}` or
 /// `{"action":"continue"}`, `{"action":"block","reason":"..."}`, or
 /// `{"action":"replace","value":...}` for input text and tool arguments.
@@ -2353,6 +2456,58 @@ pub fn register_prepare_arguments(
     register_execution_hook(api, "prepare_arguments", handler, data)
 }
 
+/// Select pending namespaces to await from this registration's prepared input.
+/// Return a replacement of `"all"` or namespace names, aliases or qualified names. This callback
+/// never grants access to a tool. Requires a separate discovery policy.
+pub fn register_reaches_tools(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "reaches_tools", handler, data)
+}
+
+/// Register a provider declaration callback. The host binds this callback to
+/// the granted tool and ignores changes outside the original declarations.
+pub fn register_prepare_loadout(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "prepare_loadout", handler, data)
+}
+
+/// Register an editor for unsigned generated assistant and tool-result text.
+/// Requires plugin-generated-edits.json on hosts supporting scoped edits.
+pub fn register_message_end(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "message_end_edit", handler, data)
+}
+
+/// Register an opted-in editor for new user and custom input messages.
+/// The host invokes it once before durable admission when the plugin is named
+/// by `plugin-input-edits.json`.
+pub fn register_message_end_input(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "message_end_input", handler, data)
+}
+
+/// Register a settlement boundary callback. Requires a separate user grant.
+/// Return a replacement object containing `entries` and/or `continue`.
+pub fn register_agent_before_settle(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "agent_before_settle", handler, data)
+}
+
 /// Register one user-granted error/usage transformer. Only fields authorized by
 /// `plugin-tool-outcomes.json` appear in `value` and may be replaced. Legacy
 /// tool-result observers and transformations receive no new authority.
@@ -2362,6 +2517,59 @@ pub fn register_tool_outcome(
     data: *mut c_void,
 ) -> i32 {
     register_execution_hook(api, "tool_outcome", handler, data)
+}
+
+/// Declare a namespace whose tools are still connecting. The declaration is
+/// owned by this plugin registration and disappears on reload.
+#[cfg(feature = "json")]
+pub fn register_pending_namespace(
+    api: &PluginApi,
+    namespace: &serde_json::Value,
+) -> Result<serde_json::Value, i32> {
+    let payload = serde_json::json!({"namespace":namespace});
+    let (rc, text) = call_action!(
+        api,
+        RuntimeActionId::RegisterPendingNamespace,
+        &payload.to_string()
+    );
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+
+/// Mark a pending namespace ready or failed.
+#[cfg(feature = "json")]
+pub fn settle_pending_namespace(
+    api: &PluginApi,
+    name: &str,
+    generation: u64,
+    status: &str,
+    error: Option<&str>,
+) -> Result<serde_json::Value, i32> {
+    let mut payload = serde_json::json!({"name":name,"generation":generation,"status":status});
+    if let Some(error) = error {
+        payload["error"] = serde_json::Value::String(error.into());
+    }
+    let (rc, text) = call_action!(
+        api,
+        RuntimeActionId::SettlePendingNamespace,
+        &payload.to_string()
+    );
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+
+/// Read pending namespaces for this plugin registration.
+#[cfg(feature = "json")]
+pub fn get_pending_namespaces(api: &PluginApi) -> Result<serde_json::Value, i32> {
+    let (rc, text) = call_action!(api, RuntimeActionId::GetPendingNamespaces, "{}");
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
 }
 
 /// Supply request-local system text from a named context source. The callback
@@ -2597,7 +2805,7 @@ pub fn update_tool_live(api: &PluginApi, token: i32, schema: LiveToolSchema<'_>)
 /// Publish an atomic delta. Each definition contains `name`, `description`,
 /// `parameters` (an object), and optional `defaultActive` (true), `exposure`
 /// (`direct`, `model-only`, `deferred`, `codemode` or `hidden`), `executionMode`,
-/// `promptSnippet`, `promptGuidelines`, `namespace`,
+/// `promptSnippet`, `promptGuidelines`, `namespace`, `renderer`,
 /// `outputSchema`, `annotations` and `constrainedSampling`. All new
 /// entries share these callbacks. Only the supplied tokens are retired. Use an
 /// empty `remove` for bulk registration, or empty definitions for withdrawal.
@@ -3317,6 +3525,12 @@ mod tests {
             RuntimeActionId::IndependentRun,
             RuntimeActionId::UiNotify,
             RuntimeActionId::GetContextUsage,
+            RuntimeActionId::RegisterPendingNamespace,
+            RuntimeActionId::SettlePendingNamespace,
+            RuntimeActionId::GetPendingNamespaces,
+            RuntimeActionId::AppendUsage,
+            RuntimeActionId::GetSettings,
+            RuntimeActionId::GetCapabilities,
         ];
 
         // Stable wire ids must not depend on which proposal was merged first.
@@ -3346,7 +3560,17 @@ mod tests {
         assert_eq!(u32::from(RuntimeActionId::IndependentRun), 33);
         assert_eq!(u32::from(RuntimeActionId::UiNotify), 34);
         assert_eq!(u32::from(RuntimeActionId::GetContextUsage), 35);
-        assert_eq!(RuntimeActionId::MAX, 35);
+        assert_eq!(u32::from(RuntimeActionId::RegisterPendingNamespace), 36);
+        assert_eq!(u32::from(RuntimeActionId::SettlePendingNamespace), 37);
+        assert_eq!(u32::from(RuntimeActionId::GetPendingNamespaces), 38);
+        assert_eq!(
+            RuntimeActionId::try_from(42),
+            Err(UnknownRuntimeActionId(42))
+        );
+        assert_eq!(u32::from(RuntimeActionId::GetSettings), 40);
+        assert_eq!(u32::from(RuntimeActionId::GetCapabilities), 41);
+        assert_eq!(u32::from(RuntimeActionId::AppendUsage), 39);
+        assert_eq!(RuntimeActionId::MAX, 41);
         // One past the highest defined id is rejected (nothing is silently
         // accepted), and so is the u32 ceiling.
         let one_past_last = RuntimeActionId::MAX + 1;
@@ -3357,6 +3581,31 @@ mod tests {
         assert_eq!(
             RuntimeActionId::try_from(u32::MAX),
             Err(UnknownRuntimeActionId(u32::MAX))
+        );
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn cache_queries_preserve_old_host_unsupported_status() {
+        extern "C" fn old_host(_: u32, _: StbStringRef, _: *mut StbString, _: *mut c_void) -> i32 {
+            2
+        }
+        let mut api = entrypoint_test_api();
+        api.runtime_action = old_host;
+        assert_eq!(
+            register_pending_namespace(&api, &serde_json::json!({"name":"docs"})),
+            Err(2)
+        );
+        assert_eq!(
+            settle_pending_namespace(&api, "docs", 1, "ready", None),
+            Err(2)
+        );
+        assert_eq!(get_pending_namespaces(&api), Err(2));
+        assert_eq!(get_settings(&api), Err(2));
+        assert_eq!(get_capabilities(&api), Err(2));
+        assert_eq!(
+            append_usage(&api, &serde_json::json!({}), "meter", None, None, None),
+            Err(2)
         );
     }
 

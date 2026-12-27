@@ -248,7 +248,7 @@ pub(crate) fn resolve_with_factories(
     // provider id. A key belonging to `anthropic` must never make an unrelated
     // gateway available or become that gateway's provider default.
     apply_manifest_defaults(&mut models_cfg, &factories.manifests);
-    let compat_warnings = config::model_compat_warnings(&models_cfg);
+    let mut compat_warnings = config::model_compat_warnings(&models_cfg);
     let canonical_cli_provider = cli_provider
         .map(|requested| canonicalize_cli_provider(requested, &models_cfg))
         .transpose()?;
@@ -725,6 +725,18 @@ pub(crate) fn resolve_with_factories(
             .cmp(&b.provider.to_ascii_lowercase())
             .then_with(|| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()))
     });
+    // Explicit capabilities can promote even the default medium request to max.
+    // Surface the fallback without changing what a provider declares it accepts.
+    if model.reasoning && model.supported_thinking_levels.is_some() {
+        let effective = model.clamp_thinking_level(thinking_level);
+        if effective != thinking_level {
+            compat_warnings.push(format!(
+                "supportedThinkingLevels for the selected model excludes '{}', using '{}' instead",
+                thinking_level.as_str(),
+                effective.as_str(),
+            ));
+        }
+    }
     let resolved = ResolvedModel {
         provider,
         model,
@@ -803,17 +815,15 @@ fn build_runtime(
 /// Credential-free descriptors for the selected provider. Authentication was
 /// already checked before the common factory created its execution binding.
 pub fn available_catalog(resolved: &ResolvedModel) -> Vec<Model> {
-    let selected_api = &resolved.model.api;
     let selected_provider = &resolved.model.provider;
     let mut seen = std::collections::HashSet::new();
     resolved
         .provider
         .models()
         .iter()
-        // A provider snapshot is expected to be homogeneous, but extension
-        // and gateway providers can expose a broader catalog. The selector
-        // must only offer models the current lane can actually route to.
-        .filter(|m| m.api == *selected_api && m.provider == *selected_provider)
+        // One provider id may route models across multiple wire APIs; the
+        // selected runtime already holds only authenticated routes.
+        .filter(|m| m.provider == *selected_provider)
         .filter(|m| seen.insert((m.api.clone(), m.provider.clone(), m.id.clone())))
         .cloned()
         .collect()
@@ -870,7 +880,7 @@ fn apply_manifest_defaults(
             let first = manifest.models.first();
             let config = serde_json::from_value(serde_json::json!({
                 "api": first.map(|model| model.api.as_str()),
-                "baseUrl": first.map(|model| model.base_url.as_str()), "models":[]
+                "models":[]
             }))
             .expect("provider config defaults");
             models_cfg.providers.insert(manifest.id.clone(), config);
@@ -879,12 +889,21 @@ fn apply_manifest_defaults(
             manifest.models.first(),
             models_cfg.providers.get_mut(&manifest.id),
         ) {
-            config
+            let api = config
                 .api
                 .get_or_insert_with(|| default.api.as_str().to_string());
-            config
-                .base_url
-                .get_or_insert_with(|| default.base_url.clone());
+            // A package endpoint is a default for user-defined models only.
+            // Storing it on the provider would redirect every declared route.
+            if config.base_url.is_none() {
+                let route = manifest
+                    .models
+                    .iter()
+                    .find(|model| model.api.as_str() == api)
+                    .unwrap_or(default);
+                for model in &mut config.models {
+                    model.base_url.get_or_insert_with(|| route.base_url.clone());
+                }
+            }
         }
     }
 }
@@ -1004,7 +1023,14 @@ fn resolve_anthropic_credentials_with(
 ) -> AnthropicCredentials {
     let mut provider_ids = vec![DEFAULT_PROVIDER_ID.to_string()];
     for (provider_id, provider_cfg) in &cfg.providers {
-        if config::provider_is_anthropic_compatible(provider_cfg)
+        let has_anthropic_route = manifests.iter().any(|manifest| {
+            manifest.id == *provider_id
+                && manifest
+                    .models
+                    .iter()
+                    .any(|model| model.api == rpi_ai::Api::AnthropicMessages)
+        });
+        if (config::provider_is_anthropic_compatible(provider_cfg) || has_anthropic_route)
             && !provider_ids.iter().any(|known| known == provider_id)
         {
             provider_ids.push(provider_id.clone());
@@ -1096,7 +1122,13 @@ fn resolve_openai_credentials_with(
         );
         // Anthropic keys are represented by their own map, preserving bearer vs
         // x-api-key semantics. Anonymous declarations apply to every protocol.
-        if provider_cfg.is_some_and(config::provider_is_anthropic_compatible) {
+        let has_other_route = manifest.is_some_and(|manifest| {
+            manifest
+                .models
+                .iter()
+                .any(|model| model.api != rpi_ai::Api::AnthropicMessages)
+        });
+        if provider_cfg.is_some_and(config::provider_is_anthropic_compatible) && !has_other_route {
             if matches!(
                 resolved.source,
                 crate::credentials::CredentialSource::Anonymous

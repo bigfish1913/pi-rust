@@ -411,6 +411,27 @@ pub(crate) fn host_leases_for(
         .map(Arc::new)
 }
 
+pub(crate) fn session_startup_leases(
+    home: &crate::config::AgentHome,
+    cwd: &Path,
+    skip_missing_project: bool,
+) -> Result<(Arc<Vec<Lease>>, Vec<Lease>)> {
+    if skip_missing_project {
+        let project = Scope::Project.root(home, cwd)?;
+        if fs::symlink_metadata(project).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            let global = Scope::Global.root(home, cwd)?;
+            return Ok((
+                Arc::new(vec![shared_lease(&global)?]),
+                vec![publication_read_lease(&global)?],
+            ));
+        }
+    }
+    Ok((
+        host_leases_for(home, cwd)?,
+        startup_publication_leases(home, cwd)?,
+    ))
+}
+
 fn resource_roots(home: &crate::config::AgentHome, cwd: &Path) -> Result<Vec<PathBuf>> {
     let mut roots = vec![
         Scope::Project.root(home, cwd)?,

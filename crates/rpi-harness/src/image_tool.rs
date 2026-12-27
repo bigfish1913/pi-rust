@@ -27,8 +27,14 @@ impl AgentTool for ImageTool {
     fn namespace(&self) -> Option<&rpi_agent::agent_tool::ToolNamespace> {
         self.0.namespace()
     }
+    fn reaches_tools(&self) -> Option<&rpi_agent::agent_tool::ToolReachability> {
+        self.0.reaches_tools()
+    }
     fn preparation_owner(&self) -> Option<u64> {
         self.0.preparation_owner()
+    }
+    fn renderer(&self) -> Option<&rpi_agent::presentation::ToolRenderer> {
+        self.0.renderer()
     }
     fn prompt_snippet(&self) -> Option<&str> {
         self.0.prompt_snippet()
@@ -59,6 +65,9 @@ impl AgentTool for ImageTool {
     }
     fn is_current(&self) -> bool {
         self.0.is_current()
+    }
+    fn live_registration_token(&self) -> Option<i32> {
+        self.0.live_registration_token()
     }
     fn live_registration_owner(&self) -> Option<u64> {
         self.0.live_registration_owner()

@@ -169,3 +169,32 @@ async fn controller_entrypoint_cannot_impersonate_a_model_or_search() {
         );
     }
 }
+
+#[test]
+fn static_reachability_is_bounded_and_exact() {
+    use rpi_agent::ToolReachability;
+    let all = ToolReachability::from_json(&json!("all")).unwrap();
+    assert!(all.permits("anything"));
+    let names = ToolReachability::from_json(&json!(["read", "mcp__demo__echo"])).unwrap();
+    assert!(names.permits("read"));
+    assert!(!names.permits("Read"));
+    assert!(!names.permits("demo"));
+    assert!(!ToolReachability::from_json(&json!([]))
+        .unwrap()
+        .permits("read"));
+    let list: Vec<_> = (0..257).map(|i| format!("t{i}")).collect();
+    assert!(ToolReachability::from_json(&json!(&list[..256])).is_some());
+    for invalid in [
+        json!(list),
+        json!(null),
+        json!(true),
+        json!("read"),
+        json!([null]),
+        json!(["read", "read"]),
+        json!([" "]),
+        json!(["read\n"]),
+        json!(["é".repeat(101)]),
+    ] {
+        assert!(ToolReachability::from_json(&invalid).is_none(), "{invalid}");
+    }
+}

@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use rpi_agent::agent_tool::LiveToolMetadata;
 use rpi_ai::types::Tool;
 mod batch;
+mod pending;
 mod review;
 use rpi_plugin_sdk::{
     REGISTER_TOOL_LIVE_CAPACITY, REGISTER_TOOL_LIVE_DUPLICATE_NAME,
@@ -58,6 +59,7 @@ pub struct LiveToolEntry {
 }
 
 struct LiveToolState {
+    pending: pending::Registry,
     review: Option<review::Review>,
     active: Option<Arc<AtomicBool>>,
     sealed: bool,
@@ -105,6 +107,7 @@ impl LiveToolTable {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(LiveToolState {
+                pending: Default::default(),
                 review: None,
                 active: None,
                 sealed: false,
@@ -136,7 +139,9 @@ impl LiveToolTable {
             .iter()
             .map(|entry| entry.tool.name.clone())
             .collect();
-        inner.owners = owners.into_iter().collect();
+        let owners = owners.into_iter().collect();
+        inner.pending.install(&owners);
+        inner.owners = owners;
         inner.active = Some(Arc::clone(snapshot.active_flag()));
     }
 
@@ -165,6 +170,7 @@ impl LiveToolTable {
     /// Retire callbacks synchronously before the loader starts plugin shutdown.
     pub(crate) fn retire_owner(&self, owner: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        inner.pending.retire(owner);
         if inner.owners.remove(&owner) {
             let previous = inner.entries.len();
             inner.entries.retain(|entry| entry.owner != owner);
@@ -334,7 +340,7 @@ impl LiveToolTable {
     }
 
     /// A successful replacement has one publication and a fresh admission fence.
-    pub(crate) fn update(&self, owner: u64, token: i32, tool: Tool) -> i32 {
+    pub(crate) fn update(&self, owner: u64, token: i32, mut tool: Tool) -> i32 {
         let bytes = schema_bytes(&tool);
         if bytes > MAX_LIVE_TOOL_SCHEMA_BYTES || !tool.parameters.as_value().is_object() {
             return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
@@ -358,6 +364,17 @@ impl LiveToolTable {
             if old.tool.tool.name != tool.name {
                 return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
             }
+            // Preserve omitted restrictions across schema-only updates. Keep
+            // the stored schema and byte budgets consistent with the contract.
+            let bytes = if let (None, Some(reach)) =
+                (&contract.reaches_tools, &old.tool.contract.reaches_tools)
+            {
+                tool.parameters.0[rpi_plugin_sdk::TOOL_REACHES_TOOLS_KEY] = reach.to_json();
+                contract.reaches_tools = Some(reach.clone());
+                schema_bytes(&tool)
+            } else {
+                bytes
+            };
             let bytes = bytes + batch::metadata_size(&old.metadata);
             if bytes > MAX_LIVE_TOOL_SCHEMA_BYTES {
                 return REGISTER_TOOL_LIVE_INVALID_SCHEMA;
@@ -1045,6 +1062,53 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reachability_survives_live_updates_and_malformed_replacements_do_not_publish() {
+        use rpi_agent::AgentTool;
+        use rpi_plugin_sdk::TOOL_REACHES_TOOLS_KEY as KEY;
+        use serde_json::json;
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("anchor")), [7]);
+        let publish = |remove: &[i32], reach: serde_json::Value, params: serde_json::Value| {
+            table.replace_batch(7,json!({"remove":remove,"tools":[{"name":"bridge","description":"bridge","parameters":params,"reachesTools":reach}]}).to_string().as_bytes(),handle())
+        };
+        let first = publish(&[], json!(["read"]), json!({"type":"object"}));
+        assert!(first > 0);
+        let current = table.update(7, first, tool("bridge"));
+        assert!(current > first && !table.admits(first));
+        let adapter = crate::PluginToolAdapter::from_registration(
+            &table.tools()[0],
+            crate::PluginKeepalive::empty(),
+        );
+        assert_eq!(adapter.reaches_tools().unwrap().to_json(), json!(["read"]));
+        assert!(adapter.schema().parameters.as_value().get(KEY).is_none());
+        for invalid in [json!(null), json!(true), json!(["read", "read"])] {
+            assert_eq!(
+                publish(&[current], invalid.clone(), json!({})),
+                REGISTER_TOOL_LIVE_INVALID_SCHEMA
+            );
+            let mut invalid_update = tool("bridge");
+            invalid_update.parameters.0[KEY] = invalid;
+            assert_eq!(
+                table.update(7, current, invalid_update),
+                REGISTER_TOOL_LIVE_INVALID_SCHEMA
+            );
+        }
+        assert_eq!(
+            publish(&[current], json!([]), json!({(KEY):"all"})),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        assert!(table.admits(current));
+        let next = publish(&[current], json!([]), json!({}));
+        assert!(next > current && !table.admits(current));
+        assert!(!table.tools()[0]
+            .contract
+            .reaches_tools
+            .as_ref()
+            .unwrap()
+            .permits("read"));
+    }
+
+    #[test]
     fn live_exposure_survives_schema_updates_and_retires_old_bindings() {
         use rpi_agent::LiveToolExposure::{Hidden, ModelOnly};
         let table = LiveToolTable::new();
@@ -1068,6 +1132,45 @@ pub(crate) mod tests {
         assert!(!table.admits(next));
         assert_eq!(table.identity(last).unwrap().1.exposure, ModelOnly);
         assert_eq!(table.tools()[0].exposure(), ModelOnly);
+    }
+
+    #[test]
+    fn invalid_renderer_cannot_replace_or_attach_to_a_live_registration() {
+        use serde_json::json;
+        let table = LiveToolTable::new();
+        table.install(&snapshot_with(tool("anchor")), [7]);
+        let publish = |remove: &[i32],
+                       parameters: serde_json::Value,
+                       renderer: serde_json::Value| {
+            let batch = json!({"remove":remove, "tools":[{"name":"report", "description":"report", "parameters":parameters, "renderer":renderer}]});
+            table.replace_batch(7, batch.to_string().as_bytes(), handle())
+        };
+        let valid = json!({"renderCall":{"label":"Report"}});
+        let token = publish(&[], json!({"type":"object"}), valid.clone());
+        assert!(token > 0);
+        let revision = table.revision();
+        for invalid in [
+            json!(null),
+            json!({"renderCall":{"label":"Report", "command":"untrusted"}}),
+        ] {
+            assert_eq!(
+                publish(&[token], json!({"type":"object"}), invalid),
+                REGISTER_TOOL_LIVE_INVALID_SCHEMA
+            );
+        }
+        assert_eq!(
+            publish(
+                &[token],
+                json!({"type":"object","x-rpi-renderer":valid}),
+                valid
+            ),
+            REGISTER_TOOL_LIVE_INVALID_SCHEMA
+        );
+        assert_eq!(revision, table.revision());
+        assert!(table.admits(token));
+        let next = table.update(7, token, tool("report"));
+        assert!(next > token && !table.admits(token));
+        assert!(table.tools()[0].contract.renderer.is_none());
     }
 
     #[test]
@@ -1189,6 +1292,85 @@ pub(crate) mod tests {
         let token = table.register(7, tool("dynamic_tool"), handle());
         assert_eq!(table.unregister(8, token), REGISTER_TOOL_LIVE_UNKNOWN_TOKEN);
         assert_eq!(table.unregister(7, token), 0);
+    }
+
+    #[test]
+    fn pending_generations_are_session_scoped_and_pin_publication_tokens() {
+        use rpi_plugin_sdk::RuntimeActionId::{
+            GetPendingNamespaces as List, RegisterPendingNamespace as Begin,
+            SettlePendingNamespace as End,
+        };
+        use serde_json::json;
+        let snapshot = snapshot_with(tool("anchor"));
+        let table = LiveToolTable::new();
+        let other = LiveToolTable::new();
+        let request = json!({"namespace":{"name":"docs","aliases":["d"],"instructions":"private"}});
+        let begin =
+            || table.pending_action(7, Begin, request.clone()).unwrap()["generation"].clone();
+        let end = |owner, generation, status| {
+            table.pending_action(
+                owner,
+                End,
+                json!({"name":"docs","generation":generation,"status":status}),
+            )
+        };
+        let old = begin();
+        table.install(&snapshot, [7, 8]);
+        other.install(&snapshot_with(tool("other")), [7]);
+        assert!(other.pending_snapshot().is_empty());
+        let new = begin();
+        assert!(end(7, old, "ready").is_err());
+        assert!(end(8, new.clone(), "failed").is_err());
+        assert!(end(7, json!(null), "ready").is_err());
+        assert_eq!(
+            table.pending_action(8, List, json!({})).unwrap()["namespaces"],
+            json!([])
+        );
+        let listing = table.pending_action(7, List, json!({})).unwrap();
+        assert_eq!(listing["namespaces"][0]["generation"], new);
+        assert!(!listing.to_string().contains("private"));
+        let publish = |owner| {
+            table.replace_batch(owner, json!({"remove":[],"tools":[{"name":"docs__read","description":"read","parameters":{"type":"object"},"namespace":{"name":"docs"}}]}).to_string().as_bytes(),handle())
+        };
+        let token = publish(7);
+        assert!(token > 0);
+        end(7, new.clone(), "ready").unwrap();
+        assert!(end(7, new, "failed").is_err());
+        assert_eq!(table.unregister(7, token), 0);
+        assert!(publish(8) > token);
+        assert_eq!(
+            table.pending_snapshot()[0].publication,
+            rpi_agent::tool_program::Publication::Ready(vec![token])
+        );
+        end(7, begin(), "failed").unwrap();
+        assert_eq!(
+            table.pending_snapshot()[0].publication,
+            rpi_agent::tool_program::Publication::Failed
+        );
+        let retry = begin();
+        table.retire_owner(7);
+        assert!(table.pending_snapshot().is_empty());
+        assert!(end(7, retry, "ready").is_err());
+        table.pending_action(8, Begin, request.clone()).unwrap();
+        snapshot.active_flag().store(false, Ordering::SeqCst);
+        assert!(table.pending_snapshot().is_empty());
+        assert!(table.pending_action(8, Begin, request).is_err());
+    }
+
+    #[test]
+    fn reviewed_sessions_never_export_pending_namespaces() {
+        use rpi_plugin_sdk::RuntimeActionId::RegisterPendingNamespace;
+        let table = LiveToolTable::new();
+        table.require_review();
+        table.install(&snapshot_with(tool("static")), [7]);
+        table
+            .pending_action(
+                7,
+                RegisterPendingNamespace,
+                serde_json::json!({"namespace":{"name":"docs"}}),
+            )
+            .unwrap();
+        assert!(table.pending_snapshot().is_empty());
     }
 
     #[test]
