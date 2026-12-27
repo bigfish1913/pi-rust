@@ -170,6 +170,9 @@ rpi auth check --provider openrouter --extension /path/to/provider.dll --json
 已有 auth.json 和显式 apiKey 配置无需迁移，package 默认模型由其目录提供。
 
 插件的 `SetModel` 优先按 `provider/id` 匹配，模型 ID 本身可以包含 `/`。若仅大小写有差异的组合指向不同端点，需要精确指定大小写。未匹配到组合时，仍按原规则查找完整 ID 和子串。
+原生 `SetModel`（动作 6）接受 `{"modelAndThinking":{"model":"demo/vendor/large","level":"high"}}`。
+宿主按目标模型验证思考等级，验证通过后同时更新两项会话设置。失败时两项都保持原值。支持供应商自定义等级。
+组合请求不要同时传顶层 `model`。旧宿主会拒绝嵌套形式，原有 `{"model":"demo/vendor/large"}` 仍然有效。
 RPC `set_model` 继续使用独立的 `provider` 和 `modelId` 字段。
 `/provider` 每次打开时读取重载后的 package 声明。
 如果当前模型所属的 package 消失或无法重新解析，reload 返回错误并保留原会话，先切换模型再移除该 package。

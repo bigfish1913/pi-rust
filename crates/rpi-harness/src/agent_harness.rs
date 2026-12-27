@@ -998,13 +998,18 @@ impl HarnessInner {
         self.follow_tool_registry = follow || self.active_tool_names.is_empty();
     }
 
-    fn set_thinking_level(&mut self, level: ThinkingLevel) -> HarnessResult<()> {
-        if !self.model.supported_thinking_levels().contains(&level) {
+    fn validate_thinking_level(model: &Model, level: ThinkingLevel) -> HarnessResult<()> {
+        if !model.supported_thinking_levels().contains(&level) {
             return Err(HarnessError::agent(format!(
                 "thinking level {level:?} is unsupported for {}/{}",
-                self.model.provider, self.model.id
+                model.provider, model.id
             )));
         }
+        Ok(())
+    }
+
+    fn set_thinking_level(&mut self, level: ThinkingLevel) -> HarnessResult<()> {
+        Self::validate_thinking_level(&self.model, level)?;
         self.thinking_level = level;
         Ok(())
     }
@@ -3932,6 +3937,19 @@ impl AgentHarness {
             return Err(HarnessError::closed());
         }
         inner.agent_emitter = emitter;
+        Ok(())
+    }
+
+    /// Switch the model and thinking level together. The level is checked against
+    /// the new model first, so an unsupported pair changes neither setting.
+    pub fn set_model_and_thinking(&self, model: Model, level: ThinkingLevel) -> HarnessResult<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        HarnessInner::validate_thinking_level(&model, level)?;
+        inner.model = model;
+        inner.thinking_level = level;
         Ok(())
     }
 
