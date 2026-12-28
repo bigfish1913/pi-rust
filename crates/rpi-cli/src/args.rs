@@ -1082,6 +1082,7 @@ pub fn print_help() {
                                 see `rpi host --help`)
   update                       Update the rpi CLI from GitHub releases
                                 (Homebrew installs use `brew upgrade rpi`)
+  updates warnings --json       Consume local self-update failure notices for startup
   updates check --json          Report cached host/extension update state as JSON
   updates refresh --json        Check registries, then report update state as JSON
   auth login|check|logout        Manage persisted credentials in ~/.rpi/auth.json
