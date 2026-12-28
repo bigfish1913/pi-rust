@@ -82,6 +82,9 @@ the first matching model ID for compatibility.
 - Project resources are discovered from `.rpi/` (skills, prompts, themes, and
   `SYSTEM.md`), with `~/.rpi/agent/` as the global layer. When both define the
   same skill or prompt name, the project copy wins.
+- Use `rpi --exclude-skills mail,goal` to remove exact skill names from the
+  session prompt and skill commands after discovery, including on reload. Repeat
+  the flag to add names. Other resources keep their usual discovery rules.
 - Plugins are loaded from project `.rpi/extensions`, global
   `~/.rpi/agent/extensions`, and `--extensions-dir`.
 
