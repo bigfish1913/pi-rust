@@ -16,9 +16,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::{ComponentColor, ExtensionPanel, FooterVisibility, PanelLayout};
-
-type ComponentPanel = ExtensionPanel<ComponentColor>;
+use crate::{ComponentPanel, ExtensionPanel, FooterVisibility, PanelLayout};
 
 /// Shared, cloneable handle to the extension status registry.
 ///
@@ -247,7 +245,7 @@ impl ExtensionStatusMailbox {
     }
 
     /// Visible panels with all validated colors for RPC clients.
-    pub fn rpc_panels(&self) -> BTreeMap<String, ExtensionPanel<ComponentColor>> {
+    pub fn rpc_panels(&self) -> BTreeMap<String, ComponentPanel> {
         self.visible_panels(|_| true, Clone::clone)
     }
 
@@ -377,7 +375,10 @@ mod tests {
         m.component(1, serde_json::json!({"op":"configure","id":"p","order":3}))
             .unwrap();
         let rpc = m.rpc_panels().into_values().next().unwrap();
-        assert_eq!(rpc.highlights[0].color, ComponentColor::Rgb(10, 185, 255));
+        assert_eq!(
+            rpc.highlights[0].color,
+            crate::ComponentColor::Rgb(10, 185, 255)
+        );
         let legacy = m.panels().into_values().next().unwrap();
         assert_eq!(legacy.lines, ["OK Err"]);
         assert_eq!(legacy.highlights.len(), 1);

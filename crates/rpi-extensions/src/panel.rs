@@ -91,15 +91,30 @@ impl From<ComponentColor> for String {
     }
 }
 
+// Concrete aliases preserve type inference for legacy literals with empty highlights.
+/// A literal highlight using a theme color.
+pub type PanelHighlight = Highlight<PanelHighlightColor>;
+/// A panel for theme-only renderers.
+pub type ExtensionPanel = Panel<PanelHighlightColor>;
+/// A literal highlight with the full set of component wire colors.
+pub type ComponentHighlight = Highlight<ComponentColor>;
+/// A validated component snapshot for RPC renderers, including RGB highlights.
+pub type ComponentPanel = Panel<ComponentColor>;
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct PanelHighlight<C = PanelHighlightColor> {
+#[serde(rename = "PanelHighlight")]
+pub struct Highlight<C> {
     pub text: String,
     pub color: C,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", bound(deserialize = "C: Deserialize<'de>"))]
-pub struct ExtensionPanel<C = PanelHighlightColor> {
+#[serde(
+    rename = "ExtensionPanel",
+    rename_all = "camelCase",
+    bound(deserialize = "C: Deserialize<'de>")
+)]
+pub struct Panel<C> {
     pub version: u32,
     #[serde(default)]
     pub order: i32,
@@ -125,7 +140,7 @@ pub struct ExtensionPanel<C = PanelHighlightColor> {
     pub title: String,
     pub lines: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub highlights: Vec<PanelHighlight<C>>,
+    pub highlights: Vec<Highlight<C>>,
 }
 fn default_width() -> usize {
     44
@@ -136,7 +151,7 @@ fn default_height() -> usize {
 fn default_border() -> bool {
     true
 }
-impl<C> ExtensionPanel<C> {
+impl<C> Panel<C> {
     pub fn validate(&self) -> Result<(), String> {
         if self.version != 1 {
             return Err("unsupported panel version (expected 1)".into());
@@ -175,7 +190,7 @@ impl<C> ExtensionPanel<C> {
     }
 }
 
-impl ExtensionPanel<ComponentColor> {
+impl ComponentPanel {
     /// Theme-only readers retain the text of RGB spans without extra styling.
     pub(crate) fn theme_only(&self) -> ExtensionPanel {
         ExtensionPanel {
