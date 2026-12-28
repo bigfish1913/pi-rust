@@ -158,6 +158,10 @@ class BenchRootTests(unittest.TestCase):
             env = dict(os.environ, BENCH_ROOT=tmp, HOME=tmp, TMPDIR=tmp)
             code = """
 import harness, longctx, desktop_runner, desktop_conc, drivers.host, run
+from unittest.mock import Mock
+cg = Mock()
+cg.read.return_value = {"memory.peak": 5 * 2**20}
+assert harness.TreeSampler(cg, lambda: None).summary() == {"samples": 0, "cg_peak_mib": 5.0}
 ctx = harness.prep_root('offline', mode='clean-offline', episodes=2)
 assert ctx['root'].stat().st_mode & 0o077 == 0
 assert len(ctx['projs']) == 2

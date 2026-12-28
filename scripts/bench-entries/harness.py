@@ -275,9 +275,13 @@ class TreeSampler:
             time.sleep(self.interval)
 
     def summary(self) -> dict:
-        ss = self.samples
+        ss = self.samples.copy()
+        # The kernel retains memory.peak after exit. A short process can
+        # finish between samples or before /proc is observed even once.
+        peak_bytes = self.cg.read().get("memory.peak")
+        peak_mib = round(mib(peak_bytes), 2) if peak_bytes is not None else None
         if not ss:
-            return {"samples": 0}
+            return {"samples": 0, "cg_peak_mib": peak_mib}
         cpu0 = ss[0].get("cg_cpu_usec") or 0
         cpu1 = ss[-1].get("cg_cpu_usec") or 0
 
@@ -286,7 +290,6 @@ class TreeSampler:
 
         rss_peak = peak("tree_rss")
         anon_peak = peak("tree_anon")
-        cg_peak = peak("cg_peak")
         rss_max = rss_peak["tree_rss"]
         anon_max = anon_peak["tree_anon"]
         return {
@@ -309,7 +312,7 @@ class TreeSampler:
             "max_single_proc_hwm_mib": round(mib(max(s["max_single_proc_hwm"] for s in ss)), 2),
             "max_threads": max(s["max_threads"] for s in ss),
             "max_fds": max(s["max_fds"] for s in ss),
-            "cg_peak_mib": round(mib(cg_peak.get("cg_peak") or 0), 2),
+            "cg_peak_mib": peak_mib,
             "cg_current_final_mib": round(mib(ss[-1].get("cg_current") or 0), 2),
             "cg_anon_final_mib": round(mib(ss[-1].get("cg_anon") or 0), 2),
             "cg_anon_max_mib": round(mib(max((s.get("cg_anon") or 0) for s in ss)), 2),
