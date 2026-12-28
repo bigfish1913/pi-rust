@@ -35,7 +35,7 @@ use rpi_ai::{CacheRetention, Model, Provider, SimpleStreamOptions, ThinkingLevel
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::compaction::cut_point::find_cut_point;
+use crate::compaction::cut_point::{find_cut_point, limit_tail_bytes};
 use crate::compaction::tokens::{
     build_session_context, compute_file_lists, create_file_ops, estimate_context_tokens,
     extract_file_ops_from_message, format_file_operations, serialize_conversation, FileOperations,
@@ -256,6 +256,18 @@ pub fn prepare_compaction(
     path_entries: &[Entry],
     settings: CompactionSettings,
 ) -> Result<Option<CompactionPreparation>, CompactionError> {
+    prepare_with_budget(
+        path_entries,
+        settings,
+        rpi_ai::request_budget::max_request_bytes(),
+    )
+}
+
+fn prepare_with_budget(
+    path_entries: &[Entry],
+    settings: CompactionSettings,
+    max_bytes: usize,
+) -> Result<Option<CompactionPreparation>, CompactionError> {
     let mut projected;
     let edited = path_entries
         .iter()
@@ -342,6 +354,8 @@ pub fn prepare_compaction(
         boundary_end,
         settings.keep_recent_tokens,
     );
+    // Reserve the other half for the summary, tools, and subsequent turns.
+    let cut_point = limit_tail_bytes(&compactable_entries, cut_point, max_bytes / 2);
     let history_end = if cut_point.is_split_turn {
         cut_point
             .turn_start_index
@@ -846,6 +860,73 @@ fn is_missing_history_statement(body: &str) -> bool {
     .contains(&body)
 }
 
+/// Bound the serialized summary context, including instructions and the prior
+/// summary. Leave room for the provider's envelope. Only the prompt is clipped.
+pub(super) fn summary_context(
+    messages: &[AgentMessage],
+    previous: Option<&str>,
+    instructions: &str,
+    focus: Option<&str>,
+    max_bytes: usize,
+) -> Result<Context, CompactionError> {
+    use super::bytes::{json_bytes, push_excerpt};
+    let timestamp = now_ms();
+    let context = |prompt: String| Context {
+        system_prompt: Some(SUMMARIZATION_SYSTEM_PROMPT.into()),
+        messages: vec![Message::User(UserMessage::new(
+            UserContent::Blocks(vec![Content::text(prompt)]),
+            timestamp,
+        ))],
+        tools: Vec::new(),
+    };
+    let render = |[current, prior, custom]: [(&str, usize, usize); 3]| {
+        let mut prompt = String::from("<conversation>\n");
+        let append = |out: &mut String, (text, encoded, budget): (&str, usize, usize)| {
+            push_excerpt(out, text, encoded, budget);
+        };
+        append(&mut prompt, current);
+        prompt.push_str("\n</conversation>\n\n");
+        if previous.is_some() {
+            prompt.push_str("<previous-summary>\n");
+            append(&mut prompt, prior);
+            prompt.push_str("\n</previous-summary>\n\n");
+        }
+        prompt.push_str(instructions);
+        if focus.is_some() {
+            prompt.push_str("\n\nAdditional focus: ");
+            append(&mut prompt, custom);
+        }
+        context(prompt)
+    };
+    let fixed = json_bytes(&render([("", 0, 0); 3]));
+    let available = (max_bytes - max_bytes / 5)
+        .checked_sub(fixed)
+        .filter(|&bytes| bytes >= 128)
+        .ok_or_else(|| {
+            CompactionError::summarization_failed(
+                "Request byte budget too small for summary instructions",
+            )
+        })?;
+    let conversation = serialize_conversation(&convert_to_llm(messages.to_vec()));
+    let previous = previous.unwrap_or_default();
+    let focus = focus.unwrap_or_default();
+    // Subtract the enclosing quotes. Reserve space for each nonempty section,
+    // letting the conversation use any space left by shorter sections.
+    let [current_len, previous_len, focus_len] =
+        [conversation.as_str(), previous, focus].map(|s| json_bytes(s).saturating_sub(2));
+    let focus_budget = focus_len.min(
+        (available / 4).max(available.saturating_sub(current_len.saturating_add(previous_len))),
+    );
+    let remaining = available - focus_budget;
+    let previous_budget =
+        previous_len.min((remaining / 3).max(remaining.saturating_sub(current_len)));
+    Ok(render([
+        (&conversation, current_len, remaining - previous_budget),
+        (previous, previous_len, previous_budget),
+        (focus, focus_len, focus_budget),
+    ]))
+}
+
 /// `generateSummaryWithUsage`. Builds the conversation+prompt user message,
 /// calls `complete_simple_with_retries`, maps `aborted`/`error` stop reasons to
 /// `CompactionError`. Returns `(text, usage)`.
@@ -857,33 +938,17 @@ pub async fn generate_summary_with_usage(
 ) -> Result<(String, Usage), CompactionError> {
     let max_tokens = summary_max_tokens(reserve_tokens, opts.model.max_tokens);
 
-    let mut base_prompt = if previous_summary.is_some() {
-        UPDATE_SUMMARIZATION_PROMPT
-    } else {
-        SUMMARIZATION_PROMPT
-    }
-    .to_string();
-    if let Some(ci) = &opts.custom_instructions {
-        base_prompt += &format!("\n\nAdditional focus: {ci}");
-    }
-
-    let llm_messages = convert_to_llm(current_messages.to_vec());
-    let conversation_text = serialize_conversation(&llm_messages);
-    let mut prompt_text = format!("<conversation>\n{conversation_text}\n</conversation>\n\n");
-    if let Some(prev) = previous_summary {
-        prompt_text += &format!("<previous-summary>\n{prev}\n</previous-summary>\n\n");
-    }
-    prompt_text += &base_prompt;
-
-    let summarization_messages = vec![Message::User(UserMessage::new(
-        UserContent::Blocks(vec![Content::text(prompt_text)]),
-        now_ms(),
-    ))];
-    let context = Context {
-        system_prompt: Some(SUMMARIZATION_SYSTEM_PROMPT.to_string()),
-        messages: summarization_messages,
-        tools: Vec::new(),
-    };
+    let context = summary_context(
+        current_messages,
+        previous_summary,
+        if previous_summary.is_some() {
+            UPDATE_SUMMARIZATION_PROMPT
+        } else {
+            SUMMARIZATION_PROMPT
+        },
+        opts.custom_instructions.as_deref(),
+        rpi_ai::request_budget::max_request_bytes(),
+    )?;
     let options = build_summary_options(opts, max_tokens)?;
 
     let response = complete_simple_with_retries(
@@ -930,21 +995,13 @@ pub async fn generate_turn_prefix_summary(
 ) -> Result<(String, Usage), CompactionError> {
     let max_tokens = turn_prefix_max_tokens(reserve_tokens, opts.model.max_tokens);
 
-    let llm_messages = convert_to_llm(messages.to_vec());
-    let conversation_text = serialize_conversation(&llm_messages);
-    let prompt_text = format!(
-        "<conversation>\n{conversation_text}\n</conversation>\n\n{TURN_PREFIX_SUMMARIZATION_PROMPT}"
-    );
-
-    let summarization_messages = vec![Message::User(UserMessage::new(
-        UserContent::Blocks(vec![Content::text(prompt_text)]),
-        now_ms(),
-    ))];
-    let context = Context {
-        system_prompt: Some(SUMMARIZATION_SYSTEM_PROMPT.to_string()),
-        messages: summarization_messages,
-        tools: Vec::new(),
-    };
+    let context = summary_context(
+        messages,
+        None,
+        TURN_PREFIX_SUMMARIZATION_PROMPT,
+        None,
+        rpi_ai::request_budget::max_request_bytes(),
+    )?;
     let options = build_summary_options(opts, max_tokens)?;
 
     let response = complete_simple_with_retries(
@@ -996,7 +1053,9 @@ pub async fn compact(
 ) -> Result<CompactResult, CompactionError> {
     let (summary, usage) =
         if preparation.is_split_turn && !preparation.turn_prefix_messages.is_empty() {
-            let (history_text, history_usage) = if preparation.messages_to_summarize.is_empty() {
+            let (history_text, history_usage) = if preparation.messages_to_summarize.is_empty()
+                && preparation.previous_summary.is_none()
+            {
                 ("No prior history.".to_string(), None)
             } else {
                 let (t, u) = generate_summary_with_usage(
@@ -1133,6 +1192,93 @@ mod tests {
             )),
             terminate: None,
         })
+    }
+
+    #[test]
+    fn byte_cut_recompacts_retained_images_without_mutating_history() {
+        let image = Content::Image(rpi_ai::types::ImageContent {
+            kind: Default::default(),
+            data: "A".repeat(4096).into(),
+            mime_type: "image/png".into(),
+        });
+        let previous = Entry::Compaction(crate::session::types::CompactionEntry {
+            base: EntryBase {
+                entry_type: "compaction".into(),
+                id: "prev".into(),
+                seq: 1,
+                parent_id: None,
+                timestamp: 1,
+            },
+            summary: "Prior work".into(),
+            retained_tail: vec![AgentMessage::User(UserMessage::new(
+                UserContent::Blocks(vec![image]),
+                0,
+            ))],
+            tokens_before: 42,
+            details: None,
+            usage: None,
+        });
+        let path = [previous, user_msg("next", 2)];
+        let original = path.clone();
+        let prep = prepare_with_budget(&path, CompactionSettings::default(), 5000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prep.previous_summary.as_deref(), Some("Prior work"));
+        assert_eq!(prep.messages_to_summarize.len(), 1);
+        let summary_input = serialize_conversation(&convert_to_llm(prep.messages_to_summarize));
+        assert_eq!(summary_input, "[User]: [Image omitted from summary input]");
+        assert_eq!(
+            prep.retained_tail,
+            vec![path[1].as_message().unwrap().clone()]
+        );
+        assert_eq!(path, original);
+    }
+
+    #[test]
+    fn summary_context_bounds_all_escaped_sections_and_preserves_both_ends() {
+        let body = "\0\n\"\\😃".repeat(2000);
+        let message = AgentMessage::User(UserMessage::new(format!("start{body}end"), 0));
+        let prior = format!("old{body}prior-end");
+        let focus = format!("focus{body}focus-end");
+        let messages = [message];
+        let ctx = summary_context(
+            &messages,
+            Some(&prior),
+            UPDATE_SUMMARIZATION_PROMPT,
+            Some(&focus),
+            4096,
+        )
+        .unwrap();
+        assert!(serde_json::to_vec(&ctx).unwrap().len() <= 4096 - 4096 / 5);
+        let Message::User(u) = &ctx.messages[0] else {
+            panic!()
+        };
+        let UserContent::Blocks(blocks) = &u.content else {
+            panic!()
+        };
+        let text = Content::text_only(blocks, "");
+        for part in [
+            "[User]: start",
+            "end\n</conversation>",
+            "<previous-summary>\nold",
+            "prior-end\n</previous-summary>",
+            UPDATE_SUMMARIZATION_PROMPT,
+            "Additional focus: focus",
+            "focus-end",
+            "[... omitted ...]",
+        ] {
+            assert!(text.contains(part), "missing {part}");
+        }
+        let prefix = summary_context(
+            &messages,
+            None,
+            TURN_PREFIX_SUMMARIZATION_PROMPT,
+            None,
+            2048,
+        )
+        .unwrap();
+        assert!(serde_json::to_vec(&prefix).unwrap().len() <= 2048 - 2048 / 5);
+        assert!(summary_context(&messages, None, SUMMARIZATION_PROMPT, None, 128).is_err());
     }
 
     #[test]

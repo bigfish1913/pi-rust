@@ -1239,6 +1239,14 @@ impl SettlingEmitter {
 }
 
 impl AgentEmitter for SettlingEmitter {
+    fn request_size_hint(&self, model: &rpi_ai::Model) -> Option<usize> {
+        self.harness.request_size_hint(model)
+    }
+
+    fn remember_request_size(&self, model: &rpi_ai::Model, rejected: usize) {
+        self.harness.remember_request_size(model, rejected);
+    }
+
     fn project_tool_prompt(&self, tools: &[rpi_ai::types::Tool]) -> Option<String> {
         let generate = self.state.tool_prompt.as_ref()?;
         let names = tools

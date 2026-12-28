@@ -19,6 +19,7 @@
 //!   `prepare_branch_entries`, `generate_branch_summary`.
 
 pub mod branch_summary;
+pub(crate) mod bytes;
 pub mod compaction;
 pub mod cut_point;
 pub mod settings;

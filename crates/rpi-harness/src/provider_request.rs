@@ -61,19 +61,28 @@ pub async fn open_provider_stream(
             patch.apply(&mut options);
         }
     }
+    if let Err(reason) =
+        rpi_ai::request_budget::preflight(&mut context, rpi_ai::request_budget::max_request_bytes())
+    {
+        return error_stream(model, reason.to_owned()).await;
+    }
     provider
         .stream_simple(&request_model, &context, &options)
         .await
 }
 
 async fn blocked_stream(model: &Model, reason: String) -> AssistantMessageEventStream {
+    error_stream(model, format!("Extension rejected request: {reason}")).await
+}
+
+async fn error_stream(model: &Model, reason: String) -> AssistantMessageEventStream {
     let (mut producer, stream) = rpi_ai::event_stream::create_assistant_message_event_stream();
     let error = rpi_ai::AssistantMessage::terminal(
         model.api.clone(),
         &model.provider,
         &model.id,
         rpi_ai::types::StopReason::Error,
-        format!("Extension rejected request: {reason}"),
+        reason,
         0,
     );
     producer
