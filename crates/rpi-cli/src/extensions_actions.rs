@@ -142,7 +142,9 @@ pub struct HarnessActionHost {
     harness: Arc<OnceLock<WeakAgentHarness>>,
     /// The auth-filtered catalog (the same list the TUI `/model` selector
     /// shows). `set_model(id)` resolves an id against this.
-    catalog: RwLock<Vec<rpi_ai::Model>>,
+    pub(crate) catalog: Arc<RwLock<Vec<rpi_ai::Model>>>,
+    /// Serialize catalog selection through the lane write with publication.
+    pub(crate) model_selection: tokio::sync::Mutex<()>,
     /// The session cwd — `new_session`/`fork`/`switch_session` need it to
     /// locate the session dir.
     cwd: PathBuf,
@@ -179,6 +181,16 @@ pub struct HarnessActionHost {
     tools_refresh: std::sync::RwLock<
         Option<std::sync::Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>>,
     >,
+    /// Refresh the provider catalog and runtime bindings for `ReloadModels`.
+    models_refresh: std::sync::RwLock<
+        Option<
+            std::sync::Arc<
+                dyn Fn() -> futures::future::BoxFuture<'static, Result<usize, String>>
+                    + Send
+                    + Sync,
+            >,
+        >,
+    >,
 }
 
 impl HarnessActionHost {
@@ -199,7 +211,8 @@ impl HarnessActionHost {
         (
             Self {
                 harness: Arc::clone(&harness),
-                catalog: RwLock::new(catalog),
+                catalog: Arc::new(RwLock::new(catalog)),
+                model_selection: tokio::sync::Mutex::new(()),
                 session_dir: default_session_dir(&cwd),
                 ephemeral_sessions_only: false,
                 publish_process_identity: true,
@@ -213,6 +226,7 @@ impl HarnessActionHost {
                 runtime,
                 registry: std::sync::RwLock::new(None),
                 tools_refresh: std::sync::RwLock::new(None),
+                models_refresh: std::sync::RwLock::new(None),
             },
             harness,
         )
@@ -283,6 +297,19 @@ impl HarnessActionHost {
         }
     }
 
+    /// Install the callback that refreshes the provider catalog and runtime
+    /// bindings for `ReloadModels` without reloading extensions.
+    pub(crate) fn set_models_refresh(
+        &self,
+        refresh: std::sync::Arc<
+            dyn Fn() -> futures::future::BoxFuture<'static, Result<usize, String>> + Send + Sync,
+        >,
+    ) {
+        if let Ok(mut slot) = self.models_refresh.write() {
+            *slot = Some(refresh);
+        }
+    }
+
     /// Publish the loaded extension registry so `ListCommands` can answer.
     ///
     /// `None` publishes "no extensions". A reload that ends with zero plugins
@@ -345,10 +372,22 @@ impl HarnessActionHost {
         Ok(send_message_result(result))
     }
 
-    /// Resolve `id` (case-insensitive exact, then substring) against the
+    /// Resolve `id` (exact `provider/id`, exact id, then substring) against the
     /// catalog. Mirrors the resolver's exact-id-first fallback.
     fn resolve_model(&self, id: &str) -> Option<rpi_ai::Model> {
         let catalog = self.catalog.read().ok()?;
+        if let Some((provider, model_id)) = id
+            .split_once('/')
+            .filter(|(provider, model_id)| !provider.is_empty() && !model_id.is_empty())
+        {
+            // A slash can also be part of a bare wire ID. Fall back only if
+            // no qualified pair matches, never if the pair is ambiguous.
+            if let Some(model) =
+                crate::provider::qualified_model(&catalog, provider, model_id).ok()?
+            {
+                return Some(model.clone());
+            }
+        }
         catalog
             .iter()
             .find(|m| m.id.eq_ignore_ascii_case(id))
@@ -613,6 +652,10 @@ pub(crate) fn assistant_text(msg: &rpi_ai::types::AssistantMessage) -> String {
 #[async_trait::async_trait]
 impl RuntimeActionHost for HarnessActionHost {
     fn supports_live_tools(&self) -> bool {
+        true
+    }
+
+    fn supports_live_provider_catalogs(&self) -> bool {
         true
     }
 
@@ -1032,11 +1075,19 @@ impl RuntimeActionHost for HarnessActionHost {
             .as_ref()
             .filter(|s| s.is_active())
             .and_then(|snapshot| {
+                // Prefer the protocol-matched route; a models.json provider may
+                // override the API, so keep the provider-id fallback for it.
                 let transport = snapshot
                     .providers()
                     .iter()
-                    .find(|p| p.provider_id == model.provider)?;
-                let manifest = snapshot.provider_manifest(&model.provider);
+                    .find(|p| p.provider_id == model.provider && p.api_style == model.api.as_str())
+                    .or_else(|| {
+                        snapshot
+                            .providers()
+                            .iter()
+                            .find(|p| p.provider_id == model.provider)
+                    })?;
+                let manifest = snapshot.effective_provider_manifest(&model.provider);
                 Some(serde_json::json!({
                     "streaming":transport.stream_fn.is_some(),
                     "declaredModels":manifest.map_or(0,|m|m.models.len()),
@@ -1155,14 +1206,32 @@ impl RuntimeActionHost for HarnessActionHost {
     }
 
     async fn set_model(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
-        let id = arg_str(&args, "model")?;
+        // The combined request nests its fields so that hosts without it reject
+        // the call instead of applying only the model.
+        let combined = args.get("modelAndThinking");
+        let id = arg_str(combined.unwrap_or(&args), "model")?;
+        if combined.is_some() && (args.get("model").is_some() || id.trim().is_empty()) {
+            return Err("modelAndThinking requires a nonempty model and no top-level model".into());
+        }
+        let _selection = self.model_selection.lock().await;
         let model = self
             .resolve_model(&id)
             .ok_or_else(|| format!("model `{id}` not in catalog"))?;
-        let lane = self.harness()?.lane("main");
-        lane.set_model(model.clone())
-            .await
-            .map_err(|e| e.to_string())?;
+        let harness = self.harness()?;
+        if let Some(combined) = combined {
+            let label = arg_str(combined, "level")?;
+            let level = ThinkingLevel::parse(&label)
+                .ok_or_else(|| format!("invalid thinking level `{label}`"))?;
+            harness
+                .set_model_and_thinking(model.clone(), level)
+                .map_err(|e| e.to_string())?;
+        } else {
+            harness
+                .lane("main")
+                .set_model(model.clone())
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         Ok(serde_json::json!({ "model": model.id }))
     }
 
@@ -1312,6 +1381,20 @@ impl RuntimeActionHost for HarnessActionHost {
         // B5d wires the reload callback at the bridge layer; this host impl is
         // the "not configured" fallback.
         Err("reload not configured (no /reload callback on this bridge)".to_string())
+    }
+
+    async fn reload_models(&self, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        if !args.as_object().is_some_and(|object| object.is_empty()) {
+            return Err("ReloadModels expects an empty object".into());
+        }
+        let refresh = self
+            .models_refresh
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .ok_or_else(|| "reload_models is not configured on this host".to_string())?;
+        let models = refresh().await?;
+        Ok(serde_json::json!({ "models": models }))
     }
 }
 

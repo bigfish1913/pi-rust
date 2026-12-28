@@ -608,6 +608,19 @@ impl config::AgentHome {
         load_settings_at(self.explicit_path())
     }
 
+    /// Only the user's own file may grant live provider catalog updates.
+    pub(crate) fn provider_catalog_grants(
+        &self,
+    ) -> Result<Vec<rpi_extensions::ProviderCatalogGrant>, String> {
+        let path = self.settings_path().map_err(|error| error.to_string())?;
+        let mut settings = read_settings_for_save(&path, None)?;
+        let Some(grants) = settings.get_mut("liveProviderCatalogs") else {
+            return Ok(Vec::new());
+        };
+        serde_json::from_value(grants.take())
+            .map_err(|_| "invalid liveProviderCatalogs policy".into())
+    }
+
     /// Global -> trusted-project model-selection settings for this home.
     pub fn effective_model_settings(
         &self,

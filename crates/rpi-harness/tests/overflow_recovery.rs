@@ -4,6 +4,8 @@ use rpi_ai::{
 };
 use rpi_harness::{
     agent_harness::{AgentHarness, AgentLane, HarnessRunOutcome},
+    events::{HarnessEvent, WatchHandle},
+    execution::{ExecutionEvent, ExecutionObserver, ExecutionReceiver},
     session::types::{Entry, EntryQuery},
     types::{AgentHarnessOptions, CompactionSettings, RetryPolicy},
 };
@@ -27,6 +29,53 @@ impl rpi_ai::ProviderHooks for SummaryHook {
                 .ok_or_else(|| "unexpected hook".into())
                 .map(Some)
         })
+    }
+}
+
+/// Compaction progress as seen by the execution observer and by a local listener.
+struct ProgressLog {
+    observed: ExecutionReceiver,
+    local: Arc<Mutex<Vec<(bool, bool)>>>,
+    _watch: WatchHandle<()>,
+}
+impl ProgressLog {
+    fn new(harness: &AgentHarness) -> Self {
+        let (observer, observed) = ExecutionObserver::channel(256, CancellationToken::new());
+        harness.set_execution_observer(Some(observer));
+        let local = Arc::new(Mutex::new(Vec::new()));
+        let events = local.clone();
+        let mut watch = harness.events().watch(|| ());
+        watch.start(Arc::new(move |event| {
+            if let HarnessEvent::CompactionProgress(progress) = event {
+                events
+                    .lock()
+                    .unwrap()
+                    .push((progress.manual, progress.active));
+            }
+        }));
+        Self {
+            observed,
+            local,
+            _watch: watch,
+        }
+    }
+    fn assert_one_automatic_compaction(mut self, run: &str) {
+        let expected = [(false, true), (false, false)];
+        assert_eq!(*self.local.lock().unwrap(), expected, "local listener");
+        let mut observed = Vec::new();
+        while let Ok(event) = self.observed.try_recv() {
+            if let ExecutionEvent::CompactionProgress {
+                run_id,
+                manual,
+                active,
+                ..
+            } = event
+            {
+                assert_eq!(run_id, run);
+                observed.push((manual, active));
+            }
+        }
+        assert_eq!(observed, expected, "execution observer");
     }
 }
 
@@ -80,10 +129,12 @@ async fn context_overflow_compacts_once_retries_from_durable_branch_and_drops_fa
             .await
             .unwrap();
     }
+    let progress = ProgressLog::new(&harness);
     let result = harness
         .prompt_text("preserve this instruction", vec![])
         .await
         .unwrap();
+    progress.assert_one_automatic_compaction(&result.run_id);
     assert!(
         matches!(result.outcome, HarnessRunOutcome::Completed { .. }),
         "outcome: {:?}",
@@ -186,4 +237,60 @@ async fn a_second_capacity_error_stops_after_one_compaction() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn a_failed_overflow_summary_still_reports_one_start_and_stop() {
+    let script = FauxScript::new();
+    let mut overflow = faux_assistant_message("overflow", StopReason::Error);
+    overflow.error_message = Some("context_length_exceeded".into());
+    let summaries = Arc::new(Mutex::new(0));
+    let requested = summaries.clone();
+    script.set_responses(vec![
+        FauxStep::message(overflow),
+        FauxStep::factory(move |_| {
+            *requested.lock().unwrap() += 1;
+            let mut refused = faux_assistant_message("refused", StopReason::Error);
+            refused.error_message = Some("summary refused".into());
+            refused
+        }),
+    ]);
+    let provider = FauxProvider::new(script);
+    let harness = AgentHarness::create(AgentHarnessOptions {
+        model: provider.default_model().clone(),
+        models: vec![provider],
+        retry: RetryPolicy {
+            enabled: false,
+            ..Default::default()
+        },
+        compaction: CompactionSettings {
+            enabled: true,
+            reserve_tokens: 64,
+            keep_recent_tokens: 2,
+        },
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    harness
+        .session()
+        .append_message(UserMessage::new("old context ".repeat(80), 1).into())
+        .await
+        .unwrap();
+    let progress = ProgressLog::new(&harness);
+    let result = harness
+        .prompt_text("trigger overflow", vec![])
+        .await
+        .unwrap();
+    assert!(matches!(result.outcome, HarnessRunOutcome::Failed { .. }));
+    assert_eq!(*summaries.lock().unwrap(), 1);
+    let entries = harness
+        .session()
+        .find_entries(&EntryQuery::default())
+        .await
+        .unwrap();
+    assert!(!entries
+        .iter()
+        .any(|entry| matches!(entry, Entry::Compaction(_))));
+    progress.assert_one_automatic_compaction(&result.run_id);
 }
