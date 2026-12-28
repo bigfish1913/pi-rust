@@ -76,6 +76,11 @@ pub struct ToolExecutionComponent {
     /// Complete todo snapshot, rendered as a single compact task list.
     todo_state: Mutex<Option<Vec<(String, String)>>>,
     plan_state: Mutex<Option<(String, bool)>>,
+    /// Optional compact trailing note shown in the collapsed header after the
+    /// elapsed time (result stats such as `→ 42 lines`, or the first line of
+    /// a failure). The interactive host derives it from the tool result; it
+    /// is hidden while the panel is expanded.
+    header_note: Mutex<Option<String>>,
     /// Bumped by every mutator. A finished tool panel is immutable (no live
     /// elapsed timer), so its rendered lines are memoized by width; the
     /// revision drops the cache when args/result/expand change.
@@ -112,6 +117,7 @@ impl ToolExecutionComponent {
             result_markdown: Mutex::new(false),
             todo_state: Mutex::new(None),
             plan_state: Mutex::new(None),
+            header_note: Mutex::new(None),
             revision: AtomicU64::new(0),
             cache: Mutex::new(None),
         }
@@ -257,6 +263,20 @@ impl ToolExecutionComponent {
     pub fn is_plan_panel(&self) -> bool {
         self.plan_state.lock().unwrap().is_some()
     }
+
+    /// Set the compact note shown in the collapsed header after the elapsed
+    /// time. Use the first nonempty line as plain text. Empty text clears it.
+    pub fn set_header_note(&self, note: impl Into<String>) {
+        let note = crate::ansi::sanitize_terminal_text(&note.into().replace('\r', "\n"));
+        if let Ok(mut slot) = self.header_note.lock() {
+            *slot = note
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(|line| line.replace('\t', " "));
+        }
+        self.bump();
+    }
 }
 
 impl ToolExecutionComponent {
@@ -401,6 +421,7 @@ impl ToolExecutionComponent {
         let expanded = self.expanded.lock().unwrap();
         let diff_lines = self.diff_lines.lock().unwrap();
         let result_markdown = self.result_markdown.lock().unwrap();
+        let header_note = self.header_note.lock().unwrap();
         let started_at = self.started_at.lock().unwrap();
         let finished_at = self.finished_at.lock().unwrap();
 
@@ -474,39 +495,24 @@ impl ToolExecutionComponent {
         } else {
             String::new()
         };
-        let head_parts = if summary.is_empty() && elapsed_str.is_empty() {
-            format!(
-                "{} {} {}",
-                status_color.fg(status_icon),
-                colors.tool_title.fg(&bold(&label)),
-                colors.muted.fg(chevron),
-            )
-        } else if summary.is_empty() {
-            format!(
-                "{} {} {} {}",
-                status_color.fg(status_icon),
-                colors.tool_title.fg(&bold(&label)),
-                colors.muted.fg(&elapsed_str),
-                colors.muted.fg(chevron),
-            )
-        } else if elapsed_str.is_empty() {
-            format!(
-                "{} {} {} {}",
-                status_color.fg(status_icon),
-                colors.tool_title.fg(&bold(&label)),
-                colors.tool_output.fg(&summary),
-                colors.muted.fg(chevron),
-            )
-        } else {
-            format!(
-                "{} {} {} {} {}",
-                status_color.fg(status_icon),
-                colors.tool_title.fg(&bold(&label)),
-                colors.tool_output.fg(&summary),
-                colors.muted.fg(&elapsed_str),
-                colors.muted.fg(chevron),
-            )
-        };
+        // Collapsed headers may carry a short note (result stats or the first
+        // line of a failure) after the elapsed time and before the chevron.
+        // Hide it while expanded: the full body is already on screen.
+        let mut head_parts: Vec<String> = vec![
+            status_color.fg(status_icon),
+            colors.tool_title.fg(&bold(&label)),
+        ];
+        if !summary.is_empty() {
+            head_parts.push(colors.tool_output.fg(&summary));
+        }
+        if !elapsed_str.is_empty() {
+            head_parts.push(colors.muted.fg(&elapsed_str));
+        }
+        if let Some(note) = header_note.as_deref().filter(|_| !*expanded) {
+            head_parts.push(colors.muted.fg(note));
+        }
+        head_parts.push(colors.muted.fg(chevron));
+        let head_parts = head_parts.join(" ");
         // Do not sacrifice a long tool name/path summary for the running
         // indicator. Tool calls often carry generated paths or extension
         // names; wrap the header into panel rows so it remains inspectable.
@@ -1752,6 +1758,47 @@ mod tests {
             "result text missing: {joined}"
         );
         assert!(joined.contains('✗'), "error glyph missing: {joined}");
+    }
+
+    #[test]
+    fn header_note_renders_collapsed_only() {
+        let tool = ToolExecutionComponent::new("read", r#"{"path":"src/a.ts"}"#);
+        tool.set_running();
+        tool.set_result("one\ntwo", false);
+        tool.set_header_note("→ 2 lines");
+        let collapsed = strip_ansi(&tool.render(80).join("\n"));
+        assert!(collapsed.contains("→ 2 lines"), "{collapsed}");
+        tool.set_expanded(true);
+        let expanded = strip_ansi(&tool.render(80).join("\n"));
+        assert!(!expanded.contains("→ 2 lines"), "{expanded}");
+        tool.set_expanded(false);
+        tool.set_header_note("");
+        let cleared = strip_ansi(&tool.render(80).join("\n"));
+        assert!(!cleared.contains("→ 2 lines"), "{cleared}");
+    }
+
+    #[test]
+    fn header_note_is_plain_single_line_text_and_invalidates_cached_rows() {
+        let tool = ToolExecutionComponent::new("read", r#"{"path":"src/a.ts"}"#);
+        tool.set_result("result", false);
+        let original = tool.render(80);
+        tool.set_header_note("  \x1b[31m失败\x1b[0m\t42\x07\nsecond line  ");
+        let rows = tool.render(80);
+        let raw = rows.join("\n");
+        assert_eq!(tool.header_note.lock().unwrap().as_deref(), Some("失败 42"));
+        assert!(
+            !raw.contains("\x1b[31m失败") && !raw.contains("42\x07"),
+            "{raw:?}"
+        );
+        let text = strip_ansi(&raw);
+        assert!(text.contains("src/a.ts 失败 42 ▸"), "{text}");
+        assert!(!text.contains("second line"));
+        assert!(tool
+            .render(16)
+            .iter()
+            .all(|row| crate::utils::visible_width(row) <= 16));
+        tool.set_header_note(" \t ");
+        assert_eq!(tool.render(80), original);
     }
 
     #[test]

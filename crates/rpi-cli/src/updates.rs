@@ -48,7 +48,7 @@ pub struct UpdateNotice {
     pub command: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct UpdateWarning {
     pub message: String,
     pub command: String,
@@ -2770,10 +2770,17 @@ pub struct UpdateInventoryEntry {
 /// than silently inventing output.
 pub async fn run_updates(args: &[String]) -> i32 {
     let refresh = match args {
+        // Only an interactive startup should consume the one-shot local
+        // warnings. Ordinary inventory clients must leave them untouched.
+        [command, flag] if command == "warnings" && flag == "--json" => {
+            let report = report_without_remote_checks();
+            println!("{}", serde_json::json!({"warnings": report.warnings}));
+            return 0;
+        }
         [command, flag] if command == "check" && flag == "--json" => false,
         [command, flag] if command == "refresh" && flag == "--json" => true,
         _ => {
-            eprintln!("error: `rpi updates` accepts `check --json` or `refresh --json`");
+            eprintln!("error: `rpi updates` accepts `check --json`, `refresh --json` or `warnings --json`");
             return 2;
         }
     };
@@ -3464,6 +3471,31 @@ mod tests {
         assert_eq!(report.warnings.len(), 1);
         assert!(report.warnings[0].message.contains("permission denied"));
         assert!(!failed.exists());
+    }
+
+    #[tokio::test]
+    async fn startup_warnings_are_local_and_consumed_only_by_explicit_request() {
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let _restore = RestoreConfigDir(std::env::var_os(crate::config::CONFIG_DIR_ENV));
+        let root = real_tempdir();
+        let agent = root.path().join("agent");
+        let dir = agent.join("self-update");
+        std::fs::create_dir_all(&dir).unwrap();
+        let failed = dir.join("status-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json");
+        write_test_update_status(&failed, "failed", "denied");
+        std::env::set_var(crate::config::CONFIG_DIR_ENV, &agent);
+        assert_eq!(
+            super::run_updates(&["check".into(), "--json".into()]).await,
+            0
+        );
+        assert!(failed.exists());
+        assert_eq!(
+            super::run_updates(&["warnings".into(), "--json".into()]).await,
+            0
+        );
+        assert!(!failed.exists());
+        assert!(!agent.join("update-check.json").exists());
+        assert!(super::report_without_remote_checks().warnings.is_empty());
     }
 
     #[test]
