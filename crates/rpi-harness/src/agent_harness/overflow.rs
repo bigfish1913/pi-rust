@@ -52,7 +52,7 @@ impl AgentHarness {
             custom_instructions: None,
             stream_options: snap.stream_options,
         };
-        let _progress = crate::events::CompactionProgressGuard::new(&self.bus, &self.lane, false);
+        let _progress = self.compaction_progress(run_id, false).await;
         let summary = match self.compact_prepared(run_id, false, &prep, &opts).await {
             Ok(summary) => summary,
             Err(_) => return Ok(false),
