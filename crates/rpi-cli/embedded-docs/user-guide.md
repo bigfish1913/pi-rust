@@ -178,6 +178,7 @@ ANTHROPIC_AUTH_TOKEN=token
 --exclude-tools <list>  禁用指定工具
 --no-tools              禁用所有工具
 --no-builtin-tools      禁用内置工具（read/bash/edit/write/docs）
+--exclude-skills <list> 按名称排除技能，多个名称用逗号分隔
 --no-skills             跳过技能发现
 --no-prompt-templates   跳过 prompt-template 发现
 --no-context-files      跳过 AGENTS.md/CLAUDE.md 发现
@@ -199,6 +200,8 @@ ANTHROPIC_AUTH_TOKEN=token
 --connect <host:port>   远程客户端 TUI（零本地资源）
 --token <token>         远程认证 token（也支持环境变量 RPI_SERVER_TOKEN）
 ```
+
+`rpi --exclude-skills mail,goal --exclude-skills=resume` 会从本次会话的系统提示词和技能命令中移除指定技能。名称区分大小写，须完整匹配，未找到的名称会被忽略。正常发现并去重后才执行过滤，包括通过 `--skill` 添加的技能。重载时会再次过滤。工具、扩展、提示模板和上下文文件仍按原规则加载。`--no-skills` 会跳过全部技能发现。`--exclude-skills` 与 RPC 精确资源选择参数 `--resource-config`、`--resource-transition` 互斥。
 
 按名称查找已保存的会话时，优先匹配完整会话 ID。会话 ID 前缀或文件名片段必须只匹配一场会话。若匹配到多场，请传入准确的 JSONL 文件路径。相对路径以启动目录为基准。`--session` 的文件须位于配置的会话目录下，`--fork` 也可以读取该目录之外的会话文件。
 
@@ -497,6 +500,14 @@ while let Some(event) = events.recv().await {
 自定义工具实现 `rpi-agent::AgentTool`；Provider 实现 `rpi-ai::Provider`。使用 `faux provider` 和 `InMemoryExecutionEnv` 可以在没有网络、API key 或真实文件系统的情况下测试 Agent loop。
 
 ## 8. 故障排查
+
+### 多轮图片和请求体积限制
+
+在启动宿主前设置环境变量 `RPI_MAX_REQUEST_BYTES`，以正整数字节数指定单次模型请求预算。默认值为 100 MiB（104857600 字节）。未设置、无效或为零时使用默认值。网关限制较小时请相应调低，给协议封装预留空间。
+
+启用自动压缩时，预计请求达到预算的 80% 也会触发压缩，保留的近期历史以一半预算为目标，并保持工具请求和结果配对。关闭自动压缩时仍会检查发送内容。超限时宿主在发送副本中依次省略旧图片、大型工具结果和过长的早期输入，原始记录不变。最新用户输入不截断。
+
+内置 HTTP 提供商会在发送前检查最终 JSON 字节数。插件提供商使用宿主传入的上下文预算，插件自行生成的报文可能包含额外字段。网关在输出前返回 HTTP 413 时，只有能缩小请求才会重试一次。恢复成功后，同一会话通道内针对该供应商、模型、协议和端点的请求会参考这次拒绝的大小。仍超限时，请减小附件或工具输出，执行 `/compact`，或新建会话。
 
 ### 找不到模型或接口报错
 

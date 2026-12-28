@@ -142,6 +142,7 @@ Frequently used global options:
 --exclude-tools <list> disable selected tools
 --no-tools             disable every tool
 --no-builtin-tools     disable read/bash/edit/write/docs
+--exclude-skills <list> exclude comma-separated skill names after discovery
 --no-skills            skip skill discovery
 --no-prompt-templates  skip prompt-template discovery
 --no-context-files     skip AGENTS.md/CLAUDE.md discovery
@@ -153,6 +154,8 @@ Frequently used global options:
 --server               start the headless JSONL server
 --connect <host:port>  connect a remote TUI client
 ```
+
+`rpi --exclude-skills mail,goal --exclude-skills=resume` removes those skills from the system prompt and skill commands for this launch. Names are exact and case-sensitive. The filter runs after normal discovery and deduplication, including paths added with `--skill`, and applies again on reload. Unknown names have no effect. Tools, extensions, templates and context files keep their normal discovery rules. `--no-skills` skips discovery entirely. Exact RPC resource selection (`--resource-config` or `--resource-transition`) conflicts with this flag.
 
 When looking up a saved session by name, an exact session ID takes precedence over file name matches. An ID prefix or file name fragment must identify a single session. If several sessions match, pass the exact JSONL file path. An explicit path is resolved relative to the launch directory. For `--session`, the file must be under the configured session directory. `--fork` also accepts a session file outside that directory.
 
@@ -370,6 +373,14 @@ while let Some(event) = events.recv().await {
 Implement `rpi-agent::AgentTool` for a custom tool and `rpi-ai::Provider` for a model adapter. Combine the faux provider with `InMemoryExecutionEnv` to test message ordering, tool calls, failures, and completion without an API key, network, or real filesystem.
 
 ## 8. Troubleshooting
+
+### Images and request size
+
+Set `RPI_MAX_REQUEST_BYTES` in the native host environment to a positive byte count. The default is 100 MiB (104857600 bytes), also used for zero or invalid values. Leave room for protocol overhead when configuring a smaller gateway limit.
+
+Automatic compaction considers estimated request bytes at 80% of this budget and targets half the budget for recent history, keeping tool calls and results together. Request preflight also runs with compaction disabled. It can replace old images, large tool output and oversized earlier inputs in the outgoing copy. The transcript and latest user input stay intact.
+
+Built-in HTTP providers also check the final encoded JSON body. Plugin providers receive the bounded context and may add protocol fields. A gateway HTTP 413 before output can trigger one smaller request. After successful recovery the session uses the rejected size as a hint for the same lane, provider, model, API and endpoint. If the request still cannot fit, reduce attachments or tool output, run `/compact`, or start a new session.
 
 ### Model or endpoint errors
 
