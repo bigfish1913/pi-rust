@@ -77,6 +77,17 @@ impl PreparedJsonRequest {
         &self,
         idle_timeout: Option<Duration>,
     ) -> Result<reqwest::Response, crate::AiError> {
+        // Verify the final bytes even if protocol-specific formatting or a
+        // payload hook grew the request beyond the context estimate.
+        if self
+            .body_len()
+            .is_some_and(|size| size > crate::request_budget::max_request_bytes())
+        {
+            return Err(crate::AiError::Provider {
+                code: "request_too_large".into(),
+                message: crate::request_budget::SIZE_ADVICE.into(),
+            });
+        }
         let request = self
             .request
             .try_clone()

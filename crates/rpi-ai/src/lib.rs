@@ -27,6 +27,7 @@ pub mod overflow;
 pub mod provider;
 pub mod providers;
 pub(crate) mod redact;
+pub mod request_budget;
 pub mod schema;
 #[cfg(feature = "providers")]
 pub(crate) mod strict_schema;
