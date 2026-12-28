@@ -5,6 +5,7 @@ python3 -B -m unittest discover -s scripts -p test_bench_entries.py -v
 """
 import ast
 import importlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -25,6 +26,7 @@ def load_core():
     return core
 
 
+@unittest.skipUnless(os.name == "posix", "Linux benchmark utilities")
 class CgroupBaseSelectionTests(unittest.TestCase):
     """`CgroupV2` must accept only delegated cgroup v2 subtrees that expose memory."""
 
@@ -89,21 +91,83 @@ class NoPrivilegedHelperTests(unittest.TestCase):
                     offenders.append(f"{path.name}: {token}")
         self.assertEqual(offenders, [])
 
-    def test_popen_uses_shell_recording_without_privilege_switch(self):
-        # The wrapper writes $$ to cgroup.procs and execs the target; no uid/gid args.
-        text = (BENCH_DIR / "core.py").read_text()
-        self.assertIn('echo $$ > "$1"; shift; exec "$@"', text)
-        self.assertNotIn('"sudo"', text)
+    @unittest.skipUnless(os.name == "posix", "requires a POSIX shell")
+    def test_rejected_join_does_not_run_the_workload(self):
+        core = load_core()
+        with tempfile.TemporaryDirectory() as tmp:
+            leaf = object.__new__(core.CgroupV2)
+            leaf.path = Path(tmp)
+            (leaf.path / "cgroup.procs").mkdir()
+            with leaf.popen([sys.executable, "-c", "open('ran','w').close()"],
+                            cwd=tmp, stderr=subprocess.DEVNULL) as proc:
+                self.assertEqual(proc.wait(timeout=5), 125)
+            self.assertFalse((leaf.path / "ran").exists())
+
+    @unittest.skipUnless(os.name == "posix", "requires a POSIX shell")
+    def test_join_preserves_pid_and_argv(self):
+        core = load_core()
+        with tempfile.TemporaryDirectory(prefix="bench test ") as tmp:
+            leaf = object.__new__(core.CgroupV2)
+            leaf.path = Path(tmp)
+            procs = leaf.path / "cgroup.procs"
+            procs.touch()
+            with leaf.popen([sys.executable, "-c", "import os,sys; print(os.getpid(),sys.argv[1])", "a b"],
+                            stdout=subprocess.PIPE, text=True) as proc:
+                output, _ = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, 0)
+                self.assertEqual(procs.read_text().strip(), str(proc.pid))
+                self.assertEqual(output.strip(), f"{proc.pid} a b")
 
 
+class OfflineReportTests(unittest.TestCase):
+    def test_partial_results_preserve_measured_medians_without_recheck_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(os.environ, BENCH_ROOT=tmp, HOME=tmp, TMPDIR=tmp)
+            def render():
+                for script in ("aggregate.py", "report.py"):
+                    subprocess.run([sys.executable, "-B", str(BENCH_DIR / script)],
+                                   check=True, env=env, capture_output=True, timeout=10)
+                return (root / "rpi-entries-compare-v2.html").read_text()
+            self.assertNotIn("0/0", render())
+            for n, value in enumerate([88.5, 110.0, 99.5]):
+                (root / "results" / f"c-main-r{n}-opencode-cli.json").write_text(json.dumps({
+                    "entry": "opencode-cli", "success_verified": True, "stats": {"tool_calls": 0},
+                    "memory": {"tree_rss_max_mib": value},
+                }))
+            html = render()
+            self.assertIn("99.5 MiB", html)
+            self.assertIn("3/3", html)
+            summary = json.loads((root / "results/bench_entries_summary.json").read_text())
+            self.assertEqual(summary["main"]["opencode-cli"]["tools_median"], 0)
+
+
+@unittest.skipUnless(os.name == "posix", "Linux benchmark utilities")
 class BenchRootTests(unittest.TestCase):
     def test_bench_root_honors_environment(self):
-        with mock.patch.dict(os.environ, {"BENCH_ROOT": "/tmp/custom-bench-root"}):
-            core = importlib.reload(load_core())
-            self.assertEqual(str(core.BENCH_ROOT), "/tmp/custom-bench-root")
-            self.assertEqual(core.RPI_150, "/tmp/custom-bench-root/bin/rpi-1.5.0")
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"BENCH_ROOT": tmp}):
+                core = importlib.reload(load_core())
+                self.assertEqual(core.BENCH_ROOT, Path(tmp).resolve())
+                self.assertEqual(core.RPI_150, str(Path(tmp).resolve() / "bin/rpi-1.5.0"))
         core = importlib.reload(load_core())
-        self.assertEqual(str(core.BENCH_ROOT), str(Path.home() / "rpi-perf-eval"))
+        self.assertEqual(core.BENCH_ROOT, Path(os.environ.get("BENCH_ROOT", Path.home() / "rpi-perf-eval")).resolve())
+
+    def test_fixture_and_driver_imports_without_a_provider(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, BENCH_ROOT=tmp, HOME=tmp, TMPDIR=tmp)
+            code = """
+import harness, longctx, desktop_runner, desktop_conc, drivers.host, run
+ctx = harness.prep_root('offline', mode='clean-offline', episodes=2)
+assert ctx['root'].stat().st_mode & 0o077 == 0
+assert len(ctx['projs']) == 2
+assert not (ctx['adir'] / 'models.json').exists()
+for proj in ctx['projs']:
+    for name in ('shop/store.py', 'shop/cart.py', 'tests/test_shop_spec.py'):
+        compile((proj / name).read_text(), name, 'exec')
+"""
+            subprocess.run([sys.executable, "-B", "-c", code], cwd=BENCH_DIR, env=env, check=True, timeout=15)
+            subprocess.run([sys.executable, "-B", "drivers/host.py", "[]"], cwd=BENCH_DIR, env=env, check=True, timeout=15)
 
     def test_no_placeholder_left_in_tree(self):
         offenders = []

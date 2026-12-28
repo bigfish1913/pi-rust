@@ -301,10 +301,8 @@ def idle_opencode_serve(label: str, mode: str = "teleai-noext") -> dict:
     _write_opencode_config(cfg)
     bin_dir = root / "bin"
     bin_dir.mkdir(exist_ok=True)
-    rg = bin_dir / "rg"
-    rg.write_text(f"#!/bin/sh\nexec {BENCH_ROOT}/pyenv/bin/python "
-                  f"{BENCH_ROOT}/scripts/rg_shim.py \"$@\"\n")
-    rg.chmod(0o755)
+    from core import install_rg_shim
+    install_rg_shim(bin_dir)
     env = clean_env(None, extra={
         "HOME": str(root / "home"), "XDG_CONFIG_HOME": str(cfg),
         "XDG_DATA_HOME": str(root / "oc-data"), "XDG_CACHE_HOME": str(root / "oc-cache"),

@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from core import CgroupV2, RPI_150  # noqa: E402
 from harness import (  # noqa: E402
     PROMPT,

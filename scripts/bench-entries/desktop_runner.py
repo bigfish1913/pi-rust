@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import signal
+import secrets
 import subprocess
 import sys
 import threading
@@ -20,7 +21,7 @@ import uuid
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from harness import build_stock_fixture  # noqa: E402
 from core import (  # noqa: E402
-    BENCH_ROOT,
+    BENCH_ROOT, work_dir,
     CgroupV2,
     RPI_150,
     WORKRPI_DESKTOP,
@@ -32,12 +33,10 @@ from core import (  # noqa: E402
 )
 
 BASE = BENCH_ROOT
-WORK = pathlib.Path("/tmp/wrpi-b3")
 OUT = BASE / "results"
 RPI_BIN = RPI_150
 DESKTOP = WORKRPI_DESKTOP
 PYBIN = str(BASE / "pyenv/bin/python")
-WORK.mkdir(parents=True, exist_ok=True)
 OUT.mkdir(parents=True, exist_ok=True)
 
 
@@ -48,8 +47,7 @@ class DesktopRun:
         # Keep the on-disk path SHORT: WorkrPi's unix sockets fail silently when
         # the root directory name is long (label "main-r1-workrpi-desktop" made
         # new-session creation fail with "新建结果未知" while short labels worked).
-        short = "d" + uuid.uuid4().hex[:8]
-        self.root = WORK / short
+        self.root = work_dir()
         self.mode = mode
         self.prompt = prompt
         self.keep_s = keep_s
@@ -105,7 +103,7 @@ class DesktopRun:
         """Pre-register the project via headless serve on the same data dir
         (avoids GTK folder-picker dialogs during GUI driving)."""
         import urllib.request, http.cookiejar
-        pw = "prep-pw-" + uuid.uuid4().hex[:8]
+        pw = secrets.token_urlsafe(32)
         env = clean_env(None, extra={
             "HOME": str(root / "home"), "XDG_DATA_HOME": str(root / "xdg"),
             "XDG_CONFIG_HOME": str(root / "xdg"), "XDG_CACHE_HOME": str(root / "xdg"),

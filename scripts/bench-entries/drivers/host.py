@@ -14,7 +14,6 @@ the leaf from the client that spawned it.
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 import subprocess
 import sys
@@ -22,25 +21,23 @@ import threading
 import time
 import uuid
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from core import CgroupV2, RPI_150, clean_env, descendants, mib, read_proc
 from harness import PROMPT, OUT, TreeSampler, prep_root, verify_shop, save
 from drivers.rpi import RpcSession, summarize_events
 
 
-def _host_pids(area_tag: str) -> list[int]:
-    """Find host daemons whose cmdline mentions the area tag (isolated by unique agent dir)."""
-    out = []
-    for d in pathlib.Path("/proc").iterdir():
-        if not d.name.isdigit():
-            continue
+def _host_pids(cg: CgroupV2) -> list[int]:
+    """Only sample host processes belonging to this run's leaf."""
+    result = []
+    for pid in cg.read()["procs"]:
         try:
-            cmd = (d / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
-        except Exception:
+            argv = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        except OSError:
             continue
-        if "__rpi_local_host" in cmd and area_tag in cmd:
-            out.append(int(d.name))
-    return out
+        if b"__rpi_local_host" in argv:
+            result.append(pid)
+    return result
 
 
 class HostRpcSet:
@@ -142,9 +139,7 @@ def run_host(label: str, episodes: int, mode: str = "teleai-noext") -> dict:
 
         def roots():
             pids = [s.proc.pid for s, _ in sessions if s.proc]
-            if pids:
-                pids += [p for p in descendants(pids[0])] if False else []
-            hp = _host_pids(area)
+            hp = _host_pids(cg)
             return pids + hp
 
         sampler = TreeSampler(cg, roots)
@@ -178,11 +173,6 @@ def run_host(label: str, episodes: int, mode: str = "teleai-noext") -> dict:
     finally:
         for s, _ in sessions:
             s.close()
-        for hp in _host_pids(area):
-            try:
-                os.kill(hp, 15)
-            except Exception:
-                pass
         time.sleep(0.4)
         cg.cleanup()
     save(label, out)
@@ -202,7 +192,7 @@ def run_host_sequential(label: str, sessions_n: int = 4, mode: str = "teleai-noe
     try:
         t_all = time.time()
         # warm the host with the first session; measure each session sequentially
-        sampler = TreeSampler(cg, lambda: _host_pids(area))
+        sampler = TreeSampler(cg, lambda: _host_pids(cg))
         sampler.start()
         for i in range(sessions_n):
             t0 = time.time()
@@ -228,11 +218,6 @@ def run_host_sequential(label: str, sessions_n: int = 4, mode: str = "teleai-noe
             "memory": sampler.summary(), "root_dir": str(ctx["root"]),
         }
     finally:
-        for hp in _host_pids(area):
-            try:
-                os.kill(hp, 15)
-            except Exception:
-                pass
         time.sleep(0.4)
         cg.cleanup()
     save(label, out)
@@ -249,7 +234,7 @@ if __name__ == "__main__":
     for item in spec:
         kind = item["kind"]
         for r in range(1, int(item.get("rounds", 1)) + 1):
-            base = item.get("label") or f"host-{kind}-e{item.get('episodes', 1)}"
+            base = item.get("label") or f"hcmp-{kind}-e{item.get('episodes', 1)}"
             label = base.replace("X", str(r)) if "X" in base else f"{base}-r{r}"
             if kind == "host":
                 run_host(label, item.get("episodes", 1))

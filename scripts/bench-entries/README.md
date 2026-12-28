@@ -22,18 +22,30 @@
 - 固定模型 provider 配置在 `~/.rpi/agent/models.json`。
 - 外部模型与竞品二进制（WorkrPi、pi、opencode CLI、OpenCode Rune）路径按本机环境在 `core.py` / `harness.py` 中配置。
 
+## 离线检查
+
+在仓库根目录执行 `python3 -B -m unittest discover -s scripts -p test_bench_entries.py -v`。
+检查使用临时目录、合成数据和本地子进程，无需配置模型。真实运行要求被委派的 cgroup 支持
+`memory.peak`，建议使用支持 `cgroup.kill` 的 Linux 5.14 或更新版本。写入 `cgroup.procs`
+失败时启动包装器以 125 退出，被测程序不会启动。监督进程留在测量组外。
+
 ## 运行
+
+下列任务可能调用付费模型、运行工具或启动图形客户端。请在隔离的测试账户中配置专用凭据，
+并在 `$BENCH_ROOT/pyenv/bin/python` 中安装 pytest。工作目录由 `tempfile` 在系统临时目录中创建，
+权限为 0700。记录中的 `root_dir` 可能包含测试凭据，验收后请清理对应工作目录。分享结果前审阅日志和命令行字段。
 
 ```bash
 python3 scripts/bench-entries/run.py main
 python3 scripts/bench-entries/run.py idle
 python3 scripts/bench-entries/run.py conc
 python3 scripts/bench-entries/run.py plugin
+python3 scripts/bench-entries/run.py longctx
 python3 scripts/bench-entries/aggregate.py
 python3 scripts/bench-entries/report.py
 ```
 
-结果写入 `$BENCH_ROOT/results/c-*.json`（默认 `~/rpi-perf-eval/results`），由 `aggregate.py` 汇总为 `bench_entries_summary.json`，最终生成 HTML 报告。
+结果写入 `$BENCH_ROOT/results/c-*.json`（默认 `~/rpi-perf-eval/results`），由 `aggregate.py` 汇总为 `bench_entries_summary.json`，生成 `$BENCH_ROOT/rpi-entries-compare-v2.html`。报告使用本次汇总文件，支持仅提供部分入口的数据。
 
 ## 口径
 

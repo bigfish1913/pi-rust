@@ -15,8 +15,8 @@ import sys
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from core import CgroupV2, RPI_150, clean_env, make_agent_dir, mib  # noqa: E402
-from harness import TreeSampler, WORK, save  # noqa: E402
+from core import work_dir, CgroupV2, RPI_150, clean_env, make_agent_dir, mib  # noqa: E402
+from harness import TreeSampler, save  # noqa: E402
 
 
 def build_longctx(proj: pathlib.Path):
@@ -74,7 +74,7 @@ def _rounds_and_verify(send_fn, wait_fn, get_text_fn):
 
 def run_longctx_rpc(label: str, mode: str = "teleai-noext") -> dict:
     from drivers.rpi import RpcSession, rpi_flags
-    root = WORK / f"{label}-{int(time.time())}"
+    root = work_dir()
     proj = root / "proj"
     build_longctx(proj)
     adir = root / "agent"
@@ -89,20 +89,25 @@ def run_longctx_rpc(label: str, mode: str = "teleai-noext") -> dict:
         sampler.start()
         sess.wait_ready()
 
+        n_settle = 0
+
         def send(pr):
-            sess.request("prompt", {"message": pr})
+            nonlocal n_settle
+            with sess.lock:
+                n_settle = sum(e.get("type") == "agent_settled" for e in sess.q_events)
+            if not sess.request("prompt", {"message": pr}).get("success"):
+                raise RuntimeError("long-context prompt rejected")
 
         def wait():
             # wait until this round settles (new agent_settled appears)
             t0 = time.time()
-            n_settle = sum(1 for e in sess.q_events if e.get("type") == "agent_settled")
             while time.time() - t0 < 420:
                 with sess.lock:
                     cur = sum(1 for e in sess.q_events if e.get("type") == "agent_settled")
                     if cur > n_settle:
-                        break
+                        return {}
                 time.sleep(0.15)
-            return {}
+            raise TimeoutError("RPC settlement")
 
         def latest_text():
             with sess.lock:
@@ -148,7 +153,11 @@ def run_longctx_workrpi(label: str, mode: str = "teleai-noext") -> dict:
         sid = s.get("sessionId") or s.get("id")
         svc.req("POST", f"/api/v1/sessions/{sid}/open", {})
 
+        prior = None
+
         def send(pr):
+            nonlocal prior
+            prior = svc.req("GET", f"/api/v1/sessions/{sid}/snapshot", timeout=20).get("latestSettlement")
             svc.req("POST", f"/api/v1/sessions/{sid}/commands", {"type": "prompt", "message": pr})
 
         def wait():
@@ -156,10 +165,10 @@ def run_longctx_workrpi(label: str, mode: str = "teleai-noext") -> dict:
             while time.time() - t0 < 420:
                 snap = svc.req("GET", f"/api/v1/sessions/{sid}/snapshot", timeout=20)
                 ls = snap.get("latestSettlement")
-                if snap.get("status") in ("idle", "ready", "settled") and ls:
+                if snap.get("status") in ("idle", "ready", "settled") and ls and ls != prior:
                     return {"text": (ls.get("finalText") or "") if isinstance(ls, dict) else ""}
                 time.sleep(1.0)
-            return {}
+            raise TimeoutError("WorkrPi settlement")
 
         r = _rounds_and_verify(send, wait, lambda: "")
         svc.sampler.stop()

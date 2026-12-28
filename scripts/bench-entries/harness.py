@@ -21,11 +21,12 @@ import subprocess
 import sys
 import threading
 import time
-import uuid
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from core import (  # noqa: E402
     BENCH_ROOT,
+    work_dir,
+    redact,
     CgroupV2,
     NODE22,
     PI_1110_CLI,
@@ -42,10 +43,6 @@ from core import (  # noqa: E402
 BASE = BENCH_ROOT
 OUT = BASE / "results"
 OUT.mkdir(parents=True, exist_ok=True)
-
-# short path is required for unix socket length limits (WorkrPi desktop/Rune)
-WORK = pathlib.Path("/tmp/rpi-c")
-WORK.mkdir(parents=True, exist_ok=True)
 
 PYBIN = str(BASE / "pyenv/bin/python")
 OPCODE_BIN = str(BASE / "opencode/node_modules/.bin/opencode")
@@ -202,8 +199,7 @@ def verify_shop(proj: pathlib.Path) -> tuple[bool, list[str]]:
 
 def prep_root(label: str, mode: str = "teleai-noext", episodes: int = 1) -> dict:
     """Create isolated root dirs; `episodes` > 1 prepares N project copies for concurrency."""
-    root = WORK / f"{label}-{uuid.uuid4().hex[:6]}"
-    root.mkdir(parents=True, exist_ok=True)
+    root = work_dir()
     projs = []
     for i in range(episodes):
         p = root / (f"proj{i}" if episodes > 1 else "proj")
@@ -324,7 +320,7 @@ class TreeSampler:
 
 def save(label: str, obj: dict):
     path = OUT / f"c-{label}.json"
-    path.write_text(json.dumps(obj, ensure_ascii=False, indent=2))
+    path.write_text(json.dumps(redact(obj), ensure_ascii=False, indent=2))
     return path
 
 

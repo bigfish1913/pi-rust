@@ -21,7 +21,8 @@ import json
 import os
 import pathlib
 import shutil
-import signal
+import shlex
+import tempfile
 import subprocess
 import threading
 import time
@@ -31,7 +32,7 @@ CLK_TCK = os.sysconf("SC_CLK_TCK")
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 
 # Root of the local benchmark fixtures and results. Override with BENCH_ROOT.
-BENCH_ROOT = pathlib.Path(os.environ.get("BENCH_ROOT", pathlib.Path.home() / "rpi-perf-eval"))
+BENCH_ROOT = pathlib.Path(os.environ.get("BENCH_ROOT", pathlib.Path.home() / "rpi-perf-eval")).resolve()
 
 RPI_140 = str(BENCH_ROOT / "bin/rpi-1.4.0")
 RPI_150 = str(BENCH_ROOT / "bin/rpi-1.5.0")
@@ -40,6 +41,19 @@ WORKRPI_DESKTOP = str(BENCH_ROOT / "workrpi-desktop-0.1.79/WorkrPi")
 NODE22 = str(BENCH_ROOT / "node22/bin/node")
 PI_1110_CLI = str(BENCH_ROOT / "pi-latest/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js")
 USER_MODELS_JSON = str(pathlib.Path.home() / ".rpi/agent/models.json")
+
+
+def work_dir() -> pathlib.Path:
+    """Short, private workspace for temporary provider files and sockets."""
+    return pathlib.Path(tempfile.mkdtemp(prefix="rpi-b-"))
+
+
+def install_rg_shim(bin_dir: pathlib.Path) -> None:
+    command = shlex.join([str(BENCH_ROOT / "pyenv/bin/python"),
+                          str(pathlib.Path(__file__).resolve().with_name("rg_shim.py"))])
+    rg = bin_dir / "rg"
+    rg.write_text(f'#!/bin/sh\nexec {command} "$@"\n')
+    rg.chmod(0o700)
 
 
 def load_teleai_provider() -> dict:
@@ -82,12 +96,6 @@ def make_agent_dir(
     root = pathlib.Path(root)
     root.mkdir(parents=True, exist_ok=True)
     os.chmod(root, 0o700)
-    src_settings = {}
-    try:
-        src_settings = json.loads(pathlib.Path.home().joinpath(".rpi/agent/settings.json").read_text())
-    except Exception:
-        pass
-
     if mode == "clean-offline":
         # Write models.json for anthropic built-in? Official script relies on ANTHROPIC_API_KEY env.
         (root / "settings.json").write_text(json.dumps({"defaultThinkingLevel": "off"}))
@@ -268,7 +276,7 @@ class CgroupV2:
     @classmethod
     def _find_base(cls, explicit: str | None = None) -> pathlib.Path:
         if explicit:
-            base = pathlib.Path(explicit)
+            base = pathlib.Path(explicit).resolve()
             if not cls._can_host_leaf(base):
                 raise RuntimeError(
                     f"BENCH_CGROUP_ROOT must be a writable cgroup v2 directory whose "
@@ -319,7 +327,8 @@ class CgroupV2:
         """
         self.enabled = True
         procs = str(self.path / "cgroup.procs")
-        wrapped = ["/bin/sh", "-c", 'echo $$ > "$1"; shift; exec "$@"', "sh", procs] + list(argv)
+        # A rejected move must never launch an unmeasured workload.
+        wrapped = ["/bin/sh", "-c", 'echo $$ > "$1" || exit 125; shift; exec "$@"', "sh", procs] + list(argv)
         return subprocess.Popen(wrapped, **kwargs)
 
     def read(self) -> dict[str, Any]:
@@ -345,22 +354,22 @@ class CgroupV2:
         return out
 
     def cleanup(self):
-        # Kill any leftover procs inside, then remove the leaf with the caller's credentials.
+        # Let the kernel target only this dedicated leaf. A PID read from
+        # cgroup.procs can exit and be reused before a userspace kill.
         try:
-            pids = [int(x) for x in (self.path / "cgroup.procs").read_text().split()]
-        except Exception:
-            pids = []
-        for p in pids:
+            (self.path / "cgroup.kill").write_text("1")
+        except FileNotFoundError:
+            pass  # Older kernels can still remove an already empty leaf.
+        for attempt in range(30):
             try:
-                os.kill(p, signal.SIGKILL)
-            except Exception:
-                pass
-        if pids:
-            time.sleep(0.3)
-        try:
-            self.path.rmdir()
-        except Exception:
-            pass
+                self.path.rmdir()
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                if attempt == 29:
+                    raise
+                time.sleep(0.01)
 
 
 class TreeMonitor:

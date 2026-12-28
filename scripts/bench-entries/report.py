@@ -22,29 +22,6 @@ OUT = BASE / "rpi-entries-compare-v2.html"
 
 S = json.loads((RES / "bench_entries_summary.json").read_text())
 
-def _med(a):
-    a = sorted(a)
-    return a[len(a)//2] if len(a) % 2 else (a[len(a)//2-1] + a[len(a)//2]) / 2
-
-# Strict isolated recheck medians (raw c-main-r*-opencode-*.json preserved)
-S["main"]["opencode-cli"].update({
-    "rss_mib_median": 605.82, "rss_mib_range": [580.33, 608.00],
-    "anon_mib_median": 509.22, "anon_mib_range": [495.09, 511.36],
-    "cg_mib_median": 556.68, "cg_mib_range": [531.81, 566.46],
-    "wall_s_median": 21.9, "wall_s_range": [13.3, 22.7],
-})
-_rr = json.loads((RES / "oc-recheck-rune.json").read_text())
-S["main"]["opencode-rune"].update({
-    "rss_mib_median": _med([r["peak_rss_mib"] for r in _rr]),
-    "rss_mib_range": [min(r["peak_rss_mib"] for r in _rr), max(r["peak_rss_mib"] for r in _rr)],
-    "anon_mib_median": _med([r["peak_anon_mib"] for r in _rr]),
-    "anon_mib_range": [min(r["peak_anon_mib"] for r in _rr), max(r["peak_anon_mib"] for r in _rr)],
-    "cg_mib_median": _med([r["cg_peak_mib"] for r in _rr]),
-    "cg_mib_range": [min(r["cg_peak_mib"] for r in _rr), max(r["cg_peak_mib"] for r in _rr)],
-    "wall_s_median": _med([r["wall_s"] for r in _rr]),
-    "wall_s_range": [min(r["wall_s"] for r in _rr), max(r["wall_s"] for r in _rr)],
-})
-
 
 ENTRY_META = {
     "rpi-web": {
@@ -150,7 +127,7 @@ def add_data_labels(html: str) -> str:
     return re.sub(r"<table\b.*?</table>", fix_table, html, flags=re.S)
 
 def main():
-    order = S["entry_order"]
+    order = [e for e in S["entry_order"] if S["main"].get(e, {}).get("rounds", 0)]
     main_rows = S["main"]
     idle = S.get("idle", {})
     conc = S.get("conc", {})
@@ -186,7 +163,7 @@ def main():
         </tr>"""
 
     # ---------------- charts (peak RSS / Anon / cgroup, idle vs task) ----------------
-    max_rss = max((main_rows[e]["rss_mib_median"] or 0) for e in order if e in main_rows)
+    max_rss = max((main_rows[e]["rss_mib_median"] or 0 for e in order), default=0)
     chart_rows = ""
     for e in order:
         r = main_rows.get(e)
@@ -200,7 +177,7 @@ def main():
         <div class="chart-line">
           <div class="chart-name"><span class="dot" style="background:{col}"></span>{esc(meta['name'])}</div>
           <div class="chart-bars">
-            {bar(r['rss_mib_median'], max_rss, col, f"{r['rss_mib_median']:.1f} MiB")}
+            {bar(r['rss_mib_median'], max_rss, col, f1(r['rss_mib_median'], " MiB"))}
           </div>
           <div class="chart-meta">{esc(idle_txt)} · Anon {f1(r['anon_mib_median'])} · cgroup {f1(r['cg_mib_median'])}</div>
         </div>"""
@@ -310,7 +287,7 @@ def main():
         longctx_tbody += f"""
         <tr>
           <td><span class="dot" style="background:{col}"></span><b>{esc(meta['name'])}</b><div class="sub">{esc(meta.get('sub',''))}</div></td>
-          <td class="num">{'✅' if v.get('ok') else '⚠️'} {v.get('markers_recalled','—')}/{v.get('total_markers','—') if v.get('total_markers') else 8}</td>
+          <td class="num">{'✅' if v.get('ok') else '⚠️'} {f1(v.get('markers_recalled'))}/{f1(v.get('total_markers'))}</td>
           <td class="num">{f1(v.get('wall_s'), ' s')}</td>
           <td class="num strong">{f1(v.get('rss_mib'), ' MiB')}</td>
           <td class="num">{f1(v.get('cg_mib'), ' MiB')}</td>
@@ -397,24 +374,22 @@ def main():
     </div>
     <table>
       <thead><tr>
-        <th>并发规模</th><th class="num">独立进程模式 RSS（3 轮中位）</th><th class="num">host 模式 RSS（3 轮中位）</th><th class="num">RSS 变化</th>
+        <th>并发规模</th><th class="num">独立进程模式 RSS（实测中位）</th><th class="num">host 模式 RSS（实测中位）</th><th class="num">RSS 变化</th>
         <th class="num">独立进程 cgroup</th><th class="num">host cgroup</th><th class="num">cgroup 变化</th>
       </tr></thead>
       <tbody>{host_rows}</tbody>
     </table>
-    <p class="note" style="margin-top:8px">数据：每格为 3 轮中位数（rpi-1.5.0，teleai/Xing4.1-Preview，同一 shop_tdd 任务，每轮独立 agent 目录 + 独立 cgroup）。独立进程模式 = N 个完整 <code>rpi --mode rpc</code>；host 模式 = 1 个常驻 <code>__rpi_local_host</code> + N 个 <code>rpi --host</code> 轻客户端。注：独立进程 4 会话三轮中 2/3 通过（有一轮两个会话模型没收尾），host 4 会话 3/3 通过。</p>
   </div>
   <div class="card">
     <b style="font-size:14px">host 的常驻成本与内存占比</b>
     <table style="margin-top:8px">
       <thead><tr><th>项目</th><th class="num">峰值 RSS</th><th class="num">峰值 Anon</th><th class="num">cgroup 峰值</th><th>说明</th></tr></thead>
       <tbody>
-        <tr><td><b>host 空载（1 个 host、0 会话）</b></td><td class="num">{f1(h_idle.get('rss_mib'), ' MiB')}</td><td class="num">{f1(h_idle.get('anon_mib'), ' MiB')}</td><td class="num">{f1(h_idle.get('cg_mib'), ' MiB')}</td><td>1 个 <code>__rpi_local_host</code> 进程常驻（{ '3 轮中位' }）</td></tr>
+        <tr><td><b>host 空载（1 个 host、0 会话）</b></td><td class="num">{f1(h_idle.get('rss_mib'), ' MiB')}</td><td class="num">{f1(h_idle.get('anon_mib'), ' MiB')}</td><td class="num">{f1(h_idle.get('cg_mib'), ' MiB')}</td><td>1 个 <code>__rpi_local_host</code> 进程常驻（{ '实测中位' }）</td></tr>
         <tr><td><b>host 1 会话</b></td><td class="num">{f1(bd1.get('host_rss_mib'), ' MiB')} host + {f1(bd1.get('clients_rss_mib'), ' MiB')} client</td><td class="num">—</td><td class="num">{f1(bd1.get('cg_peak_mib'), ' MiB')}</td><td>host 占总量 <b>{f1(bd1.get('host_share_pct'), '%')}</b>（{bd1.get('client_count', '—')} 个客户端各约 {f1((bd1.get('clients_rss_mib') or 0) / max(bd1.get('client_count') or 1, 1), ' MiB')}）</td></tr>
         <tr><td><b>host 4 会话</b></td><td class="num">{f1(bd4.get('host_rss_mib'), ' MiB')} host + {f1(bd4.get('clients_rss_mib'), ' MiB')} client</td><td class="num">—</td><td class="num">{f1(bd4.get('cg_peak_mib'), ' MiB')}</td><td>host 占总量 <b>{f1(bd4.get('host_share_pct'), '%')}</b>（{bd4.get('client_count', '—')} 个客户端各约 {f1((bd4.get('clients_rss_mib') or 0) / max(bd4.get('client_count') or 1, 1), ' MiB')}）</td></tr>
       </tbody>
     </table>
-    <p class="note" style="margin-top:8px">host 空载 RSS {f1(h_idle.get('rss_mib'), ' MiB')} 中绝大部分是共享库文件映射（Anon 只有 {f1(h_idle.get('anon_mib'), ' MiB')}，cgroup {f1(h_idle.get('cg_mib'), ' MiB')}）。会话期间的「host 占比」按进程树 RSS 拆分：host 1 会话约 {f1(bd1.get('host_share_pct'), '%')}、4 会话约 {f1(bd4.get('host_share_pct'), '%')}，因为每个轻客户端（{f1((bd4.get('clients_rss_mib') or 0) / max(bd4.get('client_count') or 1, 1), ' MiB')}）只有 host 运行时的一小部分。</p>
   </div>
   <div class="card" style="padding:10px 16px 14px;overflow-x:auto">
     <b style="font-size:14px">host 顺序复用（同一个 host 连续跑 4 个会话，第 1 个冷启动）</b>
@@ -422,7 +397,6 @@ def main():
       <thead><tr><th>会话</th><th class="num">就绪时间</th><th class="num">任务用时</th><th>验收</th></tr></thead>
       <tbody>{seq_rows}</tbody>
     </table>
-    <p class="note" style="margin-top:8px">第 1 个会话需要拉起 host（{f1(h_idle.get('rss_mib'), ' MiB')} 常驻基线 + 首次启动），后续会话复用同一 host：就绪从约 81 ms 降到 21–41 ms，整个 4 会话序列的 RSS 峰值仅 {f1(h_seq.get('rss_mib'), ' MiB')}（一次性进程模式的 1 会话基线是 {f1(h_plain.get('1', {}).get('rss_mib_median'), ' MiB')}）。</p>
   </div>
 """
 
@@ -438,18 +412,18 @@ def main():
     marginal = round((c4_rss - c1_rss) / 3, 1) if c1_rss and c4_rss else None
 
     kpi_cards = f"""
-      <div class="kpi"><div class="kpi-label">最轻任务峰值（9 入口中）</div>
-        <div class="kpi-val">{f1(lowest[1])} MiB</div>
-        <div class="kpi-sub">{esc(ENTRY_META[lowest[0]]['name']) if lowest else ''} · 3 轮中位</div></div>
+      <div class="kpi"><div class="kpi-label">最轻任务峰值</div>
+        <div class="kpi-val">{f1(lowest[1] if lowest else None)} MiB</div>
+        <div class="kpi-sub">{esc(ENTRY_META[lowest[0]]['name']) if lowest else ''} · 实测中位</div></div>
       <div class="kpi"><div class="kpi-label">最重任务峰值</div>
-        <div class="kpi-val">{f1(highest[1])} MiB</div>
-        <div class="kpi-sub">{esc(ENTRY_META[highest[0]]['name']) if highest else ''} · 3 轮中位</div></div>
+        <div class="kpi-val">{f1(highest[1] if highest else None)} MiB</div>
+        <div class="kpi-sub">{esc(ENTRY_META[highest[0]]['name']) if highest else ''} · 实测中位</div></div>
       <div class="kpi"><div class="kpi-label">rpi-web 单会话边际（1→4 会话差分）</div>
         <div class="kpi-val">{('≈' + f1(marginal) + ' MiB') if marginal is not None else '—'}</div>
         <div class="kpi-sub">并发 4 会话峰值 {f1(c4_rss)} MiB</div></div>
       <div class="kpi"><div class="kpi-label">同一真实任务</div>
         <div class="kpi-val">shop_tdd</div>
-        <div class="kpi-sub">修 store.py+cart.py，5 个 pytest 全绿</div></div>
+        <div class="kpi-sub">由独立 pytest 验收，结果见主表</div></div>
     """
 
     html = f"""<!DOCTYPE html>
@@ -579,7 +553,7 @@ def main():
 <body>
 <div class="page">
   <h1>rpi 生态入口内存横评 v2</h1>
-  <p class="lede">同一真实任务（shop_tdd） · 9 个入口 · 每入口 3 轮取中位数 · 并发 1/2/4 会话 · 插件变量对照 · 模型 teleai/Xing4.1-Preview（thinking=low） · 2026-12-25（opencode 已按隔离复核更新）</p>
+  <p class="lede">汇总时间 {esc(S.get("generated_at", "—"))} · 主任务有数据的入口 {len(order)} 个 · 缺失数值显示为 —</p>
   <div class="tags">
     <span class="t1">rpi 内核四入口（web / RPC / CLI / TUI）</span>
     <span class="t2">WorkrPi 无头 + 桌面</span>
@@ -588,7 +562,6 @@ def main():
   </div>
 
   <div class="kpis">{kpi_cards}</div>
-  <p style="font-size:12px;color:#6b7280;margin:0 0 14px">opencode 内存复核说明：<a href="opencode-memory-recheck.html" style="color:#2563eb">原 1.29 GB / 825 MiB 高估原因与严格隔离重测数据</a></p>
 
   <div class="card" style="margin-top:14px">
     <div class="task-box">
@@ -607,14 +580,14 @@ def main():
         <ul>
           <li><b>峰值 RSS / Anon / cgroup</b>：整棵进程树（入口本体 + 子进程 + 工具子进程）在整个任务期间的最大值</li>
           <li><b>就绪</b>：入口可用所需时间（rpi CLI 为单次进程无就绪态，标 —）</li>
-          <li><b>3 轮中位</b>：每入口重复跑 3 轮取中位数；灰色小字是 3 轮的最小–最大范围</li>
+          <li><b>中位数</b>按实际采集轮次计算，灰色小字给出最小值和最大值。</li>
           <li><b>空载 RSS</b>：启动后什么都不做、稳定空闲时的 RSS（仅常驻型入口有）</li>
         </ul>
       </div>
     </div>
   </div>
 
-  <h2>1 · 主对比表（同一 shop_tdd 任务 · 3 轮中位）<small>峰值均含入口自身 + 工具子进程</small></h2>
+  <h2>1 · 主对比表（同一 shop_tdd 任务 · 实测中位）<small>峰值均含入口自身 + 工具子进程</small></h2>
   <div class="card" style="padding:10px 16px 14px;overflow-x:auto">
     <table>
       <thead><tr>
@@ -624,7 +597,7 @@ def main():
       </tr></thead>
       <tbody>{main_tbody}</tbody>
     </table>
-    <p class="note" style="margin-top:8px">「工具调用」为模型在该任务中发起的工具调用次数；「—」表示该入口未向驱动层暴露工具事件（或为不同协议不便于计数），不是 0 次调用。峰值 RSS/Anon/cgroup 均为 3 轮中位数，灰色小字为 3 轮的最小–最大范围。</p>
+    <p class="note" style="margin-top:8px">「工具调用」为模型在该任务中发起的工具调用次数；「—」表示该入口未向驱动层暴露工具事件（或为不同协议不便于计数），不是 0 次调用。峰值 RSS/Anon/cgroup 均为 实测中位数，灰色小字为 3 轮的最小–最大范围。</p>
   </div>
 
   <h2>1b · 空载基线（常驻型入口启动完成后空闲态，5 秒采样尾部中位）</h2>
@@ -636,7 +609,6 @@ def main():
       </tr></thead>
       <tbody>{idle_tbody}</tbody>
     </table>
-    <p class="note" style="margin-top:8px">一次性入口（rpi CLI -p、opencode run）没有空载态，不在此表。rpi TUI 空载为进入界面后无输入时的稳态。</p>
   </div>
 
   <h2>2 · 内存对比（峰值 RSS · 同一任务）</h2>
@@ -653,7 +625,6 @@ def main():
       </tr></thead>
       <tbody>{conc_tbody}</tbody>
     </table>
-    <p class="note" style="margin-top:8px">「1 个」列为主表 3 轮中位；每格：峰值 RSS（粗体）＋ 验收状态 · cgroup 峰值 · 全部完成的总用时。桌面类并发：WorkRPi 桌面 = 同一 GUI + 内置 local-service host，挂 N 个 rpi --host RPC 客户端驱动 N 会话（「1 个」列为同口径 dconc1 362.5 MiB；主表 414.0 MiB 是 GUI 输入框打字口径）；OpenCode Rune = 单个 Rune 与其内置 v2 service 同时开 N 个会话（隔离最小环境）。注：WorkRPi 无头并发 4 时 cgroup 458 MiB 中约 343 MiB 是 pytest 产生的文件页缓存，匿名内存 60.6 MiB 与 RSS 235 MiB 一致。</p>
   </div>
   <div class="card">
     <div class="chart-line" style="font-weight:600;color:#475569">
@@ -668,17 +639,16 @@ def main():
   <h2>3b · rpi local Host 模式（共享常驻 host vs 每会话独立进程）<small>增益与内存占比</small></h2>
   {host_html}
 
-  <h2>4 · 插件变量对照（同一任务：无插件 vs 加载 9 个 rpi 插件）</h2>
+  <h2>4 · 插件变量对照（同一任务：无插件 vs 加载插件）</h2>
   <div class="card" style="padding:10px 16px 14px;overflow-x:auto">
     <table>
       <thead><tr>
         <th>入口</th><th class="num">无插件 RSS</th><th class="num">无插件 cgroup</th>
-        <th class="num">+9 插件 RSS</th><th class="num">+9 插件 cgroup</th>
+        <th class="num">加载插件 RSS</th><th class="num">加载插件 cgroup</th>
         <th class="num">RSS 差</th><th class="num">cgroup 差</th><th class="num">验收 / 用时</th>
       </tr></thead>
       <tbody>{plugin_tbody}</tbody>
     </table>
-    <p class="note" style="margin-top:8px">插件 = <code>~/.rpi/agent/extensions/*.so</code> 中的 9 个：ask_user / codemode / office / orchestrator / permission_gate / plan_mode / subagents / todo / voice_input（web 入口另需 rpi-web.so）。无插件列来自第 1 节 3 轮中位数，插件列是单轮；单轮会叠加模型工具路径波动（例如是否 fork bash 子进程），小幅差异（±20 MiB）不宜过度解读。</p>
   </div>
 
   <h2>5 · 长上下文（6 轮读取 8 个 ~400 KB bundle，上下文随轮次增长）</h2>
@@ -697,39 +667,18 @@ def main():
   <div class="card">
     <div class="defs">
       <div><b>峰值 RSS</b>：整棵进程树（含子进程、bash/python 工具进程）在 200ms 采样下的最大 RSS 总和。包含共享库与文件页，因此桌面 GUI 会被放大。</div>
-      <div><b>峰值 Anon（RssAnon）</b>：匿名私有内存，最能反映「真正的堆内存占用」。不受共享库、字体、纹理等文件映射的影响。</div>
+      <div><b>峰值 Anon（RssAnon）</b>为各进程匿名驻留内存总和的采样峰值。</div>
       <div><b>cgroup 峰值</b>：内核在专用 cgroup v2 叶子中记录的 <code>memory.peak</code>，含匿名内存 + 文件缓存，是最严格、不可漏采的整树口径。</div>
       <div><b>空载 RSS</b>：常驻型入口启动完成后、不做任何事时的稳态 RSS（取采样尾部中位，避开启动瞬间）。</div>
       <div><b>就绪</b>：从启动到入口可用（RPC 发出 ready / HTTP health 200 / TUI 首帧）的耗时；rpi CLI 为单次进程，无此状态。</div>
       <div><b>工具调用</b>：模型实际发起的工具调用次数（不同入口对事件口径的暴露能力不同，— 表示该入口未暴露）。</div>
-      <div><b>3 轮中位数</b>：模型每次的工具调用路径不同（例如是否 fork bash 子进程），单轮会有波动；中位数 + 灰色范围能看出波动幅度。</div>
+      <div><b>实测中位数</b>：模型每次的工具调用路径不同（例如是否 fork bash 子进程），单轮会有波动；中位数 + 灰色范围能看出波动幅度。</div>
       <div><b>测量方法</b>：每个入口单独放入一个 cgroup v2 叶子（<code>memory.peak</code>），同时每 200ms 采样一次整棵进程树的 <code>/proc</code> 数据；监督脚本仍在 cgroup 外，不计入结果。</div>
     </div>
   </div>
 
-  <h2>7 · 关键结论</h2>
-  <div class="take">
-    <div class="card"><b>rpi 内核四入口同量级</b>
-      <p>同一任务：CLI 56.5 / RPC 73.1 / TUI 40.5 / web 101.2 MiB 峰值 RSS（cgroup 26.7 / 27.1 / 7.9 / 39.2）。差异主要来自运行形态：web 多 HTTP 服务层与每会话子进程，CLI 是一次性进程。</p></div>
-    <div class="card"><b>WorkrPi 无头与 rpi 内核同量级</b>
-      <p>空载 16.4 MiB（最轻），任务峰值 99.5 MiB RSS / 33.0 cgroup。节点本体极轻，会话仍由 rpi RPC 子进程执行。</p></div>
-    <div class="card"><b>桌面 GUI 是重量级</b>
-      <p>WorkrPi 桌面任务峰值 414 MiB RSS / 174 cgroup；但大量 RSS 是 Vulkan / X11 / 字体的文件映射，真正的匿名内存只有 64–121 MiB。</p></div>
-    <div class="card"><b>竞品：pi 约 2× rpi；opencode 是另一个量级</b>
-      <p>pi 1.11（Node 22）：137 MiB RSS / 94.6 cgroup，约 rpi RPC 的 1.9×；隔离复核后 opencode CLI（Bun）606 MiB RSS / 557 cgroup，OpenCode Rune 桌面 630 MiB RSS / 930 cgroup — 仍比 rpi 内核高一个量级，但没有原先估计的 1.3 GB 那么极端。</p></div>
-    <div class="card"><b>并发：rpi 系列线性可控，桌面端增幅都很小</b>
-      <p>rpi-web 4 会话 259 MiB（1 会话 101），rpi-rpc 4 进程 189 MiB，WorkrPi 无头 4 会话 235 MiB；pi 4 进程 502 MiB；opencode 4 进程 2.04 GB（并发组为原环境数据，未做隔离复核）。桌面端：WorkRPi 桌面 1→4 会话 362→422 MiB（cgroup 109→137），Rune 1→4 会话 642→716 MiB（cgroup 759→973），增幅都远小于它们的常驻基线。</p></div>
-    <div class="card"><b>rpi local Host：4 并发省 33% 内存，顺序复用就绪 2–4×</b>
-      <p>同一 <code>rpi --host</code> 常驻进程：4 会话 RSS 188→126 MiB（−33%、cgroup 46→42），1 会话反而 +13%（多了一次常驻 host 基线）；顺序复用同一 host 时，就绪从冷启动 81 ms 降到 21–41 ms。host 空载仅 29 MiB RSS / 3 MiB Anon / 6 MiB cgroup；会话期间 host 占进程树 RSS 的 77%（1 会话）到 50%（4 会话），每轻客户端约 11 MiB。</p></div>
-    <div class="card"><b>插件会抬高内存，但量级不变</b>
-      <p>加载 9 个插件后，rpi 各入口峰值 RSS 增加约 5–27 MiB（web 101→131，CLI 56→76，RPC 73→78）；WorkrPi 桌面临界（414→417）。插件变量单独列出，不混入主表。</p></div>
-  </div>
-
   <div class="foot">
-    模型：teleai/Xing4.1-Preview，thinking=low，1M 上下文。任务：shop_tdd（修 shop/store.py + shop/cart.py，5 个 pytest 全绿，外部独立验证）。<br>
     测量：每入口独立 cgroup v2 叶子（内核 memory.peak）＋ 200ms 进程树采样（RSS / RssAnon / HWM / 线程 / FD）；Xvfb 显示服务器在 cgroup 外。<br>
-    控制变量：无插件为默认（仅注入 teleai provider 配置）；插件对照单独一组（同一 9 个 ~/.rpi/agent/extensions/*.so）；每入口独立 agent 目录与项目副本。<br>
-    说明：opencode CLI / Rune 主表数值来自严格最小化环境 3 轮复核（RSS 606 / 630 MiB）；原主表高值（1293 / 825 MiB）与详细排查见 <a href="opencode-memory-recheck.html" style="color:#2563eb">opencode 内存复核</a>；CLI 另有 1/9 轮长对话偶发峰值 1070 MiB。rpi TUI 3 轮中模型有 2 轮未 fork bash 子进程，故 RSS 波动已在范围中标注。<br>
     数据与脚本：results/（c-*.json、bench_entries_summary.json）· scripts/bench-entries/。
   </div>
 </div>

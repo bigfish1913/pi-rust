@@ -4,7 +4,7 @@ OpenCode (Rune) desktop.
 
 WorkRPi desktop:
   Start the GUI exactly as in the main matrix. The GUI starts
-  `WorkRPi --rpi-work-local-service`, which spawns `host-supervisor` -> 
+  `WorkRPi --rpi-work-local-service`, which spawns `host-supervisor` ->
   `rpi __rpi_local_host workrpi-<hash>` and writes `host.json` with that area.
   We then attach N `rpi --host <area> --mode rpc` clients (same RPI_CODING_AGENT_DIR)
   to drive N concurrent sessions *through the desktop's own host* while the GUI
@@ -160,10 +160,8 @@ class DesktopConcurrent:
         prep = DesktopRun(f"desk-conc-{self.label}", prompt=None, mode=self.mode,
                           task_kind="shop_tdd")
         # give N projects (one per episode)
-        short = "c" + uuid.uuid4().hex[:8]
-        root = pathlib.Path("/tmp/wrpi-b3") / short
+        root = prep.root
         self.root = root
-        prep.root = root
         prep._prepare()
         # extra project copies for episodes 2..N (first one already built by _prepare)
         projs = [root / "proj"]
@@ -488,34 +486,19 @@ def rune_strict_concurrent(label: str, episodes: int) -> dict:
             tl.stop()
         except Exception:
             pass
-        # Kill the whole Rune subtree (GUI + bundled opencode-cli serve + pty daemon)
-        try:
-            if r.proc:
-                kids = [p for p in [r.proc.pid] + descendants(r.proc.pid)]
-                for pid in kids:
-                    try:
-                        os.kill(pid, 15)
-                    except Exception:
-                        pass
-                time.sleep(0.6)
-                for pid in kids:
-                    try:
-                        os.kill(pid, 9)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-        time.sleep(0.4)
         try:
             if r.cg:
                 r.cg.cleanup()
-        except Exception:
-            pass
-        if r.xvfb:
-            try:
-                r.xvfb.terminate(); r.xvfb.wait(timeout=5)
-            except Exception:
-                r.xvfb.kill()
+            if r.proc:
+                r.proc.wait(timeout=5)
+        finally:
+            if r.xvfb:
+                r.xvfb.terminate()
+                try:
+                    r.xvfb.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    r.xvfb.kill()
+                    r.xvfb.wait()
     save(label, out)
     m = out["memory"]
     print(f"[{label}] ok={out['success_verified']} wall={out['wall_s']}s rss={m.get('tree_rss_max_mib')} "
@@ -539,5 +522,3 @@ if __name__ == "__main__":
                 RuneConcurrent(label, eps).run()
             elif kind == "rune-strict":
                 rune_strict_concurrent(label, eps)
-
-

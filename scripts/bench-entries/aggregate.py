@@ -80,13 +80,13 @@ def aggregate_main():
                                    else (d.get("launch_s") * 1000 if d.get("launch_s") is not None else None)
                                    for d in ds]),
             "max_procs": max([mem(d, "n_procs_max") or 0 for d in ds], default=None),
-            "tools_median": med([(d.get("stats") or {}).get("tool_calls") or d.get("tool_calls") for d in ds]),
+            "tools_median": med([(d.get("stats") or {}).get("tool_calls", d.get("tool_calls")) for d in ds]),
             "per_round": [
                 {"label": d.get("label"), "ok": d.get("success_verified"),
                  "wall_s": d.get("wall_s"), "rss": mem(d, "tree_rss_max_mib"),
                  "anon": mem(d, "tree_anon_max_mib"), "cg": mem(d, "cg_peak_mib"),
                  "ready_ms": d.get("ready_ms"), "boot_ms": d.get("boot_ms"),
-                 "launch_s": d.get("launch_s"), "tools": (d.get("stats") or {}).get("tool_calls") or d.get("tool_calls"),
+                 "launch_s": d.get("launch_s"), "tools": (d.get("stats") or {}).get("tool_calls", d.get("tool_calls")),
                  "outcome": d.get("outcome")}
                 for d in ds
             ],
@@ -140,7 +140,7 @@ def aggregate_plugins():
             "anon_mib": mem(d, "tree_anon_max_mib"),
             "cg_mib": mem(d, "cg_peak_mib"),
             "ready_ms": d.get("ready_ms") or d.get("boot_ms"),
-            "tools": (d.get("stats") or {}).get("tool_calls") or d.get("tool_calls"),
+            "tools": (d.get("stats") or {}).get("tool_calls", d.get("tool_calls")),
         }
     return rows
 
@@ -153,6 +153,7 @@ def aggregate_longctx():
             "ok": d.get("success_verified"),
             "wall_s": d.get("wall_s"),
             "markers_recalled": d.get("markers_recalled"),
+            "total_markers": d.get("total_markers"),
             "rss_mib": mem(d, "tree_rss_max_mib"),
             "anon_mib": mem(d, "tree_anon_max_mib"),
             "cg_mib": mem(d, "cg_peak_mib"),
@@ -254,6 +255,7 @@ def aggregate_host():
     return out
 
 def main():
+    RES.mkdir(parents=True, exist_ok=True)
     summary = {
         "generated_at": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
         "entry_order": ENTRY_ORDER,

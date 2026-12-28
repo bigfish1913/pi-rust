@@ -10,7 +10,7 @@ plugin    : teleai-ext (9 plugins loaded) for the rpi ecosystem entries
 longctx   : long-context workload for representative entries
 
 Results are written per run to results/c-<label>.json and can be aggregated
-later by scripts/make_entries_report_v2.py.
+later by aggregate.py and report.py.
 """
 from __future__ import annotations
 
@@ -81,7 +81,10 @@ def run_plugin(entries=None):
 
 
 if __name__ == "__main__":
-    phase = sys.argv[1] if len(sys.argv) > 1 else "main"
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        raise SystemExit(0)
+    phase = sys.argv[1]
     extra = sys.argv[2] if len(sys.argv) > 2 else None
     t0 = time.time()
     if phase == "main":
@@ -99,6 +102,11 @@ if __name__ == "__main__":
     elif phase == "conc-entries":
         entries = extra.split(",") if extra else None
         run_conc(levels=(2, 4), entries=entries)
+    elif phase == "longctx":
+        from longctx import run_longctx_rpc, run_longctx_workrpi
+        runners = {"rpi-rpc": run_longctx_rpc, "workrpi-headless": run_longctx_workrpi}
+        for entry in extra.split(",") if extra else LONGCTX_ENTRIES:
+            runners[entry](label=f"longctx-{entry}")
     elif phase == "plugin":
         entries = extra.split(",") if extra else None
         run_plugin(entries)

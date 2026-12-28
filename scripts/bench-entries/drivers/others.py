@@ -13,6 +13,7 @@ Fixes from the first round:
 from __future__ import annotations
 
 import base64
+import secrets
 import fcntl
 import http.cookiejar
 import json
@@ -26,7 +27,7 @@ import time
 import urllib.request
 import uuid
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from core import (  # noqa: E402
     BENCH_ROOT,
     CgroupV2,
@@ -243,6 +244,7 @@ class WorkRpiHeadless:
         self.cg = None
         self.sampler = None
         self.address = None
+        self.session_secret = secrets.token_urlsafe(32)
         self.jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar),
                                                   urllib.request.ProxyHandler({}))
@@ -262,7 +264,7 @@ class WorkRpiHeadless:
             "RPI_WORK_DATA_DIR": str(d / "data"), "RPI_WORK_HOME": str(d / "home-rw"),
             "RPI_WORK_CONFIG_DIR": str(d / "cfg"),
             "RPI_WORK_RPI_BIN": RPI_150, "RPI_WORK_HTTP_BIND": "127.0.0.1",
-            "RPI_WORK_HTTP_PORT": "0", "RPI_WORK_HTTP_PASSWORD": "part-a-pw-123",
+            "RPI_WORK_HTTP_PORT": "0", "RPI_WORK_HTTP_PASSWORD": self.session_secret,
             "NO_PROXY": "127.0.0.1,localhost",
         })
         (d / "data/sharing.json").write_text('{"allow_sharing":true}')
@@ -292,7 +294,7 @@ class WorkRpiHeadless:
             return json.loads(raw) if raw.strip() else {}
 
     def login(self):
-        self.req("POST", "/api/v1/auth", {"password": "part-a-pw-123"})
+        self.req("POST", "/api/v1/auth", {"password": self.session_secret})
 
     def stop(self):
         try:
@@ -412,10 +414,8 @@ def run_opencode_cli(label: str, mode: str = "teleai-noext", episodes: int = 1) 
     # ripgrep from GitHub (which stalls ~2 min in this offline environment).
     bin_dir = root / "bin"
     bin_dir.mkdir(exist_ok=True)
-    rg = bin_dir / "rg"
-    rg.write_text(f"#!/bin/sh\nexec {BENCH_ROOT}/pyenv/bin/python "
-                  f"{BENCH_ROOT}/scripts/rg_shim.py \"$@\"\n")
-    rg.chmod(0o755)
+    from core import install_rg_shim
+    install_rg_shim(bin_dir)
     def episode_env(i: int) -> dict:
         """Separate XDG data/state per episode: opencode shares one SQLite DB in
         XDG_DATA_HOME, so two processes on the same dir collide when run in parallel."""
