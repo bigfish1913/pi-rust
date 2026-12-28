@@ -1023,6 +1023,7 @@ fn can_auto_select_tui(parsed: &Args, argv: &[String], stdin_tty: bool, stdout_t
             | "--tools"
             | "-t"
             | "--exclude-tools"
+            | "--exclude-skills"
             | "-xt" => {
                 if inline.is_none()
                     && !args
@@ -1581,6 +1582,7 @@ mod tests {
         for args in [
             vec![],
             vec!["--resume", "--tui-mode=regular"],
+            vec!["--exclude-skills", "mail,goal", "--exclude-skills=review"],
             vec!["--continue", "--model", "test-model", "--no-approve"],
         ] {
             let argv: Vec<_> = args.into_iter().map(str::to_owned).collect();
