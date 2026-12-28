@@ -377,7 +377,7 @@ Set `RPI_MAX_REQUEST_BYTES` in the native host environment to a positive byte co
 
 Automatic compaction considers estimated request bytes at 80% of this budget and targets half the budget for recent history, keeping tool calls and results together. Request preflight also runs with compaction disabled. It can replace old images, large tool output and oversized earlier inputs in the outgoing copy. The transcript and latest user input stay intact.
 
-Built-in HTTP providers also check the final encoded JSON body. Plugin providers receive the bounded context and may add protocol fields. A gateway HTTP 413 before output can trigger one smaller request. After successful recovery the session uses the rejected size as a hint for that model. If the request still cannot fit, reduce attachments or tool output, run `/compact`, or start a new session.
+Built-in HTTP providers also check the final encoded JSON body. Plugin providers receive the bounded context and may add protocol fields. A gateway HTTP 413 before output can trigger one smaller request. After successful recovery the session uses the rejected size as a hint for the same lane, provider, model, API and endpoint. If the request still cannot fit, reduce attachments or tool output, run `/compact`, or start a new session.
 
 ### Model or endpoint errors
 

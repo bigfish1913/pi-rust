@@ -817,6 +817,8 @@ struct RequestSizeHint {
     lane: String,
     provider: String,
     model: String,
+    api: rpi_ai::Api,
+    base_url: String,
     bytes: usize,
 }
 
@@ -2151,7 +2153,9 @@ impl AgentHarness {
         (hint.binding == binding
             && hint.lane == self.lane
             && hint.provider == model.provider
-            && hint.model == model.id)
+            && hint.model == model.id
+            && hint.api == model.api
+            && hint.base_url == model.base_url)
             .then_some(hint.bytes)
     }
 
@@ -2162,6 +2166,8 @@ impl AgentHarness {
             lane: self.lane.clone(),
             provider: model.provider.clone(),
             model: model.id.clone(),
+            api: model.api.clone(),
+            base_url: model.base_url.clone(),
             bytes: rejected - rejected / 5,
         });
     }
@@ -10413,6 +10419,32 @@ mod compaction_tests {
             .unwrap();
         let ids: Vec<_> = path.iter().map(Entry::id).collect();
         assert_eq!(ids, [previous.id(), first.as_str(), second.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn request_size_hint_stays_with_the_rejecting_api_and_endpoint() {
+        let original = Model::new(
+            "same",
+            "Same",
+            rpi_ai::Api::OpenaiCompletions,
+            "demo",
+            "https://first.example",
+        );
+        let harness = AgentHarness::create(AgentHarnessOptions {
+            model: original.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        harness.remember_request_size(&original, 10_000);
+        assert_eq!(harness.request_size_hint(&original), Some(8_000));
+        let mut other = original.clone();
+        other.api = rpi_ai::Api::OpenaiResponses;
+        assert_eq!(harness.request_size_hint(&other), None);
+        other = original.clone();
+        other.base_url = "https://second.example".into();
+        assert_eq!(harness.request_size_hint(&other), None);
+        assert_eq!(harness.request_size_hint(&original), Some(8_000));
     }
 
     #[tokio::test]
