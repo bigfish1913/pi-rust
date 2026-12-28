@@ -6737,11 +6737,13 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
                 sse.len()
             );
-            socket.write_all(response.as_bytes()).await.unwrap();
+            // The client can finish as soon as it receives the response.
+            // Publish the observation before waking it on another worker.
             recorded
                 .lock()
                 .unwrap()
                 .push((generation, authorization, body));
+            socket.write_all(response.as_bytes()).await.unwrap();
         }
     }
 
