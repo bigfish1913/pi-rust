@@ -97,6 +97,10 @@ use crate::watcher::{watch_listener, HarnessWatcher};
 #[path = "recovery_tail_tests.rs"]
 mod recovery_tail_tests;
 
+#[cfg(test)]
+#[path = "agent_harness/provider_refresh_tests.rs"]
+mod provider_refresh_tests;
+
 // ===========================================================================
 // Outcomes — mirror the TS RunOutcome / CompactionOutcome / NavigationOutcome
 // unions (agent-harness.ts:89-103). Each carries the lane + terminal ids.
@@ -994,13 +998,18 @@ impl HarnessInner {
         self.follow_tool_registry = follow || self.active_tool_names.is_empty();
     }
 
-    fn set_thinking_level(&mut self, level: ThinkingLevel) -> HarnessResult<()> {
-        if !self.model.supported_thinking_levels().contains(&level) {
+    fn validate_thinking_level(model: &Model, level: ThinkingLevel) -> HarnessResult<()> {
+        if !model.supported_thinking_levels().contains(&level) {
             return Err(HarnessError::agent(format!(
                 "thinking level {level:?} is unsupported for {}/{}",
-                self.model.provider, self.model.id
+                model.provider, model.id
             )));
         }
+        Ok(())
+    }
+
+    fn set_thinking_level(&mut self, level: ThinkingLevel) -> HarnessResult<()> {
+        Self::validate_thinking_level(&self.model, level)?;
         self.thinking_level = level;
         Ok(())
     }
@@ -1023,6 +1032,16 @@ impl HarnessInner {
 // AgentHarness - a lane-bound runner. Drives run_agent_loop over its session
 // branch path, persists entries/records, emits RunStart/RunEnd.
 // ===========================================================================
+
+/// Outcome of [`AgentHarness::refresh_models_and_model`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModelsRefreshOutcome {
+    /// The refreshed provider list and the model resolved from it became active
+    /// together.
+    Published,
+    /// Another model change won first; nothing was replaced.
+    ModelChanged,
+}
 
 /// The harness created by [`AgentHarness::create`] is bound to `"main"`.
 /// [`AgentHarness::lane`] creates another lane-bound runner. Cheap to clone;
@@ -3921,6 +3940,19 @@ impl AgentHarness {
         Ok(())
     }
 
+    /// Switch the model and thinking level together. The level is checked against
+    /// the new model first, so an unsupported pair changes neither setting.
+    pub fn set_model_and_thinking(&self, model: Model, level: ThinkingLevel) -> HarnessResult<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        HarnessInner::validate_thinking_level(&model, level)?;
+        inner.model = model;
+        inner.thinking_level = level;
+        Ok(())
+    }
+
     /// `setModels(models)`. Replace the provider registry. B5d `/reload`
     /// rebuilds `vec![gateway] + PluggableProvider::from_session(&new_session)`
     /// and installs it here so the next run resolves provider plugins from the
@@ -3934,6 +3966,40 @@ impl AgentHarness {
         }
         inner.models = models;
         Ok(())
+    }
+
+    /// Publish a provider-registry refresh together with the model resolved
+    /// from it. Both fields swap under one configuration lock while run
+    /// admission is held off, so an admitted run snapshots either the previous
+    /// pair or the refreshed pair. The swap is skipped when the active model is
+    /// no longer `expected`, preserving a concurrent model choice for the
+    /// caller to re-resolve. Rejects a descriptor missing from the new catalog.
+    pub async fn refresh_models_and_model(
+        &self,
+        expected: &Model,
+        models: Vec<Arc<dyn AiProvider>>,
+        model: Model,
+    ) -> HarnessResult<ModelsRefreshOutcome> {
+        if !models
+            .iter()
+            .any(|provider| provider.id() == model.provider && provider.models().contains(&model))
+        {
+            return Err(HarnessError::agent(format!(
+                "No matching model registered for provider '{}'",
+                model.provider
+            )));
+        }
+        let _admission = self.message_writes.lock().await;
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        if inner.model != *expected {
+            return Ok(ModelsRefreshOutcome::ModelChanged);
+        }
+        inner.models = models;
+        inner.model = model;
+        Ok(ModelsRefreshOutcome::Published)
     }
 
     /// `setProviderHooks(hooks)`. Replace the per-call provider hooks (B4's
@@ -3982,6 +4048,36 @@ impl AgentHarness {
         {
             execution.durable_intent = true;
         }
+    }
+
+    /// Report summary generation to event listeners and the execution observer
+    /// until the returned guards are dropped.
+    async fn compaction_progress(
+        &self,
+        run_id: &str,
+        manual: bool,
+    ) -> (
+        crate::events::CompactionProgressGuard,
+        Option<crate::execution::CompactionSpan>,
+    ) {
+        let guard = crate::events::CompactionProgressGuard::new(&self.bus, &self.lane, manual);
+        let execution = self
+            .inner
+            .lock()
+            .unwrap()
+            .active_run
+            .as_ref()
+            .and_then(|run| run.execution.as_ref())
+            .map(|execution| (execution.observer.clone(), execution.identity.clone()));
+        let span = match execution {
+            Some((observer, identity)) => {
+                observer
+                    .compaction_started(identity, run_id.to_owned(), manual)
+                    .await
+            }
+            None => None,
+        };
+        (guard, span)
     }
 
     fn stage_execution(&self, outcome: crate::execution::ExecutionOutcome) {
@@ -6238,9 +6334,7 @@ impl AgentHarness {
                             stream_options: snap.stream_options.clone(),
                         };
                         match {
-                            let _progress = crate::events::CompactionProgressGuard::new(
-                                &self.bus, &self.lane, false,
-                            );
+                            let _progress = self.compaction_progress(&run_id, false).await;
                             self.compact_prepared(&run_id, false, &prep, &llm_opts)
                                 .await
                         } {
@@ -6541,7 +6635,7 @@ impl AgentHarness {
                             let prep = match prepare_compaction(&entries, settings) { Ok(Some(p)) => p, _ => return None };
                             let opts = CompactionLlmOptions { provider, model: model.clone(), api_key: None, signal: compaction_signal.clone(), thinking_level: None, retry: None, custom_instructions: None, stream_options };
                             let result = {
-                                let _progress = crate::events::CompactionProgressGuard::new(&harness.bus, &harness.lane, false);
+                                let _progress = harness.compaction_progress(&compaction_run_id, false).await;
                                 match harness.extension_summary(&compaction_run_id,false,&prep,&opts).await {
                                     Ok(Some(result)) => result,
                                     Ok(None) => compact(&prep,&opts).await.ok()?,
@@ -7286,9 +7380,7 @@ impl AgentHarness {
                         stream_options: snap.stream_options.clone(),
                     };
                     match {
-                        let _progress = crate::events::CompactionProgressGuard::new(
-                            &self.bus, &self.lane, true,
-                        );
+                        let _progress = self.compaction_progress(&run_id, true).await;
                         self.compact_prepared(&run_id, true, &prep, &llm_opts).await
                     } {
                         Ok(result) => {

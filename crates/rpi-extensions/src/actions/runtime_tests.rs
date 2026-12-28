@@ -6,6 +6,8 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 pub(crate) struct Host {
     pub(crate) tool_changes: AtomicUsize,
+    pub(crate) catalog_reloads: AtomicUsize,
+    pub(crate) reject_catalog: std::sync::atomic::AtomicBool,
     calls: AtomicUsize,
     query_pause: Option<Arc<tokio::sync::Notify>>,
     query_started: tokio::sync::Notify,
@@ -23,6 +25,19 @@ impl RuntimeActionHost for Host {
 
     async fn extension_tools_changed(&self) {
         self.tool_changes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn supports_live_provider_catalogs(&self) -> bool {
+        true
+    }
+
+    async fn reload_models(&self, args: Value) -> Result<Value, String> {
+        assert!(args.as_object().is_some_and(|object| object.is_empty()));
+        self.catalog_reloads.fetch_add(1, Ordering::SeqCst);
+        if self.reject_catalog.load(Ordering::SeqCst) {
+            return Err("rejected".into());
+        }
+        Ok(json!({"models": 1}))
     }
 
     fn stop_round(&self, args: Value) -> Result<Value, String> {

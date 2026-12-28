@@ -1,6 +1,6 @@
 //! File, trust and native-extension adapters for the shared model runtime.
 use crate::{config, settings};
-use rpi_ai::{Model, ThinkingLevel};
+use rpi_ai::{Api, Model, ThinkingLevel};
 use rpi_runtime::provider::RuntimeFactories;
 pub use rpi_runtime::provider::{
     authenticated_catalog, available_catalog, ResolveError, ResolvedModel, ANTHROPIC_API_KEY_ENV,
@@ -42,36 +42,46 @@ pub(crate) fn runtime_settings(settings: settings::Settings) -> rpi_runtime::Run
         http_idle_timeout_ms: timeout,
     }
 }
-/// Resolve with an explicit agent home: models.json, auth.json and settings
-/// are read from that home, never the process home.
-#[allow(clippy::too_many_arguments)]
+
+/// Resolve a qualified selection consistently for RPC and native plugins.
+/// Case variants can refer to distinct endpoints. An ambiguous pair must
+/// never fall through to a substring match against an unrelated model.
+pub(crate) fn qualified_model<'a>(
+    catalog: &'a [Model],
+    provider: &str,
+    id: &str,
+) -> Result<Option<&'a Model>, String> {
+    let mut matches = catalog.iter().filter(|model| {
+        model.id.eq_ignore_ascii_case(id) && model.provider.eq_ignore_ascii_case(provider)
+    });
+    let first = matches.next();
+    if matches.next().is_none() {
+        return Ok(first);
+    }
+    let mut exact = catalog
+        .iter()
+        .filter(|model| model.provider == provider && model.id == id);
+    match (exact.next(), exact.next()) {
+        (Some(model), None) => Ok(Some(model)),
+        _ => Err(format!("ambiguous model: {provider}/{id}")),
+    }
+}
+
+/// Credentials always come from the supplied agent home. On reload, the
+/// caller supplies the same model definitions used for change detection.
 fn resolve_with_factories(
     home: &config::AgentHome,
-    provider: Option<&str>,
-    model: Option<&str>,
-    thinking: Option<ThinkingLevel>,
-    api_key: Option<&str>,
-    base_url: Option<&str>,
+    models: config::ModelsConfig,
+    request: &rpi_runtime::ModelRequest<'_>,
     settings: settings::Settings,
     factories: &RuntimeFactories,
 ) -> Result<ResolvedModel, ResolveError> {
     rpi_runtime::RuntimeConfig {
-        models: home.models_config()?,
+        models,
         credentials: home.read_auth()?,
         settings: runtime_settings(settings),
     }
-    .resolve(
-        &rpi_runtime::ModelRequest {
-            provider,
-            model,
-            thinking,
-            api_key,
-            base_url,
-            ..Default::default()
-        },
-        factories,
-        &CliValues,
-    )
+    .resolve(request, factories, &CliValues)
 }
 
 /// Resolve against `home` without project settings.
@@ -131,11 +141,15 @@ fn resolve_with_settings(
 ) -> Result<ResolvedModel, ResolveError> {
     resolve_with_factories(
         home,
-        cli_provider,
-        cli_model,
-        cli_thinking,
-        cli_api_key,
-        cli_base_url,
+        home.models_config()?,
+        &rpi_runtime::ModelRequest {
+            provider: cli_provider,
+            model: cli_model,
+            thinking: cli_thinking,
+            api: None,
+            api_key: cli_api_key,
+            base_url: cli_base_url,
+        },
         settings,
         &RuntimeFactories::default(),
     )
@@ -148,14 +162,39 @@ pub fn resolve_with_extensions(
     trusted: bool,
     session: &rpi_extensions::ExtensionSession,
 ) -> Result<ResolvedModel, ResolveError> {
+    resolve_with_extensions_for_api(
+        home,
+        args,
+        cwd,
+        trusted,
+        session,
+        None,
+        home.models_config()?,
+    )
+}
+
+/// Resolve with an optional wire API disambiguator for multi-API provider ids.
+pub(crate) fn resolve_with_extensions_for_api(
+    home: &config::AgentHome,
+    args: &crate::args::Args,
+    cwd: &std::path::Path,
+    trusted: bool,
+    session: &rpi_extensions::ExtensionSession,
+    api: Option<&Api>,
+    models: config::ModelsConfig,
+) -> Result<ResolvedModel, ResolveError> {
     let settings = home.effective_model_settings(cwd, trusted)?;
     resolve_with_factories(
         home,
-        args.provider.as_deref(),
-        args.model.as_deref(),
-        args.thinking,
-        args.api_key.as_deref(),
-        args.base_url.as_deref(),
+        models,
+        &rpi_runtime::ModelRequest {
+            provider: args.provider.as_deref(),
+            model: args.model.as_deref(),
+            thinking: args.thinking,
+            api: api.cloned(),
+            api_key: args.api_key.as_deref(),
+            base_url: args.base_url.as_deref(),
+        },
         settings,
         &factories_from_session(session),
     )
@@ -166,24 +205,15 @@ fn factories_from_session(session: &rpi_extensions::ExtensionSession) -> Runtime
     if let Some(refresher) = crate::auth::PackageOAuthRefresher::new(session) {
         factories.set_oauth_refresher(Arc::new(refresher));
     }
-    if let Some(snapshot) = session.snapshot() {
+    if session.snapshot().is_some() {
         for manifest in manifests_from_session(session) {
             factories.declare(declaration(&manifest));
         }
-        for provider in rpi_extensions::PluggableProvider::from_session(
+        for (provider, api) in rpi_extensions::PluggableProvider::from_session_with_apis(
             session,
             tokio::runtime::Handle::current(),
         ) {
-            if let Some(record) = snapshot
-                .providers()
-                .iter()
-                .find(|record| record.provider_id == provider.id())
-            {
-                let api =
-                    serde_json::from_value(serde_json::Value::String(record.api_style.clone()))
-                        .expect("API strings include custom protocols");
-                factories.register(provider, api);
-            }
+            factories.register(provider, api);
         }
     }
     factories
@@ -191,16 +221,27 @@ fn factories_from_session(session: &rpi_extensions::ExtensionSession) -> Runtime
 pub fn catalog_all(home: &config::AgentHome) -> Result<Vec<Model>, config::ConfigError> {
     catalog_with_manifests(home, &[])
 }
+pub fn manifests_from_snapshot(
+    snapshot: &rpi_extensions::RegistrySnapshot,
+) -> Vec<rpi_extensions::ProviderManifest> {
+    let mut seen = std::collections::BTreeSet::new();
+    snapshot
+        .providers()
+        .iter()
+        .filter_map(|provider| {
+            seen.insert(provider.provider_id.as_str())
+                .then(|| snapshot.effective_provider_manifest(&provider.provider_id))
+                .flatten()
+        })
+        .collect()
+}
+
 pub fn manifests_from_session(
     session: &rpi_extensions::ExtensionSession,
 ) -> Vec<rpi_extensions::ProviderManifest> {
-    session.snapshot().map_or_else(Vec::new, |snapshot| {
-        snapshot
-            .providers()
-            .iter()
-            .filter_map(|provider| snapshot.provider_manifest(&provider.provider_id).cloned())
-            .collect()
-    })
+    session
+        .snapshot()
+        .map_or_else(Vec::new, manifests_from_snapshot)
 }
 
 pub fn catalog_with_manifests(

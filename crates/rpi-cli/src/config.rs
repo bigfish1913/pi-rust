@@ -626,13 +626,20 @@ pub fn load_models_config() -> Result<ModelsConfig, ConfigError> {
 
 /// [`load_models_config`] against an explicit agent home.
 pub(crate) fn load_models_config_at(agent_dir: Option<&Path>) -> Result<ModelsConfig, ConfigError> {
+    read_models_config(agent_dir).map(|(models, _)| models)
+}
+
+/// Return the source alongside the parsed config so reload can fingerprint the
+/// exact bytes used for resolution, even if the file changes again meanwhile.
+pub(crate) fn read_models_config(
+    agent_dir: Option<&Path>,
+) -> Result<(ModelsConfig, Option<String>), ConfigError> {
     let path = models_path_at(agent_dir)?;
-    match read_text_with_fallback(path, None)? {
-        Some((path, text)) => {
-            parse_models_json(&text).map_err(|source| ConfigError::Json { path, source })
-        }
-        None => Ok(ModelsConfig::default()),
-    }
+    let Some((path, text)) = read_text_with_fallback(path, None)? else {
+        return Ok((ModelsConfig::default(), None));
+    };
+    let models = parse_models_json(&text).map_err(|source| ConfigError::Json { path, source })?;
+    Ok((models, Some(text)))
 }
 
 /// Diagnose unsupported compat keys and malformed values without rejecting
