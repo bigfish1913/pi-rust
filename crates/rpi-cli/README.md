@@ -218,4 +218,9 @@ This crate is part of a Rust port of the MIT-licensed TypeScript `pi` SDK
 
 ### CLI self-update
 
+Interactive frontends can run `rpi updates warnings --json` at startup to
+consume local self-update failures, including while offline. Each warning
+contains a `message` and a retry `command`. `rpi updates check --json` and
+`rpi updates refresh --json` leave these notices available for startup.
+
 `rpi update` downloads the matching GitHub prebuilt CLI using the versioned `rpi-release.json` distribution protocol. It verifies target, archive size, both SHA-256 hashes, and the executable version before using the existing atomic replacement and Windows staging helper. Version discovery uses crates.io. Only `rpi update --build` selects local Cargo compilation; missing manifests and failed checks preserve the installed executable. `--force` reinstalls and `--offline` reports cached information without downloads or builds.
