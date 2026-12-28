@@ -115,7 +115,8 @@ pub use tool_result_transform::{
 };
 mod panel;
 pub use panel::{
-    ExtensionPanel, FooterVisibility, PanelAnchor, PanelHighlight, PanelHighlightColor, PanelLayout,
+    ComponentColor, ExtensionPanel, FooterVisibility, PanelAnchor, PanelHighlight,
+    PanelHighlightColor, PanelLayout,
 };
 pub use tool::{PluginToolAdapter, PluginToolHandle, ToolCallContext};
 pub use translate::{

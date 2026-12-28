@@ -16,7 +16,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::{FooterVisibility, PanelLayout};
+use crate::{ComponentColor, ExtensionPanel, FooterVisibility, PanelLayout};
+
+type ComponentPanel = ExtensionPanel<ComponentColor>;
 
 /// Shared, cloneable handle to the extension status registry.
 ///
@@ -25,7 +27,7 @@ use crate::{FooterVisibility, PanelLayout};
 #[derive(Clone, Default)]
 pub struct ExtensionStatusMailbox {
     entries: Arc<Mutex<BTreeMap<String, String>>>,
-    components: Arc<Mutex<BTreeMap<(u64, String), (crate::ExtensionPanel, bool)>>>,
+    components: Arc<Mutex<BTreeMap<(u64, String), (ComponentPanel, bool)>>>,
     /// Bumped on every accepted write so readers can skip unchanged frames.
     revision: Arc<AtomicU64>,
 }
@@ -203,7 +205,7 @@ impl ExtensionStatusMailbox {
                 } else {
                     visible = op == "show";
                 }
-                let panel: crate::ExtensionPanel =
+                let panel: ComponentPanel =
                     serde_json::from_value(spec).map_err(|e| e.to_string())?;
                 panel.validate()?;
                 Some((panel, visible))
@@ -244,20 +246,26 @@ impl ExtensionStatusMailbox {
         self.entries.lock().ok()?.get(key).cloned()
     }
 
-    /// Snapshot declarative panels separately from the legacy footer registry.
-    pub fn panels(&self) -> BTreeMap<String, crate::ExtensionPanel> {
-        self.visible_panels(|_| true)
+    /// Visible panels with all validated colors for RPC clients.
+    pub fn rpc_panels(&self) -> BTreeMap<String, ExtensionPanel<ComponentColor>> {
+        self.visible_panels(|_| true, Clone::clone)
+    }
+
+    /// Snapshot visible panels for legacy, theme-only renderers.
+    pub fn panels(&self) -> BTreeMap<String, ExtensionPanel> {
+        self.visible_panels(|_| true, ComponentPanel::theme_only)
     }
 
     /// Snapshot only the visible panels for a given layout.
-    pub fn panels_in(&self, layout: PanelLayout) -> BTreeMap<String, crate::ExtensionPanel> {
-        self.visible_panels(|spec| spec.layout == layout)
+    pub fn panels_in(&self, layout: PanelLayout) -> BTreeMap<String, ExtensionPanel> {
+        self.visible_panels(|spec| spec.layout == layout, ComponentPanel::theme_only)
     }
 
-    fn visible_panels(
+    fn visible_panels<T>(
         &self,
-        include: impl Fn(&crate::ExtensionPanel) -> bool,
-    ) -> BTreeMap<String, crate::ExtensionPanel> {
+        include: impl Fn(&ComponentPanel) -> bool,
+        project: impl Fn(&ComponentPanel) -> T,
+    ) -> BTreeMap<String, T> {
         let mut panels = BTreeMap::new();
         if let Ok(entries) = self.components.lock() {
             for ((owner, id), (spec, visible)) in entries.iter() {
@@ -267,7 +275,7 @@ impl ExtensionStatusMailbox {
                             "component:{:010}:{owner}:{id}",
                             (spec.order as i64) - (i32::MIN as i64)
                         ),
-                        spec.clone(),
+                        project(spec),
                     );
                 }
             }
@@ -337,6 +345,59 @@ impl ExtensionStatusMailbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb_updates_are_atomic_and_survive_configuration_and_theme_projection() {
+        let m = ExtensionStatusMailbox::new();
+        let send = |color: &str| {
+            m.component(
+                1,
+                serde_json::json!({"op":"update","id":"p","text":"OK Err",
+            "highlights":[{"text":"OK","color":color},{"text":"Err","color":"error"}]}),
+            )
+        };
+        m.component(1, serde_json::json!({"op":"register","id":"p"}))
+            .unwrap();
+        send("#0aB9fF").unwrap();
+        let revision = m.revision();
+        assert_eq!(send("#0ab9ff").unwrap()["changed"], false);
+        for bad in [
+            "#fff",
+            "fff000",
+            "#00000000",
+            "#+12345",
+            "#12345g",
+            "#中文",
+            "#123456\n",
+            "\x1b[31m",
+        ] {
+            assert!(send(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(m.revision(), revision);
+        m.component(1, serde_json::json!({"op":"configure","id":"p","order":3}))
+            .unwrap();
+        let rpc = m.rpc_panels().into_values().next().unwrap();
+        assert_eq!(rpc.highlights[0].color, ComponentColor::Rgb(10, 185, 255));
+        let legacy = m.panels().into_values().next().unwrap();
+        assert_eq!(legacy.lines, ["OK Err"]);
+        assert_eq!(legacy.highlights.len(), 1);
+        assert_eq!(
+            legacy.highlights[0].color,
+            crate::PanelHighlightColor::Error
+        );
+        m.component(
+            1,
+            serde_json::json!({"op":"update","id":"p","text":"plain"}),
+        )
+        .unwrap();
+        assert!(m
+            .rpc_panels()
+            .values()
+            .next()
+            .unwrap()
+            .highlights
+            .is_empty());
+    }
 
     #[test]
     fn text_highlights_are_validated_atomic_and_cleared_on_plain_updates() {
