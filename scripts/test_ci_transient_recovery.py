@@ -47,9 +47,29 @@ class CiTransientRecoveryTests(unittest.TestCase):
                                 text=True, capture_output=True, check=True)
         self.assertEqual(json.loads(result.stdout), [first, second])
 
+    @unittest.skipUnless(shutil.which("jq"), "jq is required to run the workflow filter")
+    def test_main_retry_recognizes_the_current_msrv_and_rejects_mixed_failures(self):
+        ci = RECOVERY.with_name("ci.yml").read_text(encoding="utf-8")
+        name = re.search(r"^    name: (Rust [^\n]+)$", ci, re.MULTILINE)[1]
+        msrv = name.replace("${{ matrix.os }}", "ubuntu-latest")
+        block = self.workflow.split("        run: |\n", 1)[1].split("  retry-pr-validation:", 1)[0]
+        script = textwrap.dedent(block)
+        mock = 'gh() { if [[ "$1" == api ]]; then echo "$PAGES"; else echo "CALL $*"; fi; }\n'
+        platform = {"name": "Platform startup (aarch64-apple-darwin)", "conclusion": "cancelled"}
+        for jobs, expected in [([{"name": msrv, "conclusion": "cancelled"}], True),
+                               ([platform, {"name": msrv, "conclusion": "failure"}], False),
+                               ([platform, {"name": msrv, "conclusion": "success"}], True),
+                               ([{"name": msrv, "conclusion": "success"}], False)]:
+            with self.subTest(jobs=jobs):
+                env = os.environ | {"RUN_ID": "123", "REPOSITORY": "owner/project",
+                                    "PAGES": json.dumps([{"jobs": jobs}])}
+                result = subprocess.run(["bash"], input=mock + script, env=env,
+                                        text=True, capture_output=True, check=True)
+                self.assertEqual("CALL run rerun 123 --repo owner/project" in result.stdout, expected)
+
     def test_only_cancellation_only_validation_failures_retry_the_whole_run(self):
         validation_families = (
-            "Rust 1\\\\.88",
+            "Rust [0-9]+[.][0-9]+ ",
             "Cargo check",
             "Cargo test",
             "Windows installer",

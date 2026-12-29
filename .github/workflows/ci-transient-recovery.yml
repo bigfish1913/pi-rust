@@ -46,9 +46,9 @@ jobs:
           # Inspect only the seven actual validation families; never retry a
           # compile/test/resource failure or a user-cancelled mixed run.
           cancelled="$(jq '[.[] | select(.conclusion == "cancelled") |
-            select(.name | test("^(Rust 1\\.88|Cargo check|Cargo test|Windows installer|Platform startup|Offline resource regression|Official extension compatibility)"))] | length' <<<"${jobs}")"
+            select(.name | test("^(Rust [0-9]+[.][0-9]+ |Cargo check|Cargo test|Windows installer|Platform startup|Offline resource regression|Official extension compatibility)"))] | length' <<<"${jobs}")"
           failed="$(jq '[.[] | select(.conclusion == "failure") |
-            select(.name | test("^(Rust 1\\.88|Cargo check|Cargo test|Windows installer|Platform startup|Offline resource regression|Official extension compatibility)"))] | length' <<<"${jobs}")"
+            select(.name | test("^(Rust [0-9]+[.][0-9]+ |Cargo check|Cargo test|Windows installer|Platform startup|Offline resource regression|Official extension compatibility)"))] | length' <<<"${jobs}")"
 
           echo "cancelled validation jobs: ${cancelled}"
           echo "failed validation jobs: ${failed}"
