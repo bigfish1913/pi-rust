@@ -135,6 +135,18 @@ fn reduce(context: &mut Context, mut bytes: usize, target: usize) {
     }
 }
 
+/// Recognize the leading status, with or without a reason phrase. Both the
+/// byte-budget retry and context-overflow fallback see these transport errors.
+pub(crate) fn http_413(lower: &str) -> bool {
+    let status = lower
+        .strip_prefix("http error ")
+        .or_else(|| lower.strip_prefix("http "))
+        .unwrap_or(lower);
+    status.strip_prefix("413").is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(':') || rest.starts_with(char::is_whitespace)
+    })
+}
+
 /// Only a transport rejection before output can be retried. Avoid treating
 /// an arbitrary mention of 413 in an extension policy error as an HTTP status.
 pub fn size_rejection(message: &AssistantMessage) -> bool {
@@ -148,11 +160,8 @@ pub fn size_rejection(message: &AssistantMessage) -> bool {
     if lower.starts_with("extension rejected request:") {
         return false;
     }
-    lower.starts_with("http error 413:")
-        || lower.starts_with("http 413:")
+    http_413(&lower)
         || lower.contains("request failed: http 413 ")
-        || lower.starts_with("413 ")
-        || lower.starts_with("413:")
         || lower.contains(" api error (413):")
         || lower.starts_with("provider error [request_too_large]:")
         || ((lower.starts_with("http error 400:") || lower.starts_with("http 400:"))
