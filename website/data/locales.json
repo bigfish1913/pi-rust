@@ -641,7 +641,7 @@
             "install": {
               "kicker": "02 / INSTALL",
               "title": "Install and run",
-              "summary": "Rust 1.78+, Cargo and Tokio are the minimum; you can also install rpi-cli directly.",
+              "summary": "Rust 1.101+, Cargo and Tokio are the minimum; you can also install rpi-cli directly.",
               "body": [
                 "Run cargo install rpi-cli when you only need the CLI. Clone the repository and run the minimal example when you want to study the Agent loop. Cargo builds the workspace in dependency order.",
                 "Provide real Provider credentials through CLI flags, ~/.rpi/agent/auth.json, models.json or environment variables. Never commit secrets."

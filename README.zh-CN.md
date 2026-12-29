@@ -10,7 +10,7 @@
 [![下载量](https://img.shields.io/crates/d/rpi-cli.svg)](https://crates.io/crates/rpi-cli)
 [![docs.rs](https://docs.rs/rpi-cli/badge.svg)](https://docs.rs/rpi-cli)
 [![许可证](https://img.shields.io/crates/l/rpi-cli.svg)](#许可证)
-[![MSRV](https://img.shields.io/badge/MSRV-1.88-blue.svg)](#安装)
+[![MSRV](https://img.shields.io/badge/MSRV-1.101-blue.svg)](#安装)
 [![CI](https://github.com/bigfish1913/pi-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/bigfish1913/pi-rust/actions/workflows/ci.yml)
 [![GitHub Stars](https://img.shields.io/github/stars/bigfish1913/pi-rust?style=flat)](https://github.com/bigfish1913/pi-rust/stargazers)
 [![最新版本](https://img.shields.io/github/v/release/bigfish1913/pi-rust)](https://github.com/bigfish1913/pi-rust/releases/latest)
@@ -112,7 +112,7 @@ rpi --version
 npm 安装器从 GitHub Releases 下载对应平台的二进制，并按包内固定的 SHA-256 校验值验证归档和可执行文件。
 支持 macOS（x64/ARM64）、Windows（x64）和 Linux（x64 glibc/musl、ARM64 glibc）。
 
-**通过 crates.io 安装**（需要 Rust 1.88 或更新版本）
+**通过 crates.io 安装**（需要 Rust 1.101 或更新版本）
 
 ```bash
 cargo install rpi-cli
@@ -498,7 +498,7 @@ rpi --connect host:port --token T   # 通过终端界面连接远程服务
 | --- | --- |
 | 当前版本 | **[1.5.0](https://github.com/bigfish1913/pi-rust/releases)**（11 个工作区 crate 共用版本号） |
 | 稳定接口 | 计划保持 `rpi-ai`、`rpi-agent`、`rpi-tools`、`rpi-harness` 和 `rpi-plugin-sdk` 的接口稳定 |
-| 最低 Rust 版本（MSRV） | 1.88 |
+| 最低 Rust 版本（MSRV） | 1.101 |
 | 支持的平台 | Linux（GNU 和 musl）、macOS、Windows（CI 在 Linux 上运行测试套件） |
 | 二进制发布目标 | Linux（x86_64 GNU/musl、aarch64 GNU）、macOS（Intel/Apple 芯片）、Windows（x86_64） |
 

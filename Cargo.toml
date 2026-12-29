@@ -23,11 +23,11 @@ default-members = [
     "crates/rpi-harness",
     "crates/rpi-cli",
 ]
-resolver = "2"
+resolver = "3"
 
 [workspace.package]
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.101"
 license = "MIT"
 repository = "https://github.com/bigfish1913/pi-rust"
 homepage = "https://rpi.laofu.online/"
@@ -91,3 +91,4 @@ rpi-extensions = { path = "crates/rpi-extensions", version = "1.5.0" }
 lto = "thin"
 codegen-units = 16
 strip = "symbols"
+trim-paths = "object"

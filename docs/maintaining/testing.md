@@ -13,7 +13,7 @@
 | --- | --- | --- |
 | Rust 基础、文档与默认功能回归 | `task test` / `cargo test --workspace --locked` | Ubuntu `test`；包含默认 feature 下的单元、集成和 doc tests，ignored/条件提前返回不等于实际覆盖。 |
 | macOS regular 主屏历史回看、后台计时/输出及命令完整性 | `cargo test -p rpi-tui --test main_screen_scroll_up --locked`；[修复语义与验收步骤](../debugging/macos-iterm2-scrollback.md) | PR #237 已修复计时刷新、历史区光标与强制重绘路径，保留既有历史重排测试；默认 workspace 会执行。虚拟终端不代替真实 iTerm2 视觉验证。 |
-| MSRV、跨平台编译与格式 | Rust 1.88 `cargo check`、stable all-targets、`cargo fmt --all -- --check` | `msrv` / `check` 覆盖 Linux、Windows；格式在 `test`，编译检查不能代替运行测试。 |
+| MSRV、跨平台编译与格式 | Rust 1.101 `cargo check`、stable all-targets、`cargo fmt --all -- --check` | `msrv` / `check` 覆盖 Linux、Windows；格式在 `test`，编译检查不能代替运行测试。 |
 | 会话恢复、消息顺序、工具重放、半截 JSONL、cwd | `task test:recovery` | 已含于 `test` 的 workspace 测试，无须重复执行同一组 Rust tests。 |
 | 冷帧/冷消息、分页、fork、progress 升级与完整性 | `rpi-harness` 的 JSONL、branch queries、storage contract 等测试 | `test` 默认 Rust 测试；主要是语义/I/O 契约，不代替全进程耗时门禁。 |
 | 资源选择、重绑定、saved-session 读取及隔离 | CLI `resource_selection`、`resource_management`、`saved_session_read`，harness 对应测试 | `test` 默认 Rust 测试；只读与写入入口分别覆盖。 |

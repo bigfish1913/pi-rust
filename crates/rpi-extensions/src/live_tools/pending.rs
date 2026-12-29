@@ -73,9 +73,8 @@ impl LiveToolTable {
                 // CodeMode transports generations as JS numbers. Never reuse one
                 // across sessions or a reload, even for an identically named tool.
                 static LAST: AtomicU64 = AtomicU64::new(0);
-                #[allow(deprecated)] // Rust 1.88
                 let generation = LAST
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                         (n < (1 << 53) - 1).then_some(n + 1)
                     })
                     .map_err(|_| "pending generation exhausted")?
