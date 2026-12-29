@@ -82,8 +82,7 @@ fn allocate_range(last: &AtomicI32, count: i32) -> Option<i32> {
     if count == 0 {
         return Some(0);
     }
-    #[allow(deprecated)] // Keep the workspace Rust 1.88 MSRV.
-    last.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+    last.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
         n.checked_add(count)
     })
     .ok()
