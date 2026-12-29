@@ -228,6 +228,13 @@ fn size<T: Serialize + ?Sized>(v: &T) -> SessionResult<usize> {
     serde_json::to_writer(&mut c, v).map_err(|_| invalid("child encoding failed"))?;
     Ok(c.0)
 }
+// Measure the changing envelope with its array still empty. The brackets
+// are already counted, so only encoded items and commas contribute extra
+// bytes. Keep the final full-page check as a guard against schema changes.
+fn array_bytes<T: Serialize>(previous: usize, item: &T) -> SessionResult<usize> {
+    Ok(previous + usize::from(previous != 0) + size(item)?)
+}
+
 fn budget(limit: usize, bytes: usize) -> SessionResult<()> {
     if !(1..=MAX_COUNT).contains(&limit) || !(1..=MAX_RESPONSE_BYTES).contains(&bytes) {
         return Err(invalid(
@@ -690,26 +697,30 @@ pub async fn read_child_page(
         )
         .await?;
         let n = entries.len();
+        let mut children = Vec::with_capacity(n);
+        let mut bytes = 0;
         for (i, e) in entries.iter().enumerate() {
             let begin = begin_authority(&s, leaf, e).await?;
-            let previous = page.clone();
-            page.children.push(summary(e, begin));
+            let previous = page.next_cursor.take();
+            let child = summary(e, begin);
+            bytes = array_bytes(bytes, &child)?;
             page.scan_exhausted = n < query.limit && i + 1 == n;
             page.next_cursor = if page.scan_exhausted {
                 None
             } else {
                 Some(b.cursor(query.direction, None, e))
             };
-            if size(&page)? > query.max_bytes {
-                page = previous;
-                if page.children.is_empty() {
+            if size(&page)? + bytes > query.max_bytes {
+                page.next_cursor = previous;
+                if children.is_empty() {
                     return Err(invalid("child item exceeds encoded page budget"));
                 }
                 page.scan_exhausted = false;
-                // Previous cursor identifies exactly the last returned item.
                 break;
             }
+            children.push(child);
         }
+        page.children = children;
     }
     if size(&page)? > query.max_bytes {
         return Err(invalid("child envelope exceeds encoded page budget"));
@@ -749,14 +760,13 @@ pub async fn read_child_phase_page(
     )
     .await?;
     begin_authority(&s, leaf, &begin_entry).await?;
-    let mut scan_cursor = query.cursor.clone();
     // Ascending scans start at begin; no earlier phase can belong to this child.
-    let mut entries = candidates(
+    let entries = candidates(
         &s,
         leaf,
         PHASE_CUSTOM_TYPE,
         query.direction,
-        scan_cursor.as_ref(),
+        query.cursor.as_ref(),
         MAX_PHASE_CANDIDATES,
         Some(&begin_entry),
     )
@@ -771,10 +781,12 @@ pub async fn read_child_phase_page(
         scan_exhausted: n == 0,
         state: ChildState::Unknown,
     };
-    for (i, e) in entries.drain(..).enumerate() {
+    let mut phases = Vec::new();
+    let mut bytes = 0;
+    for (i, e) in entries.into_iter().enumerate() {
         let p = parse_phase(&e)?;
-        let previous = page.clone();
-        if p.child_id == query.child_id {
+        let previous = page.next_cursor.take();
+        let candidate = if p.child_id == query.child_id {
             phase_authority(&s, &e, &begin_entry, &p).await?;
             if last_index.is_some_and(|last| match query.direction {
                 Direction::OldestFirst => p.index <= last,
@@ -783,28 +795,33 @@ pub async fn read_child_phase_page(
                 return Err(invalid("nonmonotonic child phase index"));
             }
             last_index = Some(p.index);
-            page.phases.push(phase(&e, p));
-        }
+            let item = phase(&e, p);
+            bytes = array_bytes(bytes, &item)?;
+            Some(item)
+        } else {
+            None
+        };
         page.scanned += 1;
         page.scan_exhausted = i + 1 == n && n < MAX_PHASE_CANDIDATES;
-        scan_cursor = Some(b.cursor(query.direction, Some(&query.child_id), &e));
-        page.next_cursor = if page.scan_exhausted {
-            None
-        } else {
-            scan_cursor.clone()
-        };
-        if size(&page)? > query.max_bytes {
-            page = previous;
-            if page.phases.is_empty() {
+        page.next_cursor =
+            (!page.scan_exhausted).then(|| b.cursor(query.direction, Some(&query.child_id), &e));
+        if size(&page)? + bytes > query.max_bytes {
+            if phases.is_empty() {
                 return Err(invalid("child phase/envelope exceeds encoded page budget"));
             }
+            page.scanned -= 1;
+            page.next_cursor = previous;
             page.scan_exhausted = false;
             break;
         }
-        if page.phases.len() == query.limit {
-            break;
+        if let Some(item) = candidate {
+            phases.push(item);
+            if phases.len() == query.limit {
+                break;
+            }
         }
     }
+    page.phases = phases;
     if size(&page)? > query.max_bytes {
         return Err(invalid("child phase envelope exceeds encoded page budget"));
     }
@@ -1063,6 +1080,18 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn incremental_page_bytes_match_serialized_arrays() {
+        let mut items = Vec::new();
+        let mut bytes = 0;
+        for index in 0..MAX_COUNT {
+            let item = json!({"index":index,"value":"\"\\\n猫".repeat(index)});
+            bytes = array_bytes(bytes, &item).unwrap();
+            items.push(item);
+            assert_eq!(bytes + 2, serde_json::to_vec(&items).unwrap().len());
+        }
     }
 
     #[tokio::test]
