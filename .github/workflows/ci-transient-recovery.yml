@@ -1,25 +1,25 @@
 name: CI transient recovery
 
-# A hosted runner can be cancelled before it executes a single step (most
-# commonly while a macOS runner is being allocated). CI must keep treating that
-# as a failed required check; this workflow gives the trusted main-branch
-# release path one automatic, whole-run retry instead of silently publishing a
-# partially validated release.
+# The default branch owns recovery. Main release preparation gets one full
+# retry. PRs get at most two retries for confirmed hosted allocation failures.
+# Neither path checks out a triggering commit or changes required check results.
 
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, Native tool program checks]
     types: [completed]
 
-permissions:
-  actions: write
-  contents: read
+permissions: {}
 
 jobs:
   retry-cancelled-validation:
+    permissions:
+      actions: write
+      contents: read
     name: Retry cancelled main CI validation
     if: >-
       github.repository == 'bigfish1913/pi-rust' &&
+      github.event.workflow_run.name == 'CI' &&
       github.event.workflow_run.conclusion == 'failure' &&
       github.event.workflow_run.run_attempt == 1 &&
       github.event.workflow_run.head_branch == 'main' &&
@@ -63,3 +63,93 @@ jobs:
           # recurse indefinitely if the hosted runner fails again.
           gh run rerun "${RUN_ID}" --repo "${REPOSITORY}"
           echo "Requested one complete retry for CI run ${RUN_ID}."
+
+  retry-pr-validation:
+    name: Retry PR runner allocation failure
+    if: >-
+      github.repository == 'bigfish1913/pi-rust' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.run_attempt <= 2 &&
+      (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled')
+    permissions:
+      actions: write
+      checks: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Trusted default-branch code only. No checkout, artifact or cache input.
+      - name: Retry only confirmed hosted runner allocation failures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        shell: python
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          run_id = int(os.environ['RUN_ID'])
+          attempt = int(os.environ['ATTEMPT'])
+
+          def api(path, *params):
+              return json.loads(subprocess.check_output(['gh', 'api', '--method', 'GET',
+                                                         f'repos/{repo}/{path}', *params]))
+
+          def retry():
+              run = api(f'actions/runs/{run_id}')
+              if (run['event'] != 'pull_request' or run['status'] != 'completed'
+                      or run['conclusion'] not in ('failure', 'cancelled')
+                      or run['run_attempt'] != attempt or not 1 <= attempt <= 2
+                      or run['path'] not in ('.github/workflows/ci.yml', '.github/workflows/codemode-checks.yml')):
+                  return
+              # Fork workflow_run payloads can have an empty pull_requests list. Pass
+              # the branch as API data, never as shell source or an executable ref.
+              source = run['head_repository']
+              if not source:
+                  return
+              branch = run['head_branch']
+              sha = run['head_sha']
+              prs = api('pulls', '-f', 'state=open', '-f', f"head={source['owner']['login']}:{branch}")
+              if not any(pr['state'] == 'open' and pr['base']['ref'] in ('main', 'preview')
+                         and pr['head']['sha'] == sha and pr['head']['ref'] == branch
+                         and pr['head']['repo'] and pr['head']['repo']['id'] == source['id'] for pr in prs):
+                  return
+              page = api(f'actions/runs/{run_id}/jobs?filter=latest&per_page=100')
+              jobs = page['jobs']
+              if len(jobs) != page['total_count']:
+                  return
+              missing = []
+              for job in jobs:
+                  status, name = job['conclusion'], job['name']
+                  if status in ('success', 'skipped'):
+                      continue
+                  if status == 'failure' and name == 'Release PR validation':
+                      continue
+                  if (status != 'cancelled' or job['steps'] != [] or job['runner_name']
+                          or job['run_attempt'] != attempt or job['head_sha'] != sha
+                          or job['run_id'] != run_id or not re.fullmatch(
+                              r'(?:Rust [0-9.]+|Cargo check|Windows installer|Platform startup|'
+                              r'Official extension compatibility|tool-program) \([^)]+\)|Cargo test|'
+                              r'Windows plugin ABI and DLL lifecycle|Offline resource regression|Classify CI scope', name)):
+                      print('No retry: a job failed or was cancelled outside runner allocation.')
+                      return
+                  job_id = int(job['id'])
+                  annotations = api(f'check-runs/{job_id}/annotations')
+                  if not any(a['annotation_level'] == 'failure' and
+                             'The job was not acquired by Runner of type hosted' in a['message'] for a in annotations):
+                      print(f'No retry: job {job_id} has no hosted allocation failure annotation.')
+                      return
+                  missing.append(job_id)
+              if not missing:
+                  return
+              # A single job rerun includes the aggregate. Multiple concurrent rerun
+              # requests for the same workflow conflict, so submit one run request.
+              target = f'jobs/{missing[0]}' if len(missing) == 1 else f'runs/{run_id}'
+              print(f'Retrying {target} after hosted runner allocation failed on attempt {attempt}')
+              subprocess.run(['gh', 'api', '--method', 'POST', f'repos/{repo}/actions/{target}/rerun'], check=True)
+
+          retry()

@@ -266,8 +266,98 @@ class ValidationGateTests(unittest.TestCase):
                 with self.subTest(failing=failing, status=status):
                     rendered = re.sub(r"\$\{\{ (needs[^}]+) \}\}",
                                       lambda match: status if match[1] == failing else "success", code)
-                    result = subprocess.run(["bash"], input=rendered, text=True, capture_output=True)
+                    result = subprocess.run(["bash"], input=rendered, text=True, capture_output=True,
+                                            env=os.environ | {"CI_SCOPE": "full", "SCOPE_RESULT": "success",
+                                                              "GITHUB_EVENT_NAME": "pull_request"})
                     self.assertEqual(result.returncode == 0, failing is None)
+
+    def test_docs_gate_requires_classification_and_every_retained_check(self):
+        heavy = {"platform-startup", "extension-compatibility", "resources"}
+        for name in heavy:
+            block = job(self.ci, name)
+            self.assertIn("needs: scope", block)
+            self.assertIn("needs.scope.outputs.mode != 'docs'", block)
+        for name in ("check", "test", "msrv", "windows-installer", "windows-plugin-lifecycle"):
+            self.assertNotIn("needs.scope", job(self.ci, name))
+        gate = job(self.ci, "release-validation")
+        self.assertIn("needs: [scope,", gate)
+        self.assertIn("CI_SCOPE: ${{ needs.scope.outputs.mode }}", gate)
+        self.assertIn("SCOPE_RESULT: ${{ needs.scope.result }}", gate)
+        code = script(self.ci, "Require every validation job to pass")
+        fields = re.findall(r"\$\{\{ (needs[^}]+) \}\}", code)
+        results = {field: "skipped" if any(name in field for name in heavy) else "success"
+                   for field in fields}
+        self.assertEqual(list(results.values()).count("skipped"), 3)
+
+        def passes(outcomes, scope="docs", classification="success", event="pull_request"):
+            shell = re.sub(r"\$\{\{ (needs[^}]+) \}\}", lambda m: outcomes[m[1]], code)
+            env = os.environ | {"CI_SCOPE": scope, "SCOPE_RESULT": classification,
+                                "GITHUB_EVENT_NAME": event}
+            return subprocess.run(["bash"], input=shell, text=True, env=env).returncode == 0
+
+        self.assertTrue(passes(results))
+        for field in fields:
+            for status in ("failure", "cancelled", "skipped", "success"):
+                with self.subTest(field=field, status=status):
+                    self.assertEqual(passes(results | {field: status}), results[field] == status)
+        for invalid in ("failure", "cancelled", "skipped", ""):
+            self.assertFalse(passes(results, classification=invalid))
+        self.assertFalse(passes(results, scope=""))
+        self.assertFalse(passes(results, scope="full"))
+        for event in ("push", "workflow_dispatch", "schedule"):
+            self.assertFalse(passes(results, event=event))
+
+    def test_scope_uses_the_complete_merge_diff_and_both_names_of_renames(self):
+        import sys
+        code = script(self.ci, "Identify documentation-only merge trees")
+        scope = job(self.ci, "scope")
+        self.assertIn("fetch-depth: 2", scope)
+        self.assertIn("persist-credentials: false", scope)
+        self.assertIn("github.event.pull_request.base.sha", scope)
+        self.assertIn("github.event.pull_request.head.sha", scope)
+        self.assertIn("steps.files.outputs.mode || 'full'", scope)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = os.environ | {"GIT_AUTHOR_NAME": "fixture", "GIT_COMMITTER_NAME": "fixture",
+                                "GIT_AUTHOR_EMAIL": "ci@example.test", "GIT_COMMITTER_EMAIL": "ci@example.test"}
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, env=env, text=True).strip()
+
+            git("init", "-q")
+            (root / "seed").write_bytes(b"fixture\n")
+            blob = git("hash-object", "-w", "seed")
+            git("update-index", "--add", "--cacheinfo", "100644", blob, "source.rs")
+            base = git("commit-tree", git("write-tree"), "-m", "base")
+            output = root / "outputs"
+
+            def classify(paths, *, remove=False, mode="100644", stale=False):
+                git("read-tree", base)
+                if remove:
+                    git("update-index", "--force-remove", "source.rs")
+                for path in paths:
+                    git("update-index", "--add", "--cacheinfo", mode, blob, path)
+                tree = git("write-tree")
+                head = git("commit-tree", tree, "-p", base, "-m", "topic")
+                merge = git("commit-tree", tree, "-p", base, "-p", head, "-m", "merge")
+                git("update-ref", "HEAD", merge)
+                output.write_bytes(b"")
+                subprocess.run([sys.executable, "-c", code], cwd=root, check=True, capture_output=True,
+                               env=env | {"BASE_SHA": base, "HEAD_SHA": base if stale else head,
+                                          "GITHUB_OUTPUT": str(output)})
+                return output.read_text().strip()
+
+            self.assertEqual(classify(["AGENTS.md", "AGENTS.en.md", "docs/guides/intro.en.md"]), "mode=docs")
+            self.assertEqual(classify(["README.md"], remove=True), "mode=full")
+            self.assertEqual(classify(["README.md"], stale=True), "mode=full")
+            self.assertEqual(classify([]), "mode=full")
+            for mode in ("100755", "120000"):
+                self.assertEqual(classify(["docs/a.md"], mode=mode), "mode=full")
+            for path in ("src/lib.rs", "Cargo.lock", ".github/workflows/ci.yml", "docs/tool.sh",
+                         "CHANGELOG.md", "docs/rpi-tool/user-guide.md", "docs/extensions/tool-program.md",
+                         "crates/rpi-cli/embedded-docs/user-guide.md", "docs/a\nb.md"):
+                with self.subTest(path=path):
+                    self.assertEqual(classify(["README.md", path]), "mode=full")
 
     def test_performance_and_release_platform_baselines_do_not_drift(self):
         resources = job(self.ci, "resources")
