@@ -138,13 +138,32 @@ fn reduce(context: &mut Context, mut bytes: usize, target: usize) {
 /// Recognize the leading status, with or without a reason phrase. Both the
 /// byte-budget retry and context-overflow fallback see these transport errors.
 pub(crate) fn http_413(lower: &str) -> bool {
+    fn leading_status(text: &str) -> Option<&str> {
+        let code = text.split(|c: char| c == ':' || c.is_whitespace()).next()?;
+        (code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit())).then_some(code)
+    }
     let status = lower
         .strip_prefix("http error ")
         .or_else(|| lower.strip_prefix("http "))
         .unwrap_or(lower);
-    status.strip_prefix("413").is_some_and(|rest| {
-        rest.is_empty() || rest.starts_with(':') || rest.starts_with(char::is_whitespace)
-    })
+    if let Some(code) = leading_status(status) {
+        return code == "413";
+    }
+    // Match the provider's leading error label only. A response body may
+    // quote another request's status, even on authentication failures.
+    let Some((label, detail)) = lower.split_once(':') else {
+        return false;
+    };
+    if label.contains(['\n', '\r']) {
+        return false;
+    }
+    label.ends_with(" api error (413)")
+        || ((label == "request failed" || label.ends_with(" request failed"))
+            && detail
+                .trim_start()
+                .strip_prefix("http ")
+                .and_then(leading_status)
+                == Some("413"))
 }
 
 /// Only a transport rejection before output can be retried. Avoid treating
@@ -161,8 +180,6 @@ pub fn size_rejection(message: &AssistantMessage) -> bool {
         return false;
     }
     http_413(&lower)
-        || lower.contains("request failed: http 413 ")
-        || lower.contains(" api error (413):")
         || lower.starts_with("provider error [request_too_large]:")
         || ((lower.starts_with("http error 400:") || lower.starts_with("http 400:"))
             && [
