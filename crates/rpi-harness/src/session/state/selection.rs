@@ -301,17 +301,25 @@ impl<P: Clone> IndexedState<P> {
                 })?;
                 return Ok(found.into_iter().collect());
             }
+            if order == EntryOrder::NewestFirst {
+                let mut rows = Vec::new();
+                self.visit_branch(Some(start), bounds, |index| {
+                    if matches(&index) {
+                        rows.push(index);
+                    }
+                    rows.len() < limit
+                })?;
+                return Ok(rows);
+            }
             let mut path = self.walk_to_root(Some(start), bounds)?;
-            if order == EntryOrder::OldestFirst {
-                path.reverse();
-                // Preserve the existing oldest-first inclusive-bound semantics.
-                if let Some(end) = path.iter().position(|&index| {
-                    let meta = &self.metadata[index];
-                    bounds.stop_at_id.as_deref() == Some(meta.id())
-                        || bounds.stop_at_type.is_some_and(|kind| kind == meta.kind)
-                }) {
-                    path.truncate(end + 1);
-                }
+            path.reverse();
+            // Preserve the existing oldest-first inclusive-bound semantics.
+            if let Some(end) = path.iter().position(|&index| {
+                let meta = &self.metadata[index];
+                bounds.stop_at_id.as_deref() == Some(meta.id())
+                    || bounds.stop_at_type.is_some_and(|kind| kind == meta.kind)
+            }) {
+                path.truncate(end + 1);
             }
             path.retain(matches);
             path.truncate(limit);

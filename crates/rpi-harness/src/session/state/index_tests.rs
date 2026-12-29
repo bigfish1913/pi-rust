@@ -426,3 +426,28 @@ fn exact_lookup_obeys_sibling_branches_bounds_and_filters() {
         .select_entry_indices(&q, Some((&BranchBounds::default(), "missing")))
         .is_err());
 }
+
+#[test]
+fn newest_page_limits_candidates_only_after_metadata_filters() {
+    let mut state = SessionState::new();
+    for mutation in mutations() {
+        state.apply_mutation(mutation).unwrap();
+    }
+    let branch = Some((&BranchBounds::default(), "c"));
+    let mut query = EntryQuery {
+        limit: Some(1),
+        cursor: Some(crate::session::types::EntryCursor { after_seq: 7 }),
+        ..Default::default()
+    };
+    assert_eq!(
+        state.index.select_entry_indices(&query, branch).unwrap(),
+        [1]
+    );
+    query.tool_call_id = Some("needs hydration".into());
+    assert_eq!(
+        state.index.select_entry_indices(&query, branch).unwrap(),
+        [1, 0]
+    );
+    query.limit = Some(0);
+    assert!(state.index.select_entry_indices(&query, branch).is_err());
+}
