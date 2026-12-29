@@ -818,3 +818,28 @@ async fn native_forks_own_copied_entries_without_source_fallback() {
         serde_json::to_vec(&"owned".repeat(10000)).unwrap()
     );
 }
+
+#[tokio::test]
+async fn foreign_cursor_does_not_read_a_historical_payload() {
+    let s = memory("owner");
+    let child = begin(&s).await;
+    let d = append_body(
+        &s,
+        "main",
+        &child,
+        BodyKind::Final,
+        &"x".repeat(CHUNK_BYTES),
+        MAX_BODY_BYTES,
+    )
+    .await
+    .unwrap();
+    let mut q = query(&d);
+    q.limit = 1;
+    q.cursor = read_body_page(&s, "main", &q).await.unwrap().next_cursor;
+    q.cursor.as_mut().unwrap().session_id = "elsewhere".into();
+    begin(&s).await;
+    let p = probe(&s, usize::MAX, false, None);
+    let view = Session::new(p.clone(), None);
+    assert!(read_body_page(&view, "main", &q).await.is_err());
+    assert!(p.seen.lock().unwrap().is_empty());
+}

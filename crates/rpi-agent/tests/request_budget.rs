@@ -46,6 +46,10 @@ async fn run(script: Vec<AssistantMessage>) -> (Vec<usize>, Vec<AgentEvent>, Vec
 async fn retry_once_on_body_rejection_with_one_assistant_lifecycle() {
     for status in [
         "http error 413: oversized",
+        "HTTP 413 Payload Too Large",
+        "413",
+        "Acme request failed: HTTP 413: oversized",
+        "Acme API error (413): oversized",
         "OpenAI Codex request failed: HTTP 413 too large",
         "http error 400: request body too large",
     ] {
@@ -97,10 +101,24 @@ async fn no_third_attempt_or_policy_replay() {
     for text in [
         "Extension rejected request: http error 413: forbidden",
         "http error 401: bad key",
+        "http error 401: upstream API error (413): quoted example",
+        "http error 429: nested request failed: HTTP 413 too large",
+        "401 upstream API error (413): quoted example",
+        "HTTP 4130: unrelated",
         "http error 429: rate limit",
     ] {
-        let (sizes, _, _) = run(vec![rejected(text)]).await;
-        assert_eq!(sizes.len(), 1);
+        let (sizes, _, messages) = run(vec![rejected(text)]).await;
+        assert_eq!(sizes.len(), 1, "{text}");
+        assert_eq!(
+            messages
+                .last()
+                .unwrap()
+                .as_assistant()
+                .unwrap()
+                .error_message
+                .as_deref(),
+            Some(text)
+        );
     }
 }
 

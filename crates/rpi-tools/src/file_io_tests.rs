@@ -669,6 +669,36 @@ async fn write_and_edit_share_lexical_queue_and_cancel_does_not_skip_turn() {
 }
 
 #[tokio::test]
+async fn ranged_response_counts_empty_lines_but_not_a_final_terminator() {
+    let backend = Backend::text("");
+    let (router, _) = client_context(backend.clone()).await;
+    let reader = router.select(FileIOOperation::Read).await.unwrap().unwrap();
+    let range = FileIOReadRange::Lines {
+        offset_1based: 1,
+        limit: 2,
+    };
+    for content in [
+        "",
+        "\n\n",
+        "猫\r\n🌍\n",
+        "\n\n\n",
+        &"\n".repeat(MAX_FILE_IO_BYTES),
+    ] {
+        *backend.response.lock().await = Some(FileIOResponse::Text {
+            content: content.into(),
+        });
+        let result = reader
+            .read_text("/Workspace/x", range, &CancellationToken::new())
+            .await;
+        if content.starts_with("\n\n\n") {
+            assert_eq!(result.unwrap_err().code, FileIOErrorCode::InvalidResponse);
+        } else {
+            assert_eq!(result.unwrap(), content);
+        }
+    }
+}
+
+#[tokio::test]
 async fn snapshot_freezes_backend_and_invalid_response_is_not_success() {
     let backend = Backend::text("original");
     let (router, _) = client_context(backend.clone()).await;

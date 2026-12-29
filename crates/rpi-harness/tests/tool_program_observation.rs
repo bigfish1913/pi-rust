@@ -103,19 +103,18 @@ async fn start(program: &Arc<ToolProgram>, name: &str, arguments: Value) -> Valu
         .clone()
 }
 async fn poll(program: &Arc<ToolProgram>, id: &Value) -> Value {
-    bounded(async {
-        loop {
-            let reply = program
-                .handle(json!({"op":"poll","requestId":id}))
-                .await
-                .unwrap();
-            if reply["status"] != "running" {
-                return reply;
-            }
-            tokio::task::yield_now().await;
+    // Each scenario bounds its enclosing prompt or waits for a bounded signal.
+    // Leave time for journal writes instead of continuously building poll JSON.
+    loop {
+        let reply = program
+            .handle(json!({"op":"poll","requestId":id}))
+            .await
+            .unwrap();
+        if reply["status"] != "running" {
+            return reply;
         }
-    })
-    .await
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 fn signed_partial() -> AgentToolResult {
     AgentToolResult {
@@ -977,13 +976,13 @@ async fn default_journal_parallel_cold_reopen_signed_partials_and_final_no_repla
         Box::pin(async move { result })
     }));
     let (harness, _) = build(options, None).await;
-    assert!(matches!(
-        bounded(harness.prompt_text("run", vec![]))
-            .await
-            .unwrap()
-            .outcome,
-        HarnessRunOutcome::Completed { .. }
-    ));
+    // The eight children share a disk-backed journal. Allow the native 30s
+    // child deadline to fire and leave time for writer cleanup on slow disks.
+    let run = tokio::time::timeout(Duration::from_secs(45), harness.prompt_text("run", vec![]))
+        .await
+        .expect("parallel journal prompt did not drain within 45s")
+        .unwrap();
+    assert!(matches!(run.outcome, HarnessRunOutcome::Completed { .. }));
     assert_eq!(effects.load(Ordering::SeqCst), 8);
     drop(harness);
     session.storage().drain().await;
