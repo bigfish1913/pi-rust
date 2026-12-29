@@ -353,3 +353,102 @@ fn metadata_is_not_a_fabricated_entry_and_payload_filters_are_deferred() {
     *cold.payload_mut(0).unwrap() = ColdRef(101);
     assert_eq!(cold.entry_meta(0).unwrap().id(), "custom");
 }
+
+#[test]
+fn branch_walk_rejects_back_edges_and_missing_parents_with_inclusive_bounds() {
+    let mut state = SessionState::new();
+    for mutation in mutations() {
+        state.apply_mutation(mutation).unwrap();
+    }
+    let index = &mut state.index;
+    let stop = BranchBounds {
+        stop_at_id: Some("b".into()),
+        ..Default::default()
+    };
+    for parent in ["b", "c", "missing"] {
+        index.metadata[1].parent_id = Some(parent.into());
+        assert!(index
+            .walk_to_root(Some("c"), &BranchBounds::default())
+            .is_err());
+        assert_eq!(index.walk_to_root(Some("c"), &stop).unwrap(), [2, 1]);
+    }
+}
+
+#[test]
+fn exact_lookup_obeys_sibling_branches_bounds_and_filters() {
+    let mut state = SessionState::new();
+    for mutation in mutations() {
+        state.apply_mutation(mutation).unwrap();
+    }
+    let mut sibling = user(8, "side", Some("a"));
+    if let SessionMutation::Entry { lane, .. } = &mut sibling {
+        *lane = Some("sibling".into());
+    }
+    state.apply_mutation(sibling).unwrap();
+    let index = &state.index;
+    for tip in ["c", "side"] {
+        for bounds in [
+            BranchBounds::default(),
+            BranchBounds {
+                stop_at_id: Some("b".into()),
+                ..Default::default()
+            },
+        ] {
+            for order in [EntryOrder::NewestFirst, EntryOrder::OldestFirst] {
+                let branch = Some((&bounds, tip));
+                let mut q = EntryQuery {
+                    order: Some(order),
+                    ..Default::default()
+                };
+                let full = index.select_entry_indices(&q, branch).unwrap();
+                for id in ["a", "b", "c", "side", "missing"] {
+                    q.entry_id = Some(id.into());
+                    let expected: Vec<_> = full
+                        .iter()
+                        .copied()
+                        .filter(|&i| index.metadata[i].id() == id)
+                        .collect();
+                    assert_eq!(index.select_entry_indices(&q, branch).unwrap(), expected);
+                }
+            }
+        }
+    }
+    let q = EntryQuery {
+        entry_id: Some("c".into()),
+        entry_type: Some("custom"),
+        ..Default::default()
+    };
+    assert!(index
+        .select_entry_indices(&q, Some((&BranchBounds::default(), "c")))
+        .unwrap()
+        .is_empty());
+    assert!(index
+        .select_entry_indices(&q, Some((&BranchBounds::default(), "missing")))
+        .is_err());
+}
+
+#[test]
+fn newest_page_limits_candidates_only_after_metadata_filters() {
+    let mut state = SessionState::new();
+    for mutation in mutations() {
+        state.apply_mutation(mutation).unwrap();
+    }
+    let bounds = BranchBounds::default();
+    let branch = Some((&bounds, "c"));
+    let mut query = EntryQuery {
+        limit: Some(1),
+        cursor: Some(crate::session::types::EntryCursor { after_seq: 7 }),
+        ..Default::default()
+    };
+    assert_eq!(
+        state.index.select_entry_indices(&query, branch).unwrap(),
+        [1]
+    );
+    query.tool_call_id = Some("needs hydration".into());
+    assert_eq!(
+        state.index.select_entry_indices(&query, branch).unwrap(),
+        [1, 0]
+    );
+    query.limit = Some(0);
+    assert!(state.index.select_entry_indices(&query, branch).is_err());
+}
