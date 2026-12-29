@@ -269,7 +269,7 @@ impl FileIOSnapshot {
                 check_text_size(&content)?;
                 if let FileIOReadRange::Lines { limit, .. } = range {
                     // A trailing newline is a terminator, not a sentinel line.
-                    if crate::truncate::split_lines_for_counting(&content).len() > limit as usize {
+                    if content.split_terminator('\n').nth(limit as usize).is_some() {
                         return Err(FileIOError::new(
                             FileIOErrorCode::InvalidResponse,
                             "client returned more lines than requested",
