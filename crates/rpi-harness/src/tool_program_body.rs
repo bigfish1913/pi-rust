@@ -428,14 +428,10 @@ pub async fn read_body_page(
     let current = leaf(&session, lane).await?;
     let selected = query
         .leaf_id
-        .as_ref()
-        .or_else(|| query.cursor.as_ref().map(|c| &c.leaf_id))
-        .unwrap_or(&current)
-        .clone();
-    id(&selected)?;
-    if selected != current {
-        member(&session, &current, &selected).await?;
-    }
+        .as_deref()
+        .or_else(|| query.cursor.as_ref().map(|c| c.leaf_id.as_str()))
+        .unwrap_or(&current);
+    id(selected)?;
     let session_id = session.get_metadata().await?.id;
     id(&session_id)?;
     let start = if let Some(cursor) = &query.cursor {
@@ -452,23 +448,27 @@ pub async fn read_body_page(
     } else {
         0
     };
+    // Reject foreign cursors before hydrating even the selected historical tip.
+    if selected != current {
+        member(&session, &current, selected).await?;
+    }
     // Count-one exact branch membership BEFORE resolving any chunk.
     let descriptor: BodyDescriptor = parse(
-        member(&session, &selected, &query.descriptor_id).await?,
+        member(&session, selected, &query.descriptor_id).await?,
         COMMIT_CUSTOM_TYPE,
     )?;
     validate_descriptor(&descriptor, &query.descriptor_id)?;
-    let child_entry = member(&session, &descriptor.descriptor_id, &descriptor.child_id).await?;
-    child(&child_entry)?;
     if start >= descriptor.chunks {
         return Err(SessionError::invalid_query(
             "body cursor index out of range",
         ));
     }
+    let child_entry = member(&session, &descriptor.descriptor_id, &descriptor.child_id).await?;
+    child(&child_entry)?;
     let mut page = BodyPage {
         total_bytes: descriptor.byte_length,
         descriptor,
-        leaf_id: selected.clone(),
+        leaf_id: selected.into(),
         byte_offset: start * CHUNK_BYTES,
         byte_length: 0,
         chunks: vec![],
@@ -523,7 +523,7 @@ pub async fn read_body_page(
         page.next_cursor = Some(BodyCursor {
             session_id,
             lane: lane.into(),
-            leaf_id: selected,
+            leaf_id: selected.into(),
             descriptor_id: query.descriptor_id.clone(),
             next_index: next,
         });
