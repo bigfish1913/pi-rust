@@ -350,9 +350,9 @@ async fn cursor(
     b: &Binding,
     c: Option<&ChildCursor>,
     dir: Direction,
-    child: Option<&str>,
+    begin: Option<&Entry>,
     typ: &str,
-) -> SessionResult<()> {
+) -> SessionResult<Option<u64>> {
     if let Some(c) = c {
         id(&c.session_id)?;
         id(&c.lane)?;
@@ -362,7 +362,7 @@ async fn cursor(
             || c.lane != b.lane
             || Some(&c.leaf_id) != b.leaf.as_ref()
             || c.direction != dir
-            || c.child_id.as_deref() != child
+            || c.child_id.as_deref() != begin.map(Entry::id)
         {
             return Err(invalid("foreign or rebased child cursor"));
         }
@@ -370,17 +370,18 @@ async fn cursor(
         if c.after_seq != entry.seq() {
             return Err(invalid("child cursor sequence mismatch"));
         }
-        if let Some(child) = child {
-            let begin = exact(s, &c.leaf_id, child, Some(BEGIN_CUSTOM_TYPE)).await?;
+        if let Some(begin) = begin {
             if entry.seq() <= begin.seq() {
                 return Err(invalid("phase cursor precedes begin"));
             }
-            parse_phase(&entry)?;
+            let phase = parse_phase(&entry)?;
+            // Sparse scans may stop on another child. Its index is unrelated.
+            return Ok((phase.child_id == begin.id()).then_some(phase.index));
         } else {
             begin_authority(s, &c.leaf_id, &entry).await?;
         }
     }
-    Ok(())
+    Ok(None)
 }
 async fn begin_authority(
     s: &Session,
@@ -733,20 +734,20 @@ pub async fn read_child_phase_page(
             .or_else(|| query.cursor.as_ref().map(|c| c.leaf_id.as_str())),
     )
     .await?;
-    cursor(
-        &s,
-        &b,
-        query.cursor.as_ref(),
-        query.direction,
-        Some(&query.child_id),
-        PHASE_CUSTOM_TYPE,
-    )
-    .await?;
     let leaf = b
         .leaf
         .as_deref()
         .ok_or_else(|| invalid("child unavailable on empty lane"))?;
     let begin_entry = exact(&s, leaf, &query.child_id, Some(BEGIN_CUSTOM_TYPE)).await?;
+    let mut last_index = cursor(
+        &s,
+        &b,
+        query.cursor.as_ref(),
+        query.direction,
+        Some(&begin_entry),
+        PHASE_CUSTOM_TYPE,
+    )
+    .await?;
     begin_authority(&s, leaf, &begin_entry).await?;
     let mut scan_cursor = query.cursor.clone();
     // Ascending scans start at begin; no earlier phase can belong to this child.
@@ -770,7 +771,6 @@ pub async fn read_child_phase_page(
         scan_exhausted: n == 0,
         state: ChildState::Unknown,
     };
-    let mut last_index = None;
     for (i, e) in entries.drain(..).enumerate() {
         let p = parse_phase(&e)?;
         let previous = page.clone();
@@ -1305,6 +1305,33 @@ mod tests {
         one.cursor = p.next_cursor;
         assert!(read_child_page(&s, "main", &one).await.is_err());
         drop(a);
+    }
+
+    #[tokio::test]
+    async fn phase_cursor_detects_repeated_index_across_pages() {
+        let s = memory();
+        let j = setup(&s).await;
+        let a = begin(&j, "a", "root-call", json!({})).await;
+        a.close(None).await.unwrap();
+        raw(&s, format!("tpphase-{}", Uuid::new_v4()), PHASE_CUSTOM_TYPE,
+            json!({"version":1,"childId":a.id(),"index":1,"phase":"closed","failed":false,"interrupted":false})).await;
+        for direction in [Direction::OldestFirst, Direction::NewestFirst] {
+            let mut query = pq(a.id());
+            query.direction = direction;
+            assert!(read_child_phase_page(&s, "main", &query).await.is_err());
+            query.limit = if direction == Direction::OldestFirst {
+                2
+            } else {
+                1
+            };
+            let page = read_child_phase_page(&s, "main", &query).await.unwrap();
+            assert_eq!(page.phases.last().unwrap().index, 1);
+            query.cursor = page.next_cursor;
+            assert!(
+                read_child_phase_page(&s, "main", &query).await.is_err(),
+                "{direction:?}"
+            );
+        }
     }
 
     #[tokio::test]
