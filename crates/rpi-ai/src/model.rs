@@ -42,6 +42,7 @@ pub struct AnthropicMessagesCompat {
     pub allowed_fallback_models: Option<Vec<AnthropicAllowedFallbackModel>>,
 }
 
+/// A fallback model a gateway may route to when the primary is unavailable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AnthropicAllowedFallbackModel {
@@ -119,6 +120,7 @@ pub enum ChatTemplateValue {
     Variable(ChatTemplateVariable),
 }
 
+/// Placeholder in a chat-template value resolved from the active thinking level.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatTemplateVariable {
@@ -128,6 +130,7 @@ pub struct ChatTemplateVariable {
     pub omit_when_off: bool,
 }
 
+/// Thinking-level-derived values a chat template may reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatTemplateVariableKind {
     #[serde(rename = "thinking.enabled")]
@@ -138,6 +141,7 @@ pub enum ChatTemplateVariableKind {
     ThinkingEffort,
 }
 
+/// Routing preferences for a Vercel AI Gateway endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct VercelGatewayRouting {
@@ -145,6 +149,7 @@ pub struct VercelGatewayRouting {
     pub order: Option<Vec<String>>,
 }
 
+/// Wire field name that carries the resolved thinking-token budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThinkingTokenBudgetField {
@@ -154,6 +159,7 @@ pub enum ThinkingTokenBudgetField {
 }
 
 impl ThinkingTokenBudgetField {
+    /// Wire field name for this budget placement.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::ThinkingBudget => "thinking_budget",
@@ -163,12 +169,14 @@ impl ThinkingTokenBudgetField {
     }
 }
 
+/// Wire format for cache-control annotations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheControlFormat {
     Anthropic,
 }
 
+/// Session-affinity header flavor used by a gateway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SessionAffinityFormat {
@@ -298,6 +306,7 @@ pub struct BedrockCompat {
     pub supports_reasoning_replay: Option<bool>,
 }
 
+/// Compatibility flags for the Mistral Conversations API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct MistralConversationsCompat {
@@ -305,6 +314,7 @@ pub struct MistralConversationsCompat {
     pub supports_strict_mode: Option<bool>,
 }
 
+/// Compatibility flags for the Google Generative Language API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GoogleCompat {
@@ -313,6 +323,7 @@ pub struct GoogleCompat {
     pub requires_tool_call_id: Option<bool>,
 }
 
+/// Thinking configuration shape accepted by the Google API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GoogleThinkingConfig {
@@ -320,6 +331,7 @@ pub enum GoogleThinkingConfig {
     Level,
 }
 
+/// Compatibility flags for the System One API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SystemOneCompat {
@@ -327,6 +339,7 @@ pub struct SystemOneCompat {
     pub send_image_opt_in_header: Option<bool>,
 }
 
+/// Wire representation used when sending images to System One.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SystemOneImageInput {
@@ -377,6 +390,7 @@ pub struct ModelInputLimits {
     pub images: Option<ModelImageInputLimits>,
 }
 
+/// Per-message and per-request image count limits and optional resize bounds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ModelImageInputLimits {
@@ -388,6 +402,7 @@ pub struct ModelImageInputLimits {
     pub max_per_request: Option<u64>,
 }
 
+/// Image resize bounds applied before upload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ModelImageResizeOptions {
@@ -412,6 +427,7 @@ pub struct ModelPromptCache {
 }
 
 type SamplingParams = serde_json::Map<String, serde_json::Value>;
+/// Sampling parameter overrides keyed by clamped thinking level.
 pub type SamplingParamsByThinkingLevel = BTreeMap<ThinkingLevel, SamplingParams>;
 
 /// What a catalog entry is for. Chat is the default so older declarations keep
