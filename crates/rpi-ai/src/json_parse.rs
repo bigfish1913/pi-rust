@@ -14,114 +14,70 @@
 /// The set of valid JSON string escapes — mirrors TS `VALID_JSON_ESCAPES`.
 const VALID_JSON_ESCAPES: &[char] = &['"', '\\', '/', 'b', 'f', 'n', 'r', 't', 'u'];
 
-fn is_control_character(c: char) -> bool {
-    (c as u32) <= 0x1f
-}
-
-fn escape_control_character(c: char) -> String {
-    match c {
-        '\u{0008}' => "\\b".to_string(),
-        '\u{000c}' => "\\f".to_string(),
-        '\n' => "\\n".to_string(),
-        '\r' => "\\r".to_string(),
-        '\t' => "\\t".to_string(),
-        _ => format!("\\u{:04x}", c as u32),
-    }
-}
-
 /// Repair malformed JSON string literals by escaping raw control characters
-/// and doubling backslashes before invalid escape characters. Mirrors TS
-/// `repairJson`.
+/// and doubling backslashes before invalid escape characters.
 pub fn repair_json(json: &str) -> String {
-    let chars: Vec<char> = json.chars().collect();
-    let mut repaired = String::with_capacity(json.len());
+    repair_if_needed(json).into_owned()
+}
+
+// Incomplete streams usually need closing delimiters but no string repairs.
+// Copy spans only when an actual repair is required.
+fn repair_if_needed(json: &str) -> std::borrow::Cow<'_, str> {
+    use std::fmt::Write;
+    let mut repaired = String::new();
+    let mut copied = 0;
     let mut in_string = false;
-    let mut i = 0;
-
-    while i < chars.len() {
-        let c = chars[i];
+    let mut chars = json.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        if ch == '"' {
+            in_string = !in_string;
+            continue;
+        }
         if !in_string {
-            repaired.push(c);
-            if c == '"' {
-                in_string = true;
-            }
-            i += 1;
             continue;
         }
-
-        // Inside a string.
-        if c == '"' {
-            repaired.push(c);
-            in_string = false;
-            i += 1;
+        if ch == '\\' {
+            let rest = chars.as_str();
+            let valid = match rest.as_bytes().first() {
+                Some(b'u') => rest
+                    .as_bytes()
+                    .get(1..5)
+                    .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit)),
+                Some(&byte) => VALID_JSON_ESCAPES.contains(&char::from(byte)),
+                None => false,
+            };
+            if valid {
+                chars.next(); // An escaped quote or slash cannot start a new token.
+                continue;
+            }
+        } else if ch > '\x1f' {
             continue;
         }
-
-        if c == '\\' {
-            let next = chars.get(i + 1).copied();
-            match next {
-                None => {
-                    // Trailing backslash → double it.
-                    repaired.push('\\');
-                    repaired.push('\\');
-                    i += 1;
-                    continue;
-                }
-                Some('u') => {
-                    let unicode_digits: String = chars[i + 2..].iter().take(4).collect();
-                    if unicode_digits.len() == 4
-                        && unicode_digits.chars().all(|d| d.is_ascii_hexdigit())
-                    {
-                        repaired.push('\\');
-                        repaired.push('u');
-                        repaired.push_str(&unicode_digits);
-                        i += 6; // \, u, 4 digits
-                        continue;
-                    }
-                    // Invalid \u → double backslash.
-                    repaired.push('\\');
-                    repaired.push('\\');
-                    i += 1;
-                    continue;
-                }
-                Some(n) if VALID_JSON_ESCAPES.contains(&n) => {
-                    repaired.push('\\');
-                    repaired.push(n);
-                    i += 2;
-                    continue;
-                }
-                Some(_) => {
-                    // Invalid escape → double the backslash.
-                    repaired.push('\\');
-                    repaired.push('\\');
-                    i += 1;
-                    continue;
-                }
-            }
+        repaired.push_str(&json[copied..i]);
+        copied = i + 1; // Only ASCII escapes and controls reach this point.
+        match ch {
+            '\\' => repaired.push_str("\\\\"),
+            '\x08' => repaired.push_str("\\b"),
+            '\x0c' => repaired.push_str("\\f"),
+            '\n' => repaired.push_str("\\n"),
+            '\r' => repaired.push_str("\\r"),
+            '\t' => repaired.push_str("\\t"),
+            _ => write!(repaired, "\\u{:04x}", ch as u32).unwrap(),
         }
-
-        if is_control_character(c) {
-            repaired.push_str(&escape_control_character(c));
-        } else {
-            repaired.push(c);
-        }
-        i += 1;
     }
-
-    repaired
+    if copied == 0 {
+        return std::borrow::Cow::Borrowed(json);
+    }
+    repaired.push_str(&json[copied..]);
+    std::borrow::Cow::Owned(repaired)
 }
 
 /// Parse JSON, repairing malformed string literals on failure. Mirrors TS
 /// `parseJsonWithRepair<T>`.
 pub fn parse_json_with_repair(json: &str) -> Result<serde_json::Value, serde_json::Error> {
-    serde_json::from_str(json).or_else(|_| {
-        let repaired = repair_json(json);
-        if repaired == json {
-            // No repair applied → propagate original error.
-            serde_json::from_str(json)
-        } else {
-            serde_json::from_str(&repaired)
-        }
+    serde_json::from_str(json).or_else(|error| match repair_if_needed(json) {
+        std::borrow::Cow::Borrowed(_) => Err(error),
+        std::borrow::Cow::Owned(repaired) => serde_json::from_str(&repaired),
     })
 }
 
@@ -191,8 +147,8 @@ fn parse_partial_json(json: Option<&str>, recover_prefix: bool) -> serde_json::V
         } else {
             json
         };
-        let repaired = repair_json(json);
-        if repaired != json {
+        let repaired = repair_if_needed(json);
+        if matches!(repaired, std::borrow::Cow::Owned(_)) {
             if let Ok(value) = serde_json::from_str(&repaired) {
                 return value;
             }
@@ -200,7 +156,7 @@ fn parse_partial_json(json: Option<&str>, recover_prefix: bool) -> serde_json::V
         if let Ok(value) = serde_json::from_str(&close_truncated_json(json, recover_prefix)) {
             return value;
         }
-        if repaired != json {
+        if matches!(repaired, std::borrow::Cow::Owned(_)) {
             if let Ok(value) =
                 serde_json::from_str(&close_truncated_json(&repaired, recover_prefix))
             {
@@ -213,17 +169,13 @@ fn parse_partial_json(json: Option<&str>, recover_prefix: bool) -> serde_json::V
 
 /// Close any open string/object/array in a truncated JSON document.
 fn close_truncated_json(s: &str, recover_prefix: bool) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(chars.len() + 8);
+    let mut out = String::with_capacity(s.len() + 8);
+    out.push_str(s);
     let mut stack: Vec<char> = Vec::new(); // '{' or '['
     let mut in_string = false;
     let mut escape = false;
     let mut last_nonspace = None;
-    let mut i = 0;
-
-    while i < chars.len() {
-        let c = chars[i];
-        out.push(c);
+    for c in s.chars() {
         if in_string {
             if escape {
                 escape = false;
@@ -233,7 +185,6 @@ fn close_truncated_json(s: &str, recover_prefix: bool) -> String {
                 in_string = false;
                 last_nonspace = Some('"');
             }
-            i += 1;
             continue;
         }
         if !c.is_whitespace() {
@@ -247,7 +198,6 @@ fn close_truncated_json(s: &str, recover_prefix: bool) -> String {
             }
             _ => {}
         }
-        i += 1;
     }
 
     // If inside a string, terminate it.
@@ -373,6 +323,22 @@ fn drop_incomplete_tail(out: &mut String, in_object: bool) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn string_repair_borrows_unchanged_input_and_preserves_utf8() {
+        assert!(matches!(
+            repair_if_needed(r#"{"x":"猫\u1234\"é"#),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(repair_json("\"猫\\界\n\u{1}\""), r#""猫\\界\n\u0001""#);
+        let partial = r#"{"x":"unfinished"#;
+        assert_eq!(
+            parse_json_with_repair(partial).unwrap_err().to_string(),
+            serde_json::from_str::<serde_json::Value>(partial)
+                .unwrap_err()
+                .to_string()
+        );
+    }
 
     #[test]
     fn preview_only_shows_complete_unicode_escapes() {
