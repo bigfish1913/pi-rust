@@ -373,3 +373,56 @@ fn branch_walk_rejects_back_edges_and_missing_parents_with_inclusive_bounds() {
         assert_eq!(index.walk_to_root(Some("c"), &stop).unwrap(), [2, 1]);
     }
 }
+
+#[test]
+fn exact_lookup_obeys_sibling_branches_bounds_and_filters() {
+    let mut state = SessionState::new();
+    for mutation in mutations() {
+        state.apply_mutation(mutation).unwrap();
+    }
+    let mut sibling = user(8, "side", Some("a"));
+    if let SessionMutation::Entry { lane, .. } = &mut sibling {
+        *lane = Some("sibling".into());
+    }
+    state.apply_mutation(sibling).unwrap();
+    let index = &state.index;
+    for tip in ["c", "side"] {
+        for bounds in [
+            BranchBounds::default(),
+            BranchBounds {
+                stop_at_id: Some("b".into()),
+                ..Default::default()
+            },
+        ] {
+            for order in [EntryOrder::NewestFirst, EntryOrder::OldestFirst] {
+                let branch = Some((&bounds, tip));
+                let mut q = EntryQuery {
+                    order: Some(order),
+                    ..Default::default()
+                };
+                let full = index.select_entry_indices(&q, branch).unwrap();
+                for id in ["a", "b", "c", "side", "missing"] {
+                    q.entry_id = Some(id.into());
+                    let expected: Vec<_> = full
+                        .iter()
+                        .copied()
+                        .filter(|&i| index.metadata[i].id() == id)
+                        .collect();
+                    assert_eq!(index.select_entry_indices(&q, branch).unwrap(), expected);
+                }
+            }
+        }
+    }
+    let q = EntryQuery {
+        entry_id: Some("c".into()),
+        entry_type: Some("custom"),
+        ..Default::default()
+    };
+    assert!(index
+        .select_entry_indices(&q, Some((&BranchBounds::default(), "c")))
+        .unwrap()
+        .is_empty());
+    assert!(index
+        .select_entry_indices(&q, Some((&BranchBounds::default(), "missing")))
+        .is_err());
+}
