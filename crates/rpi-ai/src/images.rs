@@ -63,9 +63,10 @@ impl<'de> Deserialize<'de> for ImagesApi {
 /// Whether a model can emit text, images, or both.
 pub use crate::types::ImageOutputModality as ImagesOutputModality;
 
-/// An image-generation model (native `ImagesModel`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// An image-generation model (native `ImagesModel`).
+#[derive(Debug, Clone)]
 pub struct ImagesModel {
     pub id: String,
     pub api: ImagesApi,

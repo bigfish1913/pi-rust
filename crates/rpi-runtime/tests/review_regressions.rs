@@ -9,6 +9,17 @@ use std::sync::{
     Arc, Mutex,
 };
 
+#[test]
+fn provider_declarations_keep_single_string_env_source_compatibility() {
+    let declaration = ProviderDeclaration {
+        id: "fixture".into(),
+        models: vec![],
+        api_key_env: Some(String::from("FIXTURE_KEY")),
+        requires_auth: true,
+    };
+    assert_eq!(declaration.api_key_env.as_deref(), Some("FIXTURE_KEY"));
+}
+
 #[derive(Default)]
 struct CountingValues {
     commands: Mutex<Vec<String>>,
@@ -193,15 +204,4 @@ fn reasoning_models_clamp_to_their_declared_supported_levels() {
         )
         .unwrap();
     assert_eq!(result.selection().effective_thinking, ThinkingLevel::Medium);
-}
-
-#[test]
-fn provider_declarations_keep_single_string_env_source_compatibility() {
-    let declaration = rpi_runtime::ProviderDeclaration {
-        id: "fixture".into(),
-        models: vec![],
-        api_key_env: Some(String::from("FIXTURE_KEY")),
-        requires_auth: true,
-    };
-    assert_eq!(declaration.api_key_env.as_deref(), Some("FIXTURE_KEY"));
 }
