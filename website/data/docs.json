@@ -56,7 +56,7 @@
           "id": "install",
           "kicker": "02 / INSTALL",
           "title": "安装与运行",
-          "summary": "Rust 1.78+、Cargo 和 Tokio 是开始使用的最低条件；也可以直接安装 rpi-cli。",
+          "summary": "Rust 1.101+、Cargo 和 Tokio 是开始使用的最低条件；也可以直接安装 rpi-cli。",
           "body": [
             "只想直接使用 CLI 时执行 cargo install rpi-cli；想研究 Agent loop，再克隆仓库运行 minimal 示例。Cargo workspace 会按依赖顺序编译所有 crate。",
             "真实 Provider 的凭据可以通过命令行参数、~/.rpi/auth.json、models.json 或环境变量提供。不要把密钥提交进仓库。"

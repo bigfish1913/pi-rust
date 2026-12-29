@@ -22,8 +22,8 @@ By participating you agree to the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Prerequisites
 
-- Rust **1.88 or newer**. CI checks workspace targets and all extension features
-  on 1.88.0 on Linux and Windows, in addition to the stable-toolchain checks.
+- Rust **1.101 or newer**. CI checks workspace targets and all extension features
+  on 1.101.0 on Linux and Windows, in addition to the stable-toolchain checks.
   The default development toolchain is not pinned.
 - A C toolchain for `rusqlite` (`bundled`) and, on Windows, the MSVC linker.
 - Optional: [`task`](https://taskfile.dev/) for the release/deploy targets in
@@ -49,13 +49,19 @@ or credentials.
 For changes that may affect the minimum supported Rust version:
 
 ```bash
-rustup toolchain install 1.88.0 --profile minimal
-cargo +1.88.0 check --workspace --all-targets --locked
-cargo +1.88.0 check -p rpi-extensions --all-features --tests --locked
+rustup toolchain install 1.101.0 --profile minimal
+cargo +1.101.0 check --workspace --all-targets --locked
+cargo +1.101.0 check -p rpi-extensions --all-features --tests --locked
 ```
 
-The minimum version matches the current locked dependencies, including
-`image`, `time`, and ICU. Using a newer stable toolchain is supported.
+Rust 1.101 lets release builds use `trim-paths = "object"` to limit disclosure
+of local build paths. Resolver 3 prefers dependencies compatible with the
+workspace MSRV. All crates and examples use Edition 2021, including the plugin
+SDK. Prebuilt binaries do not require a local Rust installation.
+
+工作区最低支持 Rust 1.101，发布构建使用 `trim-paths = "object"` 减少本地构建路径泄露。
+Resolver 3 优先选择兼容最低 Rust 版本的依赖。所有 crate 和示例（包括插件 SDK）
+沿用 Edition 2021。使用预编译二进制无需安装 Rust。
 
 Before opening a PR, run what CI enforces:
 
