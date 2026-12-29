@@ -1486,14 +1486,13 @@ mod current_api_tests {
             1
         }
         let owner = api("image");
-        let mut table = owner.build_vtable();
+        let table = owner.build_vtable();
         let register = |v, name| rpi_plugin_sdk::register_images_provider(v, name, callback);
         assert_ne!(register(&table, "demo-images"), 0);
         let _scope = enter_current_api(&owner);
-        let size = table.struct_size;
-        table.struct_size -= std::mem::size_of_val(&table.register_images_provider) as u32;
-        assert_ne!(register(&table, "demo-images"), 0);
-        table.struct_size = size;
+        let mut short = table;
+        short.struct_size -= std::mem::size_of_val(&table.register_images_provider) as u32;
+        assert_ne!(register(&short, "demo-images"), 0);
         for invalid in ["", "a b", "openrouter-images"] {
             assert_ne!(register(&table, invalid), 0);
         }

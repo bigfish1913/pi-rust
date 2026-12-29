@@ -34,7 +34,7 @@ pub struct ProviderManifest {
     pub id: String,
     pub models: Vec<rpi_ai::Model>,
     #[serde(default)]
-    pub api_key_env: Option<rpi_ai::ApiKeyEnv>,
+    pub api_key_env: Option<String>,
     #[serde(default = "requires_auth_default")]
     pub requires_auth: bool,
 }
@@ -620,6 +620,7 @@ pub struct ExtensionRegistry {
     providers: Vec<RegisteredProvider>,
     images_providers: Vec<RegisteredImagesProvider>,
     provider_manifests: std::collections::BTreeMap<String, ProviderManifest>,
+    provider_env_names: std::collections::BTreeMap<String, Vec<String>>,
     /// Provider-owned OAuth implementations. First-registration-wins on the
     /// manifest `id` field.
     oauth_providers: Vec<RegisteredOAuthProvider>,
@@ -677,6 +678,7 @@ impl ExtensionRegistry {
             providers: Vec::new(),
             images_providers: Vec::new(),
             provider_manifests: std::collections::BTreeMap::new(),
+            provider_env_names: Default::default(),
             oauth_providers: Vec::new(),
             renderers: Vec::new(),
             priority: DEFAULT_PRIORITY,
@@ -888,11 +890,38 @@ impl ExtensionRegistry {
             return false;
         };
         if let Some(providers) = value.get("providers") {
-            let Ok(manifests) = serde_json::from_value::<Vec<ProviderManifest>>(providers.clone())
-            else {
+            // Keep the public manifest field source-compatible. The registration
+            // owns the full ordered list, including across live catalog updates.
+            let Some(entries) = providers.as_array() else {
                 return false;
             };
-            if manifests.iter().any(|manifest| {
+            let mut manifests = Vec::new();
+            for mut entry in entries.iter().cloned() {
+                let mut names = Vec::new();
+                if let Some(value) = entry.get_mut("apiKeyEnv").filter(|v| v.is_array()) {
+                    let Ok(list) = serde_json::from_value::<Vec<String>>(value.take()) else {
+                        return false;
+                    };
+                    if list.is_empty()
+                        || list.len() > 32
+                        || list.iter().any(|n| {
+                            n.is_empty()
+                                || n.len() > 256
+                                || n.contains('=')
+                                || n.contains(char::is_control)
+                        })
+                    {
+                        return false;
+                    }
+                    *value = serde_json::Value::String(list[0].clone());
+                    names = list;
+                }
+                let Ok(manifest) = serde_json::from_value::<ProviderManifest>(entry) else {
+                    return false;
+                };
+                manifests.push((manifest, names));
+            }
+            if manifests.iter().any(|(manifest, _)| {
                 manifest.id.trim().is_empty()
                     || manifest
                         .models
@@ -901,7 +930,8 @@ impl ExtensionRegistry {
             }) {
                 return false;
             }
-            for manifest in manifests {
+            for (manifest, names) in manifests {
+                self.provider_env_names.insert(manifest.id.clone(), names);
                 self.provider_manifests
                     .insert(manifest.id.clone(), manifest);
             }
@@ -1202,6 +1232,7 @@ impl ExtensionRegistry {
             providers: self.providers.clone(),
             images_providers: self.images_providers.clone(),
             provider_manifests: self.provider_manifests.clone(),
+            provider_env_names: self.provider_env_names.clone(),
             oauth_providers: self.oauth_providers.clone(),
             renderers: self.renderers.clone(),
             owns_stdio: self.owns_stdio,
@@ -1321,6 +1352,10 @@ impl ExtensionRegistry {
             if adopted.insert(p.provider_id.clone()) {
                 // Only the owning library's declaration describes this id; an
                 // earlier library's unbound declaration must not bind to it.
+                self.provider_env_names.remove(&p.provider_id);
+                if let Some(names) = other.provider_env_names.remove(&p.provider_id) {
+                    self.provider_env_names.insert(p.provider_id.clone(), names);
+                }
                 match other.provider_manifests.remove(&p.provider_id) {
                     Some(manifest) => {
                         self.provider_manifests
@@ -1423,6 +1458,7 @@ pub struct RegistrySnapshot {
     providers: Vec<RegisteredProvider>,
     images_providers: Vec<RegisteredImagesProvider>,
     provider_manifests: std::collections::BTreeMap<String, ProviderManifest>,
+    provider_env_names: std::collections::BTreeMap<String, Vec<String>>,
     oauth_providers: Vec<RegisteredOAuthProvider>,
     renderers: Vec<RegisteredRenderer>,
     /// A plugin's `{"ownsStdio":true}` claim (merged OR across plugins). The
@@ -1566,6 +1602,19 @@ impl RegistrySnapshot {
             .any(|provider| provider.provider_id == id)
             .then(|| self.provider_manifests.get(id))
             .flatten()
+    }
+
+    /// Ordered fallback names for a registered provider. The legacy manifest
+    /// retains the first name. No environment values enter the snapshot.
+    pub fn provider_env_names(&self, id: &str) -> &[String] {
+        let Some(manifest) = self.provider_manifest(id) else {
+            return &[];
+        };
+        self.provider_env_names
+            .get(id)
+            .filter(|list| !list.is_empty())
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| manifest.api_key_env.as_slice())
     }
 
     pub(crate) fn provider_manifests_map(
@@ -2029,15 +2078,12 @@ mod provider_manifest_tests {
             .provider_manifest("package")
             .cloned()
             .expect("declared catalog");
+        assert_eq!(manifest.api_key_env.as_deref(), Some("FIRST_KEY"));
         assert_eq!(
-            manifest
-                .api_key_env
-                .as_ref()
-                .unwrap()
-                .names()
-                .collect::<Vec<_>>(),
+            registry.snapshot().provider_env_names("package"),
             ["FIRST_KEY", "SECOND_KEY"]
         );
+        assert!(registry.snapshot().provider_env_names("missing").is_empty());
         let model = &manifest.models[0];
         assert_eq!(
             model.input_limits.as_ref().unwrap().max_request_bytes,

@@ -408,76 +408,6 @@ pub enum ModelType {
     Classifier,
 }
 
-/// Environment variable names a provider declaration consults in order.
-/// Accepts either one JSON string or an array so older declarations stay valid.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ApiKeyEnv(Vec<String>);
-
-impl ApiKeyEnv {
-    pub fn new(names: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        Self(names.into_iter().map(Into::into).collect())
-    }
-
-    pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.0.iter().map(String::as_str)
-    }
-
-    pub fn as_slice(&self) -> &[String] {
-        &self.0
-    }
-
-    pub fn first(&self) -> Option<&str> {
-        self.0.first().map(String::as_str)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-impl From<&str> for ApiKeyEnv {
-    fn from(name: &str) -> Self {
-        Self::new([name])
-    }
-}
-
-impl From<String> for ApiKeyEnv {
-    fn from(name: String) -> Self {
-        Self::new([name])
-    }
-}
-
-impl From<Vec<String>> for ApiKeyEnv {
-    fn from(names: Vec<String>) -> Self {
-        Self::new(names)
-    }
-}
-
-impl Serialize for ApiKeyEnv {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.0.len() == 1 {
-            serializer.serialize_str(&self.0[0])
-        } else {
-            self.0.serialize(serializer)
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for ApiKeyEnv {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum StringOrList {
-            One(String),
-            Many(Vec<String>),
-        }
-        Ok(match StringOrList::deserialize(deserializer)? {
-            StringOrList::One(name) => Self::new([name]),
-            StringOrList::Many(names) => Self::new(names),
-        })
-    }
-}
-
 fn is_chat(model_type: &ModelType) -> bool {
     *model_type == ModelType::Chat
 }
@@ -861,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn model_types_and_api_key_env_round_trip() {
+    fn model_types_round_trip() {
         let image: Model = serde_json::from_value(serde_json::json!({
             "id": "img",
             "name": "Img",
@@ -909,23 +839,6 @@ mod tests {
 
         let chat = Model::new("chat", "Chat", Api::OpenaiCompletions, "p", "");
         assert!(serde_json::to_value(&chat).unwrap().get("type").is_none());
-
-        let one: ApiKeyEnv = serde_json::from_value(serde_json::json!("FIRST_KEY")).unwrap();
-        assert_eq!(one.first(), Some("FIRST_KEY"));
-        assert_eq!(
-            serde_json::to_value(&one).unwrap(),
-            serde_json::json!("FIRST_KEY")
-        );
-        let many: ApiKeyEnv =
-            serde_json::from_value(serde_json::json!(["FIRST_KEY", "SECOND_KEY"])).unwrap();
-        assert_eq!(
-            many.names().collect::<Vec<_>>(),
-            ["FIRST_KEY", "SECOND_KEY"]
-        );
-        assert_eq!(
-            serde_json::to_value(&many).unwrap(),
-            serde_json::json!(["FIRST_KEY", "SECOND_KEY"])
-        );
     }
 
     #[test]

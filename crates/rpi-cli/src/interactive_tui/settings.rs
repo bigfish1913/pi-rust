@@ -753,7 +753,7 @@ pub(super) fn login_provider_items_with_oauth(
             let credential = crate::credentials::resolve(&id, configured, &auth, manifest);
             let source = credential.source;
             let env = manifest
-                .and_then(|manifest| manifest.api_key_env.as_ref().and_then(|env| env.first()))
+                .and_then(|manifest| manifest.api_key_env.as_deref())
                 .or_else(|| crate::credentials::builtin_api_key_env(&id));
             let description = if oauth.is_some() {
                 match source {

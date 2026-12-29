@@ -967,3 +967,31 @@ mod multi_api_provider {
         }
     }
 }
+
+#[test]
+fn ordered_provider_environment_names_keep_legacy_field_type() {
+    let names = ["FIRST_KEY".to_string(), "SECOND_KEY".to_string()];
+    let mut values =
+        std::collections::BTreeMap::from([("SECOND_KEY".to_owned(), "second".to_owned())]);
+    assert_eq!(
+        super::select_env_name(&names, &values).as_deref(),
+        Some("SECOND_KEY")
+    );
+    values.insert("FIRST_KEY".into(), "  ".into());
+    assert_eq!(
+        super::select_env_name(&names, &values).as_deref(),
+        Some("SECOND_KEY")
+    );
+    values.insert("FIRST_KEY".into(), "first".into());
+    assert_eq!(
+        super::select_env_name(&names, &values).as_deref(),
+        Some("FIRST_KEY")
+    );
+    let manifest = rpi_extensions::ProviderManifest {
+        id: "p".into(),
+        models: vec![],
+        api_key_env: Some(String::from("FIRST_KEY")),
+        requires_auth: true,
+    };
+    assert_eq!(manifest.api_key_env.as_deref(), Some("FIRST_KEY"));
+}

@@ -141,7 +141,7 @@ async fn run_check(
         eprintln!();
         eprintln!("Run `rpi auth login --provider {provider}`, configure this provider's apiKey in models.json, or pass --api-key when starting rpi.");
         let env = match snapshot.and_then(|snapshot| snapshot.provider_manifest(provider)) {
-            Some(manifest) => manifest.api_key_env.as_ref().and_then(|env| env.first()),
+            Some(manifest) => manifest.api_key_env.as_deref(),
             None => crate::credentials::builtin_api_key_env(provider),
         };
         if let Some(env) = env {

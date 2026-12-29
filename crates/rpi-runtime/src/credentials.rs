@@ -213,15 +213,11 @@ pub(crate) fn resolve_refreshable(
             );
         }
     }
-    let env_names: Vec<&str> = match manifest {
-        Some(manifest) => manifest
-            .api_key_env
-            .as_ref()
-            .map(|env| env.names().collect())
-            .unwrap_or_default(),
-        None => builtin_api_key_env(provider).into_iter().collect(),
+    let env = match manifest {
+        Some(manifest) => manifest.api_key_env.as_deref(),
+        None => builtin_api_key_env(provider),
     };
-    for name in env_names {
+    if let Some(name) = env {
         if let Some(key) = nonempty(values.env(name)) {
             return credential(key, CredentialSource::Environment(name.into()), bearer);
         }
@@ -234,40 +230,6 @@ pub(crate) fn resolve_refreshable(
             CredentialSource::Missing
         },
         bearer,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::AuthStore;
-    use crate::ProviderDeclaration;
-
-    #[test]
-    fn multiple_declared_env_names_are_checked_in_order() {
-        let manifest = ProviderDeclaration {
-            id: "p".into(),
-            models: vec![],
-            api_key_env: Some(rpi_ai::ApiKeyEnv::new(["FIRST_KEY", "SECOND_KEY"])),
-            requires_auth: true,
-        };
-        let second = std::collections::BTreeMap::from([("SECOND_KEY".into(), "second".into())]);
-        let resolved = resolve("p", None, &AuthStore::new(), Some(&manifest), &second);
-        assert_eq!(resolved.key.as_deref(), Some("second"));
-        assert!(matches!(
-            resolved.source,
-            CredentialSource::Environment(name) if name == "SECOND_KEY"
-        ));
-        let both = std::collections::BTreeMap::from([
-            ("FIRST_KEY".into(), "first".into()),
-            ("SECOND_KEY".into(), "second".into()),
-        ]);
-        let resolved = resolve("p", None, &AuthStore::new(), Some(&manifest), &both);
-        assert_eq!(resolved.key.as_deref(), Some("first"));
-        assert!(matches!(
-            resolved.source,
-            CredentialSource::Environment(name) if name == "FIRST_KEY"
-        ));
     }
 }
 
