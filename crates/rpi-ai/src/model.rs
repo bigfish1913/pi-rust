@@ -586,13 +586,36 @@ impl Model {
         if self.sampling_params.is_none() && level_params.is_none() {
             return None;
         }
-        let mut merged = self.sampling_params.clone().unwrap_or_default();
-        if let Some(level_params) = level_params {
-            for (key, value) in level_params {
-                merged.insert(key.clone(), value.clone());
+        // Metadata round-trips unchanged. Only validated sampling controls may
+        // cross the wire, never arbitrary replacements for host-owned fields.
+        let mut merged = SamplingParams::new();
+        for params in [self.sampling_params.as_ref(), level_params]
+            .into_iter()
+            .flatten()
+        {
+            for (key, value) in params {
+                let valid = match key.as_str() {
+                    "temperature" => value.as_f64().is_some_and(|v| (0.0..=2.0).contains(&v)),
+                    "top_p" | "min_p" => value.as_f64().is_some_and(|v| (0.0..=1.0).contains(&v)),
+                    "frequency_penalty" | "presence_penalty" => {
+                        value.as_f64().is_some_and(|v| (-2.0..=2.0).contains(&v))
+                    }
+                    "top_k" => value.as_u64().is_some_and(|v| v <= u32::MAX as u64),
+                    "seed" => value.as_i64().is_some(),
+                    "repetition_penalty" => value.as_f64().is_some_and(|v| v > 0.0),
+                    _ => false,
+                };
+                if valid {
+                    merged.insert(key.clone(), value.clone());
+                }
             }
         }
         Some(merged)
+    }
+
+    /// Effective byte limit for context preparation, summaries and final HTTP bodies.
+    pub fn request_byte_limit(&self) -> usize {
+        self.max_request_bytes(crate::request_budget::max_request_bytes())
     }
 
     /// Model-declared request ceiling, capped by the process-wide budget.

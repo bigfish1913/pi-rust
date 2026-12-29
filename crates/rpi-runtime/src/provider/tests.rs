@@ -2510,3 +2510,43 @@ fn available_catalog_keeps_all_models_on_provider_key_path() {
     assert_eq!(catalog.len(), r.provider.models().len());
     assert!(catalog.iter().any(|m| m.id == DEFAULT_MODEL_ID));
 }
+
+#[test]
+fn user_catalog_keeps_non_chat_entries_out_of_chat_resolution() {
+    let cfg:config::ModelsConfig=serde_json::from_value(serde_json::json!({"providers":{"fixture":{"api":"openai-completions","models":[{"id":"chat"},{"id":"draw","type":"image"},{"id":"classify","type":"classifier"}]}}})).unwrap();
+    let (cat, _) = super::catalog_with_diagnostics(cfg.clone(), &[], &crate::test_host::TestValues);
+    let ids: Vec<_> = cat
+        .iter()
+        .filter(|m| m.provider == "fixture")
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["chat"]);
+    let mut image = Model::new(
+        "draw",
+        "image",
+        rpi_ai::Api::OpenaiCompletions,
+        "fixture",
+        "https://example.test",
+    );
+    image.model_type = rpi_ai::model::ModelType::Image;
+    let mut decl = crate::ProviderDeclaration {
+        id: "fixture".into(),
+        models: vec![image],
+        api_key_env: None,
+        requires_auth: false,
+    };
+    let mut defaults = config::ModelsConfig::default();
+    super::apply_manifest_defaults(&mut defaults, std::slice::from_ref(&decl));
+    assert!(defaults.providers["fixture"].api.is_none());
+    decl.models[0].model_type = rpi_ai::model::ModelType::Chat;
+    decl.models[0].name = "original chat".into();
+    let catalog = super::build_catalog(&cfg, &[decl], &crate::test_host::TestValues);
+    assert_eq!(
+        catalog
+            .iter()
+            .find(|m| m.provider == "fixture" && m.id == "draw")
+            .unwrap()
+            .name,
+        "original chat"
+    );
+}

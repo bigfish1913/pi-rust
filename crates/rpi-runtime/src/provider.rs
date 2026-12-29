@@ -879,8 +879,7 @@ fn apply_manifest_defaults(
         let first_chat = manifest
             .models
             .iter()
-            .find(|model| model.model_type == rpi_ai::model::ModelType::Chat)
-            .or_else(|| manifest.models.first());
+            .find(|model| model.model_type == rpi_ai::model::ModelType::Chat);
         if !models_cfg.providers.contains_key(&manifest.id) {
             let config = serde_json::from_value(serde_json::json!({
                 "api": first_chat.map(|model| model.api.as_str()),

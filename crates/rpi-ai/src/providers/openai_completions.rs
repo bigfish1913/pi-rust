@@ -220,7 +220,7 @@ async fn run_stream(
     };
     drop(body);
     let response = retry_provider_request(
-        || request.send(idle_timeout),
+        || request.send(idle_timeout, model.request_byte_limit()),
         opts.max_retries,
         opts.max_retry_delay,
         &opts.signal,
@@ -1716,6 +1716,25 @@ mod tests {
             events.last(),
             Some(AssistantMessageEvent::Error { .. })
         ));
+    }
+
+    #[test]
+    fn sampling_cannot_replace_host_request_fields() {
+        let mut model = model();
+        model.reasoning = true;
+        let options = SimpleStreamOptions {
+            reasoning: Some(ThinkingLevel::High),
+            ..Default::default()
+        };
+        let context = Context::default();
+        let original = build_request(&model, &context, &options);
+        model.sampling_params=Some(serde_json::from_value(json!({"temperature":0.4,"stream":false,"store":true,"tools":[],"instructions":"override"})).unwrap());
+        model.sampling_params_by_thinking_level=Some(BTreeMap::from([(ThinkingLevel::High,serde_json::from_value(json!({"temperature":4,"top_p":0.8,"model":"other","input":[1],"messages":[1],"max_tokens":50})).unwrap())]));
+        let mut actual = build_request(&model, &context, &options);
+        let fields = actual.as_object_mut().unwrap();
+        assert_eq!(fields.remove("temperature"), Some(json!(0.4)));
+        assert_eq!(fields.remove("top_p"), Some(json!(0.8)));
+        assert_eq!(actual, original);
     }
 
     fn model() -> Model {
