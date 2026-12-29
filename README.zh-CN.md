@@ -15,6 +15,7 @@
 [![GitHub Stars](https://img.shields.io/github/stars/bigfish1913/pi-rust?style=flat)](https://github.com/bigfish1913/pi-rust/stargazers)
 [![最新版本](https://img.shields.io/github/v/release/bigfish1913/pi-rust)](https://github.com/bigfish1913/pi-rust/releases/latest)
 [![Best of Agent Harnesses](https://img.shields.io/badge/%F0%9F%8F%86_Best_of-Agent_Harnesses-5ac4bf)](https://github.com/RyanAlberts/best-of-Agent-Harnesses)
+[![pi-rust 在 Trendshift 上的趋势](https://img.shields.io/badge/Trendshift-pi--rust-2563eb)](https://trendshift.io/repositories/254956)
 
 `rpi` 是用 Rust 编写、以库为核心的编码智能体运行时，并在其上提供了一个终端智能体。
 工作区包含 11 个可组合的 crate，涵盖模型提供方适配、可从崩溃恢复的智能体循环、可复用的运行时、终端界面和稳定的插件 ABI。
@@ -577,6 +578,8 @@ MIT，详见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。
 ## Star 趋势
 
 [![Star 趋势图](https://api.star-history.com/svg?repos=bigfish1913/pi-rust,pi-rust/rpi-extension&type=Date)](https://www.star-history.com/#bigfish1913/pi-rust&pi-rust/rpi-extension&Date)
+
+在 [Trendshift](https://trendshift.io/repositories/254956) 查看 pi-rust 每日新增的 Star、Fork 和合并的 PR 数量。
 
 ## 贡献者
 
