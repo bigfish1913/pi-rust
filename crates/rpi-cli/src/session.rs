@@ -3676,6 +3676,7 @@ fn build_models_with_extensions_for_reload(
     runtime: tokio::runtime::Handle,
 ) -> Vec<Arc<dyn Provider>> {
     let mut models: Vec<Arc<dyn Provider>> = providers.to_vec();
+    rpi_extensions::PluggableImagesProvider::register_all(extension_session, runtime.clone());
     let pluggable = rpi_extensions::PluggableProvider::from_session(extension_session, runtime);
     for provider in pluggable {
         // Declared packages must enter through credential-bound factories.

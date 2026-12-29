@@ -511,6 +511,14 @@ pub enum InputModality {
     Image,
 }
 
+/// Output modalities an image-generation model can return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageOutputModality {
+    Text,
+    Image,
+}
+
 /// A standard reasoning level or a case-sensitive label declared by a provider.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ThinkingLevel {

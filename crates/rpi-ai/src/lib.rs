@@ -36,7 +36,7 @@ pub mod types;
 // Flat re-exports — consumers do `use rpi_ai::Message` not `rpi_ai::types::Message`.
 pub use error::AiError;
 pub use event_stream::{AssistantMessageEventStream, AssistantMessageEventStreamProducer};
-pub use model::{Model, StreamingProtocolCompat};
+pub use model::{ApiKeyEnv, Model, StreamingProtocolCompat};
 pub use provider::{
     CacheRetention, ContextPatch, NoopProviderHooks, Provider, ProviderHooks, SimpleStreamOptions,
     SimpleStreamOptionsPatch, DEFAULT_LLM_API_TIMEOUT, DEFAULT_STREAM_IDLE_TIMEOUT,
@@ -44,8 +44,8 @@ pub use provider::{
 pub use schema::validate_tool_arguments;
 pub use types::{
     Api, AssistantMessage, AssistantMessageEvent, Content, Context, DeferredHandle, DoneReason,
-    ErrorReason, ImageContent, InputModality, Message, ModelCost, ModelCostRates, ModelCostTier,
-    ProviderId, Schema, StopReason, TextContent, ThinkingBudgets, ThinkingContent, ThinkingLevel,
-    ThinkingLevelMap, Tool, ToolCall, ToolCallType, ToolResultMessage, Usage, UsageCost,
-    UserContent, UserMessage,
+    ErrorReason, ImageContent, ImageOutputModality, InputModality, Message, ModelCost,
+    ModelCostRates, ModelCostTier, ProviderId, Schema, StopReason, TextContent, ThinkingBudgets,
+    ThinkingContent, ThinkingLevel, ThinkingLevelMap, Tool, ToolCall, ToolCallType,
+    ToolResultMessage, Usage, UsageCost, UserContent, UserMessage,
 };

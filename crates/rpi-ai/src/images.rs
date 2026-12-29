@@ -15,10 +15,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock, RwLock};
 
-use serde::{Deserialize, Serialize};
-
 use crate::redact::RedactedHeaders;
 use crate::types::{ModelCost, ProviderId, Usage, UsageCost};
+use serde::{Deserialize, Serialize};
 
 /// Image generation API id. `OpenrouterImages` is the built-in; `Other`
 /// carries extension-defined ids.
@@ -49,16 +48,24 @@ impl std::fmt::Display for ImagesApi {
     }
 }
 
-/// Whether a model can emit text, images, or both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ImagesOutputModality {
-    Text,
-    Image,
+impl Serialize for ImagesApi {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
 }
 
+impl<'de> Deserialize<'de> for ImagesApi {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self::from_id(&String::deserialize(deserializer)?))
+    }
+}
+
+/// Whether a model can emit text, images, or both.
+pub use crate::types::ImageOutputModality as ImagesOutputModality;
+
 /// An image-generation model (native `ImagesModel`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImagesModel {
     pub id: String,
     pub api: ImagesApi,
@@ -86,22 +93,38 @@ impl ImagesModel {
 }
 
 /// One input part (native `ImagesInputContent`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
 pub enum ImagesInputContent {
-    Text { text: String },
-    Image { mime_type: String, data: String },
+    Text {
+        text: String,
+    },
+    Image {
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+        data: String,
+    },
 }
 
 /// One output part (native `ImagesOutputContent`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
 pub enum ImagesOutputContent {
-    Text { text: String },
-    Image { mime_type: String, data: String },
+    Text {
+        text: String,
+    },
+    Image {
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+        data: String,
+    },
 }
 
 /// Generation input (native `ImagesContext`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImagesContext {
+    #[serde(default)]
     pub input: Vec<ImagesInputContent>,
 }
 
@@ -115,7 +138,8 @@ impl ImagesContext {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ImagesStopReason {
     Stop,
     Error,
@@ -123,7 +147,8 @@ pub enum ImagesStopReason {
 }
 
 /// Generation result (native `AssistantImages`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AssistantImages {
     pub api: ImagesApi,
     pub provider: ProviderId,
@@ -137,7 +162,8 @@ pub struct AssistantImages {
 }
 
 /// Options for a generation call (native `ImagesOptions`).
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct ImagesOptions {
     pub api_key: Option<String>,
     pub headers: std::collections::BTreeMap<String, String>,

@@ -4,7 +4,9 @@
 //! `types.rs` because they are model-layer configuration, not the core message
 //! contract. Providers read them off `Model` to decide request shaping.
 
-use crate::types::{Api, InputModality, ModelCost, ProviderId, ThinkingLevel, ThinkingLevelMap};
+use crate::types::{
+    Api, ImageOutputModality, InputModality, ModelCost, ProviderId, ThinkingLevel, ThinkingLevelMap,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -395,6 +397,91 @@ pub struct ModelPromptCache {
 type SamplingParams = serde_json::Map<String, serde_json::Value>;
 pub type SamplingParamsByThinkingLevel = BTreeMap<ThinkingLevel, SamplingParams>;
 
+/// What a catalog entry is for. Chat is the default so older declarations keep
+/// their existing meaning when they omit the discriminator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelType {
+    #[default]
+    Chat,
+    Image,
+    Classifier,
+}
+
+/// Environment variable names a provider declaration consults in order.
+/// Accepts either one JSON string or an array so older declarations stay valid.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ApiKeyEnv(Vec<String>);
+
+impl ApiKeyEnv {
+    pub fn new(names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self(names.into_iter().map(Into::into).collect())
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+
+    pub fn first(&self) -> Option<&str> {
+        self.0.first().map(String::as_str)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<&str> for ApiKeyEnv {
+    fn from(name: &str) -> Self {
+        Self::new([name])
+    }
+}
+
+impl From<String> for ApiKeyEnv {
+    fn from(name: String) -> Self {
+        Self::new([name])
+    }
+}
+
+impl From<Vec<String>> for ApiKeyEnv {
+    fn from(names: Vec<String>) -> Self {
+        Self::new(names)
+    }
+}
+
+impl Serialize for ApiKeyEnv {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0.len() == 1 {
+            serializer.serialize_str(&self.0[0])
+        } else {
+            self.0.serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ApiKeyEnv {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum StringOrList {
+            One(String),
+            Many(Vec<String>),
+        }
+        Ok(match StringOrList::deserialize(deserializer)? {
+            StringOrList::One(name) => Self::new([name]),
+            StringOrList::Many(names) => Self::new(names),
+        })
+    }
+}
+
+fn is_chat(model_type: &ModelType) -> bool {
+    *model_type == ModelType::Chat
+}
+
 /// A model entry. Mirrors TS `Model<TApi>`; the generic is erased to a runtime
 /// `Api` field so a single `Model` works for every provider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -405,21 +492,30 @@ pub struct Model {
     pub api: Api,
     pub provider: ProviderId,
     pub base_url: String,
+    #[serde(default, rename = "type", skip_serializing_if = "is_chat")]
+    pub model_type: ModelType,
+    #[serde(default)]
     pub reasoning: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level_map: Option<ThinkingLevelMap>,
     /// Provider-native effort labels in selection order. The first is the fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supported_thinking_levels: Option<Vec<ThinkingLevel>>,
+    #[serde(default)]
     pub input: Vec<InputModality>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_limits: Option<ModelInputLimits>,
+    #[serde(default)]
     pub cost: ModelCost,
     /// Whether pricing was explicitly supplied, including intentionally free models.
     #[serde(default)]
     pub cost_configured: bool,
+    #[serde(default)]
     pub context_window: u64,
+    #[serde(default)]
     pub max_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Vec<ImageOutputModality>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -451,6 +547,7 @@ impl Model {
             api,
             provider: provider.into(),
             base_url: base_url.into(),
+            model_type: ModelType::Chat,
             reasoning: false,
             thinking_level_map: None,
             supported_thinking_levels: None,
@@ -460,6 +557,7 @@ impl Model {
             cost_configured: false,
             context_window: 0,
             max_tokens: 0,
+            output: None,
             rank: None,
             label: None,
             prompt_cache: None,
@@ -737,6 +835,74 @@ mod tests {
                 format
             );
         }
+    }
+
+    #[test]
+    fn model_types_and_api_key_env_round_trip() {
+        let image: Model = serde_json::from_value(serde_json::json!({
+            "id": "img",
+            "name": "Img",
+            "api": "openrouter-images",
+            "provider": "p",
+            "baseUrl": "https://example.test/v1",
+            "type": "image",
+            "input": ["text"],
+            "output": ["text", "image"],
+            "cost": {"input": 1.0, "output": 2.0, "cacheRead": 0.0, "cacheWrite": 0.0}
+        }))
+        .unwrap();
+        assert_eq!(image.model_type, ModelType::Image);
+        assert_eq!(
+            image.output,
+            Some(vec![ImageOutputModality::Text, ImageOutputModality::Image])
+        );
+        assert!(!image.reasoning);
+        assert_eq!(image.max_tokens, 0);
+        let image_json = serde_json::to_value(&image).unwrap();
+        assert_eq!(image_json["type"], "image");
+        assert_eq!(image_json["output"], serde_json::json!(["text", "image"]));
+
+        let classifier: Model = serde_json::from_value(serde_json::json!({
+            "id": "cls",
+            "name": "Cls",
+            "api": "typesafe-system-one",
+            "provider": "p",
+            "baseUrl": "https://example.test/v1",
+            "type": "classifier",
+            "contextWindow": 4096,
+            "compat": {"systemOne": {"imageInput": "state-image-urls", "sendImageOptInHeader": true}}
+        }))
+        .unwrap();
+        assert_eq!(classifier.model_type, ModelType::Classifier);
+        assert_eq!(classifier.context_window, 4096);
+        let Some(StreamingProtocolCompat::SystemOne(compat)) = classifier.compat.as_ref() else {
+            panic!("missing system-one compat");
+        };
+        assert_eq!(
+            compat.image_input,
+            Some(SystemOneImageInput::StateImageUrls)
+        );
+        assert_eq!(compat.send_image_opt_in_header, Some(true));
+
+        let chat = Model::new("chat", "Chat", Api::OpenaiCompletions, "p", "");
+        assert!(serde_json::to_value(&chat).unwrap().get("type").is_none());
+
+        let one: ApiKeyEnv = serde_json::from_value(serde_json::json!("FIRST_KEY")).unwrap();
+        assert_eq!(one.first(), Some("FIRST_KEY"));
+        assert_eq!(
+            serde_json::to_value(&one).unwrap(),
+            serde_json::json!("FIRST_KEY")
+        );
+        let many: ApiKeyEnv =
+            serde_json::from_value(serde_json::json!(["FIRST_KEY", "SECOND_KEY"])).unwrap();
+        assert_eq!(
+            many.names().collect::<Vec<_>>(),
+            ["FIRST_KEY", "SECOND_KEY"]
+        );
+        assert_eq!(
+            serde_json::to_value(&many).unwrap(),
+            serde_json::json!(["FIRST_KEY", "SECOND_KEY"])
+        );
     }
 
     #[test]

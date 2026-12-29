@@ -1878,6 +1878,13 @@ pub type ProviderStreamRequestFn = extern "C" fn(
     user_data: *mut c_void,
 ) -> i32;
 
+/// One-shot image-generation API callback. The host sends JSON
+/// `{"model": ImagesModel, "context": ImagesContext, "options": ImagesOptions}`
+/// and the plugin writes a plugin-owned `AssistantImages` JSON object into
+/// `out`. Nonzero rc or malformed JSON surfaces as an error image result.
+pub type ImagesRequestFn =
+    extern "C" fn(req_json: StbStringRef, out: *mut StbString, user_data: *mut c_void) -> i32;
+
 /// OAuth provider callback. The host sends a JSON action envelope and the
 /// plugin returns a JSON response. Actions are `begin`, `exchange`,
 /// `refresh`, and `revoke`; token material remains plugin-owned and is never
@@ -2419,9 +2426,36 @@ pub struct PluginApi {
     /// ABI offsets; older hosts expose `None`.
     pub update_provider_catalog:
         Option<extern "C" fn(StbStringRef, StbStringRef, *mut c_void) -> i32>,
+    /// Register a one-shot image-generation API provider keyed by API id (for
+    /// example `openrouter-images`). `api_style` is borrowed for this call and
+    /// copied by the host; `request_fn` follows [`ImagesRequestFn`]. The first
+    /// registration for an API id wins. Appended last to preserve all earlier
+    /// ABI offsets; older hosts expose `None`.
+    pub register_images_provider: Option<
+        extern "C" fn(
+            api_style: StbStringRef,
+            request_fn: ImagesRequestFn,
+            plugin_free_string: FreeStringFn,
+            user_data: *mut c_void,
+        ) -> i32,
+    >,
 }
 unsafe impl Send for PluginApi {}
 unsafe impl Sync for PluginApi {}
+
+/// Register an image-generation API provider through the appended vtable slot.
+/// Returns 0 on success, -1 when the host predates the slot or rejects it.
+pub fn register_images_provider(api: &PluginApi, api_style: &str, request: ImagesRequestFn) -> i32 {
+    let Some(register) = api.register_images_provider else {
+        return -1;
+    };
+    register(
+        StbStringRef::from_str(api_style),
+        request,
+        callbacks::free_string,
+        std::ptr::null_mut(),
+    )
+}
 
 /// Register during plugin initialization. `before_input`, `message_end_input`,
 /// `before_tool_call`, `before_user_bash`, `before_session_switch`,
@@ -3352,6 +3386,7 @@ mod tests {
             register_live_command_handler: None,
             edit_live_commands: None,
             update_provider_catalog: None,
+            register_images_provider: None,
         };
         // All optional slots are null → plugin must degrade.
         assert!(api.register_tool.is_none());
@@ -3540,7 +3575,11 @@ mod tests {
             core::mem::offset_of!(PluginApi, update_provider_catalog),
             hook + 9 * slot
         );
-        assert_eq!(size_of::<PluginApi>(), hook + 10 * slot);
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, register_images_provider),
+            hook + 10 * slot
+        );
+        assert_eq!(size_of::<PluginApi>(), hook + 11 * slot);
         assert_eq!(align_of::<PluginApi>(), align_of::<*const ()>());
     }
 
@@ -3711,6 +3750,7 @@ mod tests {
             register_live_command_handler: None,
             edit_live_commands: None,
             update_provider_catalog: None,
+            register_images_provider: None,
         }
     }
 

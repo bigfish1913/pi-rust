@@ -19,7 +19,7 @@ pub use values::ValueSource;
 pub struct ProviderDeclaration {
     pub id: String,
     pub models: Vec<rpi_ai::Model>,
-    pub api_key_env: Option<String>,
+    pub api_key_env: Option<rpi_ai::ApiKeyEnv>,
     pub requires_auth: bool,
 }
 

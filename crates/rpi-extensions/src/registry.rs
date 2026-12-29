@@ -16,9 +16,9 @@ use rpi_agent::error::AgentError;
 use rpi_ai::types::Tool;
 use rpi_plugin_sdk::{
     ArgumentSuggesterFn, AutocompleteProviderFn, BeforeAgentStartFn, CommandArgumentCompletionFn,
-    CommandHandlerFn, EventHandlerFn, EventTag, FreeStringFn, OAuthRequestControlFn,
-    OAuthRequestFn, ProviderRequestFn, ProviderStreamRequestFn, RenderFn, ResourcesDiscoverFn,
-    ToolResultFn, EVENT_TAG_COUNT,
+    CommandHandlerFn, EventHandlerFn, EventTag, FreeStringFn, ImagesRequestFn,
+    OAuthRequestControlFn, OAuthRequestFn, ProviderRequestFn, ProviderStreamRequestFn, RenderFn,
+    ResourcesDiscoverFn, ToolResultFn, EVENT_TAG_COUNT,
 };
 
 use crate::tool::PluginToolHandle;
@@ -34,7 +34,7 @@ pub struct ProviderManifest {
     pub id: String,
     pub models: Vec<rpi_ai::Model>,
     #[serde(default)]
-    pub api_key_env: Option<String>,
+    pub api_key_env: Option<rpi_ai::ApiKeyEnv>,
     #[serde(default = "requires_auth_default")]
     pub requires_auth: bool,
 }
@@ -471,6 +471,21 @@ unsafe impl Sync for RegisteredOAuthProvider {}
 unsafe impl Send for RegisteredProvider {}
 unsafe impl Sync for RegisteredProvider {}
 
+/// A one-shot image-generation provider registered through
+/// `register_images_provider`. Keyed by API id (`api_style`); first registration
+/// wins.
+#[derive(Clone)]
+pub struct RegisteredImagesProvider {
+    pub api_style: String,
+    pub request_fn: ImagesRequestFn,
+    pub plugin_free_string: FreeStringFn,
+    pub user_data: *mut std::ffi::c_void,
+}
+// SAFETY: same as RegisteredProvider; the plugin keeps `user_data` live and its
+// callback thread-safe across the mapping lifetime.
+unsafe impl Send for RegisteredImagesProvider {}
+unsafe impl Sync for RegisteredImagesProvider {}
+
 /// A registered message/markdown/entry renderer (B5c). The interactive TUI
 /// consumes all three kinds through the JSON component adapter. `render_fn` produces a
 /// **plugin-owned** `out` [`StbString`] the host reclaims via
@@ -603,6 +618,7 @@ pub struct ExtensionRegistry {
     /// [`PluggableProvider`](crate::PluggableProvider). First-registration-wins on
     /// `provider_id`.
     providers: Vec<RegisteredProvider>,
+    images_providers: Vec<RegisteredImagesProvider>,
     provider_manifests: std::collections::BTreeMap<String, ProviderManifest>,
     /// Provider-owned OAuth implementations. First-registration-wins on the
     /// manifest `id` field.
@@ -659,6 +675,7 @@ impl ExtensionRegistry {
             autocomplete: Vec::new(),
             argument_suggesters: Vec::new(),
             providers: Vec::new(),
+            images_providers: Vec::new(),
             provider_manifests: std::collections::BTreeMap::new(),
             oauth_providers: Vec::new(),
             renderers: Vec::new(),
@@ -1048,6 +1065,20 @@ impl ExtensionRegistry {
         false
     }
 
+    /// Register an image-generation API provider keyed by API id. First
+    /// registration for one id wins; returns `true` when a prior record stayed.
+    pub fn register_images_provider(&mut self, provider: RegisteredImagesProvider) -> bool {
+        if self
+            .images_providers
+            .iter()
+            .any(|existing| existing.api_style == provider.api_style)
+        {
+            return true;
+        }
+        self.images_providers.push(provider);
+        false
+    }
+
     /// Register the **streaming** form of a custom provider (see
     /// [`RegisteredProvider::stream_fn`]).
     ///
@@ -1169,6 +1200,7 @@ impl ExtensionRegistry {
             autocomplete: self.autocomplete.clone(),
             argument_suggesters: self.argument_suggesters.clone(),
             providers: self.providers.clone(),
+            images_providers: self.images_providers.clone(),
             provider_manifests: self.provider_manifests.clone(),
             oauth_providers: self.oauth_providers.clone(),
             renderers: self.renderers.clone(),
@@ -1301,6 +1333,16 @@ impl ExtensionRegistry {
             }
             self.providers.push(p);
         }
+        for image_provider in other.images_providers.drain(..) {
+            if self
+                .images_providers
+                .iter()
+                .any(|existing| existing.api_style == image_provider.api_style)
+            {
+                continue;
+            }
+            self.images_providers.push(image_provider);
+        }
         for oauth in other.oauth_providers.drain(..) {
             if self.oauth_providers.iter().any(|existing| {
                 let existing_id =
@@ -1379,6 +1421,7 @@ pub struct RegistrySnapshot {
     autocomplete: Vec<RegisteredAutocompleteProvider>,
     argument_suggesters: Vec<ArgumentSuggester>,
     providers: Vec<RegisteredProvider>,
+    images_providers: Vec<RegisteredImagesProvider>,
     provider_manifests: std::collections::BTreeMap<String, ProviderManifest>,
     oauth_providers: Vec<RegisteredOAuthProvider>,
     renderers: Vec<RegisteredRenderer>,
@@ -1509,6 +1552,11 @@ impl RegistrySnapshot {
     /// plugin registered a provider.
     pub fn providers(&self) -> &[RegisteredProvider] {
         &self.providers
+    }
+
+    /// The registered image-generation API providers, insertion order.
+    pub fn images_providers(&self) -> &[RegisteredImagesProvider] {
+        &self.images_providers
     }
 
     /// Only declarations backed by a successfully registered provider are used.
@@ -1954,7 +2002,7 @@ mod provider_manifest_tests {
     fn declaration_preserves_extended_model_metadata_and_thinking_formats() {
         let mut registry = ExtensionRegistry::new();
         registry.register_provider(record());
-        let payload = serde_json::json!({"providers":[{"id":"package","models":[{
+        let payload = serde_json::json!({"providers":[{"id":"package","apiKeyEnv":["FIRST_KEY","SECOND_KEY"],"models":[{
             "id":"m",
             "name":"M",
             "api":"openai-completions",
@@ -1981,6 +2029,15 @@ mod provider_manifest_tests {
             .provider_manifest("package")
             .cloned()
             .expect("declared catalog");
+        assert_eq!(
+            manifest
+                .api_key_env
+                .as_ref()
+                .unwrap()
+                .names()
+                .collect::<Vec<_>>(),
+            ["FIRST_KEY", "SECOND_KEY"]
+        );
         let model = &manifest.models[0];
         assert_eq!(
             model.input_limits.as_ref().unwrap().max_request_bytes,

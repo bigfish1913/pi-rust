@@ -65,10 +65,10 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use rpi_plugin_sdk::{
-    BeforeAgentStartFn, EventHandlerFn, EventTag, FreeStringFn, OAuthRequestControlFn,
-    OAuthRequestFn, ProviderRequestFn, ProviderStreamRequestFn, RenderFn, ResourcesDiscoverFn,
-    RuntimeActionFn, StablePluginEvent, StableToolSchema, StbString, StbStringRef, ToolCancelFn,
-    ToolDestroyFn, ToolExecuteFn, ToolPollFn,
+    BeforeAgentStartFn, EventHandlerFn, EventTag, FreeStringFn, ImagesRequestFn,
+    OAuthRequestControlFn, OAuthRequestFn, ProviderRequestFn, ProviderStreamRequestFn, RenderFn,
+    ResourcesDiscoverFn, RuntimeActionFn, StablePluginEvent, StableToolSchema, StbString,
+    StbStringRef, ToolCancelFn, ToolDestroyFn, ToolExecuteFn, ToolPollFn,
 };
 use thiserror::Error;
 
@@ -131,9 +131,11 @@ mod editor_text;
 mod event_log;
 mod execution_hook;
 mod grant_path;
+mod images;
 pub use execution_hook::{
     ContinuationGrant, ContinuationPolicy, LoadoutGrant, ToolDiscoveryGrant, ToolOutcomeGrant,
 };
+pub use images::PluggableImagesProvider;
 mod plugin_events;
 mod plugin_services;
 pub use plugin_events::PluginEventRoute;
@@ -410,6 +412,7 @@ impl HostApi {
             register_live_command_handler: Some(live_commands::register),
             edit_live_commands: Some(live_commands::edit),
             update_provider_catalog: Some(trampoline_update_provider_catalog),
+            register_images_provider: Some(trampoline_register_images_provider),
             runtime_action: runtime_action_fn,
             dispatch_event: Some(trampoline_dispatch_event),
             user_data: ud,
@@ -992,6 +995,36 @@ extern "C" fn trampoline_register_provider(
 /// Upgrading an id that a plugin already registered one-shot **replaces** the
 /// record in place (see `ExtensionRegistry::register_streaming_provider`), so a
 /// plugin that registers both ends up on the streaming path.
+extern "C" fn trampoline_register_images_provider(
+    api_style: StbStringRef,
+    request_fn: ImagesRequestFn,
+    plugin_free_string: FreeStringFn,
+    user_data: *mut c_void,
+) -> i32 {
+    if !current_api_present() {
+        return -1;
+    }
+    let api_style = unsafe { api_style.as_str().to_string() };
+    if api_style.trim().is_empty() {
+        return -1;
+    }
+    let record = crate::registry::RegisteredImagesProvider {
+        api_style,
+        request_fn,
+        plugin_free_string,
+        user_data,
+    };
+    let ok = with_current_api(|api| {
+        api.with_registry(|reg| reg.register_images_provider(record))
+            .is_some()
+    });
+    if ok == Some(true) {
+        0
+    } else {
+        -1
+    }
+}
+
 extern "C" fn trampoline_register_streaming_provider(
     provider_id: StbStringRef,
     base_url: StbStringRef,

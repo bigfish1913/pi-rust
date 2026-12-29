@@ -115,7 +115,9 @@ impl PluggableProvider {
                 manifest
                     .models
                     .iter()
-                    .filter(|model| model.api == api)
+                    .filter(|model| {
+                        model.api == api && model.model_type == rpi_ai::model::ModelType::Chat
+                    })
                     .cloned()
                     .collect()
             })

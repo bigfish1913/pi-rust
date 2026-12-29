@@ -723,6 +723,8 @@ impl ProviderModelConfig<'_> {
                 }
                 input
             }),
+            model_type: Default::default(),
+            output: None,
             input_limits: None,
             rank: None,
             label: None,
@@ -1859,6 +1861,8 @@ mod tests {
                 max_tokens: None,
                 cost: None,
                 input: None,
+                model_type: Default::default(),
+                output: None,
                 input_limits: None,
                 rank: None,
                 label: None,
@@ -2250,6 +2254,8 @@ mod tests {
                 max_tokens: None,
                 cost: None,
                 input: None,
+                model_type: Default::default(),
+                output: None,
                 input_limits: None,
                 rank: None,
                 label: None,

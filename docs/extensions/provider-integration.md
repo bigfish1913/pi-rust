@@ -86,8 +86,9 @@ serde_json::json!({
 - `id` 必须非空，并与实际注册的 provider ID 一致；每个模型的 `provider` 必须等于此 ID。
 - `models` 必须提供，允许空目录但不能发现预置模型；模型 ID 必须非空。填写真实的
   API、端点、上下文与输出上限、输入类型、reasoning 和兼容选项，不夸大能力。
-- `apiKeyEnv` 可省略，表示没有 package 专属环境变量回退；`requiresAuth` 默认 `true`。
-  只有明确允许无凭据请求的服务才设为 `false`，它仍可接受用户配置的凭据。
+- `apiKeyEnv` 可省略，表示没有 package 专属环境变量回退；也可为字符串数组，宿主按顺序
+  查找第一个非空环境变量。`requiresAuth` 默认 `true`。只有明确允许无凭据请求的服务才设为
+  `false`，它仍可接受用户配置的凭据。
 - 声明不能代替实现注册，只有同一插件成功注册的 provider 才能提供对应目录。
   provider ID 归首个实现它的插件所有：该插件可按不同 `api_style` 注册多条路由（同一组合保留
   第一份），一个 provider ID 可声明多种 wire API 的模型；其他插件不能向该 ID 追加路由，目录与
@@ -98,7 +99,9 @@ serde_json::json!({
 - 模型声明与 `models.json` 模型条目接受上游 pi-ai 的元数据字段：`inputLimits`（含
   `maxRequestBytes` 与图片限制）、`rank`、`label`、`promptCache`、`samplingParams` 和
   `samplingParamsByThinkingLevel`；`maxRequestBytes` 会与 `RPI_MAX_REQUEST_BYTES` 取较小值
-  用于请求预算。
+  用于请求预算。模型可声明 `type: "chat" | "image" | "classifier"`（省略时为 chat），
+  image 模型可带 `output: ["text", "image"]`；非 chat 模型保留在声明快照中，但不会进入
+  chat 模型目录或聊天选择器。
 - `compat` 覆盖 pi-ai 的 OpenAI Completions / Responses、Anthropic、Bedrock、Mistral
   与 Google 字段；OpenAI Completions 支持全部 `thinkingFormat` 值（`openai`、`deepseek`、
   `ant-ling`、`zai`、`qwen`、`qwen-chat-template`、`chat-template`、`baseten`、
@@ -107,6 +110,10 @@ serde_json::json!({
   校验，但不会让宿主支持尚未实现的会话中途工具/系统消息更新。
 - provider 声明与内置目录按 `(provider, api, model id)` 去重：声明项替换内置项，用户
   `models.json` 最后覆盖声明项。
+- 图片生成 provider 通过追加槽位 `register_images_provider` 按 API id 注册一次性回调：
+  宿主发送 `{"model", "context", "options"}` JSON，插件返回 `AssistantImages` JSON；同一 API
+  id 首次注册生效，旧宿主槽位为 `None`。宿主会话加载/重载时会把注册项发布到进程图片 API
+  注册表，过期快照调用返回错误结果而不会驱动已卸载代码。
 
 `--list-models` 展示完整目录，不要求凭据；`--no-extensions` 同时禁用扩展实现和声明。
 `/provider` 展示完整目录与认证状态，选择或 `/provider <id>` 会即时切换当前会话并保存默认值。

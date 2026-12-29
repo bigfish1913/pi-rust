@@ -109,6 +109,46 @@ fn manifest_models_replace_matching_builtin_entries_and_keep_metadata() {
 }
 
 #[test]
+fn non_chat_manifest_models_stay_out_of_the_chat_catalog() {
+    let mut image = Model::new(
+        "image",
+        "Image",
+        rpi_ai::Api::Other("openrouter-images".into()),
+        "pkg",
+        "https://example.test/v1",
+    );
+    image.model_type = rpi_ai::model::ModelType::Image;
+    image.output = Some(vec![
+        rpi_ai::ImageOutputModality::Text,
+        rpi_ai::ImageOutputModality::Image,
+    ]);
+    let chat = Model::new(
+        "chat",
+        "Chat",
+        rpi_ai::Api::OpenaiCompletions,
+        "pkg",
+        "https://example.test/v1",
+    );
+    let declaration = crate::ProviderDeclaration {
+        id: "pkg".into(),
+        models: vec![image, chat],
+        api_key_env: None,
+        requires_auth: false,
+    };
+    let catalog = super::build_catalog(
+        &config::ModelsConfig::default(),
+        &[declaration],
+        &crate::test_host::TestValues,
+    );
+    assert!(catalog
+        .iter()
+        .any(|model| model.provider == "pkg" && model.id == "chat"));
+    assert!(!catalog
+        .iter()
+        .any(|model| model.provider == "pkg" && model.id == "image"));
+}
+
+#[test]
 fn extension_api_defaults_are_resolved_before_compat_diagnostics() {
     let mut cfg: config::ModelsConfig = serde_json::from_value(serde_json::json!({
         "providers": {"proxy": {"models": [{"id":"custom", "compat": {

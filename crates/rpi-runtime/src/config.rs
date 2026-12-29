@@ -1,7 +1,8 @@
 //! Host-supplied configuration and provider-scoped credentials. No file access.
 use rpi_ai::{
-    model::{ModelInputLimits, ModelPromptCache, SamplingParamsByThinkingLevel},
-    Api, InputModality, Model, ModelCost, StreamingProtocolCompat, ThinkingLevel, ThinkingLevelMap,
+    model::{ModelInputLimits, ModelPromptCache, ModelType, SamplingParamsByThinkingLevel},
+    Api, ImageOutputModality, InputModality, Model, ModelCost, StreamingProtocolCompat,
+    ThinkingLevel, ThinkingLevelMap,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
@@ -125,6 +126,10 @@ pub struct ModelDefinition {
     /// to text-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Vec<String>>,
+    #[serde(default, rename = "type", skip_serializing_if = "is_chat")]
+    pub model_type: ModelType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Vec<ImageOutputModality>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_limits: Option<ModelInputLimits>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -304,7 +309,9 @@ pub fn provider_to_models(
             m.cost = cost.clone();
             m.cost_configured = true;
         }
+        m.model_type = def.model_type;
         m.input = parse_input_modalities(def.input.as_deref());
+        m.output = def.output.clone();
         m.input_limits = def.input_limits.clone();
         m.rank = def.rank;
         m.label = def.label.clone();
@@ -366,6 +373,10 @@ pub fn provider_to_models(
 
 /// Parse `["text","image"]`-style modality strings into [`InputModality`]s;
 /// unknown values drop to text-only. `None` ⇒ text (the [`Model::new`] default).
+fn is_chat(model_type: &ModelType) -> bool {
+    *model_type == ModelType::Chat
+}
+
 fn parse_input_modalities(input: Option<&[String]>) -> Vec<InputModality> {
     match input {
         None => vec![InputModality::Text],
