@@ -672,6 +672,12 @@ pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
     {
         return retryable;
     }
+    // A provider whose final tool-call arguments are not valid JSON failed
+    // before any tool ran; the request itself was accepted and can be retried.
+    // Checked after quota/terminal classification so those keep precedence.
+    if msg.starts_with("Invalid final tool arguments") {
+        return true;
+    }
     const RETRYABLE: &[&str] = &[
         "overloaded",
         "rate limit",
@@ -1393,6 +1399,31 @@ mod tests {
         let ops = extract_file_operations(&[], &[compaction], Some(0));
         assert!(ops.read.contains("/r"));
         assert!(ops.edited.contains("/m"));
+    }
+
+    #[test]
+    fn malformed_final_tool_arguments_are_retryable() {
+        let error = |text: &str| {
+            let mut message = AssistantMessage::empty(rpi_ai::types::Api::Faux, "p", "m", 0);
+            message.stop_reason = StopReason::Error;
+            message.error_message = Some(text.to_string());
+            message
+        };
+        for text in [
+            "Invalid final tool arguments: EOF while parsing a string at line 1 column 13332",
+            "Invalid final tool arguments: expected value at line 1 column 1",
+            "Invalid final tool arguments in OpenAI Responses",
+        ] {
+            assert!(is_retryable_assistant_error(&error(text)), "{text}");
+        }
+        // Quota and terminal provider errors keep precedence over the
+        // malformed-arguments prefix so a retry cannot become a retry storm.
+        assert!(!is_retryable_assistant_error(&error(
+            "Invalid final tool arguments: insufficient_quota"
+        )));
+        assert!(!is_retryable_assistant_error(&error(
+            "Extension rejected request: Invalid final tool arguments"
+        )));
     }
 
     /// A host error that fails a turn closed so a recorded tool call cannot run
