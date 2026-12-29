@@ -18,6 +18,12 @@ pub(super) struct TextPage {
     pub(super) first_line_bytes: usize,
 }
 
+pub(super) fn eager_text_page(bytes: &[u8], input: &ReadInput) -> TextPage {
+    let mut preview = TextPreview::new(input);
+    preview.push(&String::from_utf8_lossy(bytes));
+    preview.finish()
+}
+
 pub(super) async fn read_text_preview(
     file: &dyn ReadFile,
     length: u64,
@@ -133,17 +139,58 @@ impl TextPreview {
 
     fn finish(self) -> TextPage {
         let mut truncation = truncate_head(&self.prefix, TruncationOptions::default());
-        if truncation.truncated_by.is_none() && self.selected_bytes > self.prefix.len() {
-            truncation.truncated_by = Some(TruncationLimit::Bytes);
-        }
         truncation.total_bytes = self.selected_bytes;
         truncation.total_lines = self.selected_newlines
             + usize::from(self.selected_bytes != 0 && !self.ends_with_newline);
+        // The prefix can end on the newline immediately after the last
+        // permitted line. Use the full selection to break a tie between caps.
+        if truncation.total_lines > truncation.max_lines
+            && truncation.output_lines == truncation.max_lines
+        {
+            truncation.truncated_by = Some(TruncationLimit::Lines);
+        }
         TextPage {
             truncation,
             file_lines: self.file_lines,
             selected_lines: self.file_lines.min(self.end).saturating_sub(self.start),
             first_line_bytes: self.first_line_bytes,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_matches_full_selection_at_line_and_byte_boundaries() {
+        let exact = format!(
+            "{}{}\nnext",
+            "x\n".repeat(1999),
+            "a".repeat(DEFAULT_MAX_BYTES - 3998)
+        );
+        for text in ["", "\n", "猫\r\n\nend\n", &exact, &"x\n".repeat(100_000)] {
+            let lines: Vec<_> = text.split('\n').collect();
+            for (offset, limit) in [(1, None), (2, Some(2)), (3, Some(0)), (50000, Some(1))] {
+                let input = ReadInput {
+                    path: String::new(),
+                    offset: Some(offset),
+                    limit,
+                };
+                let page = eager_text_page(text.as_bytes(), &input);
+                let selection = lines.get(start_line(&input)..).unwrap_or_default();
+                let count = selection
+                    .len()
+                    .min(limit.map_or(usize::MAX, |n| n as usize));
+                let expected =
+                    truncate_head(&selection[..count].join("\n"), TruncationOptions::default());
+                assert_eq!(page.file_lines, lines.len());
+                assert_eq!(page.selected_lines, count);
+                assert_eq!(
+                    serde_json::to_value(page.truncation).unwrap(),
+                    serde_json::to_value(expected).unwrap()
+                );
+            }
         }
     }
 }

@@ -32,7 +32,7 @@ use crate::truncate::{
 #[path = "read_preview.rs"]
 mod preview;
 
-use preview::{read_text_preview, TextPage, READ_CHUNK_BYTES};
+use preview::{eager_text_page, read_text_preview, TextPage, READ_CHUNK_BYTES};
 
 // Input for the read tool. Mirrors TS `ReadToolInput`. `offset` is 1-indexed.
 #[derive(Debug, Clone, JsonSchema, Deserialize)]
@@ -253,25 +253,6 @@ async fn read_local(
 
 fn start_line(input: &ReadInput) -> usize {
     input.offset.unwrap_or(1).saturating_sub(1) as usize
-}
-
-fn eager_text_page(bytes: &[u8], input: &ReadInput) -> TextPage {
-    let text = String::from_utf8_lossy(bytes);
-    let lines: Vec<_> = text.split('\n').collect();
-    let start = start_line(input);
-    let selection = lines.get(start..).unwrap_or_default();
-    let selected_lines = selection
-        .len()
-        .min(input.limit.map_or(usize::MAX, |limit| limit as usize));
-    TextPage {
-        truncation: truncate_head(
-            &selection[..selected_lines].join("\n"),
-            TruncationOptions::default(),
-        ),
-        file_lines: lines.len(),
-        selected_lines,
-        first_line_bytes: selection.first().map_or(0, |line| line.len()),
-    }
 }
 
 fn text_result(page: TextPage, input: &ReadInput) -> Result<AgentToolResult, AgentError> {
