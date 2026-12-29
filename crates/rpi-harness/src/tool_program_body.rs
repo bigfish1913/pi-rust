@@ -256,13 +256,21 @@ async fn leaf(session: &Session, lane: &str) -> SessionResult<String> {
     id(&leaf)?;
     Ok(leaf)
 }
-async fn member(session: &Session, leaf: &str, entry_id: &str) -> SessionResult<Entry> {
+async fn member(
+    session: &Session,
+    leaf: &str,
+    entry_id: &str,
+    custom_type: Option<&str>,
+) -> SessionResult<Entry> {
     id(entry_id)?;
     let entries = session
         .storage()
         .find_entries_on_branch(
             &EntryQuery {
                 entry_id: Some(entry_id.into()),
+                // Apply the expected archival type in the metadata index before
+                // cold I/O. The decoder still checks it for custom backends.
+                custom_type: custom_type.map(str::to_owned),
                 limit: Some(1),
                 ..Default::default()
             },
@@ -334,7 +342,7 @@ async fn append_body_locked<T: Serialize + Sync>(
     }
     id(child_id)?;
     let anchor = leaf(session, lane).await?;
-    child(&member(session, &anchor, child_id).await?)?;
+    child(&member(session, &anchor, child_id, None).await?)?;
     let mut sink = ChunkSink {
         chunks: vec![],
         bytes: 0,
@@ -385,7 +393,7 @@ async fn append_checked(
     let revision = session.storage().history_revision().await?;
     let current = leaf(session, lane).await?;
     if current != previous {
-        member(session, &current, previous).await?;
+        member(session, &current, previous, None).await?;
     }
     session
         .append_entry_if_revision(entry, lane, revision)
@@ -465,11 +473,17 @@ pub async fn read_body_page(
     };
     // Reject foreign cursors before hydrating even the selected historical tip.
     if selected != current {
-        member(&session, &current, selected).await?;
+        member(&session, &current, selected, None).await?;
     }
     // Count-one exact branch membership BEFORE resolving any chunk.
     let descriptor: BodyDescriptor = parse(
-        member(&session, selected, &query.descriptor_id).await?,
+        member(
+            &session,
+            selected,
+            &query.descriptor_id,
+            Some(COMMIT_CUSTOM_TYPE),
+        )
+        .await?,
         COMMIT_CUSTOM_TYPE,
     )?;
     validate_descriptor(&descriptor, &query.descriptor_id)?;
@@ -478,7 +492,13 @@ pub async fn read_body_page(
             "body cursor index out of range",
         ));
     }
-    let child_entry = member(&session, &descriptor.descriptor_id, &descriptor.child_id).await?;
+    let child_entry = member(
+        &session,
+        &descriptor.descriptor_id,
+        &descriptor.child_id,
+        None,
+    )
+    .await?;
     child(&child_entry)?;
     let mut page = BodyPage {
         total_bytes: descriptor.byte_length,
@@ -504,6 +524,7 @@ pub async fn read_body_page(
             &session,
             &page.descriptor.descriptor_id,
             &chunk_id(&page.descriptor.body_id, next),
+            Some(CHUNK_CUSTOM_TYPE),
         )
         .await?;
         if stored_entry.seq() <= child_entry.seq() {
