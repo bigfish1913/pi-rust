@@ -6,7 +6,7 @@
 //! commands. Packages own provider-specific policy and OAuth implementations.
 //!
 //! - `rpi auth login`  — legacy API-key prompt (no echo, via `rpassword`) for
-//!   the default provider and persist it to `~/.rpi/auth.json`.
+//!   the default provider and persist it to `~/.rpi/agent/auth.json`.
 //!   Mirrors the upstream `/login` TUI's `type:"secret"` prompt + `modify`.
 //! - `rpi auth check`  — local-only probe of `auth.json`, models.json and the
 //!   provider's declared policy; reports `ready`/`not_ready` (no network call — the upstream
