@@ -3,7 +3,7 @@
 
 use super::{start_line, ReadInput};
 use crate::env::ReadFile;
-use crate::error::FileError;
+use crate::error::{FileError, FileErrorCode};
 use crate::truncate::{
     truncate_head, TruncationLimit, TruncationOptions, TruncationResult, DEFAULT_MAX_BYTES,
 };
@@ -22,6 +22,22 @@ pub(super) fn eager_text_page(bytes: &[u8], input: &ReadInput) -> TextPage {
     let mut preview = TextPreview::new(input);
     preview.push(&String::from_utf8_lossy(bytes));
     preview.finish()
+}
+
+// A short or oversized response would stall the scan or move past EOF.
+pub(super) async fn read_chunk(
+    file: &dyn ReadFile,
+    offset: u64,
+    count: usize,
+) -> Result<Vec<u8>, FileError> {
+    let bytes = file.read_range(offset, count).await?;
+    if bytes.len() != count {
+        return Err(FileError::new(
+            FileErrorCode::Invalid,
+            "incorrect file range length",
+        ));
+    }
+    Ok(bytes)
 }
 
 pub(super) async fn read_text_preview(
@@ -60,7 +76,7 @@ pub(super) async fn read_text_preview(
             READ_CHUNK_BYTES
         };
         let count = (length - offset).min(chunk_size as u64) as usize;
-        bytes = file.read_range(offset, count).await?;
+        bytes = read_chunk(file, offset, count).await?;
         offset += bytes.len() as u64;
     }
 }

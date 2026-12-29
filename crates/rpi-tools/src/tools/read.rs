@@ -17,7 +17,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::env::{ExecutionEnv, FileKind};
+use crate::env::{ExecutionEnv, FileKind, ReadFile};
 use crate::error::FileError;
 use crate::file_io::{
     resolve_client_path, FileIOOperation, FileIOReadRange, FileIORouter, FileIOSnapshot,
@@ -230,25 +230,35 @@ async fn read_local(
         .is_ok_and(|info| info.kind == FileKind::File && info.size > READ_CHUNK_BYTES as u64);
     if large_file {
         if let Some(file) = env.open_read_file(path).await? {
-            let length = file
-                .native_metadata()
-                .filter(|metadata| metadata.is_file())
-                .map(|metadata| metadata.len());
-            if let Some(length) = length.filter(|length| *length > READ_CHUNK_BYTES as u64) {
-                let first = file.read_range(0, READ_CHUNK_BYTES).await?;
-                // The full image detector may need more chunks, for example
-                // to distinguish a static PNG from an animated PNG.
-                if detect_supported_image_mime_type(&first).is_some() {
-                    return file.read_all().await.map(LocalRead::Bytes);
-                }
-                let page = read_text_preview(&*file, length, first, input).await?;
-                return Ok(LocalRead::Page(page));
+            if let Some(result) = read_opened(&*file, input).await? {
+                return Ok(result);
             }
         }
     }
     env.read_binary_file(path, Some(signal))
         .await
         .map(LocalRead::Bytes)
+}
+
+async fn read_opened(
+    file: &dyn ReadFile,
+    input: &ReadInput,
+) -> Result<Option<LocalRead>, FileError> {
+    let length = match file.native_metadata() {
+        Some(metadata) if metadata.is_file() => Some(metadata.len()),
+        Some(_) => None,
+        None => file.byte_len().await?,
+    };
+    let Some(length) = length.filter(|length| *length > READ_CHUNK_BYTES as u64) else {
+        return Ok(None);
+    };
+    let first = preview::read_chunk(file, 0, READ_CHUNK_BYTES).await?;
+    // The full detector may need more chunks to distinguish static and animated PNGs.
+    if detect_supported_image_mime_type(&first).is_some() {
+        return file.read_all().await.map(LocalRead::Bytes).map(Some);
+    }
+    let page = read_text_preview(file, length, first, input).await?;
+    Ok(Some(LocalRead::Page(page)))
 }
 
 fn start_line(input: &ReadInput) -> usize {
@@ -456,4 +466,56 @@ fn image_result(
 /// surface (the message carries the path + code).
 fn file_err_to_agent(e: crate::error::FileError) -> AgentError {
     AgentError::Tool(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct PortableReader(Option<u64>, bool);
+
+    #[async_trait]
+    impl ReadFile for PortableReader {
+        async fn byte_len(&self) -> Result<Option<u64>, FileError> {
+            Ok(self.0)
+        }
+        async fn read_all(&self) -> Result<Vec<u8>, FileError> {
+            panic!("a text preview should only need ranges")
+        }
+        async fn read_range(&self, offset: u64, length: usize) -> Result<Vec<u8>, FileError> {
+            assert!(length <= READ_CHUNK_BYTES);
+            assert!(offset + length as u64 <= self.0.unwrap());
+            if self.1 && offset != 0 {
+                return Ok(Vec::new());
+            }
+            let mut data = vec![b'x'; length];
+            if offset == 0 {
+                data[length - 1] = b'\n';
+            }
+            Ok(data)
+        }
+    }
+
+    #[tokio::test]
+    async fn portable_reader_does_not_need_native_metadata() {
+        let input = ReadInput {
+            path: "file".into(),
+            offset: Some(2),
+            limit: None,
+        };
+        let reader = PortableReader(Some(READ_CHUNK_BYTES as u64 + 3), false);
+        let Some(LocalRead::Page(page)) = read_opened(&reader, &input).await.unwrap() else {
+            panic!("expected a ranged preview");
+        };
+        assert_eq!(page.truncation.content, "xxx");
+        assert_eq!(page.file_lines, 2);
+        let short = PortableReader(reader.0, true);
+        assert!(read_opened(&short, &input).await.is_err());
+        for length in [None, Some(10)] {
+            assert!(read_opened(&PortableReader(length, false), &input)
+                .await
+                .unwrap()
+                .is_none());
+        }
+    }
 }
