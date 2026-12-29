@@ -1356,6 +1356,18 @@ fn recorded_asset_paths(package: &InstalledNativePackage) -> Vec<&str> {
         .collect()
 }
 
+/// Check the recorded sidecars before reporting an install as up to date.
+/// Do not read or replace content, even if the stored path now names a link.
+pub(crate) fn unavailable_asset<'a>(
+    destination: &Path,
+    record: &'a InstalledNativePackage,
+) -> Option<&'a str> {
+    recorded_asset_paths(record).into_iter().find(|relative| {
+        !checked_asset_target(destination, relative)
+            .is_ok_and(|target| std::fs::symlink_metadata(target).is_ok_and(|meta| meta.is_file()))
+    })
+}
+
 /// Resolve a declared sidecar under the store without following links. Existing
 /// ancestors must be real directories; missing ones are created by the transaction.
 fn checked_asset_target(destination: &Path, relative: &str) -> Result<PathBuf, String> {
@@ -3438,6 +3450,28 @@ mod tests {
                 bytes: bytes.to_vec(),
             })
             .collect()
+    }
+
+    #[test]
+    fn missing_web_assets_are_detected_without_changing_the_installation() {
+        let temp = crate::config::test_support::tempdir();
+        let dir = temp.path();
+        let relative = "web-assets/demo/ui/index.js";
+        let record = prebuilt_record("demo", "1.0.0", &[(relative, b"ok")]);
+        assert_eq!(unavailable_asset(dir, &record), Some(relative));
+        assert!(!dir.join("web-assets").exists());
+        let file = dir.join(relative);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"ok").unwrap();
+        assert_eq!(unavailable_asset(dir, &record), None);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(unavailable_asset(dir, &record), Some(relative));
+        assert!(file.is_dir());
+        assert_eq!(
+            unavailable_asset(dir, &prebuilt_record("demo", "1.0.0", &[])),
+            None
+        );
     }
 
     #[test]

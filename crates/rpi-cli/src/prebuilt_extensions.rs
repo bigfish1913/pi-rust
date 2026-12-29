@@ -927,6 +927,14 @@ async fn install_prebuilt(
         &package.version,
         force,
     )? {
+        if let Some(record) = existing {
+            let root = crate::config::agent_dir().map_err(|e| e.to_string())?;
+            if let Some(relative) =
+                crate::install::unavailable_asset(&root.join("extensions"), record)
+            {
+                eprintln!("warning: {name} has a missing or invalid runtime asset {relative:?}. Reinstall with --force to restore packaged files.");
+            }
+        }
         crate::install::print_already_installed(name, &package.version);
         return Ok(());
     }
