@@ -53,7 +53,6 @@ jsonschema = "0.18"
 # HTTP / SSE (used by anthropic provider, M3)
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream"] }
 bytes = "1"
-eventsource-stream = "0.2"
 memchr = "2"
 
 # Errors / logging
@@ -75,7 +74,6 @@ dirs = "5"
 rpassword = "7"
 
 # rpi internal crates (package names and directories both use the `rpi-` prefix).
-rpi-telemetry = { path = "crates/rpi-telemetry", version = "1.5.0" }
 rpi-ai = { path = "crates/rpi-ai", version = "1.5.0" }
 rpi-agent = { path = "crates/rpi-agent", version = "1.5.0" }
 rpi-tools = { path = "crates/rpi-tools", version = "1.5.0" }
