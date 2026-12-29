@@ -194,3 +194,28 @@ fn reasoning_models_clamp_to_their_declared_supported_levels() {
         .unwrap();
     assert_eq!(result.selection().effective_thinking, ThinkingLevel::Medium);
 }
+
+#[test]
+fn charter_debug_omits_credentials_and_provider_secrets_without_changing_storage() {
+    use rpi_runtime::config::{AuthStore, ModelsConfig};
+    let auth = serde_json::json!({
+        "one": {"type":"api_key", "key":"fixture-private-key", "env":{"VAR":"fixture-private-env"}},
+        "two": {"type":"oauth", "access":"fixture-private-access", "refresh":"fixture-private-refresh", "expires":123}
+    });
+    let models = serde_json::json!({"providers":{"demo":{
+        "apiKey":"fixture-private-api", "baseUrl":"https://example.invalid/?q=fixture-private-url",
+        "headers":{"X-Custom":"fixture-private-header"},
+        "models":[{"id":"demo-model","headers":{"Authorization":"fixture-private-model"},
+            "compat":{"extension":"fixture-private-value"}}]
+    }}});
+    let store: AuthStore = serde_json::from_value(auth.clone()).unwrap();
+    let catalog: ModelsConfig = serde_json::from_value(models.clone()).unwrap();
+    let provider = &catalog.providers["demo"];
+    let model = &provider.models[0];
+    for value in [&store as &dyn std::fmt::Debug, &catalog, provider, model] {
+        assert!(!format!("{value:?}").contains("fixture-private"));
+        assert!(!format!("{value:#?}").contains("fixture-private"));
+    }
+    assert_eq!(serde_json::to_value(store).unwrap(), auth);
+    assert_eq!(serde_json::to_value(catalog).unwrap(), models);
+}
