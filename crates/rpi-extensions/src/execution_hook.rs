@@ -196,12 +196,8 @@ pub(crate) async fn apply(
     let cancel = signal.child_token();
     let worker_cancel = cancel.clone();
     let _cancel = cancel.drop_guard();
-    // A native callback cannot be forcibly interrupted. A timed-out worker
-    // holds its slot and library until it actually exits.
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
-    let slot = SLOTS
-        .try_acquire()
-        .map_err(|_| "execution hook capacity exhausted")?;
+    // Capture the caller's binding before waiting. A later session must never
+    // inherit an operation queued by an earlier one.
     let binding = if kind == "agent_before_settle" {
         snapshot
             .boundary_grants
@@ -210,8 +206,8 @@ pub(crate) async fn apply(
     } else {
         tool_hooks::binding(&snapshot, kind)
     };
-    let task = tokio::task::spawn_blocking(move || {
-        let _slot = slot;
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+    run_worker(&SLOTS, &signal, Duration::from_secs(10), move || {
         let _keepalive = keepalive;
         if kind == "agent_before_settle" {
             return snapshot
@@ -297,11 +293,33 @@ pub(crate) async fn apply(
             return Ok(Some(Value::Array(contributions)));
         }
         Ok(changed.then(|| event["value"].take()))
-    });
+    })
+    .await
+}
+
+async fn run_worker<T: Send + 'static>(
+    slots: &'static tokio::sync::Semaphore,
+    signal: &CancellationToken,
+    budget: Duration,
+    worker: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let deadline = tokio::time::Instant::now() + budget;
     tokio::select! {
         biased;
-        _=signal.cancelled()=>Err("execution hook cancelled".into()),
-        result=tokio::time::timeout(Duration::from_secs(10),task)=>result.map_err(|_|"execution hook timed out")?.map_err(|_|"execution hook worker failed")?,
+        _ = signal.cancelled() => Err("execution hook cancelled".into()),
+        _ = tokio::time::sleep_until(deadline) => Err("execution hook timed out".into()),
+        result = async {
+            let slot = slots.acquire().await.map_err(|_| "execution hook capacity closed")?;
+            // A native callback cannot be forcibly interrupted. Only the actual
+            // blocking worker may release capacity after cancellation or timeout.
+            tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err("execution hook timed out".into());
+                }
+                worker()
+            }).await.map_err(|_| "execution hook worker failed")?
+        } => result,
     }
 }
 
@@ -373,5 +391,70 @@ mod tests {
             .await
             .unwrap_err()
             .contains("retired"));
+    }
+
+    #[tokio::test]
+    async fn burst_waits_for_capacity_without_failing_or_running_early() {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+        let held = SLOTS.acquire_many(32).await.unwrap();
+        let signal = CancellationToken::new();
+        let calls = futures::future::join_all(
+            (0..40).map(|n| run_worker(&SLOTS, &signal, Duration::from_secs(10), move || Ok(n))),
+        );
+        tokio::pin!(calls);
+        assert!(futures::poll!(&mut calls).is_pending());
+        drop(held);
+        assert_eq!(
+            calls
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            (0..40).collect::<Vec<_>>()
+        );
+        assert_eq!(SLOTS.available_permits(), 32);
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_expired_waiters_never_enter_a_callback() {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let held = SLOTS.acquire().await.unwrap();
+        let token = CancellationToken::new();
+        let queued = run_worker(&SLOTS, &token, Duration::from_secs(10), || Ok(()));
+        tokio::pin!(queued);
+        assert!(futures::poll!(&mut queued).is_pending());
+        token.cancel();
+        assert_eq!(queued.await.unwrap_err(), "execution hook cancelled");
+        let token = CancellationToken::new();
+        let expired = run_worker(&SLOTS, &token, Duration::from_millis(10), || Ok(()));
+        assert_eq!(expired.await.unwrap_err(), "execution hook timed out");
+        drop(held);
+        assert_eq!(SLOTS.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_native_worker_keeps_permit_until_real_return() {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let token = CancellationToken::new();
+        let running = run_worker(&SLOTS, &token, Duration::from_secs(10), move || {
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        });
+        tokio::pin!(running);
+        tokio::select! {
+            result = &mut running => panic!("worker finished early: {result:?}"),
+            started = started => started.unwrap(),
+        }
+        token.cancel();
+        assert_eq!(running.await.unwrap_err(), "execution hook cancelled");
+        assert_eq!(SLOTS.available_permits(), 0);
+        release.send(()).unwrap();
+        let _slot = tokio::time::timeout(Duration::from_secs(5), SLOTS.acquire())
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
