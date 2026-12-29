@@ -135,7 +135,6 @@ mod images;
 pub use execution_hook::{
     ContinuationGrant, ContinuationPolicy, LoadoutGrant, ToolDiscoveryGrant, ToolOutcomeGrant,
 };
-pub use images::PluggableImagesProvider;
 mod plugin_events;
 mod plugin_services;
 pub use plugin_events::PluginEventRoute;
@@ -986,6 +985,43 @@ extern "C" fn trampoline_register_provider(
     }
 }
 
+extern "C" fn trampoline_register_images_provider(
+    api_style: StbStringRef,
+    request_fn: ImagesRequestFn,
+    plugin_free_string: FreeStringFn,
+    user_data: *mut c_void,
+) -> i32 {
+    if !current_api_present()
+        || api_style.len == 0
+        || api_style.len > 128
+        || api_style.ptr.is_null()
+    {
+        return -1;
+    }
+    // SAFETY: the registration call lends this bounded byte slice for the call.
+    let raw = unsafe { std::slice::from_raw_parts(api_style.ptr.cast::<u8>(), api_style.len) };
+    let Ok(id) = std::str::from_utf8(raw) else {
+        return -1;
+    };
+    if !id
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        || id == rpi_ai::images::ImagesApi::OpenrouterImages.as_str()
+    {
+        return -1;
+    }
+    let record = crate::registry::RegisteredImagesProvider {
+        api_style: id.to_owned(),
+        request_fn,
+        plugin_free_string,
+        user_data,
+    };
+    match with_current_api(|api| api.with_registry(|reg| reg.register_images_provider(record))) {
+        Some(Some(false)) => 0,
+        _ => -1,
+    }
+}
+
 /// B5c-s: `register_streaming_provider` trampoline. Identical bookkeeping to
 /// [`trampoline_register_provider`], but records the plugin's
 /// [`ProviderStreamRequestFn`] as the record's `stream_fn` — the host then drives
@@ -995,36 +1031,6 @@ extern "C" fn trampoline_register_provider(
 /// Upgrading an id that a plugin already registered one-shot **replaces** the
 /// record in place (see `ExtensionRegistry::register_streaming_provider`), so a
 /// plugin that registers both ends up on the streaming path.
-extern "C" fn trampoline_register_images_provider(
-    api_style: StbStringRef,
-    request_fn: ImagesRequestFn,
-    plugin_free_string: FreeStringFn,
-    user_data: *mut c_void,
-) -> i32 {
-    if !current_api_present() {
-        return -1;
-    }
-    let api_style = unsafe { api_style.as_str().to_string() };
-    if api_style.trim().is_empty() {
-        return -1;
-    }
-    let record = crate::registry::RegisteredImagesProvider {
-        api_style,
-        request_fn,
-        plugin_free_string,
-        user_data,
-    };
-    let ok = with_current_api(|api| {
-        api.with_registry(|reg| reg.register_images_provider(record))
-            .is_some()
-    });
-    if ok == Some(true) {
-        0
-    } else {
-        -1
-    }
-}
-
 extern "C" fn trampoline_register_streaming_provider(
     provider_id: StbStringRef,
     base_url: StbStringRef,
@@ -1472,6 +1478,32 @@ mod current_api_tests {
         assert_eq!(calls.begins.load(Ordering::SeqCst), 2);
         assert!(!owner.finish_shutdown());
         assert_eq!(calls.finishes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn image_registration_requires_a_current_supported_host_and_unique_api() {
+        extern "C" fn callback(_: StbStringRef, _: *mut StbString, _: *mut c_void) -> i32 {
+            1
+        }
+        let owner = api("image");
+        let mut table = owner.build_vtable();
+        let register = |v, name| rpi_plugin_sdk::register_images_provider(v, name, callback);
+        assert_ne!(register(&table, "demo-images"), 0);
+        let _scope = enter_current_api(&owner);
+        let size = table.struct_size;
+        table.struct_size -= std::mem::size_of_val(&table.register_images_provider) as u32;
+        assert_ne!(register(&table, "demo-images"), 0);
+        table.struct_size = size;
+        for invalid in ["", "a b", "openrouter-images"] {
+            assert_ne!(register(&table, invalid), 0);
+        }
+        assert_eq!(register(&table, "demo-images"), 0);
+        assert_ne!(register(&table, "demo-images"), 0);
+        let registry = owner.take_registry().unwrap();
+        assert_eq!(
+            registry.registration_inventory().image_providers,
+            ["demo-images"]
+        );
     }
 
     #[test]

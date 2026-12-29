@@ -2427,7 +2427,7 @@ pub struct PluginApi {
     pub update_provider_catalog:
         Option<extern "C" fn(StbStringRef, StbStringRef, *mut c_void) -> i32>,
     /// Register a one-shot image-generation API provider keyed by API id (for
-    /// example `openrouter-images`). `api_style` is borrowed for this call and
+    /// example `package-images`). `api_style` is borrowed for this call and
     /// copied by the host; `request_fn` follows [`ImagesRequestFn`]. The first
     /// registration for an API id wins. Appended last to preserve all earlier
     /// ABI offsets; older hosts expose `None`.
@@ -2446,6 +2446,12 @@ unsafe impl Sync for PluginApi {}
 /// Register an image-generation API provider through the appended vtable slot.
 /// Returns 0 on success, -1 when the host predates the slot or rejects it.
 pub fn register_images_provider(api: &PluginApi, api_style: &str, request: ImagesRequestFn) -> i32 {
+    if (api.struct_size as usize)
+        < core::mem::offset_of!(PluginApi, register_images_provider)
+            + core::mem::size_of_val(&api.register_images_provider)
+    {
+        return -1;
+    }
     let Some(register) = api.register_images_provider else {
         return -1;
     };

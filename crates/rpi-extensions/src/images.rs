@@ -1,124 +1,97 @@
-//! Image-generation providers registered by plugins.
-//!
-//! Mirrors the one-shot `ProviderRequestFn` bridge: a plugin callback receives a
-//! JSON envelope and returns an `AssistantImages` JSON object. The host wraps it
-//! as an `rpi_ai::images::ImagesApiProvider` so `generate_images` can dispatch to
-//! the plugin API id.
-
-use std::sync::Arc;
-
+//! Explicit session-local dispatch for one-shot native image providers.
+use crate::{registry::RegisteredImagesProvider, ExtensionSession};
 use rpi_ai::images::{
-    AssistantImages, ImagesApi, ImagesApiProvider, ImagesContext, ImagesModel, ImagesOptions,
-    ImagesStopReason,
+    AssistantImages, ImagesContext, ImagesModel, ImagesOptions, ImagesStopReason,
 };
 use rpi_plugin_sdk::callbacks::OwnedString;
 use rpi_plugin_sdk::{StbString, StbStringRef};
-use tokio::runtime::Handle;
 
-use crate::loader::{ExtensionSession, PluginKeepalive};
-use crate::registry::{RegisteredImagesProvider, RegistrySnapshot};
-
-/// A plugin image-generation API wrapped for host dispatch.
-pub struct PluggableImagesProvider {
-    record: RegisteredImagesProvider,
-    snapshot: Arc<RegistrySnapshot>,
-    keepalive: Arc<PluginKeepalive>,
-    runtime: Handle,
-}
-
-impl PluggableImagesProvider {
-    /// Build one bridge per registered image API. The runtime handle must be
-    /// captured on the target runtime so the blocking plugin callback runs off
-    /// the async workers.
-    pub fn from_session(session: &ExtensionSession, runtime: Handle) -> Vec<Arc<Self>> {
-        let Some(snapshot) = session.snapshot_arc() else {
-            return Vec::new();
-        };
-        let keepalive = session.keepalive();
-        snapshot
-            .images_providers()
-            .iter()
-            .cloned()
-            .map(|record| {
-                Arc::new(Self {
-                    record,
-                    snapshot: Arc::clone(&snapshot),
-                    keepalive: Arc::clone(&keepalive),
-                    runtime: runtime.clone(),
-                })
-            })
-            .collect()
-    }
-
-    /// Publish every session image provider into the process image API registry.
-    /// A reload/new session replaces the same API id; stale snapshots reject
-    /// future calls instead of driving unloaded code.
-    pub fn register_all(session: &ExtensionSession, runtime: Handle) {
-        for provider in Self::from_session(session, runtime) {
-            let api = ImagesApi::from_id(&provider.record.api_style);
-            let generate = Arc::new(move |model, context, options| {
-                Box::pin(Arc::clone(&provider).generate(model, context, options))
-                    as std::pin::Pin<
-                        Box<dyn std::future::Future<Output = AssistantImages> + Send + 'static>,
-                    >
-            });
-            rpi_ai::images::register_images_api_provider(ImagesApiProvider { api, generate });
-        }
-    }
-
-    fn api(&self) -> ImagesApi {
-        ImagesApi::from_id(&self.record.api_style)
-    }
-
-    async fn generate(
-        self: Arc<Self>,
+impl ExtensionSession {
+    /// Invoke an image API explicitly selected by the caller in this session.
+    /// Only pass credentials intended for this plugin. Built-ins and other
+    /// sessions are never consulted, registered or replaced by this call.
+    pub async fn generate_plugin_images(
+        &self,
         model: ImagesModel,
         context: ImagesContext,
         options: ImagesOptions,
     ) -> AssistantImages {
-        if !self.snapshot.is_active() {
-            return error_images(
-                &model,
-                "extensions provider registry is stale (session swapped/reloaded)",
-            );
-        }
-        let request = serde_json::json!({
-            "model": model,
-            "context": context,
-            "options": options,
-        });
-        let request_json = match serde_json::to_string(&request) {
-            Ok(json) => json,
-            Err(error) => {
-                return error_images(&model, format!("serialize images request: {error}"))
-            }
+        let Some(snapshot) = self.snapshot_arc().filter(|s| s.is_active()) else {
+            return error_images(&model, "image provider unavailable");
         };
-        let record = self.record.clone();
-        let keepalive = Arc::clone(&self.keepalive);
-        let join = self.runtime.spawn_blocking(move || {
-            let _keepalive = keepalive;
-            run_images_request(&record, &request_json)
-        });
-        match join.await {
-            Ok(Ok(mut result)) => {
-                if result.api.as_str().is_empty() {
-                    result.api = self.api();
-                }
-                if result.provider.is_empty() {
-                    result.provider = model.provider.clone();
-                }
-                if result.model.is_empty() {
-                    result.model = model.id.clone();
-                }
+        let Some(record) = snapshot
+            .images_providers()
+            .iter()
+            .find(|p| p.api_style == model.api.as_str())
+            .cloned()
+        else {
+            return error_images(&model, "image provider not registered in this session");
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return error_images(&model, "image provider requires a Tokio runtime");
+        };
+        let timeout = std::time::Duration::from_millis(
+            options.timeout_ms.unwrap_or(120_000).clamp(1, 600_000),
+        );
+        let request = Request {
+            model: &model,
+            context: &context,
+            options: &options,
+        };
+        if rpi_ai::request_budget::json_bytes(&request)
+            > rpi_ai::request_budget::max_request_bytes()
+        {
+            return error_images(&model, "image request exceeds byte budget");
+        }
+        let Ok(request_json) = serde_json::to_string(&request) else {
+            return error_images(&model, "invalid image request");
+        };
+        // Keep the library and permit until native work actually returns, even
+        // if the caller times out or drops the future.
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+        let worker_snapshot = snapshot.clone();
+        let keepalive = self.keepalive();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let result = tokio::time::timeout_at(deadline, async move {
+            let permit = SLOTS
+                .acquire()
+                .await
+                .map_err(|_| "image callback capacity closed")?;
+            runtime
+                .spawn_blocking(move || {
+                    let _guard = (keepalive, permit);
+                    if !worker_snapshot.is_active() || tokio::time::Instant::now() >= deadline {
+                        return Err("image callback retired".to_string());
+                    }
+                    run_images_request(&record, &request_json)
+                })
+                .await
+                .map_err(|_| "image callback worker failed".to_string())?
+        })
+        .await;
+        if !snapshot.is_active() {
+            return error_images(&model, "image callback retired");
+        }
+        match result {
+            Ok(Ok(result))
+                if result.api == model.api
+                    && result.provider == model.provider
+                    && result.model == model.id =>
+            {
                 result
             }
+            Ok(Ok(_)) => error_images(&model, "image callback identity mismatch"),
             Ok(Err(error)) => error_images(&model, error),
-            Err(error) => error_images(
-                &model,
-                format!("plugin images provider task failed: {error}"),
-            ),
+            Err(_) => error_images(&model, "image callback timed out"),
         }
     }
+}
+
+#[derive(serde::Serialize)]
+struct Request<'a> {
+    model: &'a ImagesModel,
+    context: &'a ImagesContext,
+    options: &'a ImagesOptions,
 }
 
 fn error_images(model: &ImagesModel, message: impl Into<String>) -> AssistantImages {
@@ -147,6 +120,7 @@ fn run_images_request(
         let req = StbStringRef::from_str(request_json);
         let mut out = StbString::empty();
         let rc = (record.request_fn)(req, &mut out as *mut StbString, record.user_data);
+        let bytes = out.len;
         // SAFETY: the callback transfers its live output to the registered producer.
         let out = unsafe { OwnedString::from_raw(out, Some(record.plugin_free_string)) };
         if rc != 0 {
@@ -155,7 +129,13 @@ fn run_images_request(
                 record.api_style
             ));
         }
-        serde_json::from_str::<AssistantImages>(&out.as_str_lossy()).map_err(|error| {
+        if bytes > rpi_ai::request_budget::max_request_bytes() {
+            return Err("image result exceeds byte budget".into());
+        }
+        let std::borrow::Cow::Borrowed(text) = out.as_str_lossy() else {
+            return Err("invalid image response encoding".into());
+        };
+        serde_json::from_str::<AssistantImages>(text).map_err(|error| {
             format!(
                 "plugin images provider {} returned unparseable response: {error}",
                 record.api_style
@@ -174,7 +154,9 @@ fn run_images_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::ExtensionRegistry;
+    use crate::{registry::ExtensionRegistry, PluginKeepalive};
+    use rpi_ai::images::ImagesApi;
+    use std::sync::Arc;
 
     rpi_plugin_sdk::string_handler! {
         fn ok_images_request(req, out, _ud) {
@@ -254,5 +236,73 @@ mod tests {
         second.register_images_provider(record(failing_images_request));
         owner.absorb(second);
         assert_eq!(owner.snapshot().images_providers().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn identical_image_apis_are_local_to_each_session_and_retire_on_reload() {
+        fn session(f: rpi_plugin_sdk::ImagesRequestFn) -> ExtensionSession {
+            let mut registry = ExtensionRegistry::new();
+            registry.register_images_provider(record(f));
+            assert_eq!(
+                registry.registration_inventory().image_providers,
+                ["test-images"]
+            );
+            ExtensionSession::from_parts(
+                Arc::new(registry.snapshot()),
+                PluginKeepalive::empty(),
+                vec![],
+                None,
+            )
+        }
+        async fn call(session: &ExtensionSession) -> AssistantImages {
+            let mut model = ImagesModel::openrouter("img-1");
+            model.api = ImagesApi::Other("test-images".into());
+            model.provider = "pkg".into();
+            session
+                .generate_plugin_images(
+                    model,
+                    ImagesContext::text("test"),
+                    ImagesOptions::default(),
+                )
+                .await
+        }
+        let a = session(ok_images_request);
+        assert_eq!(call(&a).await.response_id.as_deref(), Some("resp-1"));
+        let b = session(failing_images_request);
+        assert!(call(&b)
+            .await
+            .error_message
+            .unwrap()
+            .contains("error code 7"));
+        assert_eq!(call(&a).await.response_id.as_deref(), Some("resp-1"));
+        assert!(
+            rpi_ai::images::get_images_api_provider(&ImagesApi::Other("test-images".into()))
+                .is_none()
+        );
+        assert!(rpi_ai::images::get_images_api_provider(&ImagesApi::OpenrouterImages).is_some());
+        a.snapshot()
+            .unwrap()
+            .active_flag()
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(call(&a)
+            .await
+            .error_message
+            .unwrap()
+            .contains("unavailable"));
+        assert!(call(&ExtensionSession::none())
+            .await
+            .error_message
+            .is_some());
+        assert!(call(&b)
+            .await
+            .error_message
+            .unwrap()
+            .contains("error code 7"));
+        b.begin_shutdown();
+        assert!(call(&b)
+            .await
+            .error_message
+            .unwrap()
+            .contains("unavailable"));
     }
 }

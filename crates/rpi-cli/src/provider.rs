@@ -209,11 +209,10 @@ fn factories_from_session(session: &rpi_extensions::ExtensionSession) -> Runtime
         for manifest in manifests_from_session(session) {
             factories.declare(declaration(&manifest));
         }
-        let runtime = tokio::runtime::Handle::current();
-        rpi_extensions::PluggableImagesProvider::register_all(session, runtime.clone());
-        for (provider, api) in
-            rpi_extensions::PluggableProvider::from_session_with_apis(session, runtime)
-        {
+        for (provider, api) in rpi_extensions::PluggableProvider::from_session_with_apis(
+            session,
+            tokio::runtime::Handle::current(),
+        ) {
             factories.register(provider, api);
         }
     }
