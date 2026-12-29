@@ -626,11 +626,11 @@ fn off_mapping(model: &Model) -> Option<&Option<String>> {
         .and_then(|map| map.get(&ThinkingLevel::Off))
 }
 
-fn off_string(model: &Model, default_none: bool) -> Option<&str> {
+fn off_string(model: &Model) -> Option<&str> {
     match off_mapping(model) {
         Some(None) => None,
         Some(Some(value)) => Some(value.as_str()),
-        None => default_none.then_some("none"),
+        None => Some("none"),
     }
 }
 
@@ -720,139 +720,78 @@ fn apply_thinking_format(
     let effort = openai_effort(model, level);
     let enabled = model.reasoning && level != ThinkingLevel::Off;
     let budget = thinking_budget_for_request(model, opts, level, max_tokens);
+    use OpenaiThinkingFormat::*;
+    // Only the declared protocol shape controls the outgoing fields. No
+    // provider ID, credential or endpoint selects hidden defaults here.
+    if !model.reasoning && !matches!(format, Deepseek | TypedSwitch) {
+        return;
+    }
     match format {
-        OpenaiThinkingFormat::Deepseek | OpenaiThinkingFormat::AntLing => {
-            // Explicit DeepSeek-style routes also disable the endpoint default
-            // thinking switch when the catalog marks a model non-reasoning.
+        Deepseek | TypedSwitch | PreserveTypedSwitch => {
             let can_disable = model.supported_thinking_levels.is_some()
                 || !matches!(off_mapping(model), Some(None));
-            if enabled || can_disable {
+            if enabled && format == PreserveTypedSwitch {
                 body.insert(
                     "thinking".into(),
-                    json!({ "type": if enabled { "enabled" } else { "disabled" } }),
+                    json!({"type":"enabled", "clear_thinking":false}),
                 );
-            }
-            if enabled && supports_reasoning_effort(model) {
-                if let Some(effort) = &effort {
-                    body.insert("reasoning_effort".into(), Value::String(effort.clone()));
-                }
-            }
-        }
-        OpenaiThinkingFormat::Zai => {
-            if model.reasoning {
+            } else if enabled || can_disable || format == PreserveTypedSwitch {
                 body.insert(
                     "thinking".into(),
-                    if enabled {
-                        json!({ "type": "enabled", "clear_thinking": false })
-                    } else {
-                        json!({ "type": "disabled" })
-                    },
-                );
-                if enabled && supports_reasoning_effort(model) {
-                    if let Some(effort) = &effort {
-                        body.insert("reasoning_effort".into(), Value::String(effort.clone()));
-                    }
-                }
-            }
-        }
-        OpenaiThinkingFormat::Qwen => {
-            if model.reasoning {
-                body.insert("enable_thinking".into(), Value::Bool(enabled));
-                if enabled && supports_reasoning_effort(model) {
-                    if let Some(effort) = &effort {
-                        body.insert("reasoning_effort".into(), Value::String(effort.clone()));
-                    }
-                }
-            }
-        }
-        OpenaiThinkingFormat::QwenChatTemplate => {
-            if model.reasoning {
-                body.insert(
-                    "chat_template_kwargs".into(),
-                    json!({ "enable_thinking": enabled, "preserve_thinking": true }),
+                    json!({"type":if enabled {"enabled"} else {"disabled"}}),
                 );
             }
         }
-        OpenaiThinkingFormat::ChatTemplate => {
-            if model.reasoning {
-                if let Some(values) = compat.and_then(|compat| compat.chat_template_kwargs.as_ref())
-                {
-                    if let Some(resolved) = resolve_chat_template_values(
-                        model,
-                        level,
-                        effort.as_deref(),
-                        budget,
-                        values,
-                    ) {
-                        body.insert("chat_template_kwargs".into(), resolved);
-                    }
+        EnableThinking => {
+            body.insert("enable_thinking".into(), Value::Bool(enabled));
+        }
+        PreserveTemplate => {
+            body.insert(
+                "chat_template_kwargs".into(),
+                json!({"enable_thinking":enabled,"preserve_thinking":true}),
+            );
+        }
+        ChatTemplate | TemplateArgs => {
+            let (key, values) = if format == ChatTemplate {
+                (
+                    "chat_template_kwargs",
+                    compat.and_then(|c| c.chat_template_kwargs.as_ref()),
+                )
+            } else {
+                (
+                    "chat_template_args",
+                    compat.and_then(|c| c.chat_template_args.as_ref()),
+                )
+            };
+            if let Some(fields) = values.and_then(|v| {
+                resolve_chat_template_values(model, level, effort.as_deref(), budget, v)
+            }) {
+                body.insert(key.into(), fields);
+            }
+        }
+        NestedSwitch => {
+            body.insert("reasoning".into(), json!({"enabled":enabled}));
+        }
+        NestedEffort | StringThinking => {
+            if let Some(value) = effort.as_deref().or_else(|| off_string(model)) {
+                if format == NestedEffort {
+                    body.insert("reasoning".into(), json!({"effort":value}));
+                } else {
+                    body.insert("thinking".into(), json!(value));
                 }
             }
         }
-        OpenaiThinkingFormat::Baseten => {
-            if model.reasoning {
-                if let Some(values) = compat.and_then(|compat| compat.chat_template_args.as_ref()) {
-                    if let Some(resolved) = resolve_chat_template_values(
-                        model,
-                        level,
-                        effort.as_deref(),
-                        budget,
-                        values,
-                    ) {
-                        body.insert("chat_template_args".into(), resolved);
-                    }
-                }
-                if supports_reasoning_effort(model) {
-                    let mapped = if enabled {
-                        effort.clone()
-                    } else {
-                        match off_mapping(model) {
-                            Some(Some(value)) => Some(value.clone()),
-                            _ => None,
-                        }
-                    };
-                    if let Some(effort) = mapped {
-                        body.insert("reasoning_effort".into(), Value::String(effort));
-                    }
-                }
-            }
-        }
-        OpenaiThinkingFormat::Openrouter => {
-            if model.reasoning {
-                if let Some(effort) = &effort {
-                    body.insert("reasoning".into(), json!({ "effort": effort }));
-                } else if let Some(value) = off_string(model, true) {
-                    body.insert("reasoning".into(), json!({ "effort": value }));
-                }
-            }
-        }
-        OpenaiThinkingFormat::Together => {
-            if model.reasoning {
-                body.insert("reasoning".into(), json!({ "enabled": enabled }));
-                if enabled && supports_reasoning_effort(model) {
-                    if let Some(effort) = &effort {
-                        body.insert("reasoning_effort".into(), Value::String(effort.clone()));
-                    }
-                }
-            }
-        }
-        OpenaiThinkingFormat::StringThinking => {
-            if model.reasoning {
-                if let Some(effort) = &effort {
-                    body.insert("thinking".into(), Value::String(effort.clone()));
-                } else if let Some(value) = off_string(model, true) {
-                    body.insert("thinking".into(), Value::String(value.to_owned()));
-                }
-            }
-        }
-        OpenaiThinkingFormat::Openai => {
-            if model.reasoning && supports_reasoning_effort(model) {
-                if let Some(effort) = &effort {
-                    body.insert("reasoning_effort".into(), Value::String(effort.clone()));
-                } else if let Some(Some(value)) = off_mapping(model) {
-                    body.insert("reasoning_effort".into(), Value::String(value.clone()));
-                }
-            }
+        Openai => {}
+    }
+    if supports_reasoning_effort(model) {
+        let separate = match format {
+            Openai | TemplateArgs if !enabled => off_mapping(model).and_then(Option::as_deref),
+            ChatTemplate | PreserveTemplate | NestedEffort | StringThinking => None,
+            _ if enabled => effort.as_deref(),
+            _ => None,
+        };
+        if let Some(value) = separate {
+            body.insert("reasoning_effort".into(), json!(value));
         }
     }
     if let Some(compat) = compat {
@@ -2097,7 +2036,7 @@ mod tests {
     }
 
     #[test]
-    fn thinking_formats_shape_provider_specific_request_fields() {
+    fn declared_thinking_formats_shape_openai_compatible_requests() {
         let options = SimpleStreamOptions {
             reasoning: Some(ThinkingLevel::High),
             ..Default::default()

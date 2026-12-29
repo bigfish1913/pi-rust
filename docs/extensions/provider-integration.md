@@ -110,10 +110,19 @@ serde_json::json!({
   校验，但不会让宿主支持尚未实现的会话中途工具/系统消息更新。
 - provider 声明与内置目录按 `(provider, api, model id)` 去重：声明项替换内置项，用户
   `models.json` 最后覆盖声明项。
-- 图片生成 provider 通过追加槽位 `register_images_provider` 按 API id 注册一次性回调：
-  宿主发送 `{"model", "context", "options"}` JSON，插件返回 `AssistantImages` JSON；同一 API
-  id 首次注册生效，旧宿主槽位为 `None`。宿主会话加载/重载时会把注册项发布到进程图片 API
-  注册表，过期快照调用返回错误结果而不会驱动已卸载代码。
+- `apiKeyEnv` 数组允许 1–32 个环境变量名。注册快照仅保存名称，`provider_env_names` 按声明顺序返回候选项。原有 `ProviderManifest` 和 `ProviderDeclaration` 的 `api_key_env` 仍为 `Option<String>`。CLI 构建目录时选用第一个非空值对应的名称，已存储凭据和用户配置仍优先。
+- 采样配置只接受数值型的 `temperature`、`top_p`、`min_p`、`frequency_penalty`、`presence_penalty`、`top_k`、`seed` 和 `repetition_penalty`。无效的覆盖项会被忽略，不能改变模型、消息、工具、流式或存储设置。字节上限同时适用于摘要、原生插件请求封装和最终 HTTP 请求体。
+- `register_images_provider` 只在当前会话注册一次性回调。旧宿主缺少该槽位时返回 `-1`。宿主通过当前 `ExtensionSession::generate_plugin_images` 显式调用，传入该插件专用的 `model`、`context`、`options`。进程级 `generate_images` 仍使用原有注册表。会话内同名首次注册有效，内置 `openrouter-images` 保留给宿主。旧会话、超时或身份不匹配的返回值均产生错误。进程内的原生回调超时后仍可能执行，库与并发许可会保留到回调退出。
+
+### Model metadata and session-scoped image calls
+
+Declarations and `models.json` preserve `inputLimits`, `rank`, `label`, `promptCache`, `samplingParams` and `samplingParamsByThinkingLevel`. The default type is `chat`. Image and classifier entries stay out of the chat catalog. A declaration replaces the matching built-in `(provider, api, model id)` and user chat configuration wins last. Explicit `thinkingFormat` metadata selects an OpenAI-compatible JSON shape. Catalogs, login and provider-specific policy remain in the provider package. Mid-conversation flags describe capabilities only.
+
+`apiKeyEnv` accepts a single name or 1–32 ordered names. The registry keeps names only. `provider_env_names` exposes the list and the existing Rust fields remain `Option<String>`. The CLI selects the first nonblank environment value by name when building its catalog. Stored credentials and configured keys retain precedence.
+
+Only validated numeric `temperature`, `top_p`, `min_p`, `frequency_penalty`, `presence_penalty`, `top_k`, `seed` and `repetition_penalty` values reach the built-in OpenAI transports. Invalid overrides are ignored. Sampling cannot replace the model, conversation, tools, streaming or storage policy. The smaller of `inputLimits.maxRequestBytes` and the global budget applies to summaries, native chat envelopes and final HTTP bodies.
+
+`register_images_provider` registers a one-shot callback for the current session. Older hosts without the slot return `-1`. The host explicitly calls `ExtensionSession::generate_plugin_images` with `model`, `context` and `options` intended for that plugin. The global `generate_images` registry stays independent. The first registration wins within a session. The host reserves `openrouter-images`. Retired sessions, timeouts and mismatched results return errors. Native work can outlive a timeout, so the worker retains the library and its permit until it returns.
 
 `--list-models` 展示完整目录，不要求凭据；`--no-extensions` 同时禁用扩展实现和声明。
 `/provider` 展示完整目录与认证状态，选择或 `/provider <id>` 会即时切换当前会话并保存默认值。

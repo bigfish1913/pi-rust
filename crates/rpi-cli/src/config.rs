@@ -2154,7 +2154,7 @@ mod tests {
         };
         assert_eq!(
             compat.thinking_format,
-            Some(rpi_ai::model::OpenaiThinkingFormat::QwenChatTemplate)
+            Some(rpi_ai::model::OpenaiThinkingFormat::PreserveTemplate)
         );
         assert_eq!(compat.vllm_priority, Some(1));
     }

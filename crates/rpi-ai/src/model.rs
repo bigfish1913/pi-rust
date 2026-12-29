@@ -228,23 +228,40 @@ pub struct OpenaiCompletionsCompat {
     pub vllm_priority: Option<i64>,
 }
 
-/// Supported thinking request formats for OpenAI-compatible endpoints.
+/// Explicit wire formats for OpenAI-compatible requests. Upstream catalog
+/// labels select a JSON shape, independent of provider identity or endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OpenaiThinkingFormat {
-    AntLing,
-    Baseten,
+    /// A typed thinking switch with a separate effort field.
+    #[serde(rename = "ant-ling")]
+    TypedSwitch,
+    /// Resolve the declared `chat_template_args` fields.
+    #[serde(rename = "baseten")]
+    TemplateArgs,
+    /// Resolve the declared `chat_template_kwargs` fields.
     ChatTemplate,
-    /// Send `thinking: { type: "enabled" | "disabled" }`.
+    /// Existing typed thinking switch for older callers.
     Deepseek,
     /// Send `reasoning_effort` when supported.
     Openai,
-    Openrouter,
-    Qwen,
-    QwenChatTemplate,
+    /// Put the requested effort under `reasoning.effort`.
+    #[serde(rename = "openrouter")]
+    NestedEffort,
+    /// Send a top-level `enable_thinking` boolean.
+    #[serde(rename = "qwen")]
+    EnableThinking,
+    /// Send `enable_thinking` and `preserve_thinking` as template kwargs.
+    #[serde(rename = "qwen-chat-template")]
+    PreserveTemplate,
+    /// Send the effort as a `thinking` string.
     StringThinking,
-    Together,
-    Zai,
+    /// Put a boolean under `reasoning.enabled`.
+    #[serde(rename = "together")]
+    NestedSwitch,
+    /// Keep prior thinking when the typed thinking switch is enabled.
+    #[serde(rename = "zai")]
+    PreserveTypedSwitch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -755,7 +772,7 @@ mod tests {
         };
         assert_eq!(
             compat.thinking_format,
-            Some(OpenaiThinkingFormat::QwenChatTemplate)
+            Some(OpenaiThinkingFormat::PreserveTemplate)
         );
         assert_eq!(compat.vllm_priority, Some(3));
         assert_eq!(

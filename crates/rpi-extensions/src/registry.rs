@@ -2102,7 +2102,7 @@ mod provider_manifest_tests {
         };
         assert_eq!(
             compat.thinking_format,
-            Some(rpi_ai::model::OpenaiThinkingFormat::QwenChatTemplate)
+            Some(rpi_ai::model::OpenaiThinkingFormat::PreserveTemplate)
         );
         assert_eq!(compat.supports_openai_grammar_tools, Some(true));
         assert_eq!(compat.zai_tool_stream, Some(true));
