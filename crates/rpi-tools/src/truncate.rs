@@ -120,8 +120,8 @@ pub fn format_size(bytes: usize) -> String {
 pub fn truncate_head(content: &str, options: TruncationOptions) -> TruncationResult {
     let (max_lines, max_bytes) = options.resolve();
     let total_bytes = content.len();
-    let lines = split_lines_for_counting(content);
-    let total_lines = lines.len();
+    let total_lines = content.matches('\n').count()
+        + usize::from(!content.is_empty() && !content.ends_with('\n'));
 
     if total_lines <= max_lines && total_bytes <= max_bytes {
         return TruncationResult::not_truncated(
@@ -132,60 +132,39 @@ pub fn truncate_head(content: &str, options: TruncationOptions) -> TruncationRes
         );
     }
 
-    // First-line check: a single oversized first line yields empty output.
-    let first_line_bytes = lines.first().map(|l| l.len()).unwrap_or(0);
-    if first_line_bytes > max_bytes {
-        return TruncationResult {
-            content: String::new(),
-            truncated: true,
-            truncated_by: Some(TruncationLimit::Bytes),
-            total_lines,
-            total_bytes,
-            output_lines: 0,
-            output_bytes: 0,
-            last_line_partial: false,
-            first_line_exceeds_limit: true,
-            max_lines,
-            max_bytes,
-        };
-    }
-
-    let mut output_lines_arr: Vec<&str> = Vec::new();
-    let mut output_bytes_count = 0usize;
-    let mut truncated_by: Option<TruncationLimit> = None;
-
-    let upper = std::cmp::min(lines.len(), max_lines);
-    for i in 0..upper {
-        // +1 byte for the '\n' separator join("\n") will insert before this
-        // line; the first line has no preceding separator.
-        let line_bytes = lines[i].len() + if i > 0 { 1 } else { 0 };
-        if output_bytes_count + line_bytes > max_bytes {
-            truncated_by = Some(TruncationLimit::Bytes);
+    // Complete lines form a contiguous prefix. Keep offsets only, even when
+    // there are millions of lines beyond the requested preview.
+    let mut output_lines = 0;
+    let mut output_bytes = 0;
+    let mut first_line_exceeds_limit = false;
+    for line in content.split_terminator('\n') {
+        let line_bytes = line.len() + usize::from(output_lines != 0);
+        if output_bytes + line_bytes > max_bytes {
+            first_line_exceeds_limit = output_lines == 0;
             break;
         }
-        output_lines_arr.push(lines[i]);
-        output_bytes_count += line_bytes;
+        if output_lines == max_lines {
+            break;
+        }
+        output_bytes += line_bytes;
+        output_lines += 1;
     }
-
-    // Post-loop correction: if the line limit was the binding constraint (we
-    // stopped because `i` reached `max_lines`, not because of bytes), force
-    // `lines`.
-    if output_lines_arr.len() >= max_lines && output_bytes_count <= max_bytes {
-        truncated_by = Some(TruncationLimit::Lines);
-    }
-
-    let output_content = output_lines_arr.join("\n");
-    let final_output_bytes = output_content.len();
+    let truncated_by =
+        if total_lines > max_lines && output_lines == max_lines && !first_line_exceeds_limit {
+            TruncationLimit::Lines
+        } else {
+            TruncationLimit::Bytes
+        };
     TruncationResult {
-        content: output_content,
+        content: content[..output_bytes].to_owned(),
         truncated: true,
-        truncated_by,
+        truncated_by: Some(truncated_by),
         total_lines,
         total_bytes,
-        output_lines: output_lines_arr.len(),
-        output_bytes: final_output_bytes,
+        output_lines,
+        output_bytes,
         last_line_partial: false,
-        first_line_exceeds_limit: false,
+        first_line_exceeds_limit,
         max_lines,
         max_bytes,
     }
@@ -325,6 +304,21 @@ mod tests {
         assert_eq!(format_size(1024), "(1.0)KB");
         assert_eq!(format_size(1536), "(1.5)KB");
         assert_eq!(format_size(1024 * 1024), "(1.0)MB");
+    }
+
+    #[test]
+    fn head_reports_byte_limit_when_only_the_terminator_overflows() {
+        for max_lines in [1, 2] {
+            let result = truncate_head(
+                "猫\n",
+                TruncationOptions {
+                    max_lines: Some(max_lines),
+                    max_bytes: Some(3),
+                },
+            );
+            assert_eq!(result.content, "猫");
+            assert_eq!(result.truncated_by, Some(TruncationLimit::Bytes));
+        }
     }
 
     #[test]
