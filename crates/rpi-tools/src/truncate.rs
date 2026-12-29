@@ -270,17 +270,15 @@ pub struct TruncateLineOutput {
 /// `"... [truncated]"`. The JS count is UTF-16 code units, whereas this
 /// implementation counts scalar values.
 pub fn truncate_line(line: &str, max_chars: usize) -> TruncateLineOutput {
-    let chars: Vec<char> = line.chars().collect();
-    if chars.len() <= max_chars {
-        return TruncateLineOutput {
-            text: line.to_string(),
+    match line.char_indices().nth(max_chars) {
+        Some((end, _)) => TruncateLineOutput {
+            text: format!("{}... [truncated]", &line[..end]),
+            was_truncated: true,
+        },
+        None => TruncateLineOutput {
+            text: line.to_owned(),
             was_truncated: false,
-        };
-    }
-    let head: String = chars.iter().take(max_chars).collect();
-    TruncateLineOutput {
-        text: format!("{}... [truncated]", head),
-        was_truncated: true,
+        },
     }
 }
 
@@ -430,6 +428,9 @@ mod tests {
 
     #[test]
     fn truncate_line_appends_marker_only_when_exceeding_limit() {
+        assert_eq!(truncate_line("猫🌍é", 2).text, "猫🌍... [truncated]");
+        assert_eq!(truncate_line("猫", 0).text, "... [truncated]");
+        assert!(!truncate_line("猫", usize::MAX).was_truncated);
         let out = truncate_line("hello", 4);
         assert!(out.was_truncated);
         assert_eq!(out.text, "hell... [truncated]");
