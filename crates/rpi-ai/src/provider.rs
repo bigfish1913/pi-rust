@@ -258,7 +258,6 @@ mod tests {
             "test",
             "https://example.invalid/?q=fixture-private-url",
         );
-        let mut image = crate::images::ImagesModel::openrouter("image");
         let patch = super::SimpleStreamOptionsPatch {
             headers: Some(
                 [
@@ -277,11 +276,20 @@ mod tests {
             "fixture-private-key"
         );
         model.headers = options.headers.clone();
-        image.headers = options.headers.clone();
-        for value in [&model as &dyn std::fmt::Debug, &image, &patch, &options] {
+        for value in [&model as &dyn std::fmt::Debug, &patch, &options] {
             assert!(!format!("{value:?}").contains("fixture-private"));
             assert!(!format!("{value:#?}").contains("fixture-private"));
         }
+    }
+
+    #[cfg(feature = "providers")]
+    #[test]
+    fn charter_debug_omits_private_image_model_values() {
+        let mut image = crate::images::ImagesModel::openrouter("image");
+        image.headers = Some([("X-Custom".into(), "fixture-private-header".into())].into());
+        image.base_url = "https://example.invalid/?q=fixture-private-url".into();
+        assert!(!format!("{image:?}").contains("fixture-private"));
+        assert!(!format!("{image:#?}").contains("fixture-private"));
     }
 
     #[test]

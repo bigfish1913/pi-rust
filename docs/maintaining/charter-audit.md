@@ -18,9 +18,9 @@ Derived `Debug` output exposed private fields in credentials, provider configura
 
 The old migration could count failed moves as successful. Creating `agent/` too early also prevented retries. The CLI checks source files, stages the complete layout in a sibling directory, publishes it together and checks contents before removing old files. Normal startup and `auth` stop on migration errors before resource leases can create a directory. A cleanup error after publication requires inspecting both locations. Existing agent homes and explicitly configured homes are still skipped. Model snapshots use unique names and private writes. A backup error stops the rewrite.
 
-回归入口为 `config::tests` 和 `agent_dir_home`。在临时主目录中验证非法来源、重试、旧文件保留、权限和重复启动。未提供跨进程写入事务，迁移期间应避免其他进程同时编辑旧配置。
+回归入口为 `config::tests` 和 `agent_dir_home`。在临时主目录中验证非法来源、重试、旧文件保留、权限和重复启动。清理时先把旧路径原子移到私有目录，再核对内容。新写入原路径的替代文件不会被删除。核对失败时，优先恢复原路径，若已有其他写入则保留报错所示路径。迁移期间仍应避免通过已打开的文件描述符原地写入。
 
-Use `config::tests` and `agent_dir_home` to check invalid sources, retry, original retention, permissions and repeated startup in a temporary home. Migration does not coordinate concurrent writers. Avoid editing legacy files from another process during migration.
+Use `config::tests` and `agent_dir_home` to check invalid sources, retry, original retention, permissions and repeated startup in a temporary home. Cleanup moves each source into a private directory before verification. New replacements at the original path survive. On mismatch the host restores the original name when available, otherwise it retains the file at the reported path. Avoid in-place writes through open file descriptors during migration.
 
 ### SIM-01, DIP-01, DEP-01, QA-03
 

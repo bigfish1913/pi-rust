@@ -14,7 +14,7 @@
 
 ## 环境准备
 
-- 使用 Rust **1.88 或更新版本**。除了稳定工具链，CI 还会在 Linux 和 Windows 上使用 1.88.0 检查工作区目标和扩展的全部功能。开发工具链默认不固定版本。
+- 使用 Rust **1.101 或更新版本**。除了稳定工具链，CI 还会在 Linux 和 Windows 上使用 1.101.0 检查工作区目标和扩展的全部功能。开发工具链默认不固定版本。
 - `rusqlite` 的 `bundled` 功能需要 C 工具链。Windows 还需要 MSVC 链接器。
 - 可选安装 [`task`](https://taskfile.dev/) 来执行 `Taskfile.yml` 中的发布或部署任务。普通构建不需要它。
 
@@ -29,15 +29,15 @@ cargo test  --workspace --locked
 
 [回归测试指南](docs/maintaining/testing.md) 列出测试场景、对应命令、CI 覆盖范围和可选检查，包括会话与崩溃恢复、资源预算和大历史记录冷启动。不要将生成的测试报告、测量结果和协议日志提交到 Git。CI 使用受控的合成数据和诊断文件允许列表，禁止使用真实用户历史或凭据。
 
-可能影响最低支持版本的改动需要检查 Rust 1.88.0。
+可能影响最低支持版本的改动需要检查 Rust 1.101.0。
 
 ```bash
-rustup toolchain install 1.88.0 --profile minimal
-cargo +1.88.0 check --workspace --all-targets --locked
-cargo +1.88.0 check -p rpi-extensions --all-features --tests --locked
+rustup toolchain install 1.101.0 --profile minimal
+cargo +1.101.0 check --workspace --all-targets --locked
+cargo +1.101.0 check -p rpi-extensions --all-features --tests --locked
 ```
 
-最低版本与当前锁定的 `image`、`time` 和 ICU 等依赖相匹配，也支持更新的稳定工具链。
+Rust 1.101 支持在发布构建中使用 `trim-paths = "object"`，减少本地构建路径泄露。Resolver 3 优先选择兼容最低 Rust 版本的依赖。所有 crate 和示例（包括插件 SDK）沿用 Edition 2021。使用预编译二进制无需安装 Rust。
 
 发起 PR 前运行 CI 要求的检查。
 

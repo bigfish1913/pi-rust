@@ -430,22 +430,69 @@ fn migrate_legacy_layout_in(root: &Path, agent: &Path) -> Result<usize, ConfigEr
     std::fs::rename(staging.path(), agent).map_err(write_error)?;
     let _ = staging.keep();
 
-    // Never remove a legacy file whose contents changed while staging.
+    // Claim each old pathname before comparing. A writer that publishes a
+    // replacement after the rename owns the original name and keeps its data.
     for (leaf, path) in &files {
-        if read(path)? != read(&agent.join(leaf))? {
-            return Err(ConfigError::Write {
-                path: path.clone(),
-                source: std::io::Error::other(
-                    "legacy config changed during migration, original retained",
-                ),
-            });
-        }
-        std::fs::remove_file(path).map_err(|source| ConfigError::Write {
-            path: path.clone(),
-            source,
-        })?;
+        retire_legacy_file(root, path, &agent.join(leaf), || {})?;
     }
     Ok(files.len())
+}
+
+fn retire_legacy_file(
+    root: &Path,
+    source: &Path,
+    published: &Path,
+    after_claim: impl FnOnce(),
+) -> Result<(), ConfigError> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".legacy-config-");
+    #[cfg(unix)]
+    builder.permissions(std::fs::Permissions::from_mode(0o700));
+    let dir = builder.tempdir_in(root).map_err(|e| ConfigError::Write {
+        path: root.to_owned(),
+        source: e,
+    })?;
+    let claimed = dir
+        .path()
+        .join(source.file_name().expect("legacy filename"));
+    std::fs::rename(source, &claimed).map_err(|e| ConfigError::Write {
+        path: source.to_owned(),
+        source: e,
+    })?;
+    // Never let TempDir cleanup erase a changed or unreadable original.
+    let saved = dir.keep();
+    after_claim();
+    let compare = || -> std::io::Result<bool> {
+        Ok(std::fs::symlink_metadata(&claimed)?.is_file()
+            && std::fs::read(&claimed)? == std::fs::read(published)?)
+    };
+    if !matches!(compare(), Ok(true)) {
+        // Restore the old name only if no writer has reclaimed it. Otherwise
+        // leave the original in the private recovery directory.
+        let retained = if std::fs::symlink_metadata(&claimed).is_ok_and(|m| m.is_file())
+            && std::fs::hard_link(&claimed, source).is_ok()
+        {
+            let _ = std::fs::remove_file(&claimed);
+            let _ = std::fs::remove_dir(&saved);
+            source.to_owned()
+        } else {
+            claimed
+        };
+        return Err(ConfigError::Write {
+            path: retained,
+            source: std::io::Error::other(
+                "legacy config changed or became unreadable during migration, original retained",
+            ),
+        });
+    }
+    std::fs::remove_file(&claimed).map_err(|source| ConfigError::Write {
+        path: claimed,
+        source,
+    })?;
+    std::fs::remove_dir(&saved).map_err(|source| ConfigError::Write {
+        path: saved,
+        source,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2334,6 +2381,33 @@ mod tests {
         assert!(agent.join("models.json").exists());
         assert!(agent.join(".setup_done").exists());
         assert!(!root.join("auth.json").exists());
+    }
+
+    #[test]
+    fn legacy_cleanup_never_deletes_a_concurrent_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let source = root.join("models.json");
+        let published = root.join("published");
+        std::fs::write(&published, "original").unwrap();
+        std::fs::write(&source, "original").unwrap();
+        retire_legacy_file(root, &source, &published, || {
+            std::fs::write(&source, "newer").unwrap();
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "newer");
+        assert!(retire_legacy_file(root, &source, &published, || {}).is_err());
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "newer");
+        let error = retire_legacy_file(root, &source, &published, || {
+            std::fs::write(&source, "newest").unwrap();
+        })
+        .unwrap_err();
+        let ConfigError::Write { path, .. } = error else {
+            panic!("missing recovery path")
+        };
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "newer");
+        assert_eq!(std::fs::read_to_string(source).unwrap(), "newest");
+        assert_eq!(std::fs::read_to_string(published).unwrap(), "original");
     }
 
     #[test]
