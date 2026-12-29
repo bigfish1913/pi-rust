@@ -53,20 +53,9 @@ impl<T> ToolHandles<T> {
 
     /// Share the cancellation flag with a worker started by the plugin.
     pub fn insert_with_cancel(&self, state: T, cancelled: Arc<AtomicBool>) -> StepHandle {
-        // Use a CAS loop to retain MSRV compatibility without deprecated fetch_update.
-        let mut token = NEXT_HANDLE.load(Ordering::Relaxed);
-        loop {
-            let next = token.checked_add(1).expect("tool handle tokens exhausted");
-            match NEXT_HANDLE.compare_exchange_weak(
-                token,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(current) => token = current,
-            }
-        }
+        let token = NEXT_HANDLE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("tool handle tokens exhausted");
         let entry = Arc::new(ToolState {
             state: Mutex::new(state),
             cancelled,

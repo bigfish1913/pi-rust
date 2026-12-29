@@ -30,7 +30,8 @@ No callback can synthesize a successful tool search, select a different tool,
 or skip approval by returning `handled`. Recorded provider tool calls do not
 execute again. Direct RPC calls and nested tool programs use the same checks.
 
-The chain has a ten-second deadline, a 4 MiB serialized input limit per step,
+The ten-second chain deadline includes waiting for one of 32 process-wide worker slots.
+Queued callbacks can be cancelled. The chain has a 4 MiB serialized input limit per step,
 and a 256 KiB output limit. Failed, invalid, unsupported, stale and timed-out
 responses fail closed. Cancellation stops waiting and prevents further steps.
 In-process native code can keep running after cancellation. The host keeps its
