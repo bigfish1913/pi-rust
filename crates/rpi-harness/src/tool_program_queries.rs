@@ -375,9 +375,7 @@ async fn cursor(
             if entry.seq() <= begin.seq() {
                 return Err(invalid("phase cursor precedes begin"));
             }
-            native_id(entry.id(), "tpphase-")?;
-            let phase: Phase = parse(&entry, PHASE_CUSTOM_TYPE)?;
-            phase_shape(&phase)?;
+            parse_phase(&entry)?;
         } else {
             begin_authority(s, &c.leaf_id, &entry).await?;
         }
@@ -536,10 +534,19 @@ fn phase_shape(p: &Phase) -> SessionResult<()> {
     }
     Ok(())
 }
-async fn phase_authority(s: &Session, entry: &Entry, begin_entry: &Entry) -> SessionResult<Phase> {
+// Even a different child's phase may become the continuation cursor.
+fn parse_phase(entry: &Entry) -> SessionResult<Phase> {
     native_id(entry.id(), "tpphase-")?;
     let p: Phase = parse(entry, PHASE_CUSTOM_TYPE)?;
     phase_shape(&p)?;
+    Ok(p)
+}
+async fn phase_authority(
+    s: &Session,
+    entry: &Entry,
+    begin_entry: &Entry,
+    p: &Phase,
+) -> SessionResult<()> {
     if p.child_id != begin_entry.id() || entry.seq() <= begin_entry.seq() {
         return Err(invalid("phase does not follow selected begin"));
     }
@@ -552,7 +559,7 @@ async fn phase_authority(s: &Session, entry: &Entry, begin_entry: &Entry) -> Ses
         }
         ancestor(s, &d.descriptor_id, begin_entry.id()).await?;
     }
-    Ok(p)
+    Ok(())
 }
 fn summary(e: &Entry, (b, verification): (Begin, ChildOriginVerification)) -> ChildSummary {
     ChildSummary {
@@ -765,11 +772,10 @@ pub async fn read_child_phase_page(
     };
     let mut last_index = None;
     for (i, e) in entries.drain(..).enumerate() {
-        let p: Phase = parse(&e, PHASE_CUSTOM_TYPE)?;
-        phase_shape(&p)?;
+        let p = parse_phase(&e)?;
         let previous = page.clone();
         if p.child_id == query.child_id {
-            let p = phase_authority(&s, &e, &begin_entry).await?;
+            phase_authority(&s, &e, &begin_entry, &p).await?;
             if last_index.is_some_and(|last| match query.direction {
                 Direction::OldestFirst => p.index <= last,
                 Direction::NewestFirst => p.index >= last,
@@ -855,7 +861,8 @@ pub async fn read_child_body_page(
     let begin_entry = exact(&s, leaf, &query.child_id, Some(BEGIN_CUSTOM_TYPE)).await?;
     begin_authority(&s, leaf, &begin_entry).await?;
     let phase_entry = exact(&s, leaf, &query.phase_entry_id, Some(PHASE_CUSTOM_TYPE)).await?;
-    let phase = phase_authority(&s, &phase_entry, &begin_entry).await?;
+    let phase = parse_phase(&phase_entry)?;
+    phase_authority(&s, &phase_entry, &begin_entry, &phase).await?;
     let descriptor = phase
         .descriptor
         .ok_or_else(|| invalid("closed phase has no body"))?;
@@ -1298,6 +1305,19 @@ mod tests {
         one.cursor = p.next_cursor;
         assert!(read_child_page(&s, "main", &one).await.is_err());
         drop(a);
+    }
+
+    #[tokio::test]
+    async fn unrelated_phase_cannot_supply_an_unusable_cursor_id() {
+        let s = memory();
+        let j = setup(&s).await;
+        let a = begin(&j, "a", "root-call", json!({})).await;
+        let other = format!("tpchild-{}", Uuid::new_v4());
+        raw(&s,"wrong-prefix".into(),PHASE_CUSTOM_TYPE,
+            json!({"version":1,"childId":other,"index":1,"phase":"closed","failed":false,"interrupted":false})).await;
+        assert!(read_child_phase_page(&s, "main", &pq(a.id()))
+            .await
+            .is_err());
     }
 
     #[tokio::test]
