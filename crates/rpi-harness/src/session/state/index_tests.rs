@@ -433,7 +433,8 @@ fn newest_page_limits_candidates_only_after_metadata_filters() {
     for mutation in mutations() {
         state.apply_mutation(mutation).unwrap();
     }
-    let branch = Some((&BranchBounds::default(), "c"));
+    let bounds = BranchBounds::default();
+    let branch = Some((&bounds, "c"));
     let mut query = EntryQuery {
         limit: Some(1),
         cursor: Some(crate::session::types::EntryCursor { after_seq: 7 }),
