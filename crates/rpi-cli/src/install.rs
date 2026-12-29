@@ -1356,16 +1356,100 @@ fn recorded_asset_paths(package: &InstalledNativePackage) -> Vec<&str> {
         .collect()
 }
 
-/// Check the recorded sidecars before reporting an install as up to date.
-/// Do not read or replace content, even if the stored path now names a link.
-pub(crate) fn unavailable_asset<'a>(
+/// Check every recorded path even after finding a missing file. A blocked or
+/// non-regular target is a conflict, never permission to replace it.
+pub(crate) fn missing_assets<'a>(
     destination: &Path,
     record: &'a InstalledNativePackage,
-) -> Option<&'a str> {
-    recorded_asset_paths(record).into_iter().find(|relative| {
-        !checked_asset_target(destination, relative)
-            .is_ok_and(|target| std::fs::symlink_metadata(target).is_ok_and(|meta| meta.is_file()))
-    })
+) -> Result<Vec<&'a str>, String> {
+    let mut missing = Vec::new();
+    for path in recorded_asset_paths(record) {
+        let target = checked_asset_target(destination, path)?;
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "refusing to repair non-regular asset {}",
+                    target.display()
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(path),
+            Err(e) => return Err(format!("cannot inspect asset {}: {e}", target.display())),
+        }
+    }
+    Ok(missing)
+}
+
+/// Recheck the original installation after the download. A repair only creates
+/// absent files from the recorded archive. It never activates a library or
+/// changes the package registry, even if a concurrent install won the race.
+pub(crate) fn repair_native_assets_at(
+    agent: &Path,
+    expected: &InstalledNativePackage,
+    assets: &[NativeAssetFile],
+) -> Result<Vec<PathBuf>, String> {
+    let metadata = agent.join(NATIVE_PACKAGES_FILE);
+    let _lock = NativePackageMutationLock::acquire(&metadata)?;
+    let records = read_native_package_registry_at(&metadata)?.into_records();
+    if records.iter().find(|p| p.name == expected.name) != Some(expected) {
+        return Err(
+            "installed package changed while downloading assets; retry installation".into(),
+        );
+    }
+    crate::resource_management::legacy_unowned(agent, "extension", &expected.name)?;
+    validate_new_assets(expected, assets, &[])?;
+    let destination = agent.join("extensions");
+    let missing = missing_assets(&destination, expected)?;
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut targets = Vec::new();
+    for path in missing {
+        if records.iter().filter(|p| p.name != expected.name).any(|p| {
+            recorded_asset_paths(p)
+                .into_iter()
+                .any(|other| asset_paths_conflict(path, other))
+        }) {
+            return Err(format!("asset `{path}` is owned by another package"));
+        }
+        targets.push(destination.join(path));
+    }
+    crate::resource_management::legacy_unowned_targets(agent, &targets)?;
+    let mut created_dirs = Vec::new();
+    let mut activated = Vec::new();
+    let result = (|| -> Result<(), String> {
+        for asset in assets {
+            let target = checked_asset_target(&destination, &asset.path)?;
+            if !targets.contains(&target) {
+                continue;
+            }
+            let parent = target.parent().ok_or("invalid asset parent")?;
+            created_dirs.extend(
+                parent
+                    .ancestors()
+                    .take_while(|dir| *dir != agent && !dir.exists())
+                    .map(Path::to_path_buf),
+            );
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+            staged
+                .write_all(&asset.bytes)
+                .and_then(|()| staged.as_file().sync_all())
+                .map_err(|e| e.to_string())?;
+            // Also protect files created by non-installer writers after inspection.
+            staged
+                .persist_noclobber(&target)
+                .map_err(|e| format!("cannot restore {}: {e}", target.display()))?;
+            activated.push(target);
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let rollback = rollback_native_transaction(&activated, &[]);
+        remove_created_dirs(&mut created_dirs);
+        return Err(transaction_error(error, rollback));
+    }
+    Ok(activated)
 }
 
 /// Resolve a declared sidecar under the store without following links. Existing
@@ -3458,20 +3542,21 @@ mod tests {
         let dir = temp.path();
         let relative = "web-assets/demo/ui/index.js";
         let record = prebuilt_record("demo", "1.0.0", &[(relative, b"ok")]);
-        assert_eq!(unavailable_asset(dir, &record), Some(relative));
+        assert_eq!(missing_assets(dir, &record).unwrap(), [relative]);
         assert!(!dir.join("web-assets").exists());
         let file = dir.join(relative);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, b"ok").unwrap();
-        assert_eq!(unavailable_asset(dir, &record), None);
+        assert!(missing_assets(dir, &record).unwrap().is_empty());
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
-        assert_eq!(unavailable_asset(dir, &record), Some(relative));
+        assert!(missing_assets(dir, &record)
+            .unwrap_err()
+            .contains("non-regular"));
         assert!(file.is_dir());
-        assert_eq!(
-            unavailable_asset(dir, &prebuilt_record("demo", "1.0.0", &[])),
-            None
-        );
+        assert!(missing_assets(dir, &prebuilt_record("demo", "1.0.0", &[]))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
