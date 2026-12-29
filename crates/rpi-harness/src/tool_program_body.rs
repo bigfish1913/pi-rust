@@ -155,7 +155,11 @@ impl Write for ChunkSink {
         self.bytes += len;
         while !bytes.is_empty() {
             if self.chunks.last().is_none_or(|c| c.len() == CHUNK_BYTES) {
-                self.chunks.push(Vec::with_capacity(CHUNK_BYTES));
+                // Most requested/prepared bodies are tiny. Grow with actual
+                // writes, keeping the same fixed boundaries for large bodies.
+                self.chunks.push(Vec::with_capacity(
+                    bytes.len().clamp(64, CHUNK_BYTES).next_power_of_two(),
+                ));
             }
             let chunk = self.chunks.last_mut().expect("chunk exists");
             let count = bytes.len().min(CHUNK_BYTES - chunk.len());
@@ -532,4 +536,27 @@ pub async fn read_body_page(
         return Err(invalid("body response exceeds 128 KiB"));
     }
     Ok(page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_sink_grows_on_demand_and_keeps_exact_boundaries() {
+        let mut sink = ChunkSink {
+            chunks: vec![],
+            bytes: 0,
+            max: CHUNK_BYTES + 1,
+            hash: Sha256::new(),
+        };
+        sink.write_all(b"0").unwrap();
+        assert!(sink.chunks[0].capacity() < CHUNK_BYTES);
+        sink.write_all(&vec![b'x'; CHUNK_BYTES]).unwrap();
+        assert_eq!(sink.chunks[0].len(), CHUNK_BYTES);
+        assert_eq!(sink.chunks[1], b"x");
+        assert!(sink.chunks[1].capacity() < CHUNK_BYTES);
+        assert!(sink.write_all(b"!").is_err());
+        assert_eq!(sink.bytes, CHUNK_BYTES + 1);
+    }
 }
