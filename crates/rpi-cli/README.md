@@ -35,12 +35,21 @@ rpi --mode json -p "list the crates"
 Credentials are resolved in priority order:
 
 1. `--api-key` on the command line
-2. `~/.rpi/auth.json`, written by `rpi auth login` (mode `0o600` on Unix)
+2. `~/.rpi/agent/auth.json`, written by `rpi auth login` (mode `0o600` on Unix)
 3. the `apiKey` field of a provider in `~/.rpi/agent/models.json`
-4. provider environment variables: `OPENAI_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
-   `ANTHROPIC_API_KEY`
+4. the provider's designated environment variables
 
-`~/.rpi/` can be relocated with `RPI_CODING_AGENT_DIR`.
+Built-in Anthropic checks `ANTHROPIC_AUTH_TOKEN` before `ANTHROPIC_API_KEY`. Built-in OpenAI uses `OPENAI_API_KEY`. Provider packages declare their own `apiKeyEnv`. Custom providers can reference a variable explicitly in `models.json`. Selecting an OpenAI-compatible protocol alone does not grant access to `OPENAI_API_KEY`. Credential checks do not make a network request.
+
+`RPI_CODING_AGENT_DIR` overrides `~/.rpi/agent/` directly. Use an absolute path.
+
+凭据按 `--api-key`、`~/.rpi/agent/auth.json`、`~/.rpi/agent/models.json` 的 `apiKey`、服务商指定的环境变量依次解析。`rpi auth login` 将凭据写入 `auth.json`，Unix 文件权限为 `0600`。`RPI_CODING_AGENT_DIR` 直接指定替代 `~/.rpi/agent/` 的绝对路径。
+
+内置 Anthropic 优先读取 `ANTHROPIC_AUTH_TOKEN`，其次读取 `ANTHROPIC_API_KEY`。内置 OpenAI 读取 `OPENAI_API_KEY`。扩展包通过 `apiKeyEnv` 声明环境变量。自定义服务可在 `models.json` 中显式引用变量，仅选择 OpenAI 兼容协议不会继承 `OPENAI_API_KEY`。检查凭据时不会发起网络请求。
+
+When `RPI_CODING_AGENT_DIR` is unset and `~/.rpi/agent/` does not exist, normal startup and `rpi auth` migrate legacy `auth.json` and `models.json` files from `~/.rpi/` together with any `.setup_done` marker. Sources must be regular files. On failure the command stops. Check both directories, preserve the originals and correct the problem before retrying. Once published, the new directory remains in place even if cleanup fails. Retries leave existing directories alone.
+
+未设置 `RPI_CODING_AGENT_DIR` 且 `~/.rpi/agent/` 尚不存在时，常规启动和 `rpi auth` 会将 `~/.rpi/` 下旧版的 `auth.json`、`models.json` 和可选的 `.setup_done` 一起迁移。源文件必须是普通文件。迁移失败时命令会停止，请检查两个目录并保留旧文件，修正问题后重试。如果新目录已经发布，清理失败时不会回滚或自动覆盖它。
 
 ## Custom providers and gateways
 
@@ -128,7 +137,7 @@ The crate also exposes its internals, so the CLI surface can be embedded:
 
 ```toml
 [dependencies]
-rpi-cli = "0.3"
+rpi-cli = "1.5"
 ```
 
 For building your own agent, depend on

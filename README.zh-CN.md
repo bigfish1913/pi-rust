@@ -297,16 +297,16 @@ async fn main() {
 工作区的 11 个 crate 共用同一个版本号。依赖关系保持单向，并在代码审查中检查。
 
 ```text
-rpi-telemetry → rpi-ai → rpi-agent → rpi-tools → rpi-harness
-                    ↘ rpi-runtime
+rpi-ai → rpi-agent → rpi-tools → rpi-harness
 ```
 
-另外六个 crate 在主依赖链之外。
+主依赖链之外还有七个 crate。
 
+- `rpi-telemetry` 独立提供 span 和事件接口。
 - `rpi-durable` 为 `rpi-harness` 提供独立于后端的检查点校验与进度投影。这是一个不依赖其他 `rpi-*` crate 的原生库，同名工作流扩展由独立包提供。
 - `rpi-tui` 无其他 `rpi-*` 依赖。
 - `rpi-runtime` 依赖 `rpi-ai`，提供可嵌入的模型目录、凭据解析和执行绑定。详见[运行时指南](docs/architecture/reusable-runtime.md)。
-- `rpi-plugin-sdk` 提供宿主的插件接口，无其他 `rpi-*` 依赖。`rpi-tools` 复用其中的环境变量名称，确保宿主和插件通过 ABI 交换的名称一致。
+- `rpi-plugin-sdk` 提供宿主的插件接口，默认不依赖其他 `rpi-*` crate。可选的 `provider` 功能依赖 `rpi-ai`。`rpi-tools` 复用其中的环境变量名称，确保宿主和插件通过 ABI 交换的名称一致。
 - `rpi-extensions` 使用 `rpi-plugin-sdk`、`rpi-ai` 和 `rpi-agent` 托管可运行工具的插件。
 - `rpi-cli` 整合终端界面、会话框架和插件加载器，并通过 `rpi-harness` 引入 `rpi-durable`。
 
@@ -321,7 +321,7 @@ rpi-telemetry → rpi-ai → rpi-agent → rpi-tools → rpi-harness
 | [`rpi-harness`](https://crates.io/crates/rpi-harness) | 会话树、JSONL 持久化、上下文压缩、崩溃恢复及运行循环 |
 | [`rpi-tui`](https://crates.io/crates/rpi-tui) | 终端界面的组件、布局、编辑器和对话渲染 |
 | [`rpi-cli`](https://crates.io/crates/rpi-cli) | `rpi` 二进制，涵盖终端界面、单次运行、JSON 模式、配置和插件加载 |
-| [`rpi-plugin-sdk`](https://crates.io/crates/rpi-plugin-sdk) | 稳定的 `#[repr(C)]` 插件 ABI，无 `rpi-*` 依赖，`serde_json` 由默认启用的 `json` feature 控制 |
+| [`rpi-plugin-sdk`](https://crates.io/crates/rpi-plugin-sdk) | 稳定的 `#[repr(C)]` 插件 ABI，默认启用 `json`，可选用服务商开发辅助功能 |
 | [`rpi-extensions`](https://crates.io/crates/rpi-extensions) | 宿主侧插件加载器，以及跨 ABI 的异步工具桥接 |
 
 各 crate 都有自己的 README 和 docs.rs 页面。`crates/rpi-*` 目录与发布的 crate 名称共用 `rpi-` 前缀。

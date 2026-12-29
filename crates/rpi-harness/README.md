@@ -11,9 +11,9 @@ a session tree that survives process death.
 
 ```toml
 [dependencies]
-rpi-harness = "0.3"
-rpi-agent = "0.3"
-rpi-ai = "0.3"
+rpi-harness = "1.5"
+rpi-agent = "1.5"
+rpi-ai = "1.5"
 ```
 
 ## What it adds on top of the agent loop

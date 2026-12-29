@@ -212,37 +212,43 @@ provider — the full version is in [`examples/minimal/src/main.rs`](examples/mi
 
 ## Crates
 
-Ten workspace crates, one shared version. Dependency direction is one-way
+Eleven workspace crates, one shared version. Dependency direction is one-way
 and enforced in review:
 
 ```
-rpi-telemetry → rpi-ai → rpi-agent → rpi-tools → rpi-harness
+rpi-ai → rpi-agent → rpi-tools → rpi-harness
 ```
 
-Five crates sit outside that chain:
+Seven other crates complete the workspace.
 
+- `rpi-telemetry` provides standalone span and event contracts.
+- `rpi-durable` provides backend-independent checkpoint validation and progress
+  projection for `rpi-harness`; it has no `rpi-*` dependencies. It is a native
+  library, distinct from the workflow extension of the same name.
 - `rpi-tui` depends on no other `rpi-*` crate.
-- `rpi-runtime` provides embeddable model catalogs, provider-scoped credentials and execution bindings on top of `rpi-ai`.
-- `rpi-plugin-sdk` is a leaf too (it has no `rpi-*` deps), but it is not only
-  the host's plugin contract: `rpi-tools` also reads its env-var names, so the
-  host and its plugins cannot disagree about the strings they exchange across
-  the ABI. That edge is names-only — nothing is linked or called.
+- `rpi-runtime` depends on `rpi-ai` and provides embeddable model catalogs,
+  credential resolution and execution bindings. See the
+  runtime guide in `docs/architecture/reusable-runtime.md`.
+- `rpi-plugin-sdk` defines the host ABI and the environment names shared with
+  `rpi-tools`. Its default features require no other `rpi-*` crates. The
+  optional `provider` feature depends on `rpi-ai`.
 - `rpi-extensions` is `rpi-plugin-sdk` plus `rpi-ai`/`rpi-agent`, since it hosts
   plugins that run tools.
-- `rpi-cli` depends on all nine of the others, which is how the `rpi` binary
-gets the TUI, the harness and the plugin loader at once.
+- `rpi-cli` brings together the TUI, the harness and the plugin loader, with
+  `rpi-durable` included through `rpi-harness`.
 
 | Crate | What it is |
 | ----- | ---------- |
 | [`rpi-telemetry`](https://crates.io/crates/rpi-telemetry) | Span/event contracts with a no-op default — instrumentation is opt-in, and pulls in no tracing or OpenTelemetry backend |
 | [`rpi-ai`](https://crates.io/crates/rpi-ai) | Provider-agnostic message, streaming and tool-schema types; Anthropic + OpenAI-compatible + `faux` providers |
-| `rpi-runtime` | Embeddable model catalog, credential resolution, model selection and private execution bindings (not yet published) |
+| [`rpi-runtime`](https://crates.io/crates/rpi-runtime) | Embeddable model catalog, credential resolution, model selection and execution bindings |
 | [`rpi-agent`](https://crates.io/crates/rpi-agent) | The agent loop: `AgentTool`, events, hooks, queues, cancellation |
 | [`rpi-tools`](https://crates.io/crates/rpi-tools) | `read`/`write`/`edit`/`bash`/`powershell` and the `ExecutionEnv` seam |
+| `rpi-durable` | Backend-independent checkpoint validation and assistant-progress projection; no tool execution or storage backend |
 | [`rpi-harness`](https://crates.io/crates/rpi-harness) | Session tree, JSONL persistence, compaction, crash recovery, the run loop |
 | [`rpi-tui`](https://crates.io/crates/rpi-tui) | Terminal UI primitives: components, layout, editor, transcript rendering |
 | [`rpi-cli`](https://crates.io/crates/rpi-cli) | The `rpi` binary: TUI, one-shot and JSON modes, config, plugin loading |
-| [`rpi-plugin-sdk`](https://crates.io/crates/rpi-plugin-sdk) | The stable `#[repr(C)]` ABI contract for plugins. No `rpi-*` deps; only `serde_json`, behind a default `json` feature that can be turned off |
+| [`rpi-plugin-sdk`](https://crates.io/crates/rpi-plugin-sdk) | Stable `#[repr(C)]` plugin ABI. The `json` feature is enabled by default and provider helpers are optional |
 | [`rpi-extensions`](https://crates.io/crates/rpi-extensions) | Host-side plugin loader and the async-across-ABI tool bridge |
 
 Every crate has its own README and docs.rs page. The `crates/rpi-*`
@@ -424,7 +430,7 @@ machine. See [`docs/remote/user-guide.md`](docs/remote/user-guide.md).
 
 | | |
 | --- | --- |
-| Current release | **[1.5.0](https://github.com/bigfish1913/pi-rust/releases)** (nine crates, published together) |
+| Current release | **[1.5.0](https://github.com/bigfish1913/pi-rust/releases)** (eleven workspace crates, one shared version) |
 | Stability | `rpi-ai`, `rpi-agent`, `rpi-tools`, `rpi-harness`, `rpi-plugin-sdk` are the intended stable surface |
 | MSRV | 1.88 |
 | Platforms | Linux (GNU and musl), macOS, Windows (CI runs the suite on Linux) |
