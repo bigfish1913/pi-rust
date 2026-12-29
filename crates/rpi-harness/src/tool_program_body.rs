@@ -2,8 +2,8 @@
 //!
 //! Compact `serde_json::to_writer` serialization borrows the caller's value. The
 //! synchronous sink stages at most 32 MiB of decoded chunk buffers (not an RSS
-//! bound); encoding is preflighted before the first append, then repeated one
-//! bounded chunk at a time. Metadata/indexes and branch walks grow with history;
+//! bound); the largest possible entry is preflighted before the first append.
+//! Each chunk is then encoded once. Metadata/indexes and branch walks grow with history;
 //! memory/read-all backends and explicit history APIs may retain all payloads.
 //! ACK means the existing backend durability contract, not a new fsync guarantee.
 //! Errors/cancellation can leave orphan chunks or an uncertain commit; never retry
@@ -155,7 +155,11 @@ impl Write for ChunkSink {
         self.bytes += len;
         while !bytes.is_empty() {
             if self.chunks.last().is_none_or(|c| c.len() == CHUNK_BYTES) {
-                self.chunks.push(Vec::with_capacity(CHUNK_BYTES));
+                // Most requested/prepared bodies are tiny. Grow with actual
+                // writes, keeping the same fixed boundaries for large bodies.
+                self.chunks.push(Vec::with_capacity(
+                    bytes.len().clamp(64, CHUNK_BYTES).next_power_of_two(),
+                ));
             }
             let chunk = self.chunks.last_mut().expect("chunk exists");
             let count = bytes.len().min(CHUNK_BYTES - chunk.len());
@@ -200,7 +204,7 @@ fn provision<T: Serialize>(
         },
     })
 }
-fn preflight(entry: &ProvisionedEntry) -> SessionResult<()> {
+fn preflight(entry: &ProvisionedEntry, extra_bytes: usize) -> SessionResult<()> {
     let ProvisionedKind::Custom { custom_type, data } = &entry.kind else {
         unreachable!()
     };
@@ -217,11 +221,28 @@ fn preflight(entry: &ProvisionedEntry) -> SessionResult<()> {
         custom_type: custom_type.clone(),
         data: data.clone(),
     });
-    if encoded_size(&envelope)? > MAX_ENTRY_BYTES {
+    if encoded_size(&envelope)?.saturating_add(extra_bytes) > MAX_ENTRY_BYTES {
         return Err(invalid("encoded body entry exceeds 64 KiB"));
     }
     Ok(())
 }
+// Every chunk uses the same IDs, a fixed-width hexadecimal digest, and a
+// base64 string with no JSON escapes. Combine the widest index (also in the
+// entry ID) with the longest encoded payload to bound every stored envelope.
+fn preflight_chunks(descriptor: &BodyDescriptor) -> SessionResult<()> {
+    let index = descriptor
+        .chunks
+        .checked_sub(1)
+        .ok_or_else(|| invalid("empty body"))?;
+    let envelope = provision(
+        chunk_id(&descriptor.body_id, index),
+        CHUNK_CUSTOM_TYPE,
+        &chunk(descriptor, index, &[]),
+    )?;
+    let data_bytes = descriptor.byte_length.min(CHUNK_BYTES).div_ceil(3) * 4;
+    preflight(&envelope, data_bytes)
+}
+
 async fn leaf(session: &Session, lane: &str) -> SessionResult<String> {
     id(lane)?;
     let leaf = session
@@ -235,13 +256,21 @@ async fn leaf(session: &Session, lane: &str) -> SessionResult<String> {
     id(&leaf)?;
     Ok(leaf)
 }
-async fn member(session: &Session, leaf: &str, entry_id: &str) -> SessionResult<Entry> {
+async fn member(
+    session: &Session,
+    leaf: &str,
+    entry_id: &str,
+    custom_type: Option<&str>,
+) -> SessionResult<Entry> {
     id(entry_id)?;
     let entries = session
         .storage()
         .find_entries_on_branch(
             &EntryQuery {
                 entry_id: Some(entry_id.into()),
+                // Apply the expected archival type in the metadata index before
+                // cold I/O. The decoder still checks it for custom backends.
+                custom_type: custom_type.map(str::to_owned),
                 limit: Some(1),
                 ..Default::default()
             },
@@ -313,7 +342,7 @@ async fn append_body_locked<T: Serialize + Sync>(
     }
     id(child_id)?;
     let anchor = leaf(session, lane).await?;
-    child(&member(session, &anchor, child_id).await?)?;
+    child(&member(session, &anchor, child_id, None).await?)?;
     let mut sink = ChunkSink {
         chunks: vec![],
         bytes: 0,
@@ -340,14 +369,8 @@ async fn append_body_locked<T: Serialize + Sync>(
         COMMIT_CUSTOM_TYPE,
         &descriptor,
     )?;
-    preflight(&commit)?;
-    for (index, bytes) in sink.chunks.iter().enumerate() {
-        preflight(&provision(
-            chunk_id(&descriptor.body_id, index),
-            CHUNK_CUSTOM_TYPE,
-            &chunk(&descriptor, index, bytes),
-        )?)?;
-    }
+    preflight(&commit, 0)?;
+    preflight_chunks(&descriptor)?;
     let mut previous = anchor;
     for (index, bytes) in sink.chunks.into_iter().enumerate() {
         let entry = provision(
@@ -370,7 +393,7 @@ async fn append_checked(
     let revision = session.storage().history_revision().await?;
     let current = leaf(session, lane).await?;
     if current != previous {
-        member(session, &current, previous).await?;
+        member(session, &current, previous, None).await?;
     }
     session
         .append_entry_if_revision(entry, lane, revision)
@@ -428,14 +451,10 @@ pub async fn read_body_page(
     let current = leaf(&session, lane).await?;
     let selected = query
         .leaf_id
-        .as_ref()
-        .or_else(|| query.cursor.as_ref().map(|c| &c.leaf_id))
-        .unwrap_or(&current)
-        .clone();
-    id(&selected)?;
-    if selected != current {
-        member(&session, &current, &selected).await?;
-    }
+        .as_deref()
+        .or_else(|| query.cursor.as_ref().map(|c| c.leaf_id.as_str()))
+        .unwrap_or(&current);
+    id(selected)?;
     let session_id = session.get_metadata().await?.id;
     id(&session_id)?;
     let start = if let Some(cursor) = &query.cursor {
@@ -452,23 +471,39 @@ pub async fn read_body_page(
     } else {
         0
     };
+    // Reject foreign cursors before hydrating even the selected historical tip.
+    if selected != current {
+        member(&session, &current, selected, None).await?;
+    }
     // Count-one exact branch membership BEFORE resolving any chunk.
     let descriptor: BodyDescriptor = parse(
-        member(&session, &selected, &query.descriptor_id).await?,
+        member(
+            &session,
+            selected,
+            &query.descriptor_id,
+            Some(COMMIT_CUSTOM_TYPE),
+        )
+        .await?,
         COMMIT_CUSTOM_TYPE,
     )?;
     validate_descriptor(&descriptor, &query.descriptor_id)?;
-    let child_entry = member(&session, &descriptor.descriptor_id, &descriptor.child_id).await?;
-    child(&child_entry)?;
     if start >= descriptor.chunks {
         return Err(SessionError::invalid_query(
             "body cursor index out of range",
         ));
     }
+    let child_entry = member(
+        &session,
+        &descriptor.descriptor_id,
+        &descriptor.child_id,
+        None,
+    )
+    .await?;
+    child(&child_entry)?;
     let mut page = BodyPage {
         total_bytes: descriptor.byte_length,
         descriptor,
-        leaf_id: selected.clone(),
+        leaf_id: selected.into(),
         byte_offset: start * CHUNK_BYTES,
         byte_length: 0,
         chunks: vec![],
@@ -489,6 +524,7 @@ pub async fn read_body_page(
             &session,
             &page.descriptor.descriptor_id,
             &chunk_id(&page.descriptor.body_id, next),
+            Some(CHUNK_CUSTOM_TYPE),
         )
         .await?;
         if stored_entry.seq() <= child_entry.seq() {
@@ -523,7 +559,7 @@ pub async fn read_body_page(
         page.next_cursor = Some(BodyCursor {
             session_id,
             lane: lane.into(),
-            leaf_id: selected,
+            leaf_id: selected.into(),
             descriptor_id: query.descriptor_id.clone(),
             next_index: next,
         });
@@ -532,4 +568,63 @@ pub async fn read_body_page(
         return Err(invalid("body response exceeds 128 KiB"));
     }
     Ok(page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn largest_chunk_envelope_covers_index_width_and_base64_padding() {
+        let descriptor = BodyDescriptor {
+            descriptor_id: String::new(),
+            version: 1,
+            body_id: Uuid::new_v4().to_string(),
+            child_id: "\\\"".repeat(256),
+            kind: BodyKind::Update,
+            codec: "native-json-v1".into(),
+            encoding: "base64".into(),
+            byte_length: MAX_BODY_BYTES,
+            chunk_bytes: CHUNK_BYTES,
+            chunks: MAX_CHUNKS,
+            sha256: "0".repeat(64),
+        };
+        preflight_chunks(&descriptor).unwrap();
+        let last = descriptor.chunks - 1;
+        let stored = |index, bytes: &[u8]| {
+            provision(
+                chunk_id(&descriptor.body_id, index),
+                CHUNK_CUSTOM_TYPE,
+                &chunk(&descriptor, index, bytes),
+            )
+            .unwrap()
+        };
+        let bound = encoded_size(&stored(last, &[])).unwrap() + CHUNK_BYTES.div_ceil(3) * 4;
+        for n in [1, 2, 3, CHUNK_BYTES - 1, CHUNK_BYTES] {
+            for index in [0, 9, 10, 100, last] {
+                let entry = stored(index, &vec![255; n]);
+                assert!(encoded_size(&entry).unwrap() <= bound);
+                preflight(&entry, 0).unwrap();
+            }
+        }
+        assert!(preflight(&stored(last, &[]), MAX_ENTRY_BYTES).is_err());
+    }
+
+    #[test]
+    fn chunk_sink_grows_on_demand_and_keeps_exact_boundaries() {
+        let mut sink = ChunkSink {
+            chunks: vec![],
+            bytes: 0,
+            max: CHUNK_BYTES + 1,
+            hash: Sha256::new(),
+        };
+        sink.write_all(b"0").unwrap();
+        assert!(sink.chunks[0].capacity() < CHUNK_BYTES);
+        sink.write_all(&vec![b'x'; CHUNK_BYTES]).unwrap();
+        assert_eq!(sink.chunks[0].len(), CHUNK_BYTES);
+        assert_eq!(sink.chunks[1], b"x");
+        assert!(sink.chunks[1].capacity() < CHUNK_BYTES);
+        assert!(sink.write_all(b"!").is_err());
+        assert_eq!(sink.bytes, CHUNK_BYTES + 1);
+    }
 }

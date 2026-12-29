@@ -207,29 +207,46 @@ impl<P: Clone> IndexedState<P> {
         bounds: &BranchBounds,
     ) -> SessionResult<Vec<usize>> {
         let mut path = Vec::new();
+        self.visit_branch(start, bounds, |index| {
+            path.push(index);
+            true
+        })?;
+        Ok(path)
+    }
+
+    // Entries are validated and indexed at insertion and restore. A visitor
+    // may stop once it has resolved a query on this branch.
+    fn visit_branch(
+        &self,
+        start: Option<&str>,
+        bounds: &BranchBounds,
+        mut visit: impl FnMut(usize) -> bool,
+    ) -> SessionResult<()> {
         let mut next_id = start;
-        let mut visited = std::collections::HashSet::new();
+        // Live appends and both restore paths require a parent to precede its
+        // child. A non-decreasing edge is invalid and also catches every cycle.
+        let mut upper = self.metadata.len();
         while let Some(id) = next_id.take() {
             let index = self
                 .entry_index(id)
                 .ok_or_else(|| SessionError::not_found(format!("Entry not found: {id}")))?;
             let current = &self.metadata[index];
-            if !visited.insert(index) {
+            if index >= upper {
                 return Err(SessionError::invalid_entry(format!(
                     "Session branch contains a cycle at {}",
                     current.id()
                 )));
             }
+            upper = index;
             let reached = bounds.stop_at_id.as_deref() == Some(current.id())
                 || bounds.stop_at_type.is_some_and(|kind| kind == current.kind)
                 || current.parent_id().is_none();
-            path.push(index);
-            if reached {
+            if !visit(index) || reached {
                 break;
             }
             next_id = current.parent_id();
         }
-        Ok(path)
+        Ok(())
     }
 
     pub(crate) fn branch_ancestry(
@@ -267,17 +284,42 @@ impl<P: Clone> IndexedState<P> {
         };
 
         if let Some((bounds, start)) = branch {
+            // Exact IDs are unique, but a global index hit alone doesn't
+            // establish branch membership. Stop when the walk reaches or
+            // passes that row. Bounded oldest-first has special semantics.
+            if let Some(id) = query.entry_id.as_deref().filter(|_| {
+                order == EntryOrder::NewestFirst
+                    || (bounds.stop_at_id.is_none() && bounds.stop_at_type.is_none())
+            }) {
+                let target = self.entry_index(id).filter(matches);
+                let mut found = None;
+                self.visit_branch(Some(start), bounds, |index| {
+                    if target == Some(index) {
+                        found = target;
+                    }
+                    target.is_some_and(|row| index > row)
+                })?;
+                return Ok(found.into_iter().collect());
+            }
+            if order == EntryOrder::NewestFirst {
+                let mut rows = Vec::new();
+                self.visit_branch(Some(start), bounds, |index| {
+                    if matches(&index) {
+                        rows.push(index);
+                    }
+                    rows.len() < limit
+                })?;
+                return Ok(rows);
+            }
             let mut path = self.walk_to_root(Some(start), bounds)?;
-            if order == EntryOrder::OldestFirst {
-                path.reverse();
-                // Preserve the existing oldest-first inclusive-bound semantics.
-                if let Some(end) = path.iter().position(|&index| {
-                    let meta = &self.metadata[index];
-                    bounds.stop_at_id.as_deref() == Some(meta.id())
-                        || bounds.stop_at_type.is_some_and(|kind| kind == meta.kind)
-                }) {
-                    path.truncate(end + 1);
-                }
+            path.reverse();
+            // Preserve the existing oldest-first inclusive-bound semantics.
+            if let Some(end) = path.iter().position(|&index| {
+                let meta = &self.metadata[index];
+                bounds.stop_at_id.as_deref() == Some(meta.id())
+                    || bounds.stop_at_type.is_some_and(|kind| kind == meta.kind)
+            }) {
+                path.truncate(end + 1);
             }
             path.retain(matches);
             path.truncate(limit);
