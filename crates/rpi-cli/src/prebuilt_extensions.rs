@@ -878,6 +878,29 @@ pub(crate) async fn install_published(
     install_prebuilt(name, None, None, false, cdn_base, Some(release)).await
 }
 
+/// What a request for the installed version does. Packaged sidecars that are
+/// missing or no longer plain files mean the installation never wrote them (or
+/// lost them), so it is restored from the published archive instead of being
+/// reported as already installed.
+#[derive(Debug, PartialEq, Eq)]
+enum SameVersionAction {
+    UpToDate,
+    Repair(String),
+}
+
+fn same_version_action(
+    destination: &Path,
+    record: Option<&crate::install::InstalledNativePackage>,
+) -> Result<SameVersionAction, String> {
+    let Some(record) = record else {
+        return Ok(SameVersionAction::UpToDate);
+    };
+    match crate::install::unavailable_asset(destination, record) {
+        Some(relative) => Ok(SameVersionAction::Repair(relative.to_owned())),
+        None => Ok(SameVersionAction::UpToDate),
+    }
+}
+
 async fn install_prebuilt(
     name: &str,
     version: Option<&str>,
@@ -921,22 +944,27 @@ async fn install_prebuilt(
             );
         }
     }
+    let mut repair = false;
     if !crate::install::should_install_version(
         name,
         existing.map(|p| p.version.as_str()),
         &package.version,
         force,
     )? {
-        if let Some(record) = existing {
-            let root = crate::config::agent_dir().map_err(|e| e.to_string())?;
-            if let Some(relative) =
-                crate::install::unavailable_asset(&root.join("extensions"), record)
-            {
-                eprintln!("warning: {name} has a missing or invalid runtime asset {relative:?}. Reinstall with --force to restore packaged files.");
+        let root = crate::config::agent_dir().map_err(|e| e.to_string())?;
+        match same_version_action(&root.join("extensions"), existing)? {
+            SameVersionAction::Repair(relative) => {
+                eprintln!(
+                    "{name} {} is missing packaged runtime asset {relative:?}; restoring it from the published archive",
+                    package.version
+                );
+                repair = true;
+            }
+            SameVersionAction::UpToDate => {
+                crate::install::print_already_installed(name, &package.version);
+                return Ok(());
             }
         }
-        crate::install::print_already_installed(name, &package.version);
-        return Ok(());
     }
     println!(
         "downloading prebuilt {} {} for {target}",
@@ -981,6 +1009,8 @@ async fn install_prebuilt(
     let agent_dir = crate::config::agent_dir().map_err(|e| e.to_string())?;
     let agent_dir_for_gc = agent_dir.clone();
     let target = target.to_string();
+    // A repaired installation replaces the recorded files like `--force` does.
+    let replace = force || repair;
     let installed = tokio::task::spawn_blocking(move || {
         install_archive_at(
             &package,
@@ -989,7 +1019,7 @@ async fn install_prebuilt(
             &archive,
             &target,
             &agent_dir,
-            force,
+            replace,
         )
     })
     .await
@@ -3205,5 +3235,137 @@ mod tests {
         let response = client.get(url).send().await.unwrap();
         assert!(body_limited(response, 8).await.is_err());
         server.join().unwrap();
+    }
+
+    /// The archive layout of a UI extension: web assets declared beside the library.
+    fn web_asset_fixture() -> (
+        ResolvedPackage,
+        serde_json::Value,
+        Vec<u8>,
+        Vec<(&'static str, &'static [u8])>,
+    ) {
+        let files: Vec<(&'static str, &'static [u8])> = vec![
+            (
+                "web-assets/rpi_voice_input/manifest.json",
+                br#"{"name":"rpi_voice_input","entry":"ui/voice-input.js"}"#,
+            ),
+            (
+                "web-assets/rpi_voice_input/ui/index.html",
+                b"<!doctype html><title>voice</title>",
+            ),
+            (
+                "web-assets/rpi_voice_input/ui/voice-input.js",
+                b"window.rpiVoiceInput = {};\n",
+            ),
+        ];
+        let assets: Vec<serde_json::Value> = files
+            .iter()
+            .map(|(path, bytes)| {
+                serde_json::json!({
+                    "path": path,
+                    "size": bytes.len(),
+                    "sha256": hash(bytes),
+                })
+            })
+            .collect();
+        let index = serde_json::to_vec(&serde_json::json!({"schema_version": 1, "assets": assets}))
+            .unwrap();
+        let mut entries: Vec<(&str, &[u8])> = vec![("runtime-assets.json", &index[..])];
+        entries.extend(files.iter().copied());
+        let (package, value, archive) = fixture_with_entries(TARGETS[0], &entries);
+        (package, value, archive, files)
+    }
+
+    fn install_web_assets(agent: &Path, force: bool) -> Vec<(&'static str, &'static [u8])> {
+        let (package, value, archive, files) = web_asset_fixture();
+        let manifest: Manifest = serde_json::from_value(value.clone()).unwrap();
+        install_archive_at(
+            &package,
+            &manifest,
+            &serde_json::to_vec(&value).unwrap(),
+            &archive,
+            TARGETS[0],
+            agent,
+            force,
+        )
+        .unwrap();
+        files
+    }
+
+    fn installed_record(agent: &Path) -> crate::install::InstalledNativePackage {
+        let data = std::fs::read(agent.join("native-packages.json")).unwrap();
+        let mut records: Vec<crate::install::InstalledNativePackage> =
+            serde_json::from_slice(&data).unwrap();
+        assert_eq!(records.len(), 1);
+        records.remove(0)
+    }
+
+    #[test]
+    fn web_asset_sidecars_install_beside_the_library_and_record_their_paths() {
+        let agent = crate::config::test_support::tempdir();
+        let files = install_web_assets(agent.path(), false);
+        let extensions = agent.path().join("extensions");
+        for (path, bytes) in &files {
+            assert_eq!(
+                &std::fs::read(extensions.join(path)).unwrap(),
+                bytes,
+                "{path}"
+            );
+        }
+        assert!(!extensions.join("runtime-assets.json").exists());
+        let record = installed_record(agent.path());
+        let recorded: Vec<&str> = record
+            .prebuilt
+            .as_ref()
+            .unwrap()
+            .assets
+            .iter()
+            .map(|asset| asset.path.as_str())
+            .collect();
+        assert_eq!(
+            recorded,
+            files.iter().map(|(path, _)| *path).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            same_version_action(&extensions, Some(&record)).unwrap(),
+            SameVersionAction::UpToDate
+        );
+    }
+
+    #[test]
+    fn same_version_install_repairs_a_missing_recorded_asset() {
+        let agent = crate::config::test_support::tempdir();
+        let files = install_web_assets(agent.path(), false);
+        let extensions = agent.path().join("extensions");
+        let record = installed_record(agent.path());
+        let missing = "web-assets/rpi_voice_input/ui/voice-input.js";
+        std::fs::remove_file(extensions.join(missing)).unwrap();
+        assert_eq!(
+            same_version_action(&extensions, Some(&record)).unwrap(),
+            SameVersionAction::Repair(missing.to_string())
+        );
+        assert_eq!(
+            same_version_action(&extensions, None).unwrap(),
+            SameVersionAction::UpToDate
+        );
+        install_web_assets(agent.path(), true);
+        for (path, bytes) in &files {
+            assert_eq!(
+                &std::fs::read(extensions.join(path)).unwrap(),
+                bytes,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            same_version_action(&extensions, Some(&record)).unwrap(),
+            SameVersionAction::UpToDate
+        );
+        // A directory where a recorded asset belongs is not a valid install.
+        std::fs::remove_file(extensions.join(missing)).unwrap();
+        std::fs::create_dir(extensions.join(missing)).unwrap();
+        assert_eq!(
+            same_version_action(&extensions, Some(&record)).unwrap(),
+            SameVersionAction::Repair(missing.to_string())
+        );
     }
 }
