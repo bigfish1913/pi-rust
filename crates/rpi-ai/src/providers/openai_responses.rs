@@ -1922,14 +1922,20 @@ fn build_request_with_summary(
     if let Some(s) = &ctx.system_prompt {
         body["instructions"] = Value::String(s.clone());
     }
+    let requested = opts.reasoning_level();
+    let level = super::request_reasoning_level(model, requested);
+    let supports_max_output_tokens = match model.compat.as_ref() {
+        Some(crate::model::StreamingProtocolCompat::OpenaiResponses(compat)) => {
+            compat.supports_max_output_tokens.unwrap_or(true)
+        }
+        _ => true,
+    };
     let max = opts.max_tokens.unwrap_or(model.max_tokens);
-    if max > 0 {
+    if max > 0 && supports_max_output_tokens {
         // OpenAI rejects Responses requests with max_output_tokens < 16.
         body["max_output_tokens"] = Value::from(max.max(16));
     }
     if model.reasoning {
-        let requested = opts.reasoning_level();
-        let level = super::request_reasoning_level(model, requested);
         if let Some(effort) = super::openai_reasoning_effort(model, level) {
             body["reasoning"] = json!({"effort": effort});
             if request_summary
@@ -1974,10 +1980,10 @@ fn build_request_with_summary(
             }
         }).collect());
     }
-    if let Some(params) = &model.sampling_params {
+    if let Some(params) = model.resolved_sampling_params(level) {
         if let Value::Object(map) = &mut body {
             for (k, v) in params {
-                map.insert(k.clone(), v.clone());
+                map.insert(k, v);
             }
         }
     }

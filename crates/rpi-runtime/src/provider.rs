@@ -953,7 +953,15 @@ fn build_catalog(
                     &crate::values::resolve_headers(headers, None, values),
                 );
             }
-            catalog.push(model);
+            if let Some(existing) = catalog.iter_mut().find(|candidate| {
+                candidate.api == model.api
+                    && candidate.provider == model.provider
+                    && candidate.id == model.id
+            }) {
+                *existing = model;
+            } else {
+                catalog.push(model);
+            }
         }
     }
     merge_user_catalog(&mut catalog, cfg, values);

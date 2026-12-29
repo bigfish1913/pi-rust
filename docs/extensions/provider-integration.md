@@ -95,6 +95,18 @@ serde_json::json!({
 - 目录声明不得包含 key、Bearer token 或已解析的私密请求头。注册与目录发现应能离线完成，
   不要求先登录；用户 `models.json` 可以覆盖 package 的默认端点、请求头与模型定义。
 - 没有声明的旧插件仍可搭配 `models.json` 工作；新 package 应提供声明，保证安装后可发现。
+- 模型声明与 `models.json` 模型条目接受上游 pi-ai 的元数据字段：`inputLimits`（含
+  `maxRequestBytes` 与图片限制）、`rank`、`label`、`promptCache`、`samplingParams` 和
+  `samplingParamsByThinkingLevel`；`maxRequestBytes` 会与 `RPI_MAX_REQUEST_BYTES` 取较小值
+  用于请求预算。
+- `compat` 覆盖 pi-ai 的 OpenAI Completions / Responses、Anthropic、Bedrock、Mistral
+  与 Google 字段；OpenAI Completions 支持全部 `thinkingFormat` 值（`openai`、`deepseek`、
+  `ant-ling`、`zai`、`qwen`、`qwen-chat-template`、`chat-template`、`baseten`、
+  `openrouter`、`together`、`string-thinking`）及对应的请求改写和 `chatTemplateKwargs` /
+  `chatTemplateArgs` 变量。`compat` 中的 mid-conversation 能力标志会保留并参与 schema
+  校验，但不会让宿主支持尚未实现的会话中途工具/系统消息更新。
+- provider 声明与内置目录按 `(provider, api, model id)` 去重：声明项替换内置项，用户
+  `models.json` 最后覆盖声明项。
 
 `--list-models` 展示完整目录，不要求凭据；`--no-extensions` 同时禁用扩展实现和声明。
 `/provider` 展示完整目录与认证状态，选择或 `/provider <id>` 会即时切换当前会话并保存默认值。

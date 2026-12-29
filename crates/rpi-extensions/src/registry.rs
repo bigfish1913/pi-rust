@@ -1951,6 +1951,60 @@ mod provider_manifest_tests {
         );
     }
     #[test]
+    fn declaration_preserves_extended_model_metadata_and_thinking_formats() {
+        let mut registry = ExtensionRegistry::new();
+        registry.register_provider(record());
+        let payload = serde_json::json!({"providers":[{"id":"package","models":[{
+            "id":"m",
+            "name":"M",
+            "api":"openai-completions",
+            "provider":"package",
+            "baseUrl":"http://localhost",
+            "reasoning":true,
+            "input":["text","image"],
+            "inputLimits":{"maxRequestBytes":4096,"images":{"maxPerRequest":4}},
+            "cost":{"input":1.0,"output":2.0,"cacheRead":0.5,"cacheWrite":0.25},
+            "contextWindow":1000,
+            "maxTokens":100,
+            "label":"preset",
+            "promptCache":{"short":300},
+            "samplingParamsByThinkingLevel":{"high":{"temperature":0.7}},
+            "compat":{"openaiCompletions":{
+                "thinkingFormat":"qwen-chat-template",
+                "supportsOpenAIGrammarTools":true,
+                "zaiToolStream":true
+            }}
+        }]}]});
+        assert!(registry.apply_declaration_json(&payload.to_string()));
+        let manifest = registry
+            .snapshot()
+            .provider_manifest("package")
+            .cloned()
+            .expect("declared catalog");
+        let model = &manifest.models[0];
+        assert_eq!(
+            model.input_limits.as_ref().unwrap().max_request_bytes,
+            Some(4096)
+        );
+        assert_eq!(model.label.as_deref(), Some("preset"));
+        assert_eq!(model.prompt_cache.as_ref().unwrap().short, Some(300));
+        assert_eq!(
+            model
+                .resolved_sampling_params(rpi_ai::ThinkingLevel::High)
+                .unwrap()["temperature"],
+            serde_json::json!(0.7)
+        );
+        let Some(rpi_ai::StreamingProtocolCompat::OpenaiCompletions(compat)) = &model.compat else {
+            panic!("missing completions compat");
+        };
+        assert_eq!(
+            compat.thinking_format,
+            Some(rpi_ai::model::OpenaiThinkingFormat::QwenChatTemplate)
+        );
+        assert_eq!(compat.supports_openai_grammar_tools, Some(true));
+        assert_eq!(compat.zai_tool_stream, Some(true));
+    }
+    #[test]
     fn a_package_cannot_attach_a_catalog_to_another_providers_identity() {
         let mut registry = ExtensionRegistry::new();
         registry.register_provider(record());

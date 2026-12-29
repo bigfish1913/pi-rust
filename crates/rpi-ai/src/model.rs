@@ -6,6 +6,7 @@
 
 use crate::types::{Api, InputModality, ModelCost, ProviderId, ThinkingLevel, ThinkingLevelMap};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Compatibility flags for Anthropic Messages-compatible APIs.
 /// Mirrors TS `AnthropicMessagesCompat`. `Default` matches the documented defaults
@@ -31,6 +32,20 @@ pub struct AnthropicMessagesCompat {
     pub supports_strict_tools: Option<bool>,
     /// Default: true for first-party Anthropic (except Haiku / Claude ≤ 4.4); false otherwise.
     pub supports_tool_references: Option<bool>,
+    pub session_affinity_format: Option<SessionAffinityFormat>,
+    pub supports_mid_convo_effort: Option<bool>,
+    pub supports_mid_convo_system_messages: Option<bool>,
+    pub supports_mid_convo_tool_changes: Option<bool>,
+    pub supports_message_threads: Option<bool>,
+    pub allowed_fallback_models: Option<Vec<AnthropicAllowedFallbackModel>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AnthropicAllowedFallbackModel {
+    pub provider: String,
+    pub model: String,
+    pub cost: serde_json::Value,
 }
 
 impl AnthropicMessagesCompat {
@@ -91,9 +106,78 @@ pub fn prior_reasoning_is_replayed(model: &Model) -> bool {
     }
 }
 
-/// Compatibility flags for OpenAI Completions-compat APIs. Only a subset is
-/// modeled for v1 (we have no OpenAI provider yet); the rest live here as
-/// `Option`s for forward-compat.
+/// One value in `compat.chatTemplateKwargs` / `chatTemplateArgs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ChatTemplateValue {
+    Null,
+    Bool(bool),
+    Number(serde_json::Number),
+    String(String),
+    Variable(ChatTemplateVariable),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTemplateVariable {
+    #[serde(rename = "$var")]
+    pub variable: ChatTemplateVariableKind,
+    #[serde(default, rename = "omitWhenOff")]
+    pub omit_when_off: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatTemplateVariableKind {
+    #[serde(rename = "thinking.enabled")]
+    ThinkingEnabled,
+    #[serde(rename = "thinking.budget")]
+    ThinkingBudget,
+    #[serde(rename = "thinking.effort")]
+    ThinkingEffort,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VercelGatewayRouting {
+    pub only: Option<Vec<String>>,
+    pub order: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingTokenBudgetField {
+    ThinkingBudget,
+    ThinkingBudgetTokens,
+    ThinkingTokenBudget,
+}
+
+impl ThinkingTokenBudgetField {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ThinkingBudget => "thinking_budget",
+            Self::ThinkingBudgetTokens => "thinking_budget_tokens",
+            Self::ThinkingTokenBudget => "thinking_token_budget",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheControlFormat {
+    Anthropic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionAffinityFormat {
+    Openai,
+    OpenaiNosession,
+    Openrouter,
+}
+
+/// Compatibility flags for OpenAI Completions-compat APIs. Mirrors pi-ai's
+/// `OpenAICompletionsCompat` so declared catalogs round-trip without losing
+/// provider metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct OpenaiCompletionsCompat {
@@ -106,6 +190,8 @@ pub struct OpenaiCompletionsCompat {
     pub max_tokens_field: Option<MaxTokensField>,
     pub requires_tool_result_name: Option<bool>,
     pub requires_assistant_after_tool_result: Option<bool>,
+    pub requires_non_null_assistant_content: Option<bool>,
+    pub requires_tools_with_tool_history: Option<bool>,
     pub requires_thinking_as_text: Option<bool>,
     /// Replay prior assistant thinking in the wire reasoning_content field.
     /// Opt-in per model; ordinary OpenAI endpoints keep their existing shape.
@@ -113,6 +199,17 @@ pub struct OpenaiCompletionsCompat {
     pub requires_reasoning_content: Option<bool>,
     /// Request format for thinking. Unset keeps the OpenAI request shape.
     pub thinking_format: Option<OpenaiThinkingFormat>,
+    pub chat_template_kwargs: Option<BTreeMap<String, ChatTemplateValue>>,
+    pub chat_template_args: Option<BTreeMap<String, ChatTemplateValue>>,
+    pub open_router_routing: Option<serde_json::Value>,
+    pub vercel_gateway_routing: Option<VercelGatewayRouting>,
+    pub zai_tool_stream: Option<bool>,
+    pub thinking_token_budget_field: Option<ThinkingTokenBudgetField>,
+    pub supports_thinking_token_budget: Option<bool>,
+    #[serde(rename = "supportsOpenAIGrammarTools")]
+    pub supports_openai_grammar_tools: Option<bool>,
+    pub supports_mid_convo_system_messages: Option<bool>,
+    pub supports_mid_convo_tool_additions: Option<bool>,
     /// Whether the endpoint counts hidden reasoning tokens against the same
     /// completion budget `max_tokens` describes (DeepSeek v4 reasoning models,
     /// several OpenAI-compat relays). When set, a request that enables thinking
@@ -122,18 +219,30 @@ pub struct OpenaiCompletionsCompat {
     /// Opt-in per model; unset keeps the previous single-budget behaviour.
     pub reasoning_counts_toward_max_tokens: Option<bool>,
     pub supports_strict_mode: Option<bool>,
+    pub cache_control_format: Option<CacheControlFormat>,
     pub send_session_affinity_headers: Option<bool>,
+    pub session_affinity_format: Option<SessionAffinityFormat>,
     pub supports_long_cache_retention: Option<bool>,
+    pub vllm_priority: Option<i64>,
 }
 
 /// Supported thinking request formats for OpenAI-compatible endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum OpenaiThinkingFormat {
+    AntLing,
+    Baseten,
+    ChatTemplate,
+    /// Send `thinking: { type: "enabled" | "disabled" }`.
+    Deepseek,
     /// Send `reasoning_effort` when supported.
     Openai,
-    /// Also send `thinking: { type: "enabled" | "disabled" }`.
-    Deepseek,
+    Openrouter,
+    Qwen,
+    QwenChatTemplate,
+    StringThinking,
+    Together,
+    Zai,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,13 +259,16 @@ pub struct OpenaiResponsesCompat {
     pub prompt_cache_key_mode: Option<crate::cache::PromptCacheKeyMode>,
     pub supports_explicit_prompt_cache_mode: Option<bool>,
     pub supports_developer_role: Option<bool>,
+    pub supports_mid_convo_system_messages: Option<bool>,
+    pub session_affinity_format: Option<SessionAffinityFormat>,
     pub supports_long_cache_retention: Option<bool>,
     pub supports_strict_mode: Option<bool>,
-    /// Whether this endpoint accepts OpenAI custom tools with Lark/regex
-    /// grammar formats. Grammar tools fall back to ordinary function tools
-    /// when this is unset or false.
     #[serde(rename = "supportsOpenAIGrammarTools")]
     pub supports_openai_grammar_tools: Option<bool>,
+    pub supports_additional_tools: Option<bool>,
+    pub supports_tool_search: Option<bool>,
+    pub supports_mid_convo_effort: Option<bool>,
+    pub supports_max_output_tokens: Option<bool>,
 }
 
 /// Compatibility flags for Bedrock.
@@ -164,6 +276,44 @@ pub struct OpenaiResponsesCompat {
 #[serde(default, rename_all = "camelCase")]
 pub struct BedrockCompat {
     pub supports_strict_mode: Option<bool>,
+    pub supports_reasoning_replay: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MistralConversationsCompat {
+    pub supports_mid_convo_system_messages: Option<bool>,
+    pub supports_strict_mode: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GoogleCompat {
+    pub supports_strict_mode: Option<bool>,
+    pub thinking_config: Option<GoogleThinkingConfig>,
+    pub requires_tool_call_id: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GoogleThinkingConfig {
+    Budget,
+    Level,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SystemOneCompat {
+    pub image_input: Option<SystemOneImageInput>,
+    pub send_image_opt_in_header: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SystemOneImageInput {
+    Assets,
+    Images,
+    StateImageUrls,
 }
 
 /// Per-API compat blob. Matches the TS `compat?` discriminator on `Model`.
@@ -174,6 +324,9 @@ pub enum StreamingProtocolCompat {
     OpenaiCompletions(OpenaiCompletionsCompat),
     OpenaiResponses(OpenaiResponsesCompat),
     Bedrock(BedrockCompat),
+    MistralConversations(MistralConversationsCompat),
+    Google(GoogleCompat),
+    SystemOne(SystemOneCompat),
     /// Custom / unknown API compat (opaque passthrough).
     Other(serde_json::Value),
     /// No compat configured (default for faux and simple providers).
@@ -195,6 +348,53 @@ impl StreamingProtocolCompat {
     }
 }
 
+/// Provider input limits and cache-safe preprocessing metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ModelInputLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<ModelImageInputLimits>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ModelImageInputLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resize: Option<ModelImageResizeOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_message: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_request: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ModelImageResizeOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jpeg_quality: Option<u64>,
+}
+
+/// Prompt-cache lifetimes in seconds, per retention tier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ModelPromptCache {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long: Option<u64>,
+}
+
+type SamplingParams = serde_json::Map<String, serde_json::Value>;
+pub type SamplingParamsByThinkingLevel = BTreeMap<ThinkingLevel, SamplingParams>;
+
 /// A model entry. Mirrors TS `Model<TApi>`; the generic is erased to a runtime
 /// `Api` field so a single `Model` works for every provider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -212,6 +412,8 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supported_thinking_levels: Option<Vec<ThinkingLevel>>,
     pub input: Vec<InputModality>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_limits: Option<ModelInputLimits>,
     pub cost: ModelCost,
     /// Whether pricing was explicitly supplied, including intentionally free models.
     #[serde(default)]
@@ -219,7 +421,15 @@ pub struct Model {
     pub context_window: u64,
     pub max_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<ModelPromptCache>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling_params: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_params_by_thinking_level: Option<SamplingParamsByThinkingLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,14 +455,56 @@ impl Model {
             thinking_level_map: None,
             supported_thinking_levels: None,
             input: vec![InputModality::Text],
+            input_limits: None,
             cost: ModelCost::default(),
             cost_configured: false,
             context_window: 0,
             max_tokens: 0,
+            rank: None,
+            label: None,
+            prompt_cache: None,
             sampling_params: None,
+            sampling_params_by_thinking_level: None,
             headers: None,
             compat: None,
         }
+    }
+
+    /// Merge base sampling params with the selected thinking level's overrides,
+    /// matching pi-ai's `resolveSamplingParams` precedence.
+    pub fn resolved_sampling_params(
+        &self,
+        level: ThinkingLevel,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
+        let effective = if self.reasoning {
+            self.clamp_thinking_level(level)
+        } else {
+            ThinkingLevel::Off
+        };
+        let level_params = self
+            .sampling_params_by_thinking_level
+            .as_ref()
+            .and_then(|params| params.get(&effective));
+        if self.sampling_params.is_none() && level_params.is_none() {
+            return None;
+        }
+        let mut merged = self.sampling_params.clone().unwrap_or_default();
+        if let Some(level_params) = level_params {
+            for (key, value) in level_params {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+        Some(merged)
+    }
+
+    /// Model-declared request ceiling, capped by the process-wide budget.
+    pub fn max_request_bytes(&self, global: usize) -> usize {
+        self.input_limits
+            .as_ref()
+            .and_then(|limits| limits.max_request_bytes)
+            .and_then(|limit| usize::try_from(limit).ok())
+            .filter(|limit| *limit > 0)
+            .map_or(global, |limit| limit.min(global))
     }
 
     /// Explicit zero rates and built-in nonzero rates both count as known pricing.
@@ -373,6 +625,165 @@ mod tests {
             assert!(ThinkingLevel::parse(invalid).is_none());
             assert!(serde_json::from_value::<ThinkingLevel>(serde_json::json!(invalid)).is_err());
         }
+    }
+
+    #[test]
+    fn model_metadata_and_extended_compat_round_trip() {
+        let value = serde_json::json!({
+            "id": "m",
+            "name": "Model",
+            "api": "openai-completions",
+            "provider": "p",
+            "baseUrl": "https://example.test/v1",
+            "reasoning": true,
+            "input": ["text", "image"],
+            "inputLimits": {
+                "maxRequestBytes": 65536,
+                "images": {
+                    "resize": { "maxWidth": 2048, "maxHeight": 1024, "maxBytes": 4096, "jpegQuality": 85 },
+                    "maxPerMessage": 4,
+                    "maxPerRequest": 8
+                }
+            },
+            "cost": { "input": 1.0, "output": 2.0, "cacheRead": 0.5, "cacheWrite": 0.25 },
+            "contextWindow": 100000,
+            "maxTokens": 8192,
+            "rank": -2,
+            "label": "preset",
+            "promptCache": { "short": 300, "long": 3600 },
+            "samplingParams": { "temperature": 0.5 },
+            "samplingParamsByThinkingLevel": {
+                "off": { "temperature": 0.1 },
+                "high": { "temperature": 0.7, "top_p": 0.9 }
+            },
+            "compat": {
+                "openaiCompletions": {
+                    "thinkingFormat": "qwen-chat-template",
+                    "requiresNonNullAssistantContent": true,
+                    "requiresToolsWithToolHistory": true,
+                    "chatTemplateKwargs": {
+                        "enable_thinking": { "$var": "thinking.enabled" },
+                        "budget": { "$var": "thinking.budget", "omitWhenOff": true },
+                        "effort": { "$var": "thinking.effort" },
+                        "fixed": 3
+                    },
+                    "zaiToolStream": true,
+                    "thinkingTokenBudgetField": "thinking_budget_tokens",
+                    "supportsThinkingTokenBudget": true,
+                    "supportsOpenAIGrammarTools": true,
+                    "supportsMidConvoSystemMessages": true,
+                    "supportsMidConvoToolAdditions": true,
+                    "cacheControlFormat": "anthropic",
+                    "sessionAffinityFormat": "openrouter",
+                    "vercelGatewayRouting": { "only": ["a"] },
+                    "vllmPriority": 3
+                }
+            }
+        });
+        let model: Model = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            model
+                .input_limits
+                .as_ref()
+                .unwrap()
+                .images
+                .as_ref()
+                .unwrap()
+                .max_per_request,
+            Some(8)
+        );
+        assert_eq!(model.rank, Some(-2));
+        assert_eq!(model.label.as_deref(), Some("preset"));
+        assert_eq!(model.prompt_cache.as_ref().unwrap().long, Some(3600));
+        assert_eq!(
+            model.sampling_params_by_thinking_level.as_ref().unwrap()[&High]["temperature"],
+            serde_json::json!(0.7)
+        );
+        let Some(StreamingProtocolCompat::OpenaiCompletions(compat)) = model.compat.as_ref() else {
+            panic!("missing completions compat");
+        };
+        assert_eq!(
+            compat.thinking_format,
+            Some(OpenaiThinkingFormat::QwenChatTemplate)
+        );
+        assert_eq!(compat.vllm_priority, Some(3));
+        assert_eq!(
+            compat.chat_template_kwargs.as_ref().unwrap()["budget"],
+            ChatTemplateValue::Variable(ChatTemplateVariable {
+                variable: ChatTemplateVariableKind::ThinkingBudget,
+                omit_when_off: true,
+            })
+        );
+        let round_trip: Model =
+            serde_json::from_value(serde_json::to_value(&model).unwrap()).unwrap();
+        assert_eq!(round_trip, model);
+        for format in [
+            "ant-ling",
+            "baseten",
+            "chat-template",
+            "deepseek",
+            "openai",
+            "openrouter",
+            "qwen",
+            "qwen-chat-template",
+            "string-thinking",
+            "together",
+            "zai",
+        ] {
+            let compat: OpenaiCompletionsCompat =
+                serde_json::from_value(serde_json::json!({ "thinkingFormat": format })).unwrap();
+            assert_eq!(
+                serde_json::to_value(compat).unwrap()["thinkingFormat"],
+                format
+            );
+        }
+    }
+
+    #[test]
+    fn resolved_sampling_params_merge_level_overrides_over_base() {
+        let mut model = Model::new("m", "M", Api::OpenaiCompletions, "p", "");
+        model.reasoning = true;
+        model.sampling_params = Some(
+            serde_json::from_value(serde_json::json!({
+                "temperature": 0.5, "top_p": 0.8
+            }))
+            .unwrap(),
+        );
+        model.sampling_params_by_thinking_level = Some(BTreeMap::from([(
+            High,
+            serde_json::from_value(serde_json::json!({"temperature": 0.7})).unwrap(),
+        )]));
+        let high = model.resolved_sampling_params(High).unwrap();
+        assert_eq!(high["temperature"], serde_json::json!(0.7));
+        assert_eq!(high["top_p"], serde_json::json!(0.8));
+        let low = model.resolved_sampling_params(Low).unwrap();
+        assert_eq!(low["temperature"], serde_json::json!(0.5));
+        model.reasoning = false;
+        model.sampling_params_by_thinking_level = Some(BTreeMap::from([(
+            Off,
+            serde_json::from_value(serde_json::json!({"temperature": 0.1})).unwrap(),
+        )]));
+        assert_eq!(
+            model.resolved_sampling_params(High).unwrap()["temperature"],
+            serde_json::json!(0.1)
+        );
+    }
+
+    #[test]
+    fn model_request_limit_only_lowers_the_global_ceiling() {
+        let mut model = Model::new("m", "M", Api::OpenaiCompletions, "p", "");
+        assert_eq!(model.max_request_bytes(1024), 1024);
+        model.input_limits = Some(ModelInputLimits {
+            max_request_bytes: Some(512),
+            ..Default::default()
+        });
+        assert_eq!(model.max_request_bytes(1024), 512);
+        assert_eq!(model.max_request_bytes(256), 256);
+        model.input_limits = Some(ModelInputLimits {
+            max_request_bytes: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(model.max_request_bytes(1024), 1024);
     }
 
     #[test]

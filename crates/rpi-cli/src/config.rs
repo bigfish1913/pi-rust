@@ -723,6 +723,12 @@ impl ProviderModelConfig<'_> {
                 }
                 input
             }),
+            input_limits: None,
+            rank: None,
+            label: None,
+            prompt_cache: None,
+            sampling_params: None,
+            sampling_params_by_thinking_level: None,
             headers: None,
             compat: None,
         }
@@ -1853,6 +1859,12 @@ mod tests {
                 max_tokens: None,
                 cost: None,
                 input: None,
+                input_limits: None,
+                rank: None,
+                label: None,
+                prompt_cache: None,
+                sampling_params: None,
+                sampling_params_by_thinking_level: None,
                 headers: None,
                 compat: None,
             }],
@@ -2081,6 +2093,105 @@ mod tests {
     }
 
     #[test]
+    fn models_json_preserves_model_metadata_and_extended_compat() {
+        let config: ModelsConfig = serde_json::from_value(serde_json::json!({
+            "providers": { "qwen": {
+                "api": "openai-completions",
+                "baseUrl": "https://example.test/v1",
+                "models": [{
+                    "id": "qwen3",
+                    "reasoning": true,
+                    "input": ["text", "image"],
+                    "inputLimits": {
+                        "maxRequestBytes": 12345,
+                        "images": { "maxPerMessage": 2, "maxPerRequest": 4 }
+                    },
+                    "rank": 2,
+                    "label": "preset",
+                    "promptCache": { "short": 300, "long": 3600 },
+                    "samplingParams": { "temperature": 0.4 },
+                    "samplingParamsByThinkingLevel": { "high": { "temperature": 0.6 } },
+                    "compat": {
+                        "thinkingFormat": "qwen-chat-template",
+                        "supportsOpenAIGrammarTools": true,
+                        "supportsMidConvoSystemMessages": true,
+                        "chatTemplateKwargs": {
+                            "enable_thinking": { "$var": "thinking.enabled" }
+                        },
+                        "zaiToolStream": true,
+                        "thinkingTokenBudgetField": "thinking_budget",
+                        "vllmPriority": 1
+                    }
+                }]
+            }}}
+        ))
+        .unwrap();
+        assert!(model_compat_warnings(&config).is_empty());
+        let models = provider_to_models("qwen", &config.providers["qwen"]).unwrap();
+        let model = &models[0];
+        assert_eq!(
+            model.input_limits.as_ref().unwrap().max_request_bytes,
+            Some(12345)
+        );
+        assert_eq!(model.rank, Some(2));
+        assert_eq!(model.label.as_deref(), Some("preset"));
+        assert_eq!(model.prompt_cache.as_ref().unwrap().long, Some(3600));
+        assert_eq!(
+            model.sampling_params.as_ref().unwrap()["temperature"],
+            serde_json::json!(0.4)
+        );
+        assert_eq!(
+            model.sampling_params_by_thinking_level.as_ref().unwrap()[&rpi_ai::ThinkingLevel::High]
+                ["temperature"],
+            serde_json::json!(0.6)
+        );
+        let Some(StreamingProtocolCompat::OpenaiCompletions(compat)) = model.compat.as_ref() else {
+            panic!("missing completions compat");
+        };
+        assert_eq!(
+            compat.thinking_format,
+            Some(rpi_ai::model::OpenaiThinkingFormat::QwenChatTemplate)
+        );
+        assert_eq!(compat.vllm_priority, Some(1));
+    }
+
+    #[test]
+    fn all_api_compat_schemas_accept_upstream_metadata_fields() {
+        let config: ModelsConfig = serde_json::from_value(serde_json::json!({
+            "providers": {
+                "complete": { "api": "openai-completions", "models": [{ "id": "m", "compat": {
+                    "requiresNonNullAssistantContent": true,
+                    "requiresToolsWithToolHistory": true,
+                    "chatTemplateArgs": {},
+                    "openRouterRouting": {},
+                    "vercelGatewayRouting": {},
+                    "supportsThinkingTokenBudget": true,
+                    "cacheControlFormat": "anthropic",
+                    "sessionAffinityFormat": "openai-nosession"
+                }}]},
+                "responses": { "api": "openai-responses", "models": [{ "id": "m", "compat": {
+                    "supportsMidConvoSystemMessages": true,
+                    "sessionAffinityFormat": "openrouter",
+                    "supportsAdditionalTools": true,
+                    "supportsToolSearch": true,
+                    "supportsMidConvoEffort": true,
+                    "supportsMaxOutputTokens": false
+                }}]},
+                "anthropic": { "models": [{ "id": "m", "compat": {
+                    "sessionAffinityFormat": "openrouter",
+                    "supportsMidConvoEffort": true,
+                    "supportsMidConvoSystemMessages": true,
+                    "supportsMidConvoToolChanges": true,
+                    "supportsMessageThreads": true,
+                    "allowedFallbackModels": []
+                }}]}
+            }
+        }))
+        .unwrap();
+        assert_eq!(model_compat_warnings(&config), Vec::<String>::new());
+    }
+
+    #[test]
     fn responses_compat_diagnostics_use_the_responses_schema() {
         let config: ModelsConfig = serde_json::from_value(serde_json::json!({
             "providers": { "relay": {
@@ -2139,6 +2250,12 @@ mod tests {
                 max_tokens: None,
                 cost: None,
                 input: None,
+                input_limits: None,
+                rank: None,
+                label: None,
+                prompt_cache: None,
+                sampling_params: None,
+                sampling_params_by_thinking_level: None,
                 headers: None,
                 compat: None,
             }],

@@ -1,5 +1,6 @@
 //! Host-supplied configuration and provider-scoped credentials. No file access.
 use rpi_ai::{
+    model::{ModelInputLimits, ModelPromptCache, SamplingParamsByThinkingLevel},
     Api, InputModality, Model, ModelCost, StreamingProtocolCompat, ThinkingLevel, ThinkingLevelMap,
 };
 use serde::Deserialize;
@@ -124,6 +125,18 @@ pub struct ModelDefinition {
     /// to text-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_limits: Option<ModelInputLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<ModelPromptCache>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_params: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_params_by_thinking_level: Option<SamplingParamsByThinkingLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -292,6 +305,12 @@ pub fn provider_to_models(
             m.cost_configured = true;
         }
         m.input = parse_input_modalities(def.input.as_deref());
+        m.input_limits = def.input_limits.clone();
+        m.rank = def.rank;
+        m.label = def.label.clone();
+        m.prompt_cache = def.prompt_cache.clone();
+        m.sampling_params = def.sampling_params.clone();
+        m.sampling_params_by_thinking_level = def.sampling_params_by_thinking_level.clone();
         // Merge: model-level headers, then provider-level headers (provider wins
         // on conflict — it's the more specific-to-this-endpoint declaration).
         // Values are resolved via `resolve_headers` (`$ENV`/`!command` expansion,

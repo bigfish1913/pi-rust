@@ -61,9 +61,9 @@ pub async fn open_provider_stream(
             patch.apply(&mut options);
         }
     }
-    if let Err(reason) =
-        rpi_ai::request_budget::preflight(&mut context, rpi_ai::request_budget::max_request_bytes())
-    {
+    let request_limit =
+        request_model.max_request_bytes(rpi_ai::request_budget::max_request_bytes());
+    if let Err(reason) = rpi_ai::request_budget::preflight(&mut context, request_limit) {
         return error_stream(model, reason.to_owned()).await;
     }
     provider

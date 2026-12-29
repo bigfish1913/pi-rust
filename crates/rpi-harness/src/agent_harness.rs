@@ -6366,7 +6366,8 @@ impl AgentHarness {
                 ctx_tokens,
                 window,
                 &snap.compaction,
-                rpi_ai::request_budget::max_request_bytes(),
+                snap.model
+                    .max_request_bytes(rpi_ai::request_budget::max_request_bytes()),
             ) {
                 if build_opts.entry_transforms.is_empty() && build_opts.entry_projectors.is_empty()
                 {
@@ -6655,7 +6656,7 @@ impl AgentHarness {
                         if !should_compact_request(
                             &ctx.context.messages, &ctx.context.system_prompt, &ctx.context.tools,
                             tokens, model.context_window as i64, &settings,
-                            rpi_ai::request_budget::max_request_bytes(),
+                            model.max_request_bytes(rpi_ai::request_budget::max_request_bytes()),
                         ) {
                             return Box::pin(async { None });
                         }

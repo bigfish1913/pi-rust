@@ -51,6 +51,64 @@ fn catalog_and_resolution_return_compat_diagnostics_without_writing_stderr() {
 }
 
 #[test]
+fn manifest_models_replace_matching_builtin_entries_and_keep_metadata() {
+    let original = super::builtin_catalog()
+        .into_iter()
+        .find(|model| model.provider == "anthropic")
+        .expect("built-in anthropic model");
+    let mut replacement = original.clone();
+    replacement.name = "Overridden Name".into();
+    replacement.label = Some("preset".into());
+    replacement.rank = Some(-1);
+    replacement.input_limits = Some(rpi_ai::model::ModelInputLimits {
+        max_request_bytes: Some(4096),
+        ..Default::default()
+    });
+    replacement.prompt_cache = Some(rpi_ai::model::ModelPromptCache {
+        short: Some(300),
+        long: Some(3600),
+    });
+    replacement.sampling_params_by_thinking_level = Some(std::collections::BTreeMap::from([(
+        rpi_ai::ThinkingLevel::High,
+        serde_json::from_value(serde_json::json!({"temperature": 0.7})).unwrap(),
+    )]));
+    let declaration = crate::ProviderDeclaration {
+        id: replacement.provider.clone(),
+        models: vec![replacement.clone()],
+        api_key_env: None,
+        requires_auth: true,
+    };
+    let catalog = super::build_catalog(
+        &config::ModelsConfig::default(),
+        &[declaration],
+        &crate::test_host::TestValues,
+    );
+    let matching: Vec<_> = catalog
+        .iter()
+        .filter(|model| {
+            model.api == original.api
+                && model.provider == original.provider
+                && model.id == original.id
+        })
+        .collect();
+    assert_eq!(matching.len(), 1);
+    assert_eq!(matching[0].name, "Overridden Name");
+    assert_eq!(matching[0].label.as_deref(), Some("preset"));
+    assert_eq!(matching[0].rank, Some(-1));
+    assert_eq!(
+        matching[0].input_limits.as_ref().unwrap().max_request_bytes,
+        Some(4096)
+    );
+    assert_eq!(matching[0].prompt_cache.as_ref().unwrap().long, Some(3600));
+    assert_eq!(
+        matching[0]
+            .resolved_sampling_params(rpi_ai::ThinkingLevel::High)
+            .unwrap()["temperature"],
+        serde_json::json!(0.7)
+    );
+}
+
+#[test]
 fn extension_api_defaults_are_resolved_before_compat_diagnostics() {
     let mut cfg: config::ModelsConfig = serde_json::from_value(serde_json::json!({
         "providers": {"proxy": {"models": [{"id":"custom", "compat": {
