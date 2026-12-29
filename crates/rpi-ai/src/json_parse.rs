@@ -149,11 +149,48 @@ pub(crate) fn parse_final_tool_arguments(
     parse_json_with_repair(json)
 }
 
+// A preview may end anywhere in an escape, including between surrogate halves.
+// Leave that suffix pending so repair_json doesn't turn it into literal text.
+fn preview_prefix(mut text: &str) -> &str {
+    fn trailing_escape(text: &str) -> Option<(&str, &str)> {
+        let (index, _) = text
+            .char_indices()
+            .rev()
+            .take(6)
+            .find(|&(_, ch)| ch == '\\')?;
+        let (before, tail) = (&text[..index], &text[index + 1..]);
+        let slashes = before.bytes().rev().take_while(|&b| b == b'\\').count();
+        (slashes % 2 == 0).then_some((before, tail))
+    }
+    if let Some((before, tail)) = trailing_escape(text) {
+        if tail.is_empty()
+            || tail.strip_prefix('u').is_some_and(|digits| {
+                digits.len() < 4 && digits.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        {
+            text = before;
+        }
+    }
+    if let Some((before, tail)) = trailing_escape(text) {
+        if let Some(digits) = tail.strip_prefix('u') {
+            if digits.len() == 4 && matches!(u16::from_str_radix(digits, 16), Ok(0xd800..=0xdbff)) {
+                return before;
+            }
+        }
+    }
+    text
+}
+
 fn parse_partial_json(json: Option<&str>, recover_prefix: bool) -> serde_json::Value {
     if let Some(json) = json.map(str::trim).filter(|json| !json.is_empty()) {
         if let Ok(value) = serde_json::from_str(json) {
             return value;
         }
+        let json = if recover_prefix {
+            preview_prefix(json)
+        } else {
+            json
+        };
         let repaired = repair_json(json);
         if repaired != json {
             if let Ok(value) = serde_json::from_str(&repaired) {
@@ -336,6 +373,28 @@ fn drop_incomplete_tail(out: &mut String, in_object: bool) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn preview_only_shows_complete_unicode_escapes() {
+        let prefix = r#"{"path":"a","text":"ok"#;
+        let emoji = r"\uD83C\uDF0D";
+        for cut in 1..emoji.len() {
+            let partial = format!("{prefix}{}", &emoji[..cut]);
+            assert_eq!(
+                parse_streaming_json_preview(Some(&partial)),
+                json!({"path":"a", "text":"ok"}),
+                "cut {cut}"
+            );
+        }
+        assert_eq!(
+            parse_streaming_json_preview(Some(&format!("{prefix}{emoji}"))),
+            json!({"path":"a", "text":"ok🌍"})
+        );
+        assert_eq!(
+            parse_streaming_json_preview(Some(r#"{"text":"\\u12"#)),
+            json!({"text":r"\u12"})
+        );
+    }
 
     #[test]
     fn parse_streaming_json_complete() {
