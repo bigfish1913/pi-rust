@@ -208,18 +208,21 @@ impl<P: Clone> IndexedState<P> {
     ) -> SessionResult<Vec<usize>> {
         let mut path = Vec::new();
         let mut next_id = start;
-        let mut visited = std::collections::HashSet::new();
+        // Live appends and both restore paths require a parent to precede its
+        // child. A non-decreasing edge is invalid and also catches every cycle.
+        let mut upper = self.metadata.len();
         while let Some(id) = next_id.take() {
             let index = self
                 .entry_index(id)
                 .ok_or_else(|| SessionError::not_found(format!("Entry not found: {id}")))?;
             let current = &self.metadata[index];
-            if !visited.insert(index) {
+            if index >= upper {
                 return Err(SessionError::invalid_entry(format!(
                     "Session branch contains a cycle at {}",
                     current.id()
                 )));
             }
+            upper = index;
             let reached = bounds.stop_at_id.as_deref() == Some(current.id())
                 || bounds.stop_at_type.is_some_and(|kind| kind == current.kind)
                 || current.parent_id().is_none();

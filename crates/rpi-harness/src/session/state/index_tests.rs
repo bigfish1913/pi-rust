@@ -353,3 +353,23 @@ fn metadata_is_not_a_fabricated_entry_and_payload_filters_are_deferred() {
     *cold.payload_mut(0).unwrap() = ColdRef(101);
     assert_eq!(cold.entry_meta(0).unwrap().id(), "custom");
 }
+
+#[test]
+fn branch_walk_rejects_back_edges_and_missing_parents_with_inclusive_bounds() {
+    let mut state = SessionState::new();
+    for mutation in mutations() {
+        state.apply_mutation(mutation).unwrap();
+    }
+    let index = &mut state.index;
+    let stop = BranchBounds {
+        stop_at_id: Some("b".into()),
+        ..Default::default()
+    };
+    for parent in ["b", "c", "missing"] {
+        index.metadata[1].parent_id = Some(parent.into());
+        assert!(index
+            .walk_to_root(Some("c"), &BranchBounds::default())
+            .is_err());
+        assert_eq!(index.walk_to_root(Some("c"), &stop).unwrap(), [2, 1]);
+    }
+}
