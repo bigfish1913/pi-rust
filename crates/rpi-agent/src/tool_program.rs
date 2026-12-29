@@ -398,10 +398,9 @@ impl ToolProgram {
                     if state.requests.len() >= 16 {
                         return Err("ToolProgram retained/active request limit exceeded".into());
                     }
-                    #[allow(deprecated)] // Keep the workspace Rust 1.88 MSRV.
                     let previous = self
                         .starts
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                             (n < 128).then_some(n + 1)
                         })
                         .map_err(|_| "ToolProgram start budget exceeded")?;
@@ -776,9 +775,8 @@ struct UpdateGate {
 const UPDATES_CLOSED: usize = 1usize << (usize::BITS - 1);
 impl UpdateGate {
     fn enter(&self) -> Option<UpdatePermit<'_>> {
-        #[allow(deprecated)] // Keep the workspace Rust 1.88 MSRV.
         self.state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 (state & UPDATES_CLOSED == 0 && state < UPDATES_CLOSED - 1).then(|| state + 1)
             })
             .ok()
