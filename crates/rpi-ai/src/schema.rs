@@ -15,7 +15,7 @@ use jsonschema::paths::PathChunk;
 use jsonschema::JSONSchema;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 // ----------------------------------------------------------------------------
 // Schema-view helpers — a typed view over the opaque `serde_json::Value` schema
@@ -243,29 +243,100 @@ fn matches_json_type(value: &Value, ty: &str) -> bool {
 // serialized schema content. Mirrors the TS `WeakMap<object, Compile>` cache.
 // ----------------------------------------------------------------------------
 
-static VALIDATOR_CACHE: Mutex<Option<std::collections::HashMap<String, Arc<JSONSchema>>>> =
-    Mutex::new(None);
+const VALIDATOR_SHARDS: usize = 64;
+
+struct ValidatorCacheShard {
+    map: std::sync::RwLock<HashMap<u64, Vec<(Value, Arc<JSONSchema>)>>>,
+}
+
+impl Default for ValidatorCacheShard {
+    fn default() -> Self {
+        Self {
+            map: std::sync::RwLock::new(HashMap::new()),
+        }
+    }
+}
+
+static VALIDATOR_CACHE: std::sync::LazyLock<[ValidatorCacheShard; VALIDATOR_SHARDS]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|_| ValidatorCacheShard::default()));
+
+/// Allocation-free streaming hash of a JSON value (serde_json::Value has no Hash
+/// because objects are insertion-ordered maps; hashing sorted keys keeps the
+/// digest independent of key order so any two equal schemas share a bucket).
+fn hash_schema_value(value: &Value) -> u64 {
+    use std::hash::Hasher;
+    fn feed(value: &Value, state: &mut std::collections::hash_map::DefaultHasher) {
+        match value {
+            Value::Null => state.write_u8(0),
+            Value::Bool(b) => {
+                state.write_u8(1);
+                state.write_u8(u8::from(*b));
+            }
+            Value::Number(n) => {
+                state.write_u8(2);
+                state.write_u64(n.as_u64().unwrap_or(0));
+                if let Some(f) = n.as_f64() {
+                    state.write_u64(f.to_bits());
+                }
+            }
+            Value::String(s) => {
+                state.write_u8(3);
+                state.write(s.as_bytes());
+                state.write_u8(0xff);
+            }
+            Value::Array(items) => {
+                state.write_u8(4);
+                state.write_usize(items.len());
+                for item in items {
+                    feed(item, state);
+                }
+            }
+            Value::Object(map) => {
+                state.write_u8(5);
+                state.write_usize(map.len());
+                let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                for key in keys {
+                    state.write(key.as_bytes());
+                    state.write_u8(0);
+                    feed(&map[key], state);
+                }
+            }
+        }
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    feed(value, &mut hasher);
+    hasher.finish()
+}
 
 /// Compile-or-fetch a validator for a schema; `None` if compilation fails
 /// (mirrors TS `getSubSchemaValidator` returning `undefined` on throw).
 fn get_sub_schema_validator(schema: &Value) -> Option<Arc<JSONSchema>> {
-    let key = schema.to_string();
-    let mut guard = VALIDATOR_CACHE.lock().unwrap();
-    let map = guard.get_or_insert_with(std::collections::HashMap::new);
-    if let Some(v) = map.get(&key) {
-        return Some(v.clone());
-    }
-    // jsonschema's default resolver handles `$ref` inside self-contained
-    // schemas; compilation can fail on malformed input — in that case we cache
-    // nothing and return None, matching the TS try/catch → undefined.
-    match JSONSchema::compile(schema) {
-        Ok(v) => {
-            let arc = Arc::new(v);
-            map.insert(key, arc.clone());
-            Some(arc)
+    let hash = hash_schema_value(schema);
+    let shard = &VALIDATOR_CACHE[(hash as usize) & (VALIDATOR_SHARDS - 1)];
+    {
+        let map = shard.map.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(bucket) = map.get(&hash) {
+            for (key, validator) in bucket {
+                if key == schema {
+                    return Some(Arc::clone(validator));
+                }
+            }
         }
-        Err(_) => None,
     }
+    // Compile outside the write lock: compilation is CPU-heavy and concurrent
+    // callers can duplicate work harmlessly, while readers never block on it.
+    let compiled = JSONSchema::compile(schema).ok()?;
+    let arc = Arc::new(compiled);
+    let mut map = shard.map.write().unwrap_or_else(|e| e.into_inner());
+    let bucket = map.entry(hash).or_default();
+    for (key, validator) in bucket.iter() {
+        if key == schema {
+            return Some(Arc::clone(validator));
+        }
+    }
+    bucket.push((schema.clone(), Arc::clone(&arc)));
+    Some(arc)
 }
 
 // ----------------------------------------------------------------------------
@@ -353,29 +424,22 @@ fn apply_schema_object_coercion(value: &mut Map<String, Value>, schema: &Value) 
         return;
     };
     let properties = sobj.get("properties").and_then(|p| p.as_object());
-    let defined_keys: HashSet<&str> = properties
-        .map(|p| p.keys().map(|k| k.as_str()).collect())
-        .unwrap_or_default();
 
     if let Some(props) = properties {
         for (key, prop_schema) in props {
             if let Some(child) = value.get_mut(key) {
-                let coerced = coerce_with_json_schema(child.clone(), prop_schema);
-                *child = coerced;
+                coerce_with_json_schema_in_place(child, prop_schema);
             }
         }
     }
 
-    if let Some(addl) = sobj.get("additionalProperties") {
-        if let Some(addl_obj) = addl.as_object() {
-            let addl_value = Value::Object(addl_obj.clone());
-            for (key, child) in value.iter_mut() {
-                if defined_keys.contains(key.as_str()) {
-                    continue;
-                }
-                let coerced = coerce_with_json_schema(child.clone(), &addl_value);
-                *child = coerced;
+    if let Some(addl_obj) = sobj.get("additionalProperties").and_then(Value::as_object) {
+        let addl_value = Value::Object(addl_obj.clone());
+        for (key, child) in value.iter_mut() {
+            if properties.is_some_and(|props| props.contains_key(key)) {
+                continue;
             }
+            coerce_with_json_schema_in_place(child, &addl_value);
         }
     }
 }
@@ -390,14 +454,12 @@ fn apply_schema_array_coercion(value: &mut Vec<Value>, schema: &Value) {
                 if i >= value.len() {
                     continue;
                 }
-                let coerced = coerce_with_json_schema(value[i].clone(), item_schema);
-                value[i] = coerced;
+                coerce_with_json_schema_in_place(&mut value[i], item_schema);
             }
         }
         Some(items) if items.is_object() => {
             for entry in value.iter_mut() {
-                let coerced = coerce_with_json_schema(entry.clone(), items);
-                *entry = coerced;
+                coerce_with_json_schema_in_place(entry, items);
             }
         }
         _ => {}
@@ -408,27 +470,6 @@ fn apply_schema_array_coercion(value: &mut Vec<Value>, schema: &Value) {
 // coerceWithUnionSchema
 // ----------------------------------------------------------------------------
 
-fn coerce_with_union_schema(value: &Value, schemas: &[Value]) -> Value {
-    // Pass 1: if any member already validates, keep as-is.
-    for schema in schemas {
-        if let Some(v) = get_sub_schema_validator(schema) {
-            if v.is_valid(value) {
-                return value.clone();
-            }
-        }
-    }
-    // Pass 2: clone + coerce against each member; return first that validates.
-    for schema in schemas {
-        let candidate = coerce_with_json_schema(value.clone(), schema);
-        if let Some(v) = get_sub_schema_validator(schema) {
-            if v.is_valid(&candidate) {
-                return candidate;
-            }
-        }
-    }
-    value.clone()
-}
-
 // ----------------------------------------------------------------------------
 // coerceWithJsonSchema — the recursive entry point
 // ----------------------------------------------------------------------------
@@ -436,48 +477,71 @@ fn coerce_with_union_schema(value: &Value, schemas: &[Value]) -> Value {
 /// Recursively coerce a value to conform to a JSON-Schema. Mirrors TS
 /// `coerceWithJsonSchema`. Handles `allOf`/`anyOf`/`oneOf`, primitive-type
 /// coercion, object-property recursion, and array-item recursion.
-pub fn coerce_with_json_schema(value: Value, schema: &Value) -> Value {
-    let mut next = value;
+pub fn coerce_with_json_schema(mut value: Value, schema: &Value) -> Value {
+    coerce_with_json_schema_in_place(&mut value, schema);
+    value
+}
 
+/// In-place twin of [`coerce_with_json_schema`]: avoids cloning every object
+/// property / array item (and the root value) when coercion is a no-op.
+fn coerce_with_json_schema_in_place(value: &mut Value, schema: &Value) {
     if let Some(Value::Array(all_of)) = schema.as_object().and_then(|o| o.get("allOf")) {
         for nested in all_of {
-            next = coerce_with_json_schema(next, nested);
+            coerce_with_json_schema_in_place(value, nested);
         }
     }
 
     if let Some(Value::Array(any_of)) = schema.as_object().and_then(|o| o.get("anyOf")) {
-        next = coerce_with_union_schema(&next, any_of);
+        coerce_with_union_schema_in_place(value, any_of);
     }
 
     if let Some(Value::Array(one_of)) = schema.as_object().and_then(|o| o.get("oneOf")) {
-        next = coerce_with_union_schema(&next, one_of);
+        coerce_with_union_schema_in_place(value, one_of);
     }
 
     let types = schema_types(schema);
-    let matches_union_member = types.len() > 1 && types.iter().any(|t| matches_json_type(&next, t));
+    let matches_union_member = types.len() > 1 && types.iter().any(|t| matches_json_type(value, t));
     if !types.is_empty() && !matches_union_member {
         for ty in &types {
-            let candidate = coerce_primitive_by_type(&next, ty);
-            if candidate != next {
-                next = candidate;
+            let candidate = coerce_primitive_by_type(value, ty);
+            if candidate != *value {
+                *value = candidate;
                 break;
             }
         }
     }
 
     if types.iter().any(|t| t == "object") {
-        if let Value::Object(ref mut map) = next {
+        if let Value::Object(map) = value {
             apply_schema_object_coercion(map, schema);
         }
     }
 
     if types.iter().any(|t| t == "array") {
-        if let Value::Array(ref mut arr) = next {
+        if let Value::Array(arr) = value {
             apply_schema_array_coercion(arr, schema);
         }
     }
+}
 
-    next
+fn coerce_with_union_schema_in_place(value: &mut Value, schemas: &[Value]) {
+    for schema in schemas {
+        if let Some(v) = get_sub_schema_validator(schema) {
+            if v.is_valid(value) {
+                return;
+            }
+        }
+    }
+    for schema in schemas {
+        let mut candidate = value.clone();
+        coerce_with_json_schema_in_place(&mut candidate, schema);
+        if let Some(v) = get_sub_schema_validator(schema) {
+            if v.is_valid(&candidate) {
+                *value = candidate;
+                return;
+            }
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -568,15 +632,30 @@ fn sub_schema_accepts_null(schema: &Value) -> bool {
 /// Returns the coerced arguments on success, or `AiError::Schema` with a
 /// formatted message (path + message per error + the received JSON) on failure.
 pub fn validate_tool_arguments(tool: &Tool, tool_call: &ToolCall) -> Result<Value, AiError> {
-    let mut args = tool_call.arguments.clone();
+    validate_tool_arguments_with_original(
+        tool,
+        tool_call.arguments.clone(),
+        &tool_call.arguments,
+        &tool_call.name,
+    )
+}
 
+/// Ownership-taking variant of [`validate_tool_arguments`]: the caller's
+/// already-owned argument buffer is normalized and coerced in place without an
+/// extra full-tree clone. `original` is the pre-coercion argument value used
+/// only for error diagnostics.
+pub fn validate_tool_arguments_with_original(
+    tool: &Tool,
+    mut args: Value,
+    original: &Value,
+    tool_name: &str,
+) -> Result<Value, AiError> {
     // Step 1: normalize optional nulls.
     normalize_optional_nulls(&mut args, tool.parameters.as_value());
 
-    // Step 2: coerce. TS only skips the custom coerce pass when the schema
-    // carries the TypeBox Kind symbol; schemars produces plain JSON Schemas, so
-    // the Rust port always runs it.
-    let coerced = coerce_with_json_schema(args.clone(), tool.parameters.as_value());
+    // Step 2: coerce in place. Only materialize a candidate replacement when a
+    // primitive/child actually changes; compare references otherwise.
+    coerce_with_json_schema_in_place(&mut args, tool.parameters.as_value());
 
     // Step 3: authoritative validate.
     let validator = match get_sub_schema_validator(tool.parameters.as_value()) {
@@ -592,12 +671,11 @@ pub fn validate_tool_arguments(tool: &Tool, tool_call: &ToolCall) -> Result<Valu
         },
     };
 
-    let check_value = if coerced != args { &coerced } else { &args };
-    if validator.is_valid(check_value) {
-        return Ok(check_value.clone());
+    if validator.is_valid(&args) {
+        return Ok(args);
     }
 
-    let errors: Vec<String> = collect_validation_errors(&validator, check_value);
+    let errors: Vec<String> = collect_validation_errors(&validator, &args);
     let errors_block = if errors.is_empty() {
         "Unknown validation error".to_string()
     } else {
@@ -611,9 +689,9 @@ pub fn validate_tool_arguments(tool: &Tool, tool_call: &ToolCall) -> Result<Valu
     Err(AiError::Schema {
         message: format!(
             "Validation failed for tool {:?}:\n{errors_block}\n\nReceived arguments:\n{}",
-            tool_call.name,
-            serde_json::to_string_pretty(&tool_call.arguments)
-                .unwrap_or_else(|_| "<unprintable>".into())
+            tool_name,
+            serde_json::to_string_pretty(original)
+                .unwrap_or_else(|_| original.to_string())
         ),
     })
 }

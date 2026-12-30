@@ -363,7 +363,7 @@ mod tests {
     #[test]
     fn html_export_preserves_multiline_message_layout() {
         let dir = tempfile::tempdir().unwrap();
-        let message = rpi_agent::AgentMessage::Assistant(Box::new({
+        let message = rpi_agent::AgentMessage::Assistant(std::sync::Arc::new({
             let mut a = rpi_ai::types::AssistantMessage::empty(
                 rpi_ai::Api::AnthropicMessages,
                 "anthropic",
@@ -441,7 +441,7 @@ mod tests {
             ),
             (
                 2u64,
-                rpi_agent::message::AgentMessage::Assistant(Box::new({
+                rpi_agent::message::AgentMessage::Assistant(std::sync::Arc::new({
                     let mut a = rpi_ai::types::AssistantMessage::empty(
                         rpi_ai::Api::AnthropicMessages,
                         "anthropic",

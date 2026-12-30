@@ -98,7 +98,7 @@ async fn lifecycle_wait(notify: &Notify) {
 }
 
 fn lifecycle_result(call_id: &str) -> AgentMessage {
-    AgentMessage::ToolResult(Box::new(ToolResultMessage {
+    AgentMessage::ToolResult(std::sync::Arc::new(ToolResultMessage {
         role: ToolResultRole,
         tool_call_id: call_id.into(),
         tool_name: "effect".into(),
@@ -176,7 +176,7 @@ async fn lifecycle_inherited_native_checkpoint_is_not_legacy_matching() {
         serde_json::json!({}),
     ));
     let imported_call = fork
-        .append_message(AgentMessage::Assistant(Box::new(assistant)))
+        .append_message(AgentMessage::Assistant(std::sync::Arc::new(assistant)))
         .await
         .unwrap();
     let imported_result = fork

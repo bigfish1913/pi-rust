@@ -430,7 +430,7 @@ fn repair_orphaned_tool_calls_slow(
         }
         for (tool_call_id, tool_name) in pending {
             report.repaired_call_ids.push(tool_call_id.clone());
-            repaired.push(AgentMessage::ToolResult(Box::new(ToolResultMessage {
+            repaired.push(AgentMessage::ToolResult(std::sync::Arc::new(ToolResultMessage {
                 role: ToolResultRole,
                 tool_call_id,
                 tool_name,
@@ -545,11 +545,11 @@ mod tests {
                 })
             })
             .collect();
-        AgentMessage::Assistant(Box::new(assistant))
+        AgentMessage::Assistant(std::sync::Arc::new(assistant))
     }
 
     fn tool_result(id: &str, name: &str) -> AgentMessage {
-        AgentMessage::ToolResult(Box::new(ToolResultMessage {
+        AgentMessage::ToolResult(std::sync::Arc::new(ToolResultMessage {
             role: ToolResultRole,
             tool_call_id: id.to_string(),
             tool_name: name.to_string(),

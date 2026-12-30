@@ -506,7 +506,7 @@ mod tests {
     #[test]
     fn turn_end_projects_pending_messages() {
         let event = AgentEvent::TurnEnd {
-            message: rpi_agent::AgentMessage::Assistant(Box::new(
+            message: rpi_agent::AgentMessage::Assistant(std::sync::Arc::new(
                 rpi_ai::types::AssistantMessage::empty(
                     rpi_ai::types::Api::AnthropicMessages,
                     "p",
@@ -524,7 +524,7 @@ mod tests {
 
         // Zero is a real value, not an absent field.
         let zero = AgentEvent::TurnEnd {
-            message: rpi_agent::AgentMessage::Assistant(Box::new(
+            message: rpi_agent::AgentMessage::Assistant(std::sync::Arc::new(
                 rpi_ai::types::AssistantMessage::empty(
                     rpi_ai::types::Api::AnthropicMessages,
                     "p",

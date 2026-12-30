@@ -338,7 +338,7 @@ async fn one_final_entry_refusal_retries_the_same_native_id() {
         assert_eq!(entries[0].base.id, id);
         assert_eq!(
             entries[0].message,
-            AgentMessage::Assistant(Box::new(final_message.clone()))
+            AgentMessage::Assistant(std::sync::Arc::new(final_message.clone()))
         );
         assert_eq!(fixture.ended.load(Ordering::SeqCst), 1);
         let queried = fixture

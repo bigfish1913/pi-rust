@@ -3138,7 +3138,7 @@ mod tests {
         };
         let context = Context {
             system_prompt: None,
-            messages: vec![Message::Assistant(Box::new(assistant)), result.into()],
+            messages: vec![Message::Assistant(std::sync::Arc::new(assistant)), result.into()],
             tools: vec![tool],
         };
         let body = build_request(&grammar_model(), &context, &SimpleStreamOptions::default());
@@ -3303,7 +3303,7 @@ mod tests {
         };
         let context = Context {
             system_prompt: None,
-            messages: vec![Message::Assistant(Box::new(assistant)), tool_result.into()],
+            messages: vec![Message::Assistant(std::sync::Arc::new(assistant)), tool_result.into()],
             tools: Vec::new(),
         };
 
@@ -3340,7 +3340,7 @@ mod tests {
         let opaque_id = "vendor|call";
         assert_eq!(split_responses_tool_call_id(opaque_id), (opaque_id, None));
         let context = Context::new(vec![
-            Message::Assistant(Box::new(assistant_with_call(opaque_id))),
+            Message::Assistant(std::sync::Arc::new(assistant_with_call(opaque_id))),
             tool_result(opaque_id),
         ]);
 
@@ -3358,7 +3358,7 @@ mod tests {
     fn item_id_only_tool_result_resolves_to_the_original_call_id() {
         let assistant = assistant_with_call("call_123|fc_456");
         let context = Context::new(vec![
-            Message::Assistant(Box::new(assistant)),
+            Message::Assistant(std::sync::Arc::new(assistant)),
             tool_result("fc_456"),
         ]);
 
@@ -3391,7 +3391,7 @@ mod tests {
     #[test]
     fn missing_tool_result_gets_a_synthetic_output_before_next_user_turn() {
         let context = Context::new(vec![
-            Message::Assistant(Box::new(assistant_with_call("call_123|fc_456"))),
+            Message::Assistant(std::sync::Arc::new(assistant_with_call("call_123|fc_456"))),
             Message::User(crate::types::UserMessage::new("continue", 3)),
         ]);
         let body = build_request(&model(), &context, &SimpleStreamOptions::default());
@@ -3406,7 +3406,7 @@ mod tests {
         let mut assistant = assistant_with_call("call_aborted|fc_aborted");
         assistant.stop_reason = StopReason::Aborted;
         let context = Context::new(vec![
-            Message::Assistant(Box::new(assistant)),
+            Message::Assistant(std::sync::Arc::new(assistant)),
             tool_result("call_aborted|fc_aborted"),
         ]);
         let body = build_request(&model(), &context, &SimpleStreamOptions::default());
@@ -3418,7 +3418,7 @@ mod tests {
     #[test]
     fn duplicate_tool_results_emit_only_one_output() {
         let context = Context::new(vec![
-            Message::Assistant(Box::new(assistant_with_call("call_123|fc_456"))),
+            Message::Assistant(std::sync::Arc::new(assistant_with_call("call_123|fc_456"))),
             tool_result("call_123|fc_456"),
             tool_result("fc_456"),
         ]);
@@ -3436,7 +3436,7 @@ mod tests {
     fn legacy_fc_only_id_is_replayed_as_a_call_before_its_output() {
         let legacy_id = "fc_Qgl0hBWAvSkQ9YXljCq7WLxS";
         let context = Context::new(vec![
-            Message::Assistant(Box::new(assistant_with_call(legacy_id))),
+            Message::Assistant(std::sync::Arc::new(assistant_with_call(legacy_id))),
             tool_result(legacy_id),
         ]);
         let body = build_request(&model(), &context, &SimpleStreamOptions::default());
@@ -3458,7 +3458,7 @@ mod tests {
         };
         assistant.content.push(Content::ToolCall(duplicate));
         let context = Context::new(vec![
-            Message::Assistant(Box::new(assistant)),
+            Message::Assistant(std::sync::Arc::new(assistant)),
             tool_result("call_duplicate|fc_duplicate"),
             tool_result("fc_duplicate"),
         ]);
@@ -3493,7 +3493,7 @@ mod tests {
         })];
         let body = build_request(
             &model(),
-            &Context::new(vec![Message::Assistant(Box::new(assistant))]),
+            &Context::new(vec![Message::Assistant(std::sync::Arc::new(assistant))]),
             &SimpleStreamOptions::default(),
         );
         let item = &body["input"][0];
@@ -4000,7 +4000,7 @@ mod tests {
         })];
         let body = build_request(
             &model(),
-            &Context::new(vec![Message::Assistant(Box::new(assistant))]),
+            &Context::new(vec![Message::Assistant(std::sync::Arc::new(assistant))]),
             &SimpleStreamOptions::default(),
         );
         assert!(body["input"]
@@ -4021,7 +4021,7 @@ mod tests {
         })];
         let body = build_request(
             &model(),
-            &Context::new(vec![Message::Assistant(Box::new(assistant))]),
+            &Context::new(vec![Message::Assistant(std::sync::Arc::new(assistant))]),
             &SimpleStreamOptions::default(),
         );
         assert_eq!(body["input"][0]["type"], "message");
@@ -4358,7 +4358,7 @@ mod tests {
         let legacy_id = "fc_Qgl0hBWAvSkQ9YXljCq7WLxS";
         let context = Context::new(vec![
             Message::User(crate::types::UserMessage::new("run the tool", 1)),
-            Message::Assistant(Box::new(assistant_with_call(legacy_id))),
+            Message::Assistant(std::sync::Arc::new(assistant_with_call(legacy_id))),
             tool_result(legacy_id),
         ]);
         let stream = provider

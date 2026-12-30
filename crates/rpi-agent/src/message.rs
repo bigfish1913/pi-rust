@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentMessage {
     User(UserMessage),
-    Assistant(Box<AssistantMessage>),
-    ToolResult(Box<ToolResultMessage>),
+    Assistant(std::sync::Arc<AssistantMessage>),
+    ToolResult(std::sync::Arc<ToolResultMessage>),
     Custom(CustomMessage),
 }
 
@@ -60,7 +60,7 @@ impl AgentMessage {
     /// If this is an assistant message, own a clone of it.
     pub fn into_assistant(self) -> Option<AssistantMessage> {
         match self {
-            AgentMessage::Assistant(a) => Some(*a),
+            AgentMessage::Assistant(a) => Some(a.as_ref().clone()),
             _ => None,
         }
     }
@@ -97,12 +97,12 @@ impl From<UserMessage> for AgentMessage {
 }
 impl From<AssistantMessage> for AgentMessage {
     fn from(m: AssistantMessage) -> Self {
-        AgentMessage::Assistant(Box::new(m))
+        AgentMessage::Assistant(std::sync::Arc::new(m))
     }
 }
 impl From<ToolResultMessage> for AgentMessage {
     fn from(m: ToolResultMessage) -> Self {
-        AgentMessage::ToolResult(Box::new(m))
+        AgentMessage::ToolResult(std::sync::Arc::new(m))
     }
 }
 impl From<Message> for AgentMessage {
@@ -183,7 +183,7 @@ mod assistant_json_tests {
         let mut assistant =
             AssistantMessage::empty(Api::OpenaiCompletions, "gateway", "gpt-test", 7);
         assistant.error_message = Some("boom".into());
-        let as_agent = AgentMessage::Assistant(Box::new(assistant.clone()));
+        let as_agent = AgentMessage::Assistant(std::sync::Arc::new(assistant.clone()));
         assert_eq!(
             assistant_json(&assistant),
             serde_json::to_value(&as_agent).expect("AgentMessage serializes"),

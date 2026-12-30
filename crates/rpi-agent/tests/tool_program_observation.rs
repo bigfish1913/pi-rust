@@ -266,7 +266,7 @@ async fn run(
     let results: Vec<_> = output
         .into_iter()
         .filter_map(|m| match m {
-            AgentMessage::ToolResult(r) => Some(*r),
+            AgentMessage::ToolResult(r) => Some(r.as_ref().clone()),
             _ => None,
         })
         .collect();

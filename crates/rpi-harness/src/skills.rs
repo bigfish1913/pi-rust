@@ -128,43 +128,38 @@ pub fn format_skill_command(skill: &Skill, source: &str, args: &str) -> Result<S
 /// are excluded. Returns `""` when no skill is model-visible. All fields are
 /// XML-escaped so descriptions/paths cannot inject markup.
 pub fn format_skills_for_system_prompt(skills: &[Skill]) -> String {
-    let visible: Vec<&Skill> = skills
-        .iter()
-        .filter(|s| !s.disable_model_invocation.unwrap_or(false))
-        .collect();
-    if visible.is_empty() {
-        return String::new();
+    let mut out = String::new();
+    let mut count = 0usize;
+    for skill in skills {
+        if skill.disable_model_invocation.unwrap_or(false) {
+            continue;
+        }
+        if count == 0 {
+            out.push_str(
+                "The following skills provide specialized instructions for specific tasks.\n\
+Read the full skill file when the task matches its description.\n\
+When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.\n\
+\n\
+<available_skills>",
+            );
+        }
+        count += 1;
+        out.push_str("\n  <skill>\n    <name>");
+        push_xml_escaped(&mut out, &skill.name);
+        out.push_str("</name>\n    <description>");
+        push_xml_escaped(&mut out, &skill.description);
+        out.push_str("</description>\n    <location>");
+        push_xml_escaped(&mut out, &skill.file_path);
+        out.push_str("</location>\n  </skill>");
     }
-
-    let mut lines: Vec<String> = vec![
-        "The following skills provide specialized instructions for specific tasks.".to_string(),
-        "Read the full skill file when the task matches its description.".to_string(),
-        "When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.".to_string(),
-        String::new(),
-        "<available_skills>".to_string(),
-    ];
-
-    for skill in visible {
-        lines.push("  <skill>".to_string());
-        lines.push(format!("    <name>{}</name>", escape_xml(&skill.name)));
-        lines.push(format!(
-            "    <description>{}</description>",
-            escape_xml(&skill.description)
-        ));
-        lines.push(format!(
-            "    <location>{}</location>",
-            escape_xml(&skill.file_path)
-        ));
-        lines.push("  </skill>".to_string());
+    if count == 0 {
+        return out;
     }
-
-    lines.push("</available_skills>".to_string());
-    lines.join("\n")
+    out.push_str("\n</available_skills>");
+    out
 }
 
-/// Escape XML special characters. Mirrors TS `escapeXml`.
-pub fn escape_xml(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
+fn push_xml_escaped(out: &mut String, value: &str) {
     for c in value.chars() {
         match c {
             '&' => out.push_str("&amp;"),
@@ -175,6 +170,12 @@ pub fn escape_xml(value: &str) -> String {
             _ => out.push(c),
         }
     }
+}
+
+/// Escape XML special characters. Mirrors TS `escapeXml`.
+pub fn escape_xml(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    push_xml_escaped(&mut out, value);
     out
 }
 

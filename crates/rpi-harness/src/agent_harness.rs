@@ -836,9 +836,9 @@ struct HarnessInner {
     /// Harness-wide durable admission seal. It is volatile lifecycle state;
     /// reopening a provider creates a fresh harness and starts unsealed.
     durable_sealed: bool,
-    tools: Vec<HarnessTool>,
-    resources: AgentHarnessResources,
-    stream_options: AgentHarnessStreamOptions,
+    tools: std::sync::Arc<Vec<HarnessTool>>,
+    resources: std::sync::Arc<AgentHarnessResources>,
+    stream_options: std::sync::Arc<AgentHarnessStreamOptions>,
     retry: RetryPolicy,
     compaction: CompactionSettings,
     compaction_model_overrides: BTreeMap<String, CompactionModelOverride>,
@@ -854,10 +854,10 @@ struct HarnessInner {
     /// Optional caller-supplied converter; if `None` the harness-level
     /// `convert_to_llm` is used.
     to_provider_messages: Option<ConvertToLlm>,
-    entry_projectors: BTreeMap<String, CustomEntryContextMessageProjector>,
+    entry_projectors: std::sync::Arc<BTreeMap<String, CustomEntryContextMessageProjector>>,
     /// Caller-supplied context-entry transforms (B3b). Forwarded into
     /// `SessionContextBuildOptions.entry_transforms` at the `build_opts` site.
-    entry_transforms: Vec<ContextEntryTransform>,
+    entry_transforms: std::sync::Arc<Vec<ContextEntryTransform>>,
     /// Optional emitter override; see [`AgentHarnessOptions::agent_emitter`].
     agent_emitter: Option<Arc<dyn AgentEmitter>>,
     /// Set by `create` when recovery repaired a run that can be continued, and
@@ -1526,9 +1526,9 @@ impl AgentHarness {
             require_native_durable: options.require_native_durable,
             experimental_durable,
             durable_sealed: false,
-            tools: options.tools,
-            resources: options.resources,
-            stream_options: options.stream_options,
+            tools: std::sync::Arc::new(options.tools),
+            resources: std::sync::Arc::new(options.resources),
+            stream_options: std::sync::Arc::new(options.stream_options),
             retry: options.retry,
             compaction: options.compaction,
             compaction_model_overrides: BTreeMap::new(),
@@ -1538,8 +1538,8 @@ impl AgentHarness {
             client_prompt_append: None,
             models: options.models,
             to_provider_messages: options.to_provider_messages,
-            entry_projectors: options.entry_projectors,
-            entry_transforms: options.entry_transforms,
+            entry_projectors: std::sync::Arc::new(options.entry_projectors),
+            entry_transforms: std::sync::Arc::new(options.entry_transforms),
             agent_emitter: options.agent_emitter,
             pending_resume,
             before_tool_call: options.before_tool_call,
@@ -3001,7 +3001,7 @@ impl AgentHarness {
                 AgentMessage::Assistant(assistant)
                     if assistant.stop_reason == StopReason::Deferred =>
                 {
-                    Ok(assistant.deferred)
+                    Ok(assistant.deferred.clone())
                 }
                 _ => Ok(None),
             },
@@ -3114,7 +3114,7 @@ impl AgentHarness {
         self.append_provisioned(ProvisionedEntry {
             id: entry_id.clone(),
             kind: ProvisionedKind::Message {
-                message: AgentMessage::Assistant(Box::new(message.clone())),
+                message: AgentMessage::Assistant(std::sync::Arc::new(message.clone())),
                 terminate: None,
             },
         })
@@ -3155,7 +3155,7 @@ impl AgentHarness {
         }
 
         let mut outcome = Self::derive_outcome(
-            &[AgentMessage::Assistant(Box::new(message))],
+            &[AgentMessage::Assistant(std::sync::Arc::new(message))],
             Some(leaf_id),
             Some(entry_id),
         );
@@ -3192,7 +3192,7 @@ impl AgentHarness {
         if inner.closed {
             return Err(HarnessError::closed());
         }
-        Ok(inner.tools.clone())
+        Ok(inner.tools.as_ref().clone())
     }
 
     /// Keep a materialized all-tools selection in sync with later registry
@@ -3222,7 +3222,7 @@ impl AgentHarness {
         let (loadout, effective) = inner.tool_loadout();
         Ok(ToolRegistrySnapshot {
             revision: inner.tool_revision.to_string(),
-            tools: inner.tools.clone(),
+            tools: inner.tools.as_ref().clone(),
             selected: inner.active_tool_names.clone(),
             effective,
             exact: inner.exact_resources,
@@ -3325,7 +3325,7 @@ impl AgentHarness {
                 "exact resources are restart-required; tool registry mutation unsupported",
             ));
         }
-        let mut tools = inner.tools.clone();
+        let mut tools = inner.tools.as_ref().clone();
         tools.retain(|t| {
             (inner.exact_resources && !eligible(t))
                 || !previous
@@ -3359,7 +3359,7 @@ impl AgentHarness {
             inner.active_tool_names = active;
             inner.follow_tool_registry = false;
         } else {
-            for candidate in &tools {
+            for candidate in tools.iter() {
                 let name = &candidate.tool.schema().name;
                 let Some(expected_source) = inner.pending_live_selections.get(name).cloned() else {
                     continue;
@@ -3394,7 +3394,7 @@ impl AgentHarness {
         if inner.follow_tool_registry && !inner.active_tool_names.is_empty() {
             inner.active_tool_names = discovery::defaults(&tools);
         }
-        let retired = std::mem::replace(&mut inner.tools, tools);
+        let retired = std::mem::replace(&mut inner.tools, std::sync::Arc::new(tools)).as_ref().clone();
         drop(inner);
         drop(retired);
         Ok(())
@@ -3498,7 +3498,7 @@ impl AgentHarness {
         }
         let follow = active_names.is_none();
         let active = active_names.unwrap_or_else(|| discovery::defaults(&tools));
-        let retired = std::mem::replace(&mut inner.tools, tools);
+        let retired = std::mem::replace(&mut inner.tools, std::sync::Arc::new(tools)).as_ref().clone();
         inner.select_tools(active, follow);
         for continuation in continue_live_selections {
             if inner.active_tool_names.contains(&continuation.name)
@@ -3512,7 +3512,7 @@ impl AgentHarness {
         inner.system_prompt = system_prompt;
         inner.live_prompts = live_prompts;
         if let Some(resources) = resources {
-            inner.resources = resources;
+            std::sync::Arc::make_mut(&mut inner.resources).clone_from(&resources);
         }
         let previous = std::mem::replace(&mut inner.tool_prompt_generator, generator);
         drop(inner);
@@ -3555,7 +3555,7 @@ impl AgentHarness {
                 "cannot configure external tools while a run is active",
             ));
         }
-        let mut tools = inner.tools.clone();
+        let mut tools = inner.tools.as_ref().clone();
         tools.retain(|t| !previous.contains(&t.tool.schema().name));
         let mut active = inner.active_tool_names.clone();
         active.retain(|name| !previous.contains(name));
@@ -3583,7 +3583,7 @@ impl AgentHarness {
                 .pending_live_selections
                 .remove(&tool.tool.schema().name);
         }
-        let retired = std::mem::replace(&mut inner.tools, tools);
+        let retired = std::mem::replace(&mut inner.tools, std::sync::Arc::new(tools)).as_ref().clone();
         inner.tool_revision = uuid::Uuid::now_v7();
         inner.active_tool_names = active.clone();
         inner.client_prompt_append = prompt_append;
@@ -3620,7 +3620,7 @@ impl AgentHarness {
         }
         let follow = active_names.is_none();
         let active = active_names.unwrap_or_else(|| discovery::defaults(&tools));
-        inner.tools = tools;
+        *std::sync::Arc::make_mut(&mut inner.tools) = tools;
         inner.select_tools(active, follow);
         if let Some(append) = client_prompt {
             inner.client_prompt_append = append;
@@ -3817,7 +3817,7 @@ impl AgentHarness {
         if inner.closed {
             return Err(HarnessError::closed());
         }
-        Ok(inner.resources.clone())
+        Ok(inner.resources.as_ref().clone())
     }
 
     /// `getSystemPrompt()`. Mirrors TS `AgentHarness.getSystemPrompt` — a
@@ -3901,13 +3901,20 @@ impl AgentHarness {
         if inner.exact_resources {
             return Err(HarnessError::io("exact resources are restart-required"));
         }
-        inner.resources = resources;
+        std::sync::Arc::make_mut(&mut inner.resources).clone_from(&resources);
         Ok(())
     }
     /// `setAgentEmitter(emitter)`. Replace the emitter override (B3a's
     /// `ExtensionEmitter` fans `AgentEvent`s to plugin `on()` handlers). On
     /// `/reload` the old emitter is dropped (unsubscribing from the broadcast)
     /// and a fresh one over the reloaded registry takes its place.
+    /// Reclaim idle emitter buffers (e.g. a broadcast ring with no subscribers).
+    pub fn release_idle_emitter_resources(&self) {
+        if let Some(emitter) = self.inner.lock().unwrap().agent_emitter.clone() {
+            emitter.release_idle_resources();
+        }
+    }
+
     pub async fn set_agent_emitter(
         &self,
         emitter: Option<Arc<dyn AgentEmitter>>,
@@ -4449,7 +4456,7 @@ impl AgentHarness {
             if inner.before_tool_call.is_some() {
                 return Vec::new();
             }
-            (inner.tools.clone(), inner.provider_hooks.clone())
+            (inner.tools.as_ref().clone(), inner.provider_hooks.clone())
         };
         if Self::has_tool_policy(hooks.as_deref()) {
             Vec::new()
@@ -4561,7 +4568,7 @@ impl AgentHarness {
                         ProvisionedEntry {
                             id: entry_id.clone(),
                             kind: ProvisionedKind::Message {
-                                message: AgentMessage::Assistant(Box::new(partial.clone())),
+                                message: AgentMessage::Assistant(std::sync::Arc::new(partial.clone())),
                                 terminate: None,
                             },
                         },
@@ -4819,7 +4826,7 @@ impl AgentHarness {
                 // the reader sees the output before the note about it.
                 let mut content = result.clone().into_content();
                 content.push(Content::text(crate::tool_recovery::REPLAYED_TOOL_RESULT));
-                AgentMessage::ToolResult(Box::new(rpi_ai::types::ToolResultMessage {
+                AgentMessage::ToolResult(std::sync::Arc::new(rpi_ai::types::ToolResultMessage {
                     role: rpi_ai::types::ToolResultRole,
                     tool_call_id: outcome.tool_call_id.clone(),
                     tool_name: outcome.tool_name.clone(),
@@ -4831,7 +4838,7 @@ impl AgentHarness {
                     timestamp,
                 }))
             }
-            Err(error) => AgentMessage::ToolResult(Box::new(rpi_ai::types::ToolResultMessage {
+            Err(error) => AgentMessage::ToolResult(std::sync::Arc::new(rpi_ai::types::ToolResultMessage {
                 role: rpi_ai::types::ToolResultRole,
                 tool_call_id: outcome.tool_call_id.clone(),
                 tool_name: outcome.tool_name.clone(),
@@ -5117,19 +5124,19 @@ impl AgentHarness {
             active_tool_names: inner.effective_tool_names(),
             live_prompts: inner.live_prompts,
             tool_prompt_generator: inner.tool_prompt_generator.clone(),
-            tools: inner.tools.clone(),
+            tools: std::sync::Arc::clone(&inner.tools),
             system_prompt: inner.system_prompt.clone(),
             client_prompt_append: inner.client_prompt_append.clone(),
-            resources: inner.resources.clone(),
-            stream_options: inner.stream_options.clone(),
+            resources: std::sync::Arc::clone(&inner.resources),
+            stream_options: std::sync::Arc::clone(&inner.stream_options),
             retry: inner.retry.clone(),
             compaction: inner.effective_compaction_settings(),
             tool_execution: inner.tool_execution,
             driving: inner.driving,
             models: inner.models.clone(),
             to_provider_messages: inner.to_provider_messages.clone(),
-            entry_projectors: inner.entry_projectors.clone(),
-            entry_transforms: inner.entry_transforms.clone(),
+            entry_projectors: std::sync::Arc::clone(&inner.entry_projectors),
+            entry_transforms: std::sync::Arc::clone(&inner.entry_transforms),
             agent_emitter: inner.agent_emitter.clone(),
             before_tool_call: inner.before_tool_call.clone(),
             after_tool_call: inner.after_tool_call.clone(),
@@ -6234,7 +6241,7 @@ impl AgentHarness {
                                 None
                             },
                             custom_instructions: None,
-                            stream_options: snap.stream_options.clone(),
+                            stream_options: snap.stream_options.as_ref().clone(),
                         };
                         match {
                             let _progress = crate::events::CompactionProgressGuard::new(
@@ -6294,7 +6301,7 @@ impl AgentHarness {
         let mut system_prompt = Self::compose_prompt(
             snap.system_prompt.as_deref(),
             snap.client_prompt_append.as_deref(),
-            &snap.resources,
+            snap.resources.as_ref(),
             &snap.active_tool_names,
         );
         if snap.live_prompts {
@@ -6331,7 +6338,7 @@ impl AgentHarness {
         let stream_fn = Self::build_stream_fn(
             snap.models.clone(),
             snap.provider_hooks.clone(),
-            snap.stream_options.clone(),
+            snap.stream_options.as_ref().clone(),
         )?;
         let post_compaction_cut = Arc::new(AtomicUsize::new(0));
         // Run-level turn ceiling shared with the post-loop notice below. The
@@ -6393,17 +6400,18 @@ impl AgentHarness {
         // Capture this run's resources and bindings. Discovery can change the
         // declarations between requests, while reloads affect only later runs.
         if let Some(generate) = snap.tool_prompt_generator.filter(|_| snap.live_prompts) {
-            let resources = snap.resources;
+            let resources = std::sync::Arc::clone(&snap.resources);
             let client = snap.client_prompt_append;
             let live: Vec<_> = snap
                 .tools
-                .into_iter()
+                .iter()
                 .filter(|t| t.tool.live_metadata().is_some())
+                .cloned()
                 .collect();
             settle_state.tool_prompt = Some(Arc::new(move |names| {
                 let base = generate(names);
                 let mut prompt =
-                    Self::compose_prompt(Some(&base), client.as_deref(), &resources, names);
+                    Self::compose_prompt(Some(&base), client.as_deref(), resources.as_ref(), names);
                 discovery::append_prompt(
                     &mut prompt,
                     live.iter()
@@ -6481,7 +6489,7 @@ impl AgentHarness {
             })
             .collect();
         let mut config = AgentLoopConfig {
-            model: snap.model.clone(),
+            model: std::sync::Arc::new(snap.model.clone()),
             convert_to_llm: convert,
             convert_to_llm_incremental,
             transform_context: snap.transform_context.clone(),
@@ -6492,7 +6500,7 @@ impl AgentHarness {
                 let harness = self.clone();
                 let enabled = snap.compaction.enabled;
                 let settings = snap.compaction;
-                let stream_options = snap.stream_options.clone();
+                let stream_options = snap.stream_options.as_ref().clone();
                 let model = snap.model.clone();
                 let provider = snap
                     .models
@@ -6537,7 +6545,7 @@ impl AgentHarness {
                                 message: message.clone(), terminate: None,
                             })).collect();
                             let prep = match prepare_compaction(&entries, settings) { Ok(Some(p)) => p, _ => return None };
-                            let opts = CompactionLlmOptions { provider, model: model.clone(), api_key: None, signal: compaction_signal.clone(), thinking_level: None, retry: None, custom_instructions: None, stream_options };
+                            let opts = CompactionLlmOptions { provider, model: model.clone(), api_key: None, signal: compaction_signal.clone(), thinking_level: None, retry: None, custom_instructions: None, stream_options: stream_options.clone() };
                             let result = {
                                 let _progress = crate::events::CompactionProgressGuard::new(&harness.bus, &harness.lane, false);
                                 match harness.extension_summary(&compaction_run_id,false,&prep,&opts).await {
@@ -7281,7 +7289,7 @@ impl AgentHarness {
                             None
                         },
                         custom_instructions: custom_instructions.clone(),
-                        stream_options: snap.stream_options.clone(),
+                        stream_options: snap.stream_options.as_ref().clone(),
                     };
                     match {
                         let _progress = crate::events::CompactionProgressGuard::new(
@@ -7367,21 +7375,21 @@ struct ConfigSnapshot {
     active_tool_names: Vec<String>,
     tool_prompt_generator: Option<ToolPromptGenerator>,
     live_prompts: bool,
-    tools: Vec<HarnessTool>,
+    tools: std::sync::Arc<Vec<HarnessTool>>,
     system_prompt: Option<String>,
     // Child harnesses inherit the host prompt, while only this session's
     // provider requests include its RPC client's contribution.
     client_prompt_append: Option<String>,
-    resources: AgentHarnessResources,
-    stream_options: AgentHarnessStreamOptions,
+    resources: std::sync::Arc<AgentHarnessResources>,
+    stream_options: std::sync::Arc<AgentHarnessStreamOptions>,
     retry: RetryPolicy,
     compaction: CompactionSettings,
     tool_execution: HarnessToolExecution,
     driving: DrivingMode,
     models: Vec<Arc<dyn AiProvider>>,
     to_provider_messages: Option<ConvertToLlm>,
-    entry_projectors: BTreeMap<String, CustomEntryContextMessageProjector>,
-    entry_transforms: Vec<ContextEntryTransform>,
+    entry_projectors: std::sync::Arc<BTreeMap<String, CustomEntryContextMessageProjector>>,
+    entry_transforms: std::sync::Arc<Vec<ContextEntryTransform>>,
     agent_emitter: Option<Arc<dyn AgentEmitter>>,
     before_tool_call: Option<BeforeToolCall>,
     after_tool_call: Option<AfterToolCall>,
@@ -8960,14 +8968,14 @@ mod session_switch_tests {
                     }
                     session
                         .view("main")
-                        .append_message(AgentMessage::Assistant(Box::new(partial)))
+                        .append_message(AgentMessage::Assistant(std::sync::Arc::new(partial)))
                         .await
                         .unwrap();
                 } else {
                     recorder
                         .emit(AgentEvent::MessageStart {
                             message_id: None,
-                            message: AgentMessage::Assistant(Box::new(partial.clone())),
+                            message: AgentMessage::Assistant(std::sync::Arc::new(partial.clone())),
                         })
                         .await;
                     partial.content.push(Content::text("kept prefix"));
@@ -9117,9 +9125,9 @@ mod session_switch_tests {
             0,
         );
         for (id, message) in [
-            ("old", AgentMessage::Assistant(Box::new(partial.clone()))),
+            ("old", AgentMessage::Assistant(std::sync::Arc::new(partial.clone()))),
             ("old-result", result.clone()),
-            ("new", AgentMessage::Assistant(Box::new(partial.clone()))),
+            ("new", AgentMessage::Assistant(std::sync::Arc::new(partial.clone()))),
         ] {
             session
                 .append_entry(
@@ -9986,7 +9994,7 @@ mod recorded_recovery_tests {
                 ProvisionedEntry {
                     id: "assistant".into(),
                     kind: ProvisionedKind::Message {
-                        message: AgentMessage::Assistant(Box::new(partial)),
+                        message: AgentMessage::Assistant(std::sync::Arc::new(partial)),
                         terminate: None,
                     },
                 },
@@ -10102,7 +10110,7 @@ mod recorded_recovery_tests {
             .unwrap();
         assert!(AgentHarness::tip_is_user_message(&session, "main").await);
         session
-            .append_message(AgentMessage::Assistant(Box::new(AssistantMessage::empty(
+            .append_message(AgentMessage::Assistant(std::sync::Arc::new(AssistantMessage::empty(
                 Api::Faux,
                 "faux",
                 "model",

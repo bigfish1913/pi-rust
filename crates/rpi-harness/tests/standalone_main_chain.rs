@@ -86,7 +86,7 @@ async fn get_result_must_be_scoped_to_the_requested_lane() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_without_an_assistant_must_not_inherit_a_previous_answer() {
     let h = AgentHarness::create(Default::default()).await.unwrap();
-    h.append_message(AgentMessage::Assistant(Box::new(faux_assistant_message(
+    h.append_message(AgentMessage::Assistant(std::sync::Arc::new(faux_assistant_message(
         "historical answer",
         StopReason::Stop,
     ))))
@@ -112,11 +112,11 @@ async fn inspect_execution_must_include_the_persisted_result() {
         .content
         .push(Content::tool_call("call", "read", serde_json::json!({})));
     let call_entry = h
-        .append_message(AgentMessage::Assistant(Box::new(assistant)))
+        .append_message(AgentMessage::Assistant(std::sync::Arc::new(assistant)))
         .await
         .unwrap();
     let result_entry = h
-        .append_message(AgentMessage::ToolResult(Box::new(ToolResultMessage {
+        .append_message(AgentMessage::ToolResult(std::sync::Arc::new(ToolResultMessage {
             role: ToolResultRole,
             tool_call_id: "call".into(),
             tool_name: "read".into(),
