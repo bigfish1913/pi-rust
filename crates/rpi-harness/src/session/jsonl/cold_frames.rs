@@ -266,10 +266,10 @@ impl MessageNull {
         use rpi_agent::message::AgentMessage;
         match (self, message) {
             (Self::ToolDetails, AgentMessage::ToolResult(message)) => {
-                message.details = Some(serde_json::Value::Null);
+                std::sync::Arc::make_mut(message).details = Some(serde_json::Value::Null);
             }
             (Self::DeferredData, AgentMessage::Assistant(message)) => {
-                if let Some(deferred) = &mut message.deferred {
+                if let Some(deferred) = &mut std::sync::Arc::make_mut(message).deferred {
                     deferred.data = Some(serde_json::Value::Null);
                 }
             }

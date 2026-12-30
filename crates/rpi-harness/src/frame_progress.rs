@@ -676,7 +676,7 @@ pub(crate) async fn unknown_tool_outcomes_with_started(
 
 /// The synthetic error result that stands in for an interrupted tool call.
 pub fn interrupted_tool_result(outcome: &UnknownToolOutcome, timestamp: i64) -> AgentMessage {
-    AgentMessage::ToolResult(Box::new(rpi_ai::types::ToolResultMessage {
+    AgentMessage::ToolResult(std::sync::Arc::new(rpi_ai::types::ToolResultMessage {
         role: rpi_ai::types::ToolResultRole,
         tool_call_id: outcome.tool_call_id.clone(),
         tool_name: outcome.tool_name.clone(),
@@ -702,7 +702,7 @@ pub fn recorded_tool_result(
         Err(reason) => (rpi_agent::AgentToolResult::error_text(reason), true),
     };
     let details = Some(result.details.clone());
-    AgentMessage::ToolResult(Box::new(rpi_ai::types::ToolResultMessage {
+    AgentMessage::ToolResult(std::sync::Arc::new(rpi_ai::types::ToolResultMessage {
         role: rpi_ai::types::ToolResultRole,
         tool_call_id: outcome.tool_call_id.clone(),
         tool_name: outcome.tool_name.clone(),

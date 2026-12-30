@@ -218,7 +218,7 @@ async fn branch_proof_counts_sibling_and_unanchored_without_exposing_payloads_or
     append(
         &h,
         "selected-assistant",
-        AgentMessage::Assistant(Box::new(assistant)),
+        AgentMessage::Assistant(std::sync::Arc::new(assistant)),
     )
     .await;
     h.session()

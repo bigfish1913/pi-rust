@@ -1023,6 +1023,12 @@ impl TeeEmitter {
 }
 
 impl AgentEmitter for TeeEmitter {
+    fn release_idle_resources(&self) {
+        for emitter in &self.emitters {
+            emitter.release_idle_resources();
+        }
+    }
+
     fn tool_program_observer(
         &self,
     ) -> Option<Arc<dyn rpi_agent::tool_program_observation::ToolProgramObserver>> {
@@ -1211,7 +1217,7 @@ mod tests {
         let snapshot = reg.snapshot();
 
         let event = AgentEvent::TurnEnd {
-            message: rpi_agent::AgentMessage::Assistant(Box::new(
+            message: rpi_agent::AgentMessage::Assistant(std::sync::Arc::new(
                 rpi_ai::types::AssistantMessage::empty(
                     rpi_ai::types::Api::AnthropicMessages,
                     "p",
@@ -1270,7 +1276,7 @@ mod tests {
     /// read-only `pending_message_count` hook.
     #[test]
     fn turn_end_carries_pending_message_count() {
-        let assistant = AgentMessage::Assistant(Box::new(AssistantMessage {
+        let assistant = AgentMessage::Assistant(std::sync::Arc::new(AssistantMessage {
             role: rpi_ai::types::AssistantRole,
             content: vec![rpi_ai::types::Content::text("hi")],
             api: rpi_ai::types::Api::AnthropicMessages,
@@ -1310,7 +1316,7 @@ mod tests {
 
     #[test]
     fn all_ten_agent_events_map_to_a_tag() {
-        let am = AgentMessage::Assistant(Box::new(AssistantMessage {
+        let am = AgentMessage::Assistant(std::sync::Arc::new(AssistantMessage {
             role: rpi_ai::types::AssistantRole,
             content: vec![rpi_ai::types::Content::text("hi")],
             api: rpi_ai::types::Api::AnthropicMessages,
@@ -1439,7 +1445,7 @@ mod tests {
 
     #[test]
     fn translate_message_end_produces_message_payload() {
-        let am = AgentMessage::Assistant(Box::new(AssistantMessage {
+        let am = AgentMessage::Assistant(std::sync::Arc::new(AssistantMessage {
             role: rpi_ai::types::AssistantRole,
             content: vec![rpi_ai::types::Content::text("hi")],
             api: rpi_ai::types::Api::AnthropicMessages,
@@ -1590,7 +1596,7 @@ mod tests {
         let snap = Arc::new(reg.snapshot());
         let emitter = ExtensionEmitter::new(snap, crate::loader::PluginKeepalive::empty());
 
-        let am = AgentMessage::Assistant(Box::new(AssistantMessage {
+        let am = AgentMessage::Assistant(std::sync::Arc::new(AssistantMessage {
             role: rpi_ai::types::AssistantRole,
             content: vec![rpi_ai::types::Content::text("hi")],
             api: rpi_ai::types::Api::AnthropicMessages,
@@ -1615,7 +1621,7 @@ mod tests {
 
         // Stale registry → no dispatch.
         reg.invalidate();
-        let am2 = AgentMessage::Assistant(Box::new(AssistantMessage {
+        let am2 = AgentMessage::Assistant(std::sync::Arc::new(AssistantMessage {
             role: rpi_ai::types::AssistantRole,
             content: vec![rpi_ai::types::Content::text("hi")],
             api: rpi_ai::types::Api::AnthropicMessages,
@@ -1771,7 +1777,7 @@ mod tests {
             Arc::new(ext),
         ]);
 
-        let am = AgentMessage::Assistant(Box::new(AssistantMessage {
+        let am = AgentMessage::Assistant(std::sync::Arc::new(AssistantMessage {
             role: rpi_ai::types::AssistantRole,
             content: vec![rpi_ai::types::Content::text("hi")],
             api: rpi_ai::types::Api::AnthropicMessages,

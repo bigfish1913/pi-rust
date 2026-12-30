@@ -1,7 +1,7 @@
 //! Each area runs independent TUI, RPC, and Mini sessions in one local Host.
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::SocketAddr;
@@ -35,7 +35,7 @@ const DEFAULT_AREA: &str = "default";
 const VERSION: u32 = 1;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
-const DEFAULT_MAX_AGENTS: usize = 32;
+const DEFAULT_MAX_AGENTS: usize = 256;
 const DEFAULT_IDLE_TIMEOUT_SECONDS: u32 = 900;
 const MAX_CONFIGURED_AGENTS: usize = 256;
 const MAX_CAPACITY_REJECTIONS: usize = 8;
@@ -138,7 +138,6 @@ impl HostConfig {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct OpenSession {
     version: u32,
     workspace: PathBuf,
@@ -267,6 +266,31 @@ pub(crate) async fn run(mut args: Args) -> i32 {
         exit_code(rpc::run_client(&home, area, args).await)
     } else {
         exit_code(run_client(&home, area, &args).await)
+    }
+}
+
+/// Transparent stdio↔shared-Host proxy used when `RPI_RPC_SHARED_HOST=1`.
+#[cfg(unix)]
+pub(crate) async fn run_rpc_proxy(args: Args) -> i32 {
+    use sha2::{Digest, Sha256};
+    let home = AgentHome::process();
+    let area = if let Ok(area) = std::env::var("RPI_RPC_SHARED_AREA") {
+        area
+    } else {
+        let cwd = std::env::current_dir()
+            .ok()
+            .and_then(|p| p.canonicalize().ok())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let digest = Sha256::digest(cwd.as_os_str().as_bytes());
+        let mut name = String::from("w-");
+        for byte in &digest[..15] {
+            name.push_str(&format!("{byte:02x}"));
+        }
+        name
+    };
+    match rpc::run_client(&home, &area, args).await {
+        Ok(code) => code,
+        Err(error) => exit_code(Err(error)),
     }
 }
 
@@ -438,6 +462,8 @@ async fn connect(area: &str, directory: &Path) -> Result<UnixStream, String> {
                     child = Some(
                         Command::new(executable)
                             .args([DAEMON_COMMAND, area])
+                            .env("MIMALLOC_PURGE_DELAY", "0")
+                            .env("MIMALLOC_PAGE_FULL_RETAIN", "1")
                             .process_group(0)
                             .stdin(Stdio::null())
                             .stdout(Stdio::null())
@@ -495,9 +521,20 @@ async fn run_daemon(
         tools: profile.and_then(|config| config.tools.clone()),
         ..crate::args::parse_args(&[])
     };
+    // Environment override for hosts launched on behalf of another service
+    // (e.g. rpi-web's transport pool) that already runs its own session idle
+    // reaper. Explicit `host.json` area configuration still wins when set.
+    let env_idle = std::env::var("RPI_HOST_IDLE_TIMEOUT_SECONDS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok());
     let idle_timeout = profile
         .filter(|config| config.idle_timeout_seconds != 0)
-        .map(|config| Duration::from_secs(u64::from(config.idle_timeout_seconds)));
+        .map(|config| Duration::from_secs(u64::from(config.idle_timeout_seconds)))
+        .or_else(|| {
+            env_idle
+                .filter(|seconds| *seconds != 0)
+                .map(|seconds| Duration::from_secs(u64::from(seconds)))
+        });
     // Share only opted-in images. Registrations and cleanup stay session-local.
     let plugin_images = Arc::new(
         host_directory(home, DEFAULT_AREA)
@@ -516,12 +553,39 @@ async fn run_daemon(
     let rejections = Arc::new(Semaphore::new(MAX_CAPACITY_REJECTIONS));
     let shutdown = CancellationToken::new();
     let mut connections = JoinSet::new();
+    // Reap an idle daemon once no sessions have been connected for a long quiet
+    // period (default 10 minutes; opt-out with RPI_HOST_DAEMON_IDLE_EXIT_SECONDS=0
+    // or explicit host.json idleTimeoutSeconds config). Clients transparently
+    // start a fresh daemon on their next connection.
+    let idle_exit_after = if profile.is_some() {
+        None
+    } else {
+        let secs = std::env::var("RPI_HOST_DAEMON_IDLE_EXIT_SECONDS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(600);
+        (secs > 0).then(|| Duration::from_secs(secs))
+    };
+    let mut last_activity = Instant::now();
     let accept_result = loop {
         let accepted = tokio::select! {
+            biased;
             _ = termination.recv() => break Ok(()),
-            _ = connections.join_next(), if !connections.is_empty() => continue,
+            _ = connections.join_next(), if !connections.is_empty() => {
+                last_activity = Instant::now();
+                continue;
+            },
+            _ = sleep(Duration::from_secs(30)), if idle_exit_after.is_some() => {
+                if let Some(limit) = idle_exit_after {
+                    if connections.is_empty() && last_activity.elapsed() >= limit {
+                        break Ok(());
+                    }
+                }
+                continue;
+            },
             accepted = listener.accept() => accepted,
         };
+        last_activity = Instant::now();
         let (stream, _) = match accepted {
             Ok(accepted) => accepted,
             Err(error)
@@ -670,9 +734,13 @@ async fn serve_session(
         )
         .await;
     }
-    let (cwd, restored) = match open.rpc {
-        Some(request) => request.apply(&mut args, cwd).await,
-        None => (cwd, None),
+    let (cwd, restored, local_user_shell) = match open.rpc {
+        Some(request) => {
+            let shell = request.local_user_shell;
+            let (cwd, restored) = request.apply(&mut args, cwd).await;
+            (cwd, restored, shell && args.resource_config.is_none() && args.resource_transition.is_none())
+        }
+        None => (cwd, None, false),
     };
     // The process cwd belongs to every session. Pass the effective workspace
     // explicitly, including when RPC restored it from another project.
@@ -690,11 +758,17 @@ async fn serve_session(
         args.theme = terminal.theme.clone();
         args.no_themes = terminal.no_themes;
     }
-    let built = async {
-        let trusted = crate::session::resolve_project_trust_for(&home, &args, &cwd);
-        // Native registration may synchronously call back into the Tokio runtime.
-        let prepared = tokio::task::block_in_place(|| {
-            crate::session::prepare_host_extensions(
+    // Run synchronous extension registration on the blocking pool rather than
+    // `block_in_place` on a core worker. Core `block_in_place` nests with plugin
+    // registration's own synchronous bridge and forces Tokio to permanently
+    // spawn replacement worker threads per concurrent session open.
+    let built = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let args = args.clone();
+        let cwd = cwd.clone();
+        move || {
+            let trusted = crate::session::resolve_project_trust_for(&home, &args, &cwd);
+            let prepared = crate::session::prepare_host_extensions(
                 &home,
                 &args,
                 &cwd,
@@ -702,24 +776,32 @@ async fn serve_session(
                 plugin_images,
                 restored.as_ref(),
             )
-        })
-        .map_err(|error| error.to_string())?;
-        let resolved = crate::provider::resolve_with_extensions(
-            &home,
-            &args,
-            &cwd,
-            trusted,
-            &prepared.extension_session,
-        )
-        .map_err(|error| error.to_string())?;
-        let models = crate::provider::authenticated_catalog(&resolved);
-        let (harness, events, context) =
-            crate::session::build_prepared(&home, &resolved, &args, &cwd, trusted, prepared)
-                .await
+            .map_err(|error| error.to_string())?;
+            let resolved = crate::provider::resolve_with_extensions(
+                &home,
+                &args,
+                &cwd,
+                trusted,
+                &prepared.extension_session,
+            )
+            .map_err(|error| error.to_string())?;
+            let models = crate::provider::authenticated_catalog(&resolved);
+            let rt = tokio::runtime::Handle::current();
+            let (harness, events, context) = rt
+                .block_on(crate::session::build_prepared(
+                    &home,
+                    &resolved,
+                    &args,
+                    &cwd,
+                    trusted,
+                    prepared,
+                ))
                 .map_err(|error| error.to_string())?;
-        Ok::<_, String>((harness, events, context, models, resolved.theme))
-    }
-    .await;
+            Ok::<_, String>((harness, events, context, models, resolved.theme))
+        }
+    })
+    .await
+    .map_err(|error| format!("session build task failed: {error}"))?;
     let (harness, events, context, models, theme) = match built {
         Ok(session) => session,
         Err(message) => return write_json(&mut output, &OpenReply::Error { message }).await,
@@ -778,7 +860,7 @@ async fn serve_session(
     .await;
     // Keep the socket's write half alive through settlement so a client that
     // waits for EOF can reopen the same transcript after the writer is retired.
-    let output = Arc::new(output);
+    let output = Arc::new(std::sync::Mutex::new(Some(output)));
     if opened.is_ok() {
         crate::modes::rpc_host_session(
             &harness,
@@ -787,11 +869,18 @@ async fn serve_session(
             &context,
             home,
             lifetime,
-            (input, SocketWriter(output.clone())),
+            local_user_shell,
+            (input, ArcSocketWriter(Arc::clone(&output))),
         )
         .await;
     }
+    // Keep the socket write half open through writer retirement so a client
+    // waiting for EOF observes lease release; then close it cleanly.
     retire_local_session(&harness, &context).await?;
+    let half = output.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(mut half) = half {
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut half).await;
+    }
     opened
 }
 
@@ -829,26 +918,41 @@ fn validate_workspace(workspace: &Path) -> Result<PathBuf, String> {
 
 // The existing RPC writer calls this only on its blocking worker. The timeout
 // lets it fail the transport if a disconnected or stalled client cannot drain it.
-struct SocketWriter(Arc<OwnedWriteHalf>);
+struct ArcSocketWriter(Arc<std::sync::Mutex<Option<OwnedWriteHalf>>>);
 
-impl Write for SocketWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        tokio::runtime::Handle::current().block_on(async {
-            timeout(WRITE_TIMEOUT, async {
-                loop {
-                    self.0.writable().await?;
-                    match self.0.try_write(bytes) {
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                        result => return result,
-                    }
-                }
-            })
-            .await?
-        })
+impl tokio::io::AsyncWrite for ArcSocketWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(w) => std::pin::Pin::new(w).poll_write(cx, buf),
+            None => std::task::Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "socket closed"))),
+        }
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(w) => std::pin::Pin::new(w).poll_flush(cx),
+            None => std::task::Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(w) => std::pin::Pin::new(w).poll_shutdown(cx),
+            None => std::task::Poll::Ready(Ok(())),
+        }
     }
 }
 

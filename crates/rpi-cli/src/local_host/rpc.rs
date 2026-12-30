@@ -13,7 +13,6 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::timeout;
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Request {
     provider: Option<String>,
     model: Option<String>,
@@ -31,6 +30,8 @@ pub(super) struct Request {
     snapshots: bool,
     permission_gate: bool,
     bypass: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) local_user_shell: bool,
 }
 
 impl Request {
@@ -52,6 +53,7 @@ impl Request {
             snapshots: args.rpc_message_updates == RpcMessageUpdates::Snapshot,
             permission_gate: args.unknown_flags.remove("permission-gate").is_some(),
             bypass: args.unknown_flags.remove("bypass").is_some(),
+            local_user_shell: false,
         }
     }
 

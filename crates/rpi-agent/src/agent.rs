@@ -582,7 +582,7 @@ impl Agent {
         let steering_count = Arc::clone(&self.inner.steering_queue);
         let follow_count = Arc::clone(&self.inner.follow_up_queue);
         AgentLoopConfig {
-            model: state.model.clone(),
+            model: std::sync::Arc::new(state.model.clone()),
             convert_to_llm: Arc::clone(&self.inner.convert_to_llm),
             convert_to_llm_incremental: self.inner.convert_to_llm_incremental.clone(),
             transform_context: None,

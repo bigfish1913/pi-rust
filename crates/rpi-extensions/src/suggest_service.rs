@@ -102,7 +102,8 @@ struct Inner {
 /// service with an empty cache for free.
 pub struct SuggestService {
     inner: Arc<Inner>,
-    submit: Mutex<mpsc::SyncSender<Call>>,
+    sender: Mutex<Option<mpsc::SyncSender<Call>>>,
+    start_once: std::sync::Once,
     /// Refresh window per command (frame age above this re-triggers a call).
     ttl: Duration,
 }
@@ -123,19 +124,17 @@ impl SuggestService {
 
     /// [`Self::new`] with a configurable refresh window.
     pub fn with_ttl(ttl: Duration) -> Self {
-        let (sender, receiver) = mpsc::sync_channel::<Call>(FFI_CHANNEL_CAPACITY);
+        // Lazy worker startup: headless RPC/Web sessions never request command
+        // suggestions, so spawning a dedicated OS thread (and 2 MiB stack) per
+        // session at registration time wastes memory in a shared Host.
         let inner = Arc::new(Inner {
             cache: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashSet::new()),
         });
-        let worker_inner = Arc::clone(&inner);
-        std::thread::Builder::new()
-            .name("ext-suggest-worker".into())
-            .spawn(move || worker_loop(worker_inner, receiver))
-            .expect("spawn ext-suggest-worker");
         Self {
             inner,
-            submit: Mutex::new(sender),
+            sender: Mutex::new(None),
+            start_once: std::sync::Once::new(),
             ttl,
         }
     }
@@ -171,12 +170,13 @@ impl SuggestService {
             suggester: suggester.clone(),
             keepalive,
         };
-        if self
-            .submit
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .try_send(request)
-            .is_err()
+        self.ensure_worker();
+        let guard = self.sender.lock().unwrap_or_else(|p| p.into_inner());
+        let send_result = match guard.as_ref() {
+            Some(sender) => sender.try_send(request),
+            None => Err(mpsc::TrySendError::Disconnected(request)),
+        };
+        if send_result.is_err()
         {
             // Worker gone (service dropped) or channel full: release the slot
             // so a later refresh isn't refused forever.
@@ -186,6 +186,25 @@ impl SuggestService {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&suggester.command);
         }
+    }
+
+    fn ensure_worker(&self) {
+        self.start_once.call_once(|| {
+            let (tx, rx) = mpsc::sync_channel::<Call>(FFI_CHANNEL_CAPACITY);
+            let worker_inner = Arc::clone(&self.inner);
+            let mut spawned = false;
+            if std::thread::Builder::new()
+                .name("ext-suggest-worker".into())
+                .stack_size(512 * 1024)
+                .spawn(move || worker_loop(worker_inner, rx))
+                .is_ok()
+            {
+                spawned = true;
+            }
+            if spawned {
+                *self.sender.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+            }
+        });
     }
 
     /// The cached frame for `command`, whatever its age — a slightly stale

@@ -541,7 +541,7 @@ fn restored_history_honors_the_hide_thinking_preference() {
             parent_id: None,
             timestamp: 0,
         },
-        message: rpi_agent::message::AgentMessage::Assistant(Box::new(assistant)),
+        message: rpi_agent::message::AgentMessage::Assistant(std::sync::Arc::new(assistant)),
         terminate: None,
     });
     render_history_entries(&[entry], None, &chat, None, None, false, true);

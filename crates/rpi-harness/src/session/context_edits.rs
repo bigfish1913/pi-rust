@@ -148,8 +148,8 @@ pub(crate) fn project(entries: &mut Vec<Entry>) {
         let block = || vec![Content::text(text)];
         match &mut m.message {
             AgentMessage::User(u) => u.content = UserContent::Text(text.to_owned()),
-            AgentMessage::Assistant(a) => a.content = block(),
-            AgentMessage::ToolResult(t) => t.content = block(),
+            AgentMessage::Assistant(a) => std::sync::Arc::make_mut(a).content = block(),
+            AgentMessage::ToolResult(t) => std::sync::Arc::make_mut(t).content = block(),
             AgentMessage::Custom(c) => c.content = block(),
         }
         true
@@ -313,7 +313,7 @@ mod tests {
             );
             assert!(!editable(&message, &json!("changed")));
         }
-        let result = AgentMessage::ToolResult(Box::new(rpi_ai::types::ToolResultMessage {
+        let result = AgentMessage::ToolResult(std::sync::Arc::new(rpi_ai::types::ToolResultMessage {
             role: rpi_ai::types::ToolResultRole,
             tool_call_id: "c1".into(),
             tool_name: "read".into(),

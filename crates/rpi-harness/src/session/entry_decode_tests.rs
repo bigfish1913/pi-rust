@@ -125,7 +125,7 @@ pub(crate) fn fixtures() -> Vec<JsonValue> {
         "details":{"nested":[null,true,1.25,{"result":"ok"}]}, "isError":false, "timestamp":2
     });
     let user = json!({"kind":"user", "role":"user", "content":"hello", "timestamp":1});
-    let assistant = serde_json::to_value(rpi_agent::message::AgentMessage::Assistant(Box::new(
+    let assistant = serde_json::to_value(rpi_agent::message::AgentMessage::Assistant(std::sync::Arc::new(
         rpi_ai::types::AssistantMessage::empty(rpi_ai::types::Api::Faux, "faux", "faux", 1),
     )))
     .unwrap();

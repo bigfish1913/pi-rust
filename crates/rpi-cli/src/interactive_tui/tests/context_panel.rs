@@ -401,7 +401,7 @@ async fn usage_matches_footer_branch_overview_without_lane_usage_records_or_raw_
             },
             ..rpi_ai::types::Usage::zero()
         };
-        AgentMessage::Assistant(Box::new(msg))
+        AgentMessage::Assistant(std::sync::Arc::new(msg))
     };
 
     // Main branch: two turns with message-level usage only (no LaneRecord::Usage).

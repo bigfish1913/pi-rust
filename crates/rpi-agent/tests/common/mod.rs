@@ -203,7 +203,7 @@ pub fn loop_config_with_converter(
     convert_to_llm: rpi_agent::ConvertToLlm,
 ) -> rpi_agent::AgentLoopConfig {
     rpi_agent::AgentLoopConfig {
-        model: mock_model(),
+        model: std::sync::Arc::new(mock_model()),
         convert_to_llm,
         convert_to_llm_incremental: None,
         transform_context: None,

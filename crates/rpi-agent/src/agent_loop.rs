@@ -36,7 +36,6 @@ use rpi_ai::types::{
     AssistantMessage, AssistantMessageEvent, Content, Message, StopReason, ToolCall,
     ToolResultMessage, ToolResultRole,
 };
-use rpi_ai::validate_tool_arguments;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -129,7 +128,7 @@ pub async fn run_agent_loop_with_stream(
     run_loop(
         &mut current_context,
         &mut new_messages,
-        &config,
+        &std::sync::Arc::new(config),
         &emit,
         &stream_fn,
         None,
@@ -177,7 +176,7 @@ pub async fn run_agent_loop_continue_with_stream(
     run_loop(
         &mut current_context,
         &mut new_messages,
-        &config,
+        &std::sync::Arc::new(config),
         &emit,
         &stream_fn,
         None,
@@ -230,10 +229,10 @@ pub async fn run_agent_loop_from_assistant_with_stream(
     run_loop(
         &mut current_context,
         &mut new_messages,
-        &config,
+        &std::sync::Arc::new(config),
         &emit,
         &stream_fn,
-        Some(*assistant),
+        Some(assistant.as_ref().clone()),
     )
     .await?;
     Ok(new_messages)
@@ -261,7 +260,7 @@ struct ExecutedToolBatch {
 async fn run_loop(
     current_context: &mut AgentContext,
     new_messages: &mut Vec<AgentMessage>,
-    config: &AgentLoopConfig,
+    config: &std::sync::Arc<AgentLoopConfig>,
     emit: &Arc<dyn AgentEmitter>,
     stream_fn: &StreamSource,
     // `pending_assistant`: an assistant message already sitting at the end of
@@ -330,13 +329,13 @@ async fn run_loop(
                         stream_fn,
                     )
                     .await?;
-                    new_messages.push(AgentMessage::Assistant(Box::new(message.clone())));
+                    new_messages.push(AgentMessage::Assistant(std::sync::Arc::new(message.clone())));
                     message
                 }
             };
 
             if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
-                let am = AgentMessage::Assistant(Box::new(message.clone()));
+                let am = AgentMessage::Assistant(std::sync::Arc::new(message.clone()));
                 emit_event(
                     emit,
                     AgentEvent::TurnEnd {
@@ -379,7 +378,7 @@ async fn run_loop(
                 has_more_tool_calls = !batch.terminate;
 
                 for result in &tool_results {
-                    let am = AgentMessage::ToolResult(Box::new(result.clone()));
+                    let am = AgentMessage::ToolResult(std::sync::Arc::new(result.clone()));
                     current_context.messages.push(am.clone());
                     new_messages.push(am);
                 }
@@ -402,7 +401,7 @@ async fn run_loop(
                 }
             }
 
-            let am = AgentMessage::Assistant(Box::new(message.clone()));
+            let am = AgentMessage::Assistant(std::sync::Arc::new(message.clone()));
             emit_event(
                 emit,
                 AgentEvent::TurnEnd {
@@ -458,7 +457,7 @@ async fn run_loop(
             pending_messages = drain_steering(config).await;
             if config.signal.is_cancelled() && !tool_calls.is_empty() {
                 emit_event(emit, AgentEvent::TurnStart).await;
-                let aborted = AgentMessage::Assistant(Box::new(AssistantMessage::terminal(
+                let aborted = AgentMessage::Assistant(std::sync::Arc::new(AssistantMessage::terminal(
                     message.api.clone(),
                     message.provider.clone(),
                     message.model.clone(),
@@ -654,7 +653,7 @@ impl ProviderMessageCache {
     fn take_messages(
         &mut self,
         context: &AgentContext,
-        config: &AgentLoopConfig,
+        config: &std::sync::Arc<AgentLoopConfig>,
     ) -> Option<Vec<Message>> {
         if config.transform_context.is_some() {
             return None;
@@ -690,7 +689,7 @@ impl ProviderMessageCache {
 /// `streamAssistantResponse`.
 async fn stream_assistant_response(
     context: &mut AgentContext,
-    config: &AgentLoopConfig,
+    config: &std::sync::Arc<AgentLoopConfig>,
     provider_cache: &mut ProviderMessageCache,
     emit: &Arc<dyn AgentEmitter>,
     stream_fn: &StreamSource,
@@ -806,7 +805,7 @@ async fn stream_assistant_response(
         }
         match &event {
             AssistantMessageEvent::Start { partial } => {
-                let am = AgentMessage::Assistant(Box::new((**partial).clone()));
+                let am = AgentMessage::Assistant(std::sync::Arc::new((**partial).clone()));
                 context.messages.push(am.clone());
                 added_partial = true;
                 diagnostics
@@ -874,7 +873,7 @@ async fn stream_assistant_response(
                 emit,
                 AgentEvent::MessageStart {
                     message_id: None,
-                    message: AgentMessage::Assistant(Box::new(final_message.clone())),
+                    message: AgentMessage::Assistant(std::sync::Arc::new(final_message.clone())),
                 },
             )
             .await;
@@ -884,7 +883,7 @@ async fn stream_assistant_response(
             .after_response_async(&config.model, &final_message)
             .await;
     }
-    let mut am = AgentMessage::Assistant(Box::new(final_message));
+    let mut am = AgentMessage::Assistant(std::sync::Arc::new(final_message));
     crate::message_end::apply(config, &mut am).await;
     if added_partial {
         if let Some(last) = context.messages.last_mut() {
@@ -914,7 +913,7 @@ async fn stream_assistant_response(
 /// reservations, even if one of its calls would be rejected independently.
 async fn reject_ambiguous_tool_batch(
     tool_calls: &[ToolCall],
-    config: &AgentLoopConfig,
+    config: &std::sync::Arc<AgentLoopConfig>,
     emit: &Arc<dyn AgentEmitter>,
 ) -> Option<ExecutedToolBatch> {
     let mut ids = std::collections::BTreeSet::new();
@@ -947,7 +946,7 @@ async fn reject_ambiguous_tool_batch(
 /// but is *not* executed.
 async fn fail_tool_calls_from_truncated_message(
     tool_calls: &[ToolCall],
-    config: &AgentLoopConfig,
+    config: &std::sync::Arc<AgentLoopConfig>,
     emit: &Arc<dyn AgentEmitter>,
 ) -> Result<ExecutedToolBatch, AgentError> {
     if let Some(rejected) = reject_ambiguous_tool_batch(tool_calls, config, emit).await {
@@ -1000,7 +999,7 @@ async fn execute_tool_calls(
     current_context: &AgentContext,
     assistant_message: &AssistantMessage,
     tool_calls: &[ToolCall],
-    config: &AgentLoopConfig,
+    config: &std::sync::Arc<AgentLoopConfig>,
     emit: &Arc<dyn AgentEmitter>,
 ) -> Result<ExecutedToolBatch, AgentError> {
     if let Some(rejected) = reject_ambiguous_tool_batch(tool_calls, config, emit).await {
@@ -1027,7 +1026,7 @@ async fn execute_tool_calls_sequential(
     current_context: &AgentContext,
     assistant_message: &AssistantMessage,
     tool_calls: &[ToolCall],
-    config: &AgentLoopConfig,
+    config: &std::sync::Arc<AgentLoopConfig>,
     emit: &Arc<dyn AgentEmitter>,
 ) -> Result<ExecutedToolBatch, AgentError> {
     // One immutable snapshot per batch, shared by every capability/descendant.
@@ -1099,7 +1098,7 @@ async fn execute_tool_calls_parallel(
     current_context: &AgentContext,
     assistant_message: &AssistantMessage,
     tool_calls: &[ToolCall],
-    config: &AgentLoopConfig,
+    config: &std::sync::Arc<AgentLoopConfig>,
     emit: &Arc<dyn AgentEmitter>,
 ) -> Result<ExecutedToolBatch, AgentError> {
     // The loop owns these futures: dropping it drops execute/finalize too,
@@ -1162,12 +1161,12 @@ async fn execute_tool_calls_parallel(
             }
             Prepared::Ready { tool, args } => {
                 let tc = tool_call.clone();
-                let panic_call = tc.clone();
+                let panic_call = tool_call.clone();
                 let (ctx, am) = (
                     Arc::clone(&execution_context.0),
                     Arc::clone(&execution_context.1),
                 );
-                let cfg = config.clone();
+                let cfg = std::sync::Arc::clone(config);
                 let emit = Arc::clone(emit);
                 let execute = std::panic::AssertUnwindSafe(async move {
                     let executed =
@@ -1286,7 +1285,7 @@ pub async fn run_direct_tool(
         &Arc::new(context),
         &Arc::new(message),
         &call,
-        config,
+        &std::sync::Arc::new(config.clone()),
         &emit,
         None,
     )
@@ -1299,7 +1298,7 @@ pub(crate) async fn run_one_tool_call(
     current_context: &Arc<AgentContext>,
     assistant_message: &Arc<AssistantMessage>,
     tool_call: &ToolCall,
-    config: &AgentLoopConfig,
+    config: &std::sync::Arc<AgentLoopConfig>,
     emit: &Arc<dyn AgentEmitter>,
     program: Option<&crate::tool_program::ToolProgram>,
 ) -> Result<FinalizedToolCall, AgentError> {
@@ -1387,7 +1386,7 @@ async fn prepare_tool_call(
     current_context: &AgentContext,
     assistant_message: &AssistantMessage,
     tool_call: &ToolCall,
-    config: &AgentLoopConfig,
+    config: &std::sync::Arc<AgentLoopConfig>,
     program: Option<&crate::tool_program::ToolProgram>,
 ) -> Prepared {
     // A provider may begin a streamed tool block with empty metadata, but only
@@ -1440,6 +1439,9 @@ async fn prepare_tool_call(
     };
 
     // prepareArguments + schema validation.
+    // prepareArguments is a pure transform on already-owned JSON; only copy the
+    // original buffer when it actually replaces or mutates it. For the default
+    // identity implementation the original buffer moves straight through.
     let prepared_args = match tool.prepare_arguments(tool_call.arguments.clone()) {
         Ok(v) => v,
         Err(e) => {
@@ -1487,10 +1489,12 @@ async fn prepare_tool_call(
     } else {
         prepared_args
     };
-    let mut prepared_tool_call = tool_call.clone();
-    prepared_tool_call.arguments = prepared_args;
-
-    let validated_args = match validate_tool_arguments(tool.schema(), &prepared_tool_call) {
+    let validated_args = match rpi_ai::schema::validate_tool_arguments_with_original(
+        tool.schema(),
+        prepared_args,
+        &tool_call.arguments,
+        &tool_call.name,
+    ) {
         Ok(v) => v,
         Err(e) => {
             return Prepared::Immediate {
@@ -1503,21 +1507,20 @@ async fn prepare_tool_call(
 
     // Native transforms run before every approval gate, including nested
     // ToolProgram calls and the controller's single-tool execution path.
-    let validated_args = if let Some(hooks) = config
+    let mut validated_args = if let Some(hooks) = config
         .provider_hooks
         .as_ref()
         .filter(|h| h.has_execution_hook("before_tool_call"))
     {
         let event = serde_json::json!({"toolName":tool_call.name,"toolCallId":tool_call.id,
-            "sessionId":config.session_id,"nested":program.is_some(),"value":validated_args});
+            "sessionId":config.session_id,"nested":program.is_some(),"value":&validated_args});
         let decision = hooks
             .execution_hook("before_tool_call", event, config.signal.clone())
             .await;
         match decision {
             Ok(None) => validated_args,
             Ok(Some(value)) => {
-                prepared_tool_call.arguments = value;
-                match validate_tool_arguments(tool.schema(), &prepared_tool_call) {
+                match rpi_ai::schema::validate_tool_arguments_with_original(tool.schema(), value.clone(), &value, &tool_call.name) {
                     Ok(args) => args,
                     Err(error) => {
                         return Prepared::Immediate {
@@ -1541,13 +1544,17 @@ async fn prepare_tool_call(
     };
 
     // before_tool_call hook (may block + set terminate, may replace args).
-    // TS hands the callback `args` by reference and lets JS mutate it in place;
-    // Rust hands an immutable borrow, so a rewrite is signalled by
-    // `BeforeToolCallResult::args`. The replacement is applied WITHOUT
-    // re-validation, mirroring TS where the mutation lands after
-    // `validateToolArguments` and is trusted.
-    let mut validated_args = validated_args;
+    // Construct `prepared_tool_call` lazily so hook-free calls never clone args twice.
     if let Some(before) = &config.before_tool_call {
+        let prepared_tool_call = ToolCall {
+            kind: tool_call.kind,
+            id: tool_call.id.clone(),
+            name: tool_call.name.clone(),
+            arguments: validated_args.clone(),
+            thought_signature: tool_call.thought_signature.clone(),
+            namespace: tool_call.namespace.clone(),
+            recorded: None,
+        };
         let ctx = BeforeToolCallContext {
             assistant_message,
             tool_call: &prepared_tool_call,
@@ -1720,7 +1727,7 @@ async fn execute_prepared_tool_call(
     tool_call: &ToolCall,
     tool: &Arc<dyn AgentTool>,
     args: &serde_json::Value,
-    config: &AgentLoopConfig,
+    config: &std::sync::Arc<AgentLoopConfig>,
     emit: &Arc<dyn AgentEmitter>,
     current_context: &Arc<AgentContext>,
     assistant_message: &Arc<AssistantMessage>,
@@ -1876,7 +1883,7 @@ async fn finalize_executed_tool_call(
     tool_call: &ToolCall,
     args: &serde_json::Value,
     executed: ExecutedToolCallOutcome,
-    config: &AgentLoopConfig,
+    config: &std::sync::Arc<AgentLoopConfig>,
     output_schema: Option<&rpi_ai::schema::ToolOutputSchema>,
 ) -> FinalizedToolCall {
     let can_omit_after_transform = !executed.is_error;
@@ -1940,7 +1947,7 @@ async fn finalize_tool_call(
     args: &serde_json::Value,
     mut result: AgentToolResult,
     mut is_error: bool,
-    config: &AgentLoopConfig,
+    config: &std::sync::Arc<AgentLoopConfig>,
 ) -> FinalizedToolCall {
     if let Some(after) = &config.after_tool_call {
         let ctx = AfterToolCallContext {
@@ -2008,7 +2015,7 @@ fn create_tool_result_message(
         role: ToolResultRole,
         tool_call_id: tool_call.id.clone(),
         tool_name: tool_call.name.clone(),
-        content: result.clone().into_content(),
+        content: result.content_blocks(),
         details: Some(result.details.clone()),
         usage: result.usage.clone(),
         added_tool_names: result.added_tool_names.clone(),
@@ -2079,10 +2086,10 @@ async fn emit_tool_execution_end(
 /// messages fire AFTER all `tool_execution_end`s, in source/ordinal order.
 async fn emit_tool_result_message(
     emit: &Arc<dyn AgentEmitter>,
-    config: &AgentLoopConfig,
+    config: &std::sync::Arc<AgentLoopConfig>,
     trm: ToolResultMessage,
 ) -> ToolResultMessage {
-    let mut am = AgentMessage::ToolResult(Box::new(trm));
+    let mut am = AgentMessage::ToolResult(std::sync::Arc::new(trm));
     emit_event(
         emit,
         AgentEvent::MessageStart {
@@ -2103,11 +2110,11 @@ async fn emit_tool_result_message(
     let AgentMessage::ToolResult(message) = am else {
         unreachable!()
     };
-    *message
+    message.as_ref().clone()
 }
 
 /// Drain steering messages (empty vec if no hook).
-async fn drain_steering(config: &AgentLoopConfig) -> Vec<AgentMessage> {
+async fn drain_steering(config: &std::sync::Arc<AgentLoopConfig>) -> Vec<AgentMessage> {
     if let Some(hook) = &config.get_steering_messages {
         hook().await
     } else {
@@ -2119,7 +2126,7 @@ async fn drain_steering(config: &AgentLoopConfig) -> Vec<AgentMessage> {
 ///
 /// Must not use `drain_steering` / `drain_follow_up`: those consume the queue.
 /// A host that does not install the hook reports 0 — same as "nothing queued".
-fn pending_count(config: &AgentLoopConfig) -> usize {
+fn pending_count(config: &std::sync::Arc<AgentLoopConfig>) -> usize {
     config
         .pending_message_count
         .as_ref()
@@ -2128,7 +2135,7 @@ fn pending_count(config: &AgentLoopConfig) -> usize {
 }
 
 /// Drain follow-up messages (empty vec if no hook).
-async fn drain_follow_up(config: &AgentLoopConfig) -> Vec<AgentMessage> {
+async fn drain_follow_up(config: &std::sync::Arc<AgentLoopConfig>) -> Vec<AgentMessage> {
     if let Some(hook) = &config.get_follow_up_messages {
         hook().await
     } else {
@@ -2138,7 +2145,7 @@ async fn drain_follow_up(config: &AgentLoopConfig) -> Vec<AgentMessage> {
 
 /// Call `prepare_next_turn` if configured.
 async fn prepare_next_turn(
-    config: &AgentLoopConfig,
+    config: &std::sync::Arc<AgentLoopConfig>,
     message: &AssistantMessage,
     tool_results: &[ToolResultMessage],
     context: &AgentContext,
@@ -2158,7 +2165,7 @@ async fn prepare_next_turn(
 }
 
 async fn after_tool_results(
-    config: &AgentLoopConfig,
+    config: &std::sync::Arc<AgentLoopConfig>,
     message: &AssistantMessage,
     tool_results: &[ToolResultMessage],
     context: &AgentContext,
@@ -2176,7 +2183,7 @@ async fn after_tool_results(
 
 /// Call `should_stop_after_turn` if configured.
 async fn should_stop_after_turn(
-    config: &AgentLoopConfig,
+    config: &std::sync::Arc<AgentLoopConfig>,
     message: &AssistantMessage,
     tool_results: &[ToolResultMessage],
     context: &AgentContext,
@@ -2199,3 +2206,4 @@ async fn should_stop_after_turn(
 async fn emit_event(emit: &Arc<dyn AgentEmitter>, event: AgentEvent) {
     emit.emit(event).await;
 }
+
