@@ -355,12 +355,12 @@ Eleven workspace crates, one shared version. Dependency direction is one-way
 and enforced in review:
 
 ```
-rpi-telemetry → rpi-ai → rpi-agent → rpi-tools → rpi-harness
-                    ↘ rpi-runtime
+rpi-ai → rpi-agent → rpi-tools → rpi-harness
 ```
 
-Six crates sit outside that chain:
+Seven other crates complete the workspace.
 
+- `rpi-telemetry` provides standalone span and event contracts.
 - `rpi-durable` provides backend-independent checkpoint validation and progress
   projection for `rpi-harness`; it has no `rpi-*` dependencies. It is a native
   library, distinct from the workflow extension of the same name.
@@ -368,10 +368,9 @@ Six crates sit outside that chain:
 - `rpi-runtime` depends on `rpi-ai` and provides embeddable model catalogs,
   credential resolution and execution bindings. See the
   [runtime guide](docs/architecture/reusable-runtime.md).
-- `rpi-plugin-sdk` is a leaf too (it has no `rpi-*` deps), but it is not only
-  the host's plugin contract: `rpi-tools` also reads its env-var names, so the
-  host and its plugins cannot disagree about the strings they exchange across
-  the ABI. That edge is names-only — nothing is linked or called.
+- `rpi-plugin-sdk` defines the host ABI and the environment names shared with
+  `rpi-tools`. Its default features require no other `rpi-*` crates. The
+  optional `provider` feature depends on `rpi-ai`.
 - `rpi-extensions` is `rpi-plugin-sdk` plus `rpi-ai`/`rpi-agent`, since it hosts
   plugins that run tools.
 - `rpi-cli` brings together the TUI, the harness and the plugin loader, with
@@ -388,7 +387,7 @@ Six crates sit outside that chain:
 | [`rpi-harness`](https://crates.io/crates/rpi-harness) | Session tree, JSONL persistence, compaction, crash recovery, the run loop |
 | [`rpi-tui`](https://crates.io/crates/rpi-tui) | Terminal UI primitives: components, layout, editor, transcript rendering |
 | [`rpi-cli`](https://crates.io/crates/rpi-cli) | The `rpi` binary: TUI, one-shot and JSON modes, config, plugin loading |
-| [`rpi-plugin-sdk`](https://crates.io/crates/rpi-plugin-sdk) | The stable `#[repr(C)]` ABI contract for plugins. No `rpi-*` deps; only `serde_json`, behind a default `json` feature that can be turned off |
+| [`rpi-plugin-sdk`](https://crates.io/crates/rpi-plugin-sdk) | Stable `#[repr(C)]` plugin ABI. The `json` feature is enabled by default and provider helpers are optional |
 | [`rpi-extensions`](https://crates.io/crates/rpi-extensions) | Host-side plugin loader and the async-across-ABI tool bridge |
 
 Every crate has its own README and docs.rs page. The `crates/rpi-*`
@@ -729,7 +728,7 @@ Join us to ask questions, share ideas and try early builds.
 </table>
 
 <sub>The <a href=".github/workflows/readme-images.yml">README image refresh workflow</a>
-updates the WeChat image URL daily (UTC+8) to keep the cached image current.
+refreshes the WeChat image URL on Mondays (UTC+8), deferring scheduled refreshes while PRs are queued.
 Please open an issue if the group invitation expires.</sub>
 
 ## Star history

@@ -70,11 +70,13 @@ rpi @README.md "Suggest improvements for this project"
 When several sources are present, rpi checks them in this order:
 
 1. `--api-key`
-2. `~/.rpi/auth.json`, written by `rpi auth login`
+2. `~/.rpi/agent/auth.json`, written by `rpi auth login`
 3. The provider's `apiKey` in `~/.rpi/agent/models.json`
 4. Environment variables
 
-The built-in Anthropic provider accepts `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`; built-in OpenAI uses `OPENAI_API_KEY`. DeepSeek is an optional package declaring `DEEPSEEK_API_KEY`. Provider packages declare their own `apiKeyEnv`; custom providers can explicitly reference a variable in `models.json`. Using an OpenAI-compatible protocol does not inherit `OPENAI_API_KEY`. See the [provider integration specification](../extensions/provider-integration.md). Credential checks do not make a network request:
+When `RPI_CODING_AGENT_DIR` is unset and `~/.rpi/agent/` does not exist, normal startup and `rpi auth` migrate legacy `auth.json` and `models.json` files from `~/.rpi/` together with any `.setup_done` marker. Sources must be regular files. On failure the command stops. Check both directories, preserve the originals and correct the problem before retrying. Once published, the new directory remains in place even if cleanup fails. Retries leave existing directories alone.
+
+Built-in Anthropic checks `ANTHROPIC_AUTH_TOKEN` before `ANTHROPIC_API_KEY`. Built-in OpenAI uses `OPENAI_API_KEY`. DeepSeek is an optional package declaring `DEEPSEEK_API_KEY`. Provider packages declare their own `apiKeyEnv`; custom providers can explicitly reference a variable in `models.json`. Using an OpenAI-compatible protocol does not inherit `OPENAI_API_KEY`. See the [provider integration specification](../extensions/provider-integration.md). Credential checks do not make a network request:
 
 ```bash
 rpi auth check
@@ -303,7 +305,7 @@ rpi install rpi-extension-example --version 0.1.0
 rpi install my-extension --path ../my-rpi-extension --force
 ```
 
-`rpi install <name>` upgrades newer versions directly and skips an already installed version. Use `--force` to reinstall the same version or allow a downgrade. This also applies to Cargo builds and local installs; local changes without a version bump require `--force`.
+`rpi install <name>` upgrades to newer versions directly. For an installed version, it skips a full reinstall and checks for missing recorded prebuilt assets. Use `--force` for a full reinstall or downgrade, including local Cargo changes without a version bump.
 
 Use `rpi extension update` to update all project-linked extensions and globally
 installed registry/prebuilt extensions, or `rpi extension update <name>` to select
@@ -315,7 +317,7 @@ original Cargo build backend or explicit GitHub source. Global development insta
 extension updates. Project linking commands remain `rpi package link`,
 `rpi package list`, and `rpi package unlink`.
 
-A prebuilt archive may also carry files that the extension needs beside its library, such as a Node worker. The archive's `runtime-assets.json` index, written by the package's release builder, lists each file's path, size and SHA-256. The installer verifies every file before it installs anything, installs them beside the library in one transaction, and removes them on uninstall. Archives without an index install only the library. An `rpi` build without this support also installs only the library and does not reject the archive, so upgrade `rpi` before publishing a package that declares assets.
+A prebuilt archive may also carry files that the extension needs beside its library, such as a Node worker. The archive's `runtime-assets.json` index, written by the package's release builder, lists each file's path, size and SHA-256. The installer verifies every file before it installs anything, installs them beside the library in one transaction, and removes them on uninstall. Web UI files under `web-assets/` are installed the same way. Repeating a same-version prebuilt install restores only missing sidecars from a verified archive matching the original installation record. Existing files, the library and the registry stay unchanged. Repair stops on directories, symlinks, paths that cannot be inspected or a change in installation records during download. Resolve path conflicts before retrying. Older installs without a sidecar ledger still require a full reinstall with `--force`. Archives without an index install only the library. An `rpi` build without this support also installs only the library and does not reject the archive, so upgrade `rpi` before publishing a package that declares assets.
 
 For iterative development:
 
@@ -421,8 +423,8 @@ cargo test --workspace
 The normal dependency publication order is:
 
 ```text
-rpi-telemetry -> rpi-ai -> rpi-agent -> rpi-tools -> rpi-harness
-rpi-plugin-sdk -> rpi-extensions -> rpi-tui -> rpi-cli
+rpi-telemetry -> rpi-ai -> rpi-runtime -> rpi-agent -> rpi-plugin-sdk ->
+rpi-extensions -> rpi-tools -> rpi-durable -> rpi-harness -> rpi-tui -> rpi-cli
 ```
 
 When a release changes user-visible behavior, update the release notes, README, website `data/docs.json`, and both language versions of this guide. The website is a static site; updating the Markdown source does not publish it automatically—run the repository's deployment task after building.

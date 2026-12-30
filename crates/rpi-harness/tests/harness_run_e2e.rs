@@ -231,6 +231,60 @@ async fn retryable_provider_failure_emits_retry_progress_and_recovers() {
     )));
 }
 
+/// Malformed tool-call arguments are a retryable assistant error: no tool
+/// runs, the provider is asked again, and the run still completes. This is
+/// the shape of `Invalid final tool arguments: EOF while parsing a string`
+/// errors from gateways that stream a truncated JSON argument buffer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn malformed_tool_arguments_are_retried_and_recover() {
+    let mut malformed = faux_assistant_message("", rpi_ai::types::StopReason::Error);
+    malformed.error_message = Some(
+        "Invalid final tool arguments: EOF while parsing a string at line 1 column 13332".into(),
+    );
+    let script = FauxScript::new();
+    script.set_responses(vec![
+        FauxStep::message(malformed),
+        FauxStep::text("Recovered after retrying malformed arguments."),
+    ]);
+
+    let (collector, events) = CollectorEmitter::new();
+    let retry = RetryPolicy {
+        enabled: true,
+        max_retries: 2,
+        base_delay_ms: 0,
+        max_agent_delay_ms: 0,
+    };
+    let (harness, provider, _) =
+        harness_with_options(script, retry, Some(Arc::new(collector))).await;
+
+    let result = harness
+        .prompt_text("retry malformed tool arguments", vec![])
+        .await
+        .expect("retrying prompt completes");
+    assert!(matches!(
+        result.outcome,
+        HarnessRunOutcome::Completed { .. }
+    ));
+    assert_eq!(
+        provider
+            .state()
+            .call_count
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+
+    let events = events.lock().unwrap();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::RetryScheduled {
+            attempt: 1,
+            max_retries: 2,
+            delay_ms: 0,
+            error,
+        } if error.starts_with("Invalid final tool arguments")
+    )));
+}
+
 /// Collect bus events into a shared vec while the closure owns a `Handle`.
 fn record_runtime_events(harness: &AgentHarness) -> Arc<Mutex<Vec<HarnessEvent>>> {
     let collected: Arc<Mutex<Vec<HarnessEvent>>> = Arc::new(Mutex::new(Vec::new()));

@@ -166,7 +166,7 @@ pub enum AgentHarnessToolContextSource<T: Send + Sync + 'static> {
 /// turn. Mirrors TS `AgentHarnessStreamOptions`. Subset of `SimpleStreamOptions`
 /// the harness lets the caller pin; the harness fills the rest (api key, signal,
 /// reasoning, thinking_budgets, session_id) per turn.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct AgentHarnessStreamOptions {
     pub timeout: Option<std::time::Duration>,
     /// Maximum silence between streamed body bytes; zero disables it.
@@ -178,6 +178,18 @@ pub struct AgentHarnessStreamOptions {
     pub cache_retention: Option<CacheRetention>,
     /// Budgets for budget-based thinking (settings `thinkingBudgets`).
     pub thinking_budgets: Option<rpi_ai::ThinkingBudgets>,
+}
+
+impl std::fmt::Debug for AgentHarnessStreamOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentHarnessStreamOptions")
+            .field("timeout", &self.timeout)
+            .field("stream_idle_timeout", &self.stream_idle_timeout)
+            .field("max_retries", &self.max_retries)
+            .field("max_retry_delay", &self.max_retry_delay)
+            .field("cache_retention", &self.cache_retention)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The harness's pinned subset folded into a real [`SimpleStreamOptions`] per
@@ -227,7 +239,7 @@ impl AgentHarnessStreamOptions {
 /// Per-request stream-option patch returned by provider hooks. Mirrors TS
 /// `AgentHarnessStreamOptionsPatch` — outer `None` leaves a field unchanged;
 /// map entries merge, and inner `None` deletes that entry.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct AgentHarnessStreamOptionsPatch {
     pub timeout: Option<Option<std::time::Duration>>,
     /// Pin or unpin the stream idle timeout; an explicit zero disables it.
@@ -238,6 +250,18 @@ pub struct AgentHarnessStreamOptionsPatch {
     pub headers: Option<BTreeMap<String, Option<String>>>,
     pub metadata: Option<BTreeMap<String, Option<serde_json::Value>>>,
     pub cache_retention: Option<Option<CacheRetention>>,
+}
+
+impl std::fmt::Debug for AgentHarnessStreamOptionsPatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentHarnessStreamOptionsPatch")
+            .field("timeout", &self.timeout)
+            .field("stream_idle_timeout", &self.stream_idle_timeout)
+            .field("max_retries", &self.max_retries)
+            .field("max_retry_delay", &self.max_retry_delay)
+            .field("cache_retention", &self.cache_retention)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AgentHarnessStreamOptionsPatch {
@@ -577,6 +601,33 @@ mod tests {
         let retry = RetryPolicy::default();
         assert!(retry.enabled);
         assert_eq!(retry.max_retries, 10);
+    }
+
+    #[test]
+    fn charter_debug_omits_private_harness_options() {
+        let patch = super::AgentHarnessStreamOptionsPatch {
+            headers: Some(
+                [(
+                    "Authorization".into(),
+                    Some("fixture-private-header".into()),
+                )]
+                .into(),
+            ),
+            metadata: Some(
+                [(
+                    "note".into(),
+                    Some(serde_json::json!("fixture-private-note")),
+                )]
+                .into(),
+            ),
+            ..Default::default()
+        };
+        let mut options = super::AgentHarnessStreamOptions::default();
+        patch.apply(&mut options);
+        for value in [&patch as &dyn std::fmt::Debug, &options] {
+            assert!(!format!("{value:?}").contains("fixture-private"));
+            assert!(!format!("{value:#?}").contains("fixture-private"));
+        }
     }
 
     #[test]

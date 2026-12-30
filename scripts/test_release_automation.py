@@ -132,6 +132,12 @@ class ReleaseGateTests(unittest.TestCase):
                 package = tomllib.loads((root / member / "Cargo.toml").read_text(encoding="utf-8"))["package"]
                 if package.get("publish", True):
                     expected.add(package["name"])
+                    # release-helper validates these pins even when no crate imports them.
+                    if package["name"] != "rpi-cli":
+                        pin = workspace["dependencies"].get(package["name"])
+                        self.assertIsNotNone(pin, f"missing workspace dependency {package['name']}")
+                        self.assertEqual(pin["path"], member)
+                        self.assertEqual(pin["version"], workspace["package"]["version"])
         self.assertEqual({package["name"] for package in packages}, expected)
         self.assertEqual(len(packages), len(expected))
         self.assertTrue(all(p["release"] and p["version_group"] == "rpi" for p in packages))
