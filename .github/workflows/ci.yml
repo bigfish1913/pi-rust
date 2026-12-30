@@ -40,6 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      extension_os: ${{ steps.files.outputs.extension_os }}
       mode: ${{ steps.files.outputs.mode || 'full' }}
       preflight: ${{ steps.stage.outputs.preflight || 'false' }}
     steps:
@@ -48,7 +49,7 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Identify documentation-only merge trees
+      - name: Classify the PR merge tree
         id: files
         if: github.event_name == 'pull_request'
         env:
@@ -60,23 +61,40 @@ jobs:
           import re
           import subprocess
 
-          # Check the exact merge tree being tested. No path filters, rename heuristics
-          # or paginated PR file lists that could miss a code change.
-          def docs_only():
-              base, head = os.environ['BASE_SHA'], os.environ['HEAD_SHA']
-              parents = subprocess.check_output(['git', 'show', '-s', '--format=%P', 'HEAD'], text=True).split()
-              if parents != [base, head]:
+          # Only edits to these existing Rust modules can qualify. New files,
+          # package manifests and unknown paths keep all extension runners.
+          modules = {
+              b'crates/rpi-ai/src/providers': b'openai_completions openai_responses',
+              b'crates/rpi-ai/src/providers/anthropic': b'build_params cache_control cost json_parse mapper models retry sse',
+              b'crates/rpi-ai/tests': b'anthropic_tool_images content_json openai_thinking_levels recorded_tool_calls',
+              b'crates/rpi-harness/src/compaction': b'branch_summary bytes compaction cut_point settings tokens',
+              b'crates/rpi-harness/tests': b'harness_run_e2e',
+          }
+
+          def portable_change(path, change, old, new):
+              # CI itself and its extension fixtures stay on the full matrix.
+              if re.fullmatch(
+                      rb'(?:\.github/workflows/(?:ci-transient-recovery|pr-merge-queue|readme-images)\.yml|'
+                      rb'scripts/(?:pr_merge_queue|prepare-readme-image-pr|refresh-readme-images|'
+                      rb'test_(?:ci_transient_recovery|pr_merge_queue|refresh_readme_images|workflow_infrastructure))\.py)', path):
+                  return True
+              folder, _, name = path.rpartition(b'/')
+              if change != b'M' or not name.endswith(b'.rs') or name[:-3] not in modules.get(folder, b'').split():
                   return False
-              raw = subprocess.check_output(['git', 'diff', '--raw', '-z', '--no-renames',
-                                             '--no-ext-diff', '--no-textconv', '--ignore-submodules=none',
-                                             base, 'HEAD', '--'])
-              fields = raw.split(b'\0')
-              if not raw or fields.pop() or len(fields) % 2:
-                  return False
-              for header, path in zip(fields[::2], fields[1::2]):
-                  before, after, _, _, change = header[1:].split()
-                  if change not in (b'A', b'M', b'D') or {before, after} - {b'100644', b'000000'}:
+              # Inspect both blobs so deleting a platform guard also keeps macOS.
+              for oid in (old, new):
+                  source = subprocess.check_output(['git', 'cat-file', 'blob', oid])
+                  if b'\0' in source or re.search(
+                          rb'\bcfg(?!\(test\)|\(feature = "providers"\))\b|\bcfg_attr\b|'
+                          rb'\b(?:unix|macos|darwin|libloading|dlopen|dylib|link|link_name|link_section|'
+                          rb'ffi|libc|extern|repr|no_mangle|export_name|rpi_plugin_sdk|rpi_extensions)\b|'
+                          rb'::os::|\bunsafe\s*(?:\{|fn|impl|extern)|\binclude\w*\s*!|(?<!\.)\bwindows\b', source, re.I):
                       return False
+              return True
+
+          # Read the exact merge diff, including both paths of renames.
+          def classify():
+              def ordinary_doc(path):
                   if not re.fullmatch(
                           rb'(?:README(?:\.zh-CN)?|AGENTS(?:\.en)?|CONTRIBUTING(?:\.zh-CN)?|CODE_OF_CONDUCT|'
                           rb'ROADMAP|SECURITY(?:\.zh-CN)?|RPI_SELF_REVIEW|docs/(?:[\w.-]+/)*[\w.-]+)\.md', path):
@@ -85,12 +103,37 @@ jobs:
                   # also have their own native protocol qualification workflow.
                   if path.startswith(b'docs/rpi-tool/') or path == b'docs/extensions/tool-program.md':
                       return False
-              return True
+                  return True
 
-          mode = 'docs' if docs_only() else 'full'
-          print(f'Validation scope: {mode}')
+              base, head = os.environ['BASE_SHA'], os.environ['HEAD_SHA']
+              parents = subprocess.check_output(['git', 'show', '-s', '--format=%P', 'HEAD'], text=True).split()
+              if parents != [base, head]:
+                  return 'full'
+              raw = subprocess.check_output(['git', 'diff', '--raw', '--no-abbrev', '-z', '--no-renames',
+                                             '--no-ext-diff', '--no-textconv', '--ignore-submodules=none',
+                                             base, 'HEAD', '--'])
+              fields = raw.split(b'\0')
+              if not raw or fields.pop() or len(fields) % 2:
+                  return 'full'
+              scope = 'docs'
+              for header, path in zip(fields[::2], fields[1::2]):
+                  before, after, old, new, change = header[1:].split()
+                  if change not in (b'A', b'M', b'D') or {before, after} - {b'100644', b'000000'}:
+                      return 'full'
+                  if not ordinary_doc(path):
+                      if not portable_change(path, change, old, new):
+                          return 'full'
+                      scope = 'portable'
+              return scope
+
+          scope = classify()
+          print(f'Validation scope: {scope}')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              print(f'mode={mode}', file=output)
+              print('mode=docs' if scope == 'docs' else 'mode=full', file=output)
+              branch = os.environ.get('GITHUB_HEAD_REF', '').lower()
+              if (scope == 'portable' and os.environ.get('GITHUB_EVENT_NAME') == 'pull_request'
+                      and os.environ.get('GITHUB_BASE_REF') == 'main' and branch and not branch.startswith('release-plz-')):
+                  print('extension_os=["ubuntu-latest","windows-latest"]', file=output)
 
       - name: Select PR validation stage
         id: stage
@@ -659,7 +702,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        # Keep both other runners and the required aggregate for portable PRs.
+        os: ${{ fromJSON(needs.scope.outputs.extension_os || '["ubuntu-latest","macos-15","windows-latest"]') }}
     env:
       # Pin the reviewed IndependentRun migration from rpi-extension#121.
       # The SHA makes the extension set reproducible and auditable.
