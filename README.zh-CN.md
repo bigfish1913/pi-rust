@@ -573,7 +573,7 @@ MIT，详见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。
   </tr>
 </table>
 
-<sub><a href=".github/workflows/readme-images.yml">README 图片刷新工作流</a>每天（UTC+8）更新微信群图片链接中的日期参数，以刷新图片缓存。如果入群邀请失效，请提交 issue。</sub>
+<sub><a href=".github/workflows/readme-images.yml">README 图片刷新工作流</a>每周一（UTC+8）刷新微信群图片链接。合并队列有待处理 PR 时跳过当次定时刷新。如果入群邀请失效，请提交 issue。</sub>
 
 ## Star 趋势
 

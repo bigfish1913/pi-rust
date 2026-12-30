@@ -74,7 +74,7 @@ def prepare(root=ROOT):
         git("-c", "user.name=github-actions[bot]", "-c",
             "user.email=41898282+github-actions[bot]@users.noreply.github.com",
             "commit", "-m", "docs: refresh WeChat group image cache key")
-        # Rebuild from main rather than accumulating daily commits. An explicit
+        # Rebuild from main rather than accumulating scheduled commits. An explicit
         # lease protects concurrent changes, including first-creation races.
         # This is NEVER a force push to main, nor a branch-protection bypass.
         remote("push", f"--force-with-lease={REF}:{previous}", "origin", f"HEAD:{REF}")
@@ -88,7 +88,7 @@ def prepare(root=ROOT):
     else:
         gh("create", "--base", "main", "--head", BRANCH,
            "--title", "docs: refresh WeChat group image cache key",
-           "--body", "Automated daily README image cache-key refresh.\n\n"
+           "--body", "Automated weekly README image cache-key refresh.\n\n"
            "The README automation workflow verifies and merges this cache-date update.")
         print("Created the README image refresh PR.")
     return head
