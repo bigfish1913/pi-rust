@@ -1,15 +1,12 @@
 <!--
-请简述改动和验证依据，删除不适用的部分。普通功能和修复 PR 不修改 crate 版本，版本和发布日志由维护者发起的 Release PR 管理。
-Thanks for the PR. Keep the description focused on what changed and how you know
-it works. Delete any section that does not apply.
-Do not bump crate versions for a feature/fix PR; a maintainer-triggered Release PR manages
-the shared workspace version and release changelog.
+请求评审前阅读 docs/maintaining/pull-requests/README.zh-CN.md。自审和验证必填，可链接对应提交的记录。验证未完成时保留草稿。普通 PR 不修改版本或发布日志。
+Read docs/maintaining/pull-requests/README.md before requesting review. Self-review and verification are required. You may link evidence for the tested commit. Keep incomplete work in Draft. Leave version bumps and release notes to Release PRs.
 -->
 
 ## Summary / 变更摘要
 
-<!-- What changed and why? Describe important decisions and their impact.
-简述改动和原因，注明重要决策及影响范围。 -->
+<!-- Describe the problem, acceptance criteria, approach and impact.
+说明问题、验收标准、方案选择和影响范围。 -->
 
 ## Affected crates / 影响范围
 
@@ -44,24 +41,37 @@ Record results and coverage gaps below, or link the existing task record.
 仅列本次改动涉及的原则编号、对应任务及落实措施。在下方记录验证结果和未覆盖范围，或链接已有任务记录。
 -->
 
+## Author self-review / 作者自审
+
+- [ ] I reviewed the entire diff against the target branch, including tests and callers. 已对照目标分支逐文件自审，含测试和调用方。
+- [ ] This PR builds and passes on its own. 本 PR 可独立构建并通过测试。
+
+- **Dependencies and merge order / 依赖及合入顺序** <!-- List prerequisites or state that there are none. 列出前置改动，独立提交可填无。 -->
+- **Risk checked, findings and fixes / 检查的具体风险、发现及处理** <!-- Name one risk, how you checked it and the outcome. 至少写出一个风险、检查方法和结论。 -->
+- **Remaining risks / 剩余风险** <!-- What still needs attention? 还有哪些风险？ -->
+
 ## How this was verified / 验证方法与结果
 
 <!--
-请附实际执行的命令与结果。在工作区测试基础上，补充相关测试名、手动 CLI 记录或恢复案例。
-Paste the commands you ran and the result. `cargo test --workspace --locked` is
-the baseline; add whatever else is relevant (a new test name, a manual CLI
-transcript, a session file that now recovers).
+填写实测结果或证据链接，保留失败和未运行的项目及原因。修复后更新提交和结果。请脱敏。
+Supply actual results or evidence links. Explain failures and unrun checks. Refresh the commit and results after fixes. Redact sensitive details.
+PowerShell 环境变量设置见 CONTRIBUTING.zh-CN.md。See CONTRIBUTING.md for PowerShell environment variables.
 -->
 
-```bash
-cargo fmt --all -- --check
-RUSTFLAGS="-D warnings" cargo check --workspace --all-targets --locked
-RUSTFLAGS="-D warnings" RUSTDOCFLAGS="-D warnings" cargo test --workspace --locked
-```
+- **Tested head SHA and base SHA / 测试提交与基线 SHA**
+- **OS and Rust toolchain / 系统和 Rust 工具链**
 
-<!-- PowerShell 用户请先设置下列环境变量，再运行 Cargo 命令。
-PowerShell: set $env:RUSTFLAGS = "-D warnings" and
-$env:RUSTDOCFLAGS = "-D warnings" before running the Cargo commands. -->
+| Command / 实际命令 | Result or evidence / 结果或证据 |
+| --- | --- |
+| `cargo fmt --all -- --check` | |
+| `RUSTFLAGS="-D warnings" cargo check --workspace --all-targets --locked` | |
+| `RUSTFLAGS="-D warnings" RUSTDOCFLAGS="-D warnings" cargo test --workspace --locked` | Passed / 通过 `<n>` · Failed / 失败 `<n>` · Ignored / 忽略 `<n>` |
+
+- **Regression and focused checks / 缺陷复现、回归和专项检查** <!-- Include the failing case before the fix and the passing result afterwards. 附修复前的失败用例和修复后的结果。 -->
+- **Actual entry point, expected and observed results / 真实入口、预期和实测** <!-- Describe inputs and what you observed. 写明使用的输入及观察到的结果。 -->
+- **Coverage gaps, ignored tests and pending CI / 未覆盖项、忽略原因和待完成的 CI**
+
+<!-- 性能改动附同等负载下的前后数据和退化场景。For performance changes include comparable before/after measurements and regressions. -->
 
 ## Notes for reviewers / 评审说明
 

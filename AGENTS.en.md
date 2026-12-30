@@ -4,6 +4,15 @@
 
 These guidelines apply to the pi-rust repository. Before working across repositories, read the destination repository's `AGENTS.md`. Here `rpi-extension` refers to the separate repository. Paths are relative to the root of their respective repositories.
 
+## PR rules index
+
+Read and follow the [PR submission and review rules](docs/maintaining/pull-requests/README.md) before opening, updating, reviewing or merging a PR.
+
+1. [Author self-review](docs/maintaining/pull-requests/README.md#1-author-self-review)
+2. [Full test suite](docs/maintaining/pull-requests/README.md#2-full-test-suite)
+3. [Risk-specific verification](docs/maintaining/pull-requests/README.md#3-risk-specific-verification)
+4. [Pre-merge review](docs/maintaining/pull-requests/README.md#4-pre-merge-review)
+
 ## Project charter
 
 Check only the provisions relevant to the change. **MUST** indicates a requirement, **MUST NOT** a prohibition and **SHOULD** a recommendation. Explain deviations from recommendations.
@@ -51,6 +60,7 @@ The team **MUST** follow all five principles.
 - **QA-02 · MUST** Verify each feature through its actual usage path and confirm the expected result before marking it complete.
 - **QA-03 · MUST NOT** Hide defects by skipping tests, weakening assertions or lowering acceptance criteria. Do not accept changes with unresolved severe security issues.
 - **QA-04 · MUST** Test permissions and security for sensitive functionality, covering authorized access, rejection of unauthorized access and failure of security mechanisms.
+- **QA-05 · MUST** Before requesting review, authors must review the final diff, check formatting and all workspace targets, run the full workspace tests and verify applicable usage paths. Record the tested commit, results and coverage gaps in the PR. Keep PRs with incomplete author verification in Draft and do not merge them.
 
 ### Documentation and governance
 
@@ -72,6 +82,7 @@ The team **MUST** follow all five principles.
 | --- | --- | --- |
 | 1.1.0 | Unify bilingual documentation requirements and add technical decision, risk assessment and charter revision rules | Revised GOV-01 and added GOV-03 through GOV-07 for project documentation, design reviews, task acceptance and charter maintenance |
 | 1.1.1 | Add the English charter and repository guidelines | Apply GOV-01 and GOV-03 to both language editions and their revision history. No change to principle IDs or obligations. |
+| 1.2.0 | Require self-review and full verification before requesting review | Add QA-05 and apply QA-01 through QA-04 and GOV-02 to submission, review and merge |
 
 ## Terminal frontend
 
