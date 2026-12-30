@@ -9,7 +9,9 @@ description: 准备和核验 rpi Rust workspace 的正式版 Release PR、预览
 
 - 日常正式版走 GitHub Actions 的 Release PR 流程。查询流程或排查状态时只读检查。手动触发 `main` 的 CI 可能自动合并并发布，先确认用户已授权发布。
 - 普通 PR（包括 fork PR）不改版本。纯文档更新无需发版，内嵌文档有变化时运行 `sh scripts/sync-embedded-docs.sh`。不要在 PR 或 fork 中使用发布密钥。
-- 宿主正式版和预览版均限 `1.x`。若 release-plz 要求升主版本，先恢复 Rust API 兼容性再重试，不能把破坏性变更改标为 minor 或 patch。独立扩展自行管理版本。
+- 宿主正式版和预览版均限 `1.x`。除下述单次迁移外，若 release-plz 要求升主版本，先恢复 Rust API 兼容性再重试，不能把破坏性变更改标为 minor 或 patch。独立扩展自行管理版本。
+- `release-plz` 以共享稳定标签为基线，保留 API 检查。仅 1.5.0 → 1.6.0 已评估的 Rust 源码迁移允许在保持插件 ABI 4 的条件下走指定版本 Release PR。核实旧插件加载、迁移说明与 Rust 1.101 要求，新增不兼容项另行评估。仍需明确的发布授权。
+- Keep API checks against the shared stable tag. Only the reviewed 1.5.0 → 1.6.0 source migration may use an explicit-version Release PR with plugin ABI 4 preserved. Verify old plugins, migration notes and Rust 1.101 requirements. Review further breaks separately and obtain release authorization.
 - 从仓库根目录检查分支、远端稳定 tag、待合并的 Release PR 和正在执行的工作流。保留未提交修改，避免重复发布。旧分支或浅克隆可能缺少最新流程和 tag。
 
 ```bash

@@ -2,6 +2,11 @@
 # the scheduled release workflow requests Auto-merge after validation, and
 # release.yml publishes it only after that PR merges into main.
 [workspace]
+# Compare every crate with the same stable tag. The registry also contains
+# yanked 2.0.0 crates whose dependencies cannot be resolved. Only release-pr
+# uses this config in CI. release-helper publishes the crates after the merge.
+git_only = true
+git_tag_name = "v{{ version }}"
 release = false
 release_always = false
 dependencies_update = false
@@ -70,5 +75,4 @@ changelog_update = true
 changelog_path = "CHANGELOG.md"
 changelog_include = ["rpi-telemetry", "rpi-ai", "rpi-runtime", "rpi-agent", "rpi-plugin-sdk", "rpi-extensions", "rpi-tools", "rpi-durable", "rpi-harness", "rpi-tui"]
 git_tag_enable = true
-git_tag_name = "v{{ version }}"
 git_release_enable = true
