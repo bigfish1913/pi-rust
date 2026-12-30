@@ -81,7 +81,7 @@ impl AgentHarness {
         }));
         drop(gate);
         let config = AgentLoopConfig {
-            model: snap.model,
+            model: std::sync::Arc::new(snap.model.clone()),
             convert_to_llm: Self::build_convert_to_llm(None),
             convert_to_llm_incremental: None,
             transform_context: None,

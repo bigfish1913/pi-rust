@@ -345,7 +345,7 @@ async fn session_with_bound_stream_on_disk(commit_entry: bool) -> Session {
                 rpi_harness::session::types::ProvisionedEntry {
                     id: "committed-assistant".into(),
                     kind: rpi_harness::session::types::ProvisionedKind::Message {
-                        message: rpi_agent::AgentMessage::Assistant(Box::new(partial)),
+                        message: rpi_agent::AgentMessage::Assistant(std::sync::Arc::new(partial)),
                         terminate: None,
                     },
                 },

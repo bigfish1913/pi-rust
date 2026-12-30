@@ -334,6 +334,10 @@ impl SessionStorage for InMemorySessionStorage {
         Ok(self.inner.read_state(|state| state.get_lanes()))
     }
 
+    async fn get_lane_leaf(&self, lane: &str) -> SessionResult<Option<Option<String>>> {
+        self.inner.read_state(|state| state.require_lane(lane).map(Some))
+    }
+
     async fn lane_branch(
         &self,
         lane: &str,

@@ -67,7 +67,7 @@ fn assistant_msg(text: &str, seq: u64, parent: Option<&str>, stop: StopReason, u
     m.usage = u;
     Entry::Message(MessageEntry {
         base: base(seq, parent, "message"),
-        message: AgentMessage::Assistant(Box::new(m)),
+        message: AgentMessage::Assistant(std::sync::Arc::new(m)),
         terminate: None,
     })
 }
@@ -75,7 +75,7 @@ fn assistant_msg(text: &str, seq: u64, parent: Option<&str>, stop: StopReason, u
 fn tool_result_msg(seq: u64, parent: Option<&str>) -> Entry {
     Entry::Message(MessageEntry {
         base: base(seq, parent, "message"),
-        message: AgentMessage::ToolResult(Box::new(rpi_ai::types::ToolResultMessage {
+        message: AgentMessage::ToolResult(std::sync::Arc::new(rpi_ai::types::ToolResultMessage {
             role: rpi_ai::types::ToolResultRole,
             tool_call_id: "call-1".to_string(),
             tool_name: "read".to_string(),
@@ -170,7 +170,7 @@ fn tool_batch() -> Vec<Entry> {
         unreachable!()
     };
     for id in ["call-1", "call-2"] {
-        message.content.push(rpi_ai::types::Content::tool_call(
+        std::sync::Arc::make_mut(message).content.push(rpi_ai::types::Content::tool_call(
             id,
             "read",
             serde_json::json!({}),
@@ -183,7 +183,7 @@ fn tool_batch() -> Vec<Entry> {
     let AgentMessage::ToolResult(result) = &mut entry.message else {
         unreachable!()
     };
-    result.tool_call_id = "call-2".into();
+    std::sync::Arc::make_mut(result).tool_call_id = "call-2".into();
     vec![
         user_msg("earlier", 1, None),
         assistant_msg(

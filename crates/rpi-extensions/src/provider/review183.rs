@@ -176,13 +176,13 @@ async fn observe(mode: Mode, execution: ToolExecutionMode) -> (usize, bool, bool
         },
     };
     let mut config = common::base_config();
-    config.model = Model::new(
+    config.model = std::sync::Arc::new(Model::new(
         "m",
         "m",
         rpi_ai::types::Api::Faux,
         "review183",
         "https://example.invalid",
-    );
+    ));
     config.tool_execution = execution;
     let (_, messages) = tokio::time::timeout(
         Duration::from_secs(10),

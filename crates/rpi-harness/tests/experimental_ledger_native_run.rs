@@ -180,7 +180,7 @@ async fn historical_tool_start_result_and_terminal_are_independently_bounded() {
         "write",
         json!({"secret":"private args"}),
     ));
-    let assistant = append(&h, "assistant", AgentMessage::Assistant(Box::new(msg))).await;
+    let assistant = append(&h, "assistant", AgentMessage::Assistant(std::sync::Arc::new(msg))).await;
     h.session()
         .append_record(LaneRecord::ToolStarted(ToolStartedRecord {
             base: base("invocation"),
@@ -199,7 +199,7 @@ async fn historical_tool_start_result_and_terminal_are_independently_bounded() {
     let result = append(
         &h,
         "result",
-        AgentMessage::ToolResult(Box::new(ToolResultMessage {
+        AgentMessage::ToolResult(std::sync::Arc::new(ToolResultMessage {
             role: ToolResultRole,
             tool_call_id: "call".into(),
             tool_name: "write".into(),
@@ -701,7 +701,7 @@ async fn invalid_native_tool_ordinal_is_rejected_but_earlier_watermark_remains_r
     let mut msg = faux_assistant_message("private assistant", StopReason::ToolUse);
     msg.content
         .push(Content::tool_call("call", "write", json!({})));
-    let assistant = append(&h, "assistant", AgentMessage::Assistant(Box::new(msg))).await;
+    let assistant = append(&h, "assistant", AgentMessage::Assistant(std::sync::Arc::new(msg))).await;
     h.session()
         .append_record(LaneRecord::ToolStarted(ToolStartedRecord {
             base: base("invocation"),

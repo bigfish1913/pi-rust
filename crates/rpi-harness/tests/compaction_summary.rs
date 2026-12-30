@@ -55,7 +55,7 @@ fn assistant_msg(text: &str, seq: u64, parent: Option<&str>) -> Entry {
     m.stop_reason = StopReason::Stop;
     Entry::Message(MessageEntry {
         base: base(seq, parent),
-        message: AgentMessage::Assistant(Box::new(m)),
+        message: AgentMessage::Assistant(std::sync::Arc::new(m)),
         terminate: None,
     })
 }

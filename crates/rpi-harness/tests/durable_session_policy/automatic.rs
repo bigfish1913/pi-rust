@@ -61,7 +61,7 @@ async fn long_history(session: &Session) {
             .await
             .unwrap();
         session
-            .append_message(AgentMessage::Assistant(Box::new(faux_assistant_message(
+            .append_message(AgentMessage::Assistant(std::sync::Arc::new(faux_assistant_message(
                 "synthetic answer",
                 StopReason::Stop,
             ))))
