@@ -93,3 +93,4 @@ rpi-extensions = { path = "crates/rpi-extensions", version = "1.5.0" }
 lto = "thin"
 codegen-units = 16
 strip = "symbols"
+opt-level = 3

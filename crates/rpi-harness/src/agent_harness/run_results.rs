@@ -161,7 +161,7 @@ impl AgentHarness {
                 .map_err(session_to_harness_err)?
             {
                 Some(Entry::Message(entry)) => match entry.message {
-                    AgentMessage::Assistant(message) => Some(*message),
+                    AgentMessage::Assistant(message) => Some(message.as_ref().clone()),
                     _ => {
                         return Err(HarnessError::io(
                             "run assistant reference is not an assistant",
@@ -234,7 +234,7 @@ impl AgentHarness {
             };
             match message.message {
                 AgentMessage::ToolResult(result) if result.tool_call_id == call_id => {
-                    results.push((result.tool_name, message.base.id, message.base.seq));
+                    results.push((result.tool_name.clone(), message.base.id, message.base.seq));
                 }
                 AgentMessage::Assistant(assistant) => {
                     if let Some(call) = assistant.content.iter().find_map(|block| match block {

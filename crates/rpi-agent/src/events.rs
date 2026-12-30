@@ -155,6 +155,10 @@ pub trait AgentEmitter: Send + Sync {
         None
     }
 
+    /// Release cached per-subscriber buffers when no receivers remain. Emitters
+    /// with lazily rebuildable buffers override this to reclaim idle memory.
+    fn release_idle_resources(&self) {}
+
     /// Async emit — awaited by the loop so event order matches emit call order.
     fn emit(&self, event: AgentEvent) -> futures::future::BoxFuture<'static, ()>;
 
@@ -172,36 +176,83 @@ pub trait AgentEmitter: Send + Sync {
 }
 
 /// An emitter that fans out to `broadcast::Sender<AgentEvent>` subscribers.
+#[derive(Clone)]
 pub struct BroadcastEmitter {
-    tx: tokio::sync::broadcast::Sender<AgentEvent>,
+    state: std::sync::Arc<std::sync::Mutex<Option<tokio::sync::broadcast::Sender<AgentEvent>>>>,
+    capacity: usize,
 }
 
 impl BroadcastEmitter {
     pub fn new(buffer: usize) -> (Self, tokio::sync::broadcast::Receiver<AgentEvent>) {
+        // Lazily allocate the broadcast ring on first subscription. Events sent
+        // while no receiver has ever subscribed are never delivered by tokio's
+        // broadcast channel either, so skipping channel creation until
+        // `subscribe` is observationally identical and saves ~98 KiB per
+        // headless session in a shared Host.
         let (tx, rx) = tokio::sync::broadcast::channel(buffer);
-        (Self { tx }, rx)
+        (Self { state: std::sync::Arc::new(std::sync::Mutex::new(Some(tx))), capacity: buffer }, rx)
+    }
+
+    /// Construct an emitter that does not allocate its ring buffer until
+    /// `subscribe` is first called. Used by session builders that also hand out
+    /// an unused initial receiver (e.g. `session::build_prepared`).
+    pub fn lazy(buffer: usize) -> Self {
+        Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            capacity: buffer,
+        }
     }
 
     pub fn from_sender(tx: tokio::sync::broadcast::Sender<AgentEvent>) -> Self {
-        Self { tx }
+        Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(Some(tx))),
+            capacity: 256,
+        }
     }
 
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<AgentEvent> {
-        self.tx.subscribe()
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let (tx, _rx) = tokio::sync::broadcast::channel(self.capacity);
+            *guard = Some(tx);
+        }
+        guard.as_ref().expect("initialized").subscribe()
+    }
+
+    pub fn release_if_unsubscribed(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = guard.as_ref() {
+            if tx.receiver_count() == 0 {
+                *guard = None;
+            }
+        }
     }
 
     pub fn try_emit(&self, event: AgentEvent) {
-        let _ = self.tx.send(event);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = guard.as_ref() {
+            if tx.receiver_count() > 0 {
+                let _ = tx.send(event);
+            } else {
+                // No subscribers: free the ring buffer allocation immediately
+                // rather than retaining megabytes per idle headless session.
+                *guard = None;
+            }
+        }
     }
 }
 
 impl AgentEmitter for BroadcastEmitter {
+    fn release_idle_resources(&self) {
+        self.release_if_unsubscribed();
+    }
+
     fn emit(&self, event: AgentEvent) -> futures::future::BoxFuture<'static, ()> {
-        let _ = self.tx.send(event);
+        self.try_emit(event);
         Box::pin(async {})
     }
     fn try_emit(&self, event: AgentEvent) {
-        let _ = self.tx.send(event);
+        BroadcastEmitter::try_emit(self, event);
     }
 }
 

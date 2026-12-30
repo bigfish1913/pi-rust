@@ -64,7 +64,7 @@ async fn park(h: &AgentHarness, p: &FauxProvider, with_operation: bool) -> Defer
     parked.deferred = Some(handle.clone());
     h.session()
         .view("main")
-        .append_message(AgentMessage::Assistant(Box::new(parked)))
+        .append_message(AgentMessage::Assistant(std::sync::Arc::new(parked)))
         .await
         .unwrap();
     handle

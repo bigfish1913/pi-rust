@@ -400,7 +400,7 @@ async fn assistant_content_is_not_expanded() {
     let (h, _, requests) = setup().await;
     let assistant = faux_assistant_message("/skill:manual", StopReason::Stop);
     h.prompt_messages(vec![
-        AgentMessage::Assistant(Box::new(assistant)),
+        AgentMessage::Assistant(std::sync::Arc::new(assistant)),
         user("continue"),
     ])
     .await

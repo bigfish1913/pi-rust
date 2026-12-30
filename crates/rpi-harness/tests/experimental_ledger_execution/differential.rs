@@ -250,7 +250,7 @@ impl Pair {
                         ProvisionedEntry {
                             id: format!("{id}-assistant"),
                             kind: ProvisionedKind::Message {
-                                message: AgentMessage::Assistant(Box::new(msg)),
+                                message: AgentMessage::Assistant(std::sync::Arc::new(msg)),
                                 terminate: None,
                             },
                         },

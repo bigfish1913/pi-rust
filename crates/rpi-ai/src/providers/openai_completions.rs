@@ -732,6 +732,9 @@ struct StreamState {
     /// Text/thinking deltas accumulated but not yet emitted as one event.
     pending_text: String,
     pending_thinking: String,
+    /// Tool-argument deltas accumulated per wire index. Parsing partial JSON on
+    /// every SSE chunk is quadratic in argument length (large `write` payloads).
+    pending_tool_args: std::collections::BTreeMap<usize, String>,
     /// When a batched delta was last emitted, for [`DELTA_FLUSH_INTERVAL`].
     last_flush: Instant,
 }
@@ -753,6 +756,7 @@ impl StreamState {
             started: false,
             pending_text: String::new(),
             pending_thinking: String::new(),
+            pending_tool_args: std::collections::BTreeMap::new(),
             last_flush: Instant::now(),
         }
     }
@@ -768,6 +772,34 @@ impl StreamState {
     async fn flush_pending(&mut self, producer: &mut AssistantMessageEventStreamProducer) {
         self.flush_text(producer).await;
         self.flush_thinking(producer).await;
+        self.flush_tool_args(producer).await;
+    }
+
+    async fn flush_tool_args(&mut self, producer: &mut AssistantMessageEventStreamProducer) {
+        if self.pending_tool_args.is_empty() {
+            return;
+        }
+        self.last_flush = Instant::now();
+        let pending = std::mem::take(&mut self.pending_tool_args);
+        for (wire_index, delta) in pending {
+            let Some(tool) = self.tools.get_mut(&wire_index) else {
+                continue;
+            };
+            tool.arguments.push_str(&delta);
+            let preview = parse_streaming_json_preview(Some(&tool.arguments));
+            if let Some(Content::ToolCall(call)) = self.output.content.get_mut(tool.content_index) {
+                call.id = tool.id.clone();
+                call.name = tool.name.clone();
+                call.arguments = preview;
+            }
+            producer
+                .push(AssistantMessageEvent::ToolCallDelta {
+                    content_index: tool.content_index,
+                    delta,
+                    partial: Arc::new(self.output.clone()),
+                })
+                .await;
+        }
     }
 
     async fn flush_text(&mut self, producer: &mut AssistantMessageEventStreamProducer) {
@@ -870,6 +902,9 @@ impl StreamState {
             }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            // A terminal chunk settles the tool buffer immediately so the
+            // closing state is authoritative before any finish metadata.
+            self.flush_tool_args(producer).await;
             self.output.raw_stop_reason = Some(reason.to_string());
             match reason {
                 "stop" | "end" => self.finish_reason = Some(DoneReason::Stop),
@@ -884,8 +919,9 @@ impl StreamState {
     }
 
     async fn push_text(&mut self, producer: &mut AssistantMessageEventStreamProducer, delta: &str) {
-        // Flush before even the start snapshot can expose buffered thinking.
+        // Flush buffered thinking/tools before appending to text.
         self.flush_thinking(producer).await;
+        self.flush_tool_args(producer).await;
         let index = match self.text_index {
             Some(index) => index,
             None => {
@@ -920,6 +956,7 @@ impl StreamState {
         // Keep channel order strict: text already streamed must be emitted before
         // the first thinking delta of a new block.
         self.flush_text(producer).await;
+        self.flush_tool_args(producer).await;
         let index = match self.thinking_index {
             Some(index) => index,
             None => {
@@ -954,11 +991,19 @@ impl StreamState {
         producer: &mut AssistantMessageEventStreamProducer,
         value: &Value,
     ) {
-        // A tool-call block starts a new channel; flush what is batched so the
-        // consumer never sees tool events before the text that preceded them.
-        self.flush_pending(producer).await;
         let wire_index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+        // Switching tool blocks (or returning to text/thinking) must preserve
+        // emission order: flush buffered text/thinking and any other tool's
+        // pending arguments before starting or appending to a different tool.
+        let other_pending_tool = self.pending_tool_args.keys().next().is_some_and(|k| *k != wire_index);
+        if self.pending_text.len() > 0
+            || self.pending_thinking.len() > 0
+            || other_pending_tool
+        {
+            self.flush_pending(producer).await;
+        }
         if !self.tools.contains_key(&wire_index) {
+            self.flush_pending(producer).await;
             let content_index = self.output.content.len();
             self.output
                 .content
@@ -980,9 +1025,6 @@ impl StreamState {
                 .await;
         }
 
-        // The id and the function name are whole values, not deltas: some
-        // gateways repeat them on later chunks, so assigning keeps one copy.
-        // `arguments` alone is incremental.
         let tool = self
             .tools
             .get_mut(&wire_index)
@@ -1002,25 +1044,28 @@ impl StreamState {
         {
             tool.name = name.to_string();
         }
+        if let Some(Content::ToolCall(call)) = self.output.content.get_mut(tool.content_index) {
+            call.id = tool.id.clone();
+            call.name = tool.name.clone();
+        }
         let arguments = value
             .get("function")
             .and_then(|v| v.get("arguments"))
             .and_then(Value::as_str)
             .unwrap_or_default();
-        tool.arguments.push_str(arguments);
-        if let Some(Content::ToolCall(call)) = self.output.content.get_mut(tool.content_index) {
-            call.id = tool.id.clone();
-            call.name = tool.name.clone();
-            call.arguments = parse_streaming_json_preview(Some(&tool.arguments));
-        }
         if !arguments.is_empty() {
-            producer
-                .push(AssistantMessageEvent::ToolCallDelta {
-                    content_index: tool.content_index,
-                    delta: arguments.to_string(),
-                    partial: Arc::new(self.output.clone()),
-                })
-                .await;
+            self.pending_tool_args
+                .entry(wire_index)
+                .or_default()
+                .push_str(arguments);
+            let should_flush = self
+                .pending_tool_args
+                .get(&wire_index)
+                .is_some_and(|s| s.len() >= 256)
+                || self.last_flush.elapsed() >= DELTA_FLUSH_INTERVAL;
+            if should_flush {
+                self.flush_tool_args(producer).await;
+            }
         }
     }
 
@@ -1697,7 +1742,7 @@ mod tests {
         );
         let context = Context::new(vec![
             Message::User(UserMessage::new("hello", 0)),
-            Message::Assistant(Box::new(aborted)),
+            Message::Assistant(std::sync::Arc::new(aborted)),
             Message::User(UserMessage::new("try again", 2)),
         ]);
 
@@ -1724,8 +1769,8 @@ mod tests {
         let mut plain = assistant.clone();
         plain.content = vec![Content::text("plain answer")];
         let ctx = Context::new(vec![
-            Message::Assistant(Box::new(assistant)),
-            Message::Assistant(Box::new(plain)),
+            Message::Assistant(std::sync::Arc::new(assistant)),
+            Message::Assistant(std::sync::Arc::new(plain)),
         ]);
         let ordinary = build_request(&model, &ctx, &SimpleStreamOptions::default());
         assert!(ordinary["messages"][0].get("reasoning_content").is_none());
@@ -1767,8 +1812,8 @@ mod tests {
         let mut plain = assistant.clone();
         plain.content = vec![Content::text("plain answer")];
         let context = Context::new(vec![
-            Message::Assistant(Box::new(assistant)),
-            Message::Assistant(Box::new(plain)),
+            Message::Assistant(std::sync::Arc::new(assistant)),
+            Message::Assistant(std::sync::Arc::new(plain)),
         ]);
         let options = SimpleStreamOptions {
             reasoning: Some(ThinkingLevel::High),
@@ -1846,7 +1891,7 @@ mod tests {
         };
         let context = Context {
             system_prompt: Some("system".into()),
-            messages: vec![Message::Assistant(Box::new(assistant)), tool_result.into()],
+            messages: vec![Message::Assistant(std::sync::Arc::new(assistant)), tool_result.into()],
             tools: vec![],
         };
 

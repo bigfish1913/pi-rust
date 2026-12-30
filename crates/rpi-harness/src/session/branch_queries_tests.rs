@@ -74,7 +74,7 @@ fn assistant(model: &str, usage: Usage, reason: StopReason) -> ProvisionedKind {
     message.usage = usage;
     message.stop_reason = reason;
     ProvisionedKind::Message {
-        message: AgentMessage::Assistant(Box::new(message)),
+        message: AgentMessage::Assistant(std::sync::Arc::new(message)),
         terminate: None,
     }
 }
