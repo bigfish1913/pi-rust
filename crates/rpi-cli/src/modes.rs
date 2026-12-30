@@ -5059,6 +5059,44 @@ mod tests {
     }
 
     #[test]
+    fn provider_update_targets_the_first_chat_model_and_preserves_other_kinds() {
+        use serde_json::json;
+        let temp = tempfile::tempdir().unwrap();
+        let home = crate::config::AgentHome::from_option(Some(temp.path().to_owned())).unwrap();
+        let path = temp.path().join("models.json");
+        let request = json!({"provider":"gateway", "modelId":"chat-new", "api":"openai-completions",
+            "baseUrl":"https://example.test/v1"});
+        let original = json!({"providers":{"gateway":{"api":"openai-completions","models":[
+            {"id":"draw","type":"image","output":["image"]},
+            {"id":"classify","type":"classifier"}
+        ]}}});
+        let bytes = serde_json::to_vec(&original).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(rpc_update_provider_config(&request, &home)
+            .unwrap_err()
+            .contains("no chat model"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+
+        let mut mixed = original.clone();
+        mixed["providers"]["gateway"]["models"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"chat-old"}));
+        std::fs::write(&path, serde_json::to_vec(&mixed).unwrap()).unwrap();
+        rpc_update_provider_config(&request, &home).unwrap();
+        let saved = home.models_config().unwrap();
+        let config = &saved.providers["gateway"];
+        assert_eq!(
+            serde_json::to_value(&config.models[..2]).unwrap(),
+            original["providers"]["gateway"]["models"]
+        );
+        let chat = crate::config::provider_to_models("gateway", config).unwrap();
+        assert_eq!(chat.len(), 1);
+        assert_eq!(chat[0].id, "chat-new");
+    }
+
+    #[test]
     fn provider_update_preserves_image_input_unless_changed_or_replaced() {
         use serde_json::json;
         let temp = tempfile::tempdir().unwrap();

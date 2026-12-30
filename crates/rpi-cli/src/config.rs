@@ -678,7 +678,7 @@ pub(crate) fn save_models_config_at(
     atomic_write(&path, text.as_bytes())
 }
 
-/// Metadata for the first model in a user-configured provider.
+/// Metadata for the first chat model in a user-configured provider.
 pub struct ProviderModelConfig<'a> {
     pub id: &'a str,
     pub name: Option<&'a str>,
@@ -886,7 +886,7 @@ pub(crate) fn add_provider_at(
     save_models_config_at(agent_dir, &config).map_err(|error| error.to_string())
 }
 
-/// Update an existing models.json provider and its first model. An omitted API
+/// Update an existing models.json provider and its first chat model. An omitted API
 /// key preserves the existing key, so editing metadata does not require
 /// exposing or re-entering a secret.
 pub fn update_provider(
@@ -946,10 +946,12 @@ pub(crate) fn update_provider_at(
     if let Some(api_key) = api_key {
         provider.api_key = Some(api_key.to_owned());
     }
+    // Match the chat catalog even when image or classifier entries come first.
     let saved_model = provider
         .models
-        .first_mut()
-        .ok_or_else(|| format!("provider {provider_id:?} has no model to update"))?;
+        .iter_mut()
+        .find(|model| model.model_type == rpi_ai::model::ModelType::Chat)
+        .ok_or_else(|| format!("provider {provider_id:?} has no chat model to update"))?;
     let incoming = model.into_definition(capabilities.into());
     let replaced = saved_model.id != incoming.id;
     saved_model.id = incoming.id;
