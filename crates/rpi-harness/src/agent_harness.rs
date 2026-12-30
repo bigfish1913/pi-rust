@@ -59,7 +59,7 @@ use rpi_ai::{Model, Provider as AiProvider};
 use crate::compaction::bytes::should_compact_request;
 use crate::compaction::tokens::estimate_default_context_tokens;
 use crate::compaction::{
-    compact, estimate_context_tokens, prepare_compaction, CompactionLlmOptions,
+    compact, compaction::prepare_with_budget, estimate_context_tokens, CompactionLlmOptions,
 };
 use crate::error::{SessionError, SessionErrorCode};
 use crate::events::{HarnessEvent, HarnessEventBus, RunEndEvent, RunEndOutcome, RunStartEvent};
@@ -6366,7 +6366,7 @@ impl AgentHarness {
                 ctx_tokens,
                 window,
                 &snap.compaction,
-                rpi_ai::request_budget::max_request_bytes(),
+                snap.model.request_byte_limit(),
             ) {
                 if build_opts.entry_transforms.is_empty() && build_opts.entry_projectors.is_empty()
                 {
@@ -6379,7 +6379,9 @@ impl AgentHarness {
                 self.validate_native_durable_current().await?;
                 let path = self.branch_path_oldest_first(Some("compaction")).await?;
                 let mut compaction_applied = false;
-                if let Ok(Some(prep)) = prepare_compaction(&path, snap.compaction) {
+                if let Ok(Some(prep)) =
+                    prepare_with_budget(&path, snap.compaction, snap.model.request_byte_limit())
+                {
                     let compaction_provider = Self::resolve_provider(&snap.models, &snap.model)
                         .or_else(|_| {
                             // Fall back to first provider if the model's
@@ -6655,7 +6657,7 @@ impl AgentHarness {
                         if !should_compact_request(
                             &ctx.context.messages, &ctx.context.system_prompt, &ctx.context.tools,
                             tokens, model.context_window as i64, &settings,
-                            rpi_ai::request_budget::max_request_bytes(),
+                            model.request_byte_limit(),
                         ) {
                             return Box::pin(async { None });
                         }
@@ -6684,7 +6686,7 @@ impl AgentHarness {
                                 base: crate::session::types::EntryBase { entry_type: "message".into(), id: format!("runtime-{i}"), seq: i as u64 + 1, parent_id: None, timestamp: i as i64 },
                                 message: message.clone(), terminate: None,
                             })).collect();
-                            let prep = match prepare_compaction(&entries, settings) { Ok(Some(p)) => p, _ => return None };
+                            let prep = match prepare_with_budget(&entries, settings, model.request_byte_limit()) { Ok(Some(p)) => p, _ => return None };
                             let opts = CompactionLlmOptions { provider, model: model.clone(), api_key: None, signal: compaction_signal.clone(), thinking_level: None, retry: None, custom_instructions: None, stream_options };
                             let result = {
                                 let _progress = harness.compaction_progress(&compaction_run_id, false).await;
@@ -7385,7 +7387,7 @@ impl AgentHarness {
                 leaf_id: source_leaf.unwrap_or_default(),
             }
         } else {
-            match prepare_compaction(&path, snap.compaction) {
+            match prepare_with_budget(&path, snap.compaction, snap.model.request_byte_limit()) {
                 Ok(None) => CompactionOutcome::Declined {
                     leaf_id: source_leaf.unwrap_or_default(),
                 },

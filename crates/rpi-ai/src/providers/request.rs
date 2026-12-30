@@ -76,13 +76,11 @@ impl PreparedJsonRequest {
     pub(super) async fn send(
         &self,
         idle_timeout: Option<Duration>,
+        max_bytes: usize,
     ) -> Result<reqwest::Response, crate::AiError> {
         // Verify the final bytes even if protocol-specific formatting or a
         // payload hook grew the request beyond the context estimate.
-        if self
-            .body_len()
-            .is_some_and(|size| size > crate::request_budget::max_request_bytes())
-        {
+        if self.body_len().is_some_and(|size| size > max_bytes) {
             return Err(crate::AiError::Provider {
                 code: "request_too_large".into(),
                 message: crate::request_budget::SIZE_ADVICE.into(),
@@ -250,7 +248,10 @@ mod tests {
     async fn http_error_body_preserves_complete_text_at_the_limit() {
         let body = "é".repeat(HTTP_ERROR_BODY_LIMIT / 2);
         let (request, server) = http_error_fixture(400, body.as_bytes().to_vec(), 0, false).await;
-        let error = request.send(None).await.unwrap_err();
+        let error = request
+            .send(None, crate::request_budget::max_request_bytes())
+            .await
+            .unwrap_err();
         server.await.unwrap();
         assert!(!error.is_retryable());
         assert_eq!(
@@ -267,7 +268,10 @@ mod tests {
         let prefix = "a".repeat(HTTP_ERROR_BODY_LIMIT - 1);
         let body = format!("{prefix}é{}", "omitted".repeat(4096));
         let (request, server) = http_error_fixture(503, body.into_bytes(), 0, false).await;
-        let error = request.send(None).await.unwrap_err();
+        let error = request
+            .send(None, crate::request_budget::max_request_bytes())
+            .await
+            .unwrap_err();
         // The client may stop reading before the server finishes writing.
         server.abort();
         let _ = server.await;
@@ -287,7 +291,10 @@ mod tests {
     async fn http_error_body_idle_timeout_keeps_received_text() {
         let (request, server) = http_error_fixture(400, b"partial".to_vec(), 1, true).await;
         let error = request
-            .send(Some(Duration::from_millis(200)))
+            .send(
+                Some(Duration::from_millis(200)),
+                crate::request_budget::max_request_bytes(),
+            )
             .await
             .unwrap_err();
         server.abort();
@@ -304,7 +311,10 @@ mod tests {
     #[tokio::test]
     async fn incomplete_http_error_body_keeps_received_text() {
         let (request, server) = http_error_fixture(429, b"partial".to_vec(), 1, false).await;
-        let error = request.send(None).await.unwrap_err();
+        let error = request
+            .send(None, crate::request_budget::max_request_bytes())
+            .await
+            .unwrap_err();
         server.await.unwrap();
         assert!(error.is_retryable());
         let crate::AiError::Http { status, message } = error else {
@@ -315,6 +325,28 @@ mod tests {
             message.starts_with("partial\n[error reading HTTP error body: "),
             "{message}"
         );
+    }
+
+    #[tokio::test]
+    async fn model_limit_rejects_wire_expansion_before_transport() {
+        let mut model = crate::Model::new("m", "M", crate::Api::OpenaiResponses, "fixture", "");
+        model.input_limits = Some(crate::model::ModelInputLimits {
+            max_request_bytes: Some(512),
+            ..Default::default()
+        });
+        let mut context = std::borrow::Cow::Owned(crate::Context::default());
+        crate::request_budget::preflight(&mut context, model.request_byte_limit()).unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = PreparedJsonRequest::new(
+            client.post("http://127.0.0.1:1/"),
+            &serde_json::json!({"input":context,"extra":"x".repeat(512)}),
+        )
+        .unwrap();
+        let err = request
+            .send(None, model.request_byte_limit())
+            .await
+            .unwrap_err();
+        assert!(matches!(err,crate::AiError::Provider{code,..} if code=="request_too_large"));
     }
 
     #[tokio::test]
@@ -332,7 +364,10 @@ mod tests {
             &(),
         )
         .unwrap();
-        let error = request.send(None).await.unwrap_err();
+        let error = request
+            .send(None, crate::request_budget::max_request_bytes())
+            .await
+            .unwrap_err();
         assert!(error.is_retryable());
         let text = error.to_string();
         assert!(text.contains("connect=true"), "{text}");
@@ -364,7 +399,10 @@ mod tests {
             &(),
         )
         .unwrap();
-        let error = request.send(None).await.unwrap_err();
+        let error = request
+            .send(None, crate::request_budget::max_request_bytes())
+            .await
+            .unwrap_err();
         server.abort();
         let _ = server.await;
         assert!(error.is_retryable());
