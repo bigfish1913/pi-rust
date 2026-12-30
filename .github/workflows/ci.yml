@@ -30,6 +30,62 @@ permissions:
   contents: read
 
 jobs:
+  scope:
+    name: Classify CI scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.files.outputs.mode || 'full' }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Identify documentation-only merge trees
+        id: files
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: python
+        run: |
+          import os
+          import re
+          import subprocess
+
+          # Check the exact merge tree being tested. No path filters, rename heuristics
+          # or paginated PR file lists that could miss a code change.
+          def docs_only():
+              base, head = os.environ['BASE_SHA'], os.environ['HEAD_SHA']
+              parents = subprocess.check_output(['git', 'show', '-s', '--format=%P', 'HEAD'], text=True).split()
+              if parents != [base, head]:
+                  return False
+              raw = subprocess.check_output(['git', 'diff', '--raw', '-z', '--no-renames',
+                                             '--no-ext-diff', '--no-textconv', '--ignore-submodules=none',
+                                             base, 'HEAD', '--'])
+              fields = raw.split(b'\0')
+              if not raw or fields.pop() or len(fields) % 2:
+                  return False
+              for header, path in zip(fields[::2], fields[1::2]):
+                  before, after, _, _, change = header[1:].split()
+                  if change not in (b'A', b'M', b'D') or {before, after} - {b'100644', b'000000'}:
+                      return False
+                  if not re.fullmatch(
+                          rb'(?:README(?:\.zh-CN)?|AGENTS(?:\.en)?|CONTRIBUTING|CODE_OF_CONDUCT|'
+                          rb'ROADMAP|SECURITY|RPI_SELF_REVIEW|docs/(?:[\w.-]+/)*[\w.-]+)\.md', path):
+                      return False
+                  # Embedded documentation affects the executable. ToolProgram docs
+                  # also have their own native protocol qualification workflow.
+                  if path.startswith(b'docs/rpi-tool/') or path == b'docs/extensions/tool-program.md':
+                      return False
+              return True
+
+          mode = 'docs' if docs_only() else 'full'
+          print(f'Validation scope: {mode}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'mode={mode}', file=output)
+
   # Draft Release PRs defer CI until prepared. The dedicated merge App validates
   # the two upstream automation branches when enabled. Every main push runs CI.
   msrv:
@@ -299,8 +355,9 @@ jobs:
 
   platform-startup:
     name: Platform startup (${{ matrix.target }})
+    needs: scope
     if: >-
-      ${{ !(github.event_name == 'pull_request' &&
+      ${{ needs.scope.outputs.mode != 'docs' && !(github.event_name == 'pull_request' &&
       github.repository == 'bigfish1913/pi-rust' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -401,8 +458,9 @@ jobs:
 
   resources:
     name: Offline resource regression
+    needs: scope
     if: >-
-      ${{ !(github.event_name == 'pull_request' &&
+      ${{ needs.scope.outputs.mode != 'docs' && !(github.event_name == 'pull_request' &&
       github.repository == 'bigfish1913/pi-rust' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -561,8 +619,9 @@ jobs:
 
   extension-compatibility:
     name: Official extension compatibility (${{ matrix.os }})
+    needs: scope
     if: >-
-      ${{ !(github.event_name == 'pull_request' &&
+      ${{ needs.scope.outputs.mode != 'docs' && !(github.event_name == 'pull_request' &&
       github.repository == 'bigfish1913/pi-rust' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -797,8 +856,11 @@ jobs:
   release-validation:
     name: Release PR validation
     if: always()
-    needs: [msrv, check, test, resources, platform-startup, windows-installer, extension-compatibility]
+    needs: [scope, msrv, check, test, resources, platform-startup, windows-installer, extension-compatibility]
     runs-on: ubuntu-latest
+    env:
+      CI_SCOPE: ${{ needs.scope.outputs.mode }}
+      SCOPE_RESULT: ${{ needs.scope.result }}
     steps:
       # This is a required check for ordinary PRs too. A failed resource or
       # platform job must not be hidden by a successful no-op aggregation.
@@ -813,13 +875,19 @@ jobs:
           (github.event.pull_request.head.ref == 'automation/readme-images' && vars.RPI_AUTOMERGE_APP_ID != ''))) }}
         run: |
           set -euo pipefail
+          test "$SCOPE_RESULT" = success
           test "${{ needs.msrv.result }}" = success
           test "${{ needs.check.result }}" = success
           test "${{ needs.test.result }}" = success
-          test "${{ needs.resources.result }}" = success
-          test "${{ needs['platform-startup'].result }}" = success
           test "${{ needs['windows-installer'].result }}" = success
-          test "${{ needs['extension-compatibility'].result }}" = success
+          case "$CI_SCOPE" in
+            full) expected=success ;;
+            docs) test "$GITHUB_EVENT_NAME" = pull_request; expected=skipped ;;
+            *) exit 1 ;;
+          esac
+          test "${{ needs.resources.result }}" = "$expected"
+          test "${{ needs['platform-startup'].result }}" = "$expected"
+          test "${{ needs['extension-compatibility'].result }}" = "$expected"
 
   release:
     name: Release automation
