@@ -2,7 +2,8 @@
 //! `anthropic_smoke.rs` shape: gated behind the `smoke` feature (which implies
 //! `providers`), and gated AGAIN at runtime by the `ANTHROPIC_API_KEY` env var
 //! — when the key is absent the test **skips** (returns early with a notice),
-//! never fails. Per plan §5.16 this is API-key auth only.
+//! never fails. This live smoke stays API-key only; OAuth tokens are covered
+//! by the offline loopback tests.
 //!
 //! The smoke flow drives `Provider::stream_simple` over a 2-message context
 //! (`system: be terse` + `user: use the get_weather tool`) with one tool

@@ -1,0 +1,273 @@
+//! End-to-end Anthropic OAuth token consumption through the provider HTTP path.
+#![cfg(feature = "providers")]
+
+use rpi_ai::model::{AnthropicMessagesCompat, StreamingProtocolCompat};
+use rpi_ai::providers::anthropic::AnthropicProvider;
+use rpi_ai::{
+    Api, Content, Context, Message, Model, Provider, Schema, SimpleStreamOptions, StopReason, Tool,
+};
+use std::collections::BTreeMap;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const OAUTH_KEY: &str = "sk-ant-oat01-synthetic-token";
+const API_KEY: &str = "sk-ant-api03-synthetic-key";
+const IDENTITY_PROMPT: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+const CLAUDE_CODE_AGENT: &str = "claude-cli/2.1.322";
+
+fn tool(name: &str) -> Tool {
+    Tool {
+        name: name.into(),
+        description: "synthetic tool".into(),
+        parameters: Schema::new(serde_json::json!({"type": "object", "properties": {}})),
+        constrained_sampling: None,
+    }
+}
+
+fn model(base_url: String) -> Model {
+    let mut model = Model::new(
+        "claude-haiku-4-5",
+        "synthetic",
+        Api::AnthropicMessages,
+        "anthropic",
+        base_url,
+    );
+    model.compat = Some(StreamingProtocolCompat::AnthropicMessages(
+        AnthropicMessagesCompat::default(),
+    ));
+    model
+}
+
+/// Minimal Anthropic SSE stream that returns one `tool_use` block with the
+/// given wire name, mirroring what an OAuth request produces in the wild.
+fn sse_tool_use(name: &str) -> String {
+    let frames = [
+        (
+            "message_start",
+            r#"{"type":"message_start","message":{"id":"msg_oauth","usage":{"input_tokens":1,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
+        ),
+        (
+            "content_block_start",
+            &format!(
+                r#"{{"type":"content_block_start","index":0,"content_block":{{"type":"tool_use","id":"toolu_oauth","name":"{name}","input":{{}}}}}}"#
+            ),
+        ),
+        (
+            "content_block_stop",
+            r#"{"type":"content_block_stop","index":0}"#,
+        ),
+        (
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":1,"output_tokens":1}}"#,
+        ),
+        ("message_stop", r#"{"type":"message_stop"}"#),
+    ];
+    frames
+        .iter()
+        .map(|(event, data)| format!("event: {event}\ndata: {data}\n\n"))
+        .collect()
+}
+
+struct Captured {
+    headers: BTreeMap<String, String>,
+    body: serde_json::Value,
+}
+
+async fn capture(
+    provider_key: Option<&str>,
+    opts: SimpleStreamOptions,
+    response_tool_name: &str,
+) -> (Captured, rpi_ai::types::AssistantMessage) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let sse = sse_tool_use(response_tool_name);
+    let server = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(10), async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            let (body_start, length) = loop {
+                let count = socket.read(&mut buffer).await.unwrap();
+                assert_ne!(count, 0, "request ended before headers");
+                request.extend_from_slice(&buffer[..count]);
+                assert!(request.len() < 256 * 1024, "request unexpectedly large");
+                if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                    let head = std::str::from_utf8(&request[..end]).unwrap();
+                    assert!(head.starts_with("POST /v1/messages HTTP/1.1\r\n"));
+                    let length = head
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .expect("reqwest sends a known-length JSON body")
+                        .1
+                        .trim()
+                        .parse::<usize>()
+                        .unwrap();
+                    break (end + 4, length);
+                }
+            };
+            while request.len() < body_start + length {
+                let count = socket.read(&mut buffer).await.unwrap();
+                assert_ne!(count, 0, "request ended before body");
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let head = std::str::from_utf8(&request[..body_start - 4]).unwrap();
+            let headers = head
+                .lines()
+                .skip(1)
+                .filter_map(|line| line.split_once(':'))
+                .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+                .collect::<BTreeMap<_, _>>();
+            let body =
+                serde_json::from_slice(&request[body_start..body_start + length]).unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            Captured { headers, body }
+        })
+        .await
+        .expect("loopback capture timed out")
+    });
+
+    let model = model(format!("http://{address}"));
+    let provider = AnthropicProvider::with_models_without_env_api_key(
+        provider_key.map(str::to_string),
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        vec![model.clone()],
+    );
+    let mut context = Context::new(vec![Message::User(rpi_ai::types::UserMessage::new(
+        "use the read tool",
+        0,
+    ))]);
+    context.system_prompt = Some("be brief".into());
+    context.tools = vec![tool("read"), tool("glob")];
+    let stream = provider.stream_simple(&model, &context, &opts).await;
+    let terminal = tokio::time::timeout(Duration::from_secs(10), stream.result())
+        .await
+        .expect("provider did not finish")
+        .expect("terminal result");
+    let captured = server.await.unwrap();
+    (captured, terminal)
+}
+
+fn base_opts() -> SimpleStreamOptions {
+    SimpleStreamOptions {
+        timeout: Some(Duration::from_secs(5)),
+        max_retries: Some(0),
+        ..Default::default()
+    }
+}
+
+fn tool_call_name(result: &rpi_ai::types::AssistantMessage) -> Option<&str> {
+    result.content.iter().find_map(|content| match content {
+        Content::ToolCall(call) => Some(call.name.as_str()),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn oauth_key_uses_claude_code_identity_and_restores_declared_tool_names() {
+    let mut opts = base_opts();
+    opts.api_key = Some(OAUTH_KEY.into());
+    let (captured, terminal) = capture(None, opts, "Read").await;
+
+    assert_eq!(
+        captured.headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-ant-oat01-synthetic-token")
+    );
+    assert!(
+        !captured.headers.contains_key("x-api-key"),
+        "OAuth requests never send x-api-key: {:?}",
+        captured.headers
+    );
+    assert_eq!(
+        captured.headers.get("user-agent").map(String::as_str),
+        Some(CLAUDE_CODE_AGENT)
+    );
+    assert_eq!(
+        captured.headers.get("x-app").map(String::as_str),
+        Some("cli")
+    );
+    assert_eq!(
+        captured.headers.get("anthropic-beta").map(String::as_str),
+        Some("claude-code-20250219,oauth-2025-04-20")
+    );
+
+    let body = &captured.body;
+    assert_eq!(body["system"][0]["text"], IDENTITY_PROMPT);
+    assert_eq!(body["system"][1]["text"], "be brief");
+    let tool_names: Vec<&str> = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(tool_names.contains(&"Read"), "{tool_names:?}");
+    assert!(tool_names.contains(&"Glob"), "{tool_names:?}");
+
+    assert_eq!(terminal.stop_reason, StopReason::ToolUse);
+    assert_eq!(
+        tool_call_name(&terminal),
+        Some("read"),
+        "wire casing maps back to the declared tool name"
+    );
+}
+
+#[tokio::test]
+async fn stored_oauth_bearer_header_enables_the_oauth_identity_without_a_key() {
+    let mut opts = base_opts();
+    opts.headers = Some(BTreeMap::from([(
+        "Authorization".into(),
+        format!("Bearer {OAUTH_KEY}"),
+    )]));
+    let (captured, terminal) = capture(None, opts, "Read").await;
+
+    assert_eq!(
+        captured.headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-ant-oat01-synthetic-token")
+    );
+    assert!(!captured.headers.contains_key("x-api-key"));
+    assert_eq!(
+        captured.headers.get("user-agent").map(String::as_str),
+        Some(CLAUDE_CODE_AGENT)
+    );
+    assert_eq!(captured.body["system"][0]["text"], IDENTITY_PROMPT);
+    assert_eq!(tool_call_name(&terminal), Some("read"));
+}
+
+#[tokio::test]
+async fn api_keys_keep_the_existing_request_identity() {
+    let (captured, terminal) = capture(Some(API_KEY), base_opts(), "read").await;
+
+    assert_eq!(
+        captured.headers.get("x-api-key").map(String::as_str),
+        Some(API_KEY)
+    );
+    assert!(!captured.headers.contains_key("authorization"));
+    assert_eq!(
+        captured.headers.get("user-agent").map(String::as_str),
+        Some("curl/8.0")
+    );
+    assert!(!captured.headers.contains_key("x-app"));
+    let beta = captured
+        .headers
+        .get("anthropic-beta")
+        .map(String::as_str)
+        .unwrap_or_default();
+    assert!(!beta.contains("oauth-2025-04-20"), "{beta}");
+    assert!(!beta.contains("claude-code-20250219"), "{beta}");
+    assert_eq!(captured.body["system"][0]["text"], "be brief");
+    assert!(captured.body["system"].as_array().unwrap().len() == 1);
+    let tool_names: Vec<&str> = captured.body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(tool_names.contains(&"read"), "{tool_names:?}");
+    assert_eq!(terminal.stop_reason, StopReason::ToolUse);
+    assert_eq!(tool_call_name(&terminal), Some("read"));
+}

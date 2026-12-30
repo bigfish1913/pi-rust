@@ -11,6 +11,7 @@ async fn missing_web_extension_reports_installation_without_waiting_for_stdin() 
             .env("RPI_OFFLINE", "1")
             .env("ANTHROPIC_API_KEY", "fixture-only-no-model-calls")
             .env_remove("ANTHROPIC_AUTH_TOKEN")
+            .env_remove("ANTHROPIC_OAUTH_TOKEN")
             .env_remove("ANTHROPIC_BASE_URL")
             .args([
                 "--offline",

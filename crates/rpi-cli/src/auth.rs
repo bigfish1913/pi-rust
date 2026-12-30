@@ -523,6 +523,7 @@ Options:
 Environment:
   ANTHROPIC_API_KEY      Fallback API key (x-api-key) when no stored credential.
   ANTHROPIC_AUTH_TOKEN   Fallback bearer token (Authorization: Bearer).
+  ANTHROPIC_OAUTH_TOKEN  Claude Code OAuth token (sk-ant-oat...).
   OPENAI_API_KEY         Fallback bearer token for the built-in openai identity.
   Other providers       Environment names come from installed package declarations.
 

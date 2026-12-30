@@ -89,7 +89,7 @@ rpi @README.md "给出这个项目的改进建议"
 
 未设置 `RPI_CODING_AGENT_DIR` 且 `~/.rpi/agent/` 尚不存在时，常规启动和 `rpi auth` 会将 `~/.rpi/` 下旧版的 `auth.json`、`models.json` 和可选的 `.setup_done` 一起迁移。源文件必须是普通文件。迁移失败时命令会停止，请检查两个目录并保留旧文件，修正问题后重试。如果新目录已经发布，清理失败时不会回滚或自动覆盖它。
 
-内置 Anthropic 优先读取 `ANTHROPIC_AUTH_TOKEN`，其次读取 `ANTHROPIC_API_KEY`。内置 OpenAI 读取 `OPENAI_API_KEY`。扩展包通过 `apiKeyEnv` 声明环境变量。自定义服务可在 `models.json` 中显式引用变量，仅选择 OpenAI 兼容协议不会继承 `OPENAI_API_KEY`。检查凭据时不会发起网络请求：
+内置 Anthropic 优先读取 `ANTHROPIC_AUTH_TOKEN`，再读取 `ANTHROPIC_OAUTH_TOKEN`（`sk-ant-oat` 开头的 Claude Code OAuth 访问令牌），最后读取 `ANTHROPIC_API_KEY`；OAuth 令牌（含 `auth.json` 中保存的 OAuth 凭据）按 Bearer 发送并附带 Claude Code 身份头、系统提示前缀和 OAuth beta 标记，登录与刷新仍由扩展提供。内置 OpenAI 读取 `OPENAI_API_KEY`。扩展包通过 `apiKeyEnv` 声明环境变量。自定义服务可在 `models.json` 中显式引用变量，仅选择 OpenAI 兼容协议不会继承 `OPENAI_API_KEY`。检查凭据时不会发起网络请求：
 
 ```bash
 rpi auth check

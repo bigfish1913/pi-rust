@@ -81,6 +81,9 @@ pub struct MapperState {
     pending_thinking_index: Option<usize>,
     /// When a batched delta was last emitted, for [`DELTA_FLUSH_INTERVAL`].
     last_flush: std::time::Instant,
+    /// Declared tool names when the request used an OAuth token; restores the
+    /// declared casing for wire names Claude Code canonicalized.
+    oauth_declared_tools: Vec<String>,
 }
 
 impl MapperState {
@@ -102,7 +105,13 @@ impl MapperState {
             pending_thinking: String::new(),
             pending_thinking_index: None,
             last_flush: std::time::Instant::now(),
+            oauth_declared_tools: Vec::new(),
         }
+    }
+
+    /// Restore declared tool-name casing on responses to OAuth requests.
+    pub(crate) fn set_oauth_declared_tools(&mut self, names: Vec<String>) {
+        self.oauth_declared_tools = names;
     }
 
     /// Whether a pending batch should be emitted now: past the byte threshold,
@@ -383,11 +392,13 @@ impl MapperState {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let name = block
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let name = crate::providers::anthropic::claude_code::declared_tool_name(
+                    name,
+                    &self.oauth_declared_tools,
+                )
+                .unwrap_or(name)
+                .to_string();
                 // `input` is usually `{}` on block_start (streaming fills it
                 // via deltas); keep whatever's present as the initial args.
                 let args = block
@@ -1005,6 +1016,75 @@ mod tests {
 
     /// Drive a fixture of (event, data) frames through the mapper + finalizer,
     /// returning the emitted event tags and the terminal `AssistantMessage`.
+    #[tokio::test]
+    async fn oauth_tool_use_start_restores_the_declared_tool_name() {
+        let (mut prod, stream) = create_assistant_message_event_stream();
+        let mut state =
+            MapperState::new(Api::AnthropicMessages, "anthropic", "claude-haiku-4-5", 0);
+        state.set_oauth_declared_tools(vec!["read".into(), "customTool".into()]);
+        let frames = vec![
+            frame(
+                "message_start",
+                &j(&json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_oauth",
+                        "usage": {
+                            "input_tokens": 1,
+                            "output_tokens": 0,
+                            "cache_read_input_tokens": 0,
+                            "cache_creation_input_tokens": 0,
+                        },
+                    },
+                })),
+            ),
+            frame(
+                "content_block_start",
+                &j(&json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": { "type": "tool_use", "id": "toolu_oauth", "name": "Read", "input": {} },
+                })),
+            ),
+            frame(
+                "content_block_stop",
+                &j(&json!({ "type": "content_block_stop", "index": 0 })),
+            ),
+            frame(
+                "message_delta",
+                &j(&json!({
+                    "type": "message_delta",
+                    "delta": { "stop_reason": "tool_use" },
+                    "usage": {
+                        "input_tokens": 1,
+                        "output_tokens": 1,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0,
+                    },
+                })),
+            ),
+            frame("message_stop", &j(&json!({ "type": "message_stop" }))),
+        ];
+        for f in &frames {
+            let event = parse_anthropic_event(f).expect("event parses");
+            state.apply(&event, &mut prod).await.expect("apply");
+        }
+        finalize_mapper(&mut prod, &mut state, |_| UsageCost::default()).await;
+        drop(prod);
+        let mut stream = stream;
+        while stream.next().await.is_some() {}
+        let result = stream.result().await.expect("terminal result");
+        let name = result
+            .content
+            .iter()
+            .find_map(|content| match content {
+                Content::ToolCall(tool) => Some(tool.name.as_str()),
+                _ => None,
+            })
+            .expect("a tool call block");
+        assert_eq!(name, "read", "wire casing maps back to the declared name");
+    }
+
     async fn run_fixture(frames: Vec<ServerSentEvent>) -> Run {
         let (mut prod, stream) = create_assistant_message_event_stream();
         let mut state =

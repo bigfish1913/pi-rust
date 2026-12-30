@@ -1146,6 +1146,7 @@ pub fn print_help() {
 {u}Environment:{r}
   ANTHROPIC_API_KEY              Anthropic API key (x-api-key) — fallback when no stored credential
   ANTHROPIC_AUTH_TOKEN           Bearer token (Authorization: Bearer) for third-party gateways
+  ANTHROPIC_OAUTH_TOKEN          Claude Code OAuth token (sk-ant-oat...) — Bearer + Claude Code identity
   ANTHROPIC_BASE_URL             Override the Anthropic endpoint (e.g. a compatible proxy)
   OPENAI_API_KEY                 Bearer token for openai-completions/responses
   RPI_OFFLINE                     Disable startup network operations when set to 1/true/yes

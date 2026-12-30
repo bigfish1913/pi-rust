@@ -50,6 +50,7 @@ fn command(root: &Path) -> tokio::process::Command {
         .env_remove("ALL_PROXY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("ANTHROPIC_OAUTH_TOKEN")
         .env_remove("ANTHROPIC_BASE_URL")
         .env_remove("OPENAI_API_KEY")
         .args([

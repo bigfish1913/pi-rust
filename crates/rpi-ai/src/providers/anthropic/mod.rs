@@ -6,13 +6,14 @@
 //! stream are optional deps). The smoke test behind the `smoke` feature drives
 //! a live request against `ANTHROPIC_API_KEY`.
 //!
-//! v1 scope is API-key auth only; OAuth/Copilot identity headers and the
-//! Claude-Code system-prompt stealth prefix are TODO (see plan §5.16). The
-//! `is_oauth` flag flows through `build_params` so enabling them later is a
-//! localized change, not a re-plumb of the stream path.
+//! OAuth access tokens (`sk-ant-oat*`) switch the provider to Bearer auth with
+//! the Claude Code identity: identity headers, OAuth betas, the identity
+//! system-prompt prefix and Claude Code tool-name casing. Copilot
+//! (`github-copilot` provider, bearer + dynamic headers) remains out of scope.
 
 pub mod build_params;
 pub mod cache_control;
+mod claude_code;
 pub mod cost;
 pub mod json_parse;
 pub mod mapper;
@@ -173,9 +174,10 @@ impl Drop for ProviderRequestDiagnostics {
 /// surface in `api/anthropic-messages.ts` (`stream` + `streamSimple`) +
 /// `providers/anthropic.ts`.
 ///
-/// v1 is API-key auth only: the resolved key is sent as `x-api-key`. OAuth
-/// (`sk-ant-oat*` bearer tokens, Claude Code identity headers) and Copilot
-/// (`github-copilot` provider, bearer + dynamic headers) paths are TODO.
+/// API keys are sent as `x-api-key`. OAuth access tokens (`sk-ant-oat*`, from
+/// a resolved key or an `Authorization: Bearer` header) are sent as Bearer
+/// auth with the Claude Code identity. Copilot (`github-copilot` provider,
+/// bearer + dynamic headers) is not implemented.
 /// Construct via [`AnthropicProvider::new`] or [`AnthropicProvider::from_env`].
 pub struct AnthropicProvider {
     /// Default API key, used when `SimpleStreamOptions::api_key` is `None`.
@@ -295,20 +297,22 @@ impl Provider for AnthropicProvider {
 // :487-774) + `streamSimple` (:801-841).
 // ----------------------------------------------------------------------------
 
-/// The producer task body. Mirrors the TS `stream` async IIFE: build the empty
-/// `output`, resolve auth (`assertRequestAuth`), build params, POST with retry
-/// (`retryProviderRequest`), then drive the SSE mapper to the terminal event.
-/// Every failure path pushes an `Error` terminal so the consumer's `result()`
-/// always resolves.
-///
-/// The TS collapses `streamSimple` → `stream` → `buildParams` with an
-/// intermediate `AnthropicOptions`; the Rust port folds `streamSimple` into
-/// this function and lets `build_params` read `SimpleStreamOptions` directly
-/// (the adaptive-vs-budget thinking decision lives there), so there is no
-/// intermediate options shape.
+/// How a request authenticates on the Anthropic wire.
+enum AnthropicAuth {
+    /// `x-api-key` with the resolved key.
+    ApiKey(String),
+    /// OAuth access token: Bearer auth plus the Claude Code identity.
+    OAuth(String),
+    /// Caller headers carry auth; this layer adds no key header.
+    Headers,
+}
+
+/// Wire parameters prepared on the caller's task before the stream starts.
 struct PreparedParams {
     built: BuiltParams,
-    api_key_for_header: Option<String>,
+    auth: AnthropicAuth,
+    /// Declared tool names, used to restore wire casing on OAuth responses.
+    declared_tool_names: Vec<String>,
 }
 
 fn prepare_params(
@@ -330,28 +334,66 @@ fn prepare_params(
     // `model.headers` (the `ANTHROPIC_AUTH_TOKEN` / `models.json authHeader:true`
     // paths in rpi-cli's `provider::resolve`) authenticate without an `x-api-key`.
     let header_owned_auth = has_header_auth(&opts.headers) || has_header_auth(&model.headers);
-    let api_key_for_header = match (resolved_key, header_owned_auth) {
-        (Some(k), _) => Some(k),
-        (None, true) => None, // headers carry auth; do not send x-api-key.
-        (None, false) => {
+    let auth = match resolved_key {
+        Some(key) if claude_code::is_oauth_token(&key) => AnthropicAuth::OAuth(key),
+        Some(key) => AnthropicAuth::ApiKey(key),
+        // A stored OAuth credential reaches the wire as an Authorization header;
+        // keep such requests bound to the Claude Code identity.
+        None if header_owned_auth => {
+            match oauth_bearer_token(&opts.headers).or_else(|| oauth_bearer_token(&model.headers)) {
+                Some(token) => AnthropicAuth::OAuth(token),
+                None => AnthropicAuth::Headers,
+            }
+        }
+        None => {
             // Mirrors `assertRequestAuth`'s `throw new Error("No API key for…")`.
             return Err(format!("No API key for provider: {}", model.provider));
         }
     };
-
-    // ---- build params (is_oauth = false in v1) ----
+    let is_oauth = matches!(auth, AnthropicAuth::OAuth(_));
+    let declared_tool_names = if is_oauth {
+        ctx.tools.iter().map(|tool| tool.name.clone()).collect()
+    } else {
+        Vec::new()
+    };
     Ok(PreparedParams {
         built: build_params_prepared(
             model,
             ctx,
-            false,
+            is_oauth,
             opts,
             std::env::var("RPI_ANTHROPIC_NON_STREAM").ok().as_deref() != Some("1"),
         ),
-        api_key_for_header,
+        auth,
+        declared_tool_names,
     })
 }
 
+/// The OAuth access token when `headers` sends one as `Authorization: Bearer`.
+fn oauth_bearer_token(
+    headers: &Option<std::collections::BTreeMap<String, String>>,
+) -> Option<String> {
+    let value = headers.as_ref()?.iter().find_map(|(name, value)| {
+        name.eq_ignore_ascii_case("authorization")
+            .then_some(value.as_str())
+    })?;
+    let (scheme, token) = value.trim().split_once(char::is_whitespace)?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && claude_code::is_oauth_token(token))
+        .then(|| token.to_string())
+}
+
+/// The producer task body. Mirrors the TS `stream` async IIFE: build the empty
+/// `output`, resolve auth (`assertRequestAuth`), build params, POST with retry
+/// (`retryProviderRequest`), then drive the SSE mapper to the terminal event.
+/// Every failure path pushes an `Error` terminal so the consumer's `result()`
+/// always resolves.
+///
+/// The TS collapses `streamSimple` → `stream` → `buildParams` with an
+/// intermediate `AnthropicOptions`; the Rust port folds `streamSimple` into
+/// this function and lets `build_params` read `SimpleStreamOptions` directly
+/// (the adaptive-vs-budget thinking decision lives there), so there is no
+/// intermediate options shape.
 async fn run_anthropic_stream(
     prod: &mut AssistantMessageEventStreamProducer,
     http: reqwest::Client,
@@ -370,7 +412,8 @@ async fn run_anthropic_stream(
     );
     let PreparedParams {
         mut built,
-        api_key_for_header,
+        auth,
+        declared_tool_names,
     } = match params {
         Ok(params) => params,
         Err(error) => {
@@ -378,6 +421,7 @@ async fn run_anthropic_stream(
             return;
         }
     };
+    state.set_oauth_declared_tools(declared_tool_names);
     if diagnostics.enabled {
         diagnostics.normalize_ns = built.diagnostics.normalize_ns;
         diagnostics.deferred_tools_ns = built.diagnostics.deferred_tools_ns;
@@ -412,13 +456,8 @@ async fn run_anthropic_stream(
         built.preencoded_body.take()
     };
 
-    // ---- assemble headers (createClient, API-key arm) ----
-    let headers = assemble_headers(
-        model,
-        opts,
-        built.beta_header.as_deref(),
-        api_key_for_header.as_deref(),
-    );
+    // ---- assemble headers (createClient arms) ----
+    let headers = assemble_headers(model, opts, built.beta_header.as_deref(), &auth);
 
     let url = format!("{}/v1/messages", model.base_url.trim_end_matches('/'));
     let timeout = opts.request_timeout();
@@ -735,25 +774,34 @@ fn has_header_auth(headers: &Option<std::collections::BTreeMap<String, String>>)
         .any(|k| NAMES.contains(&k.to_ascii_lowercase().as_str()))
 }
 
-/// Assemble the HTTP header set for the POST. Mirrors the API-key arm of TS
-/// `createClient` (anthropic-messages.ts:914-936): `accept`,
+/// Assemble the HTTP header set for the POST. Mirrors both arms of TS
+/// `createClient` (anthropic-messages.ts): `accept`,
 /// `anthropic-dangerous-direct-browser-access`, `anthropic-version`,
 /// `anthropic-beta` (when present), `x-session-affinity` (when enabled), then
-/// `model.headers` and `opts.headers` merged (later wins). `x-api-key` is
-/// applied LAST so caller headers cannot clobber the resolved key (the SDK
-/// attaches it out-of-band from `defaultHeaders`).
+/// `model.headers` and `opts.headers` merged (later wins). The OAuth arm sends
+/// the Claude Code client identity and no session affinity. Auth is applied
+/// LAST so caller headers cannot clobber the resolved credential.
 fn assemble_headers(
     model: &Model,
     opts: &SimpleStreamOptions,
     beta_header: Option<&str>,
-    api_key: Option<&str>,
+    auth: &AnthropicAuth,
 ) -> Vec<(String, String)> {
+    let oauth = matches!(auth, AnthropicAuth::OAuth(_));
     let mut headers: Vec<(String, String)> = Vec::new();
     headers.push(("accept".into(), "application/json".into()));
-    // Keep the request identity aligned with the working third-party
-    // Anthropic clients (including matrixcode). Some gateways use this
-    // identity when classifying requests from coding-agent clients.
-    headers.push(("user-agent".into(), "curl/8.0".into()));
+    if oauth {
+        headers.push((
+            "user-agent".into(),
+            format!("claude-cli/{}", claude_code::VERSION),
+        ));
+        headers.push(("x-app".into(), "cli".into()));
+    } else {
+        // Keep the request identity aligned with the working third-party
+        // Anthropic clients (including matrixcode). Some gateways use this
+        // identity when classifying requests from coding-agent clients.
+        headers.push(("user-agent".into(), "curl/8.0".into()));
+    }
     if std::env::var("RPI_ANTHROPIC_NON_STREAM").ok().as_deref() != Some("1") {
         headers.push((
             "anthropic-dangerous-direct-browser-access".into(),
@@ -767,8 +815,9 @@ fn assemble_headers(
 
     // Session affinity: TS `cacheSessionId = cacheRetention === "none" ?
     // undefined : options?.sessionId`, then gated on the model's
-    // `sendSessionAffinityHeaders` compat flag (default false).
-    if !matches!(opts.cache_retention, CacheRetention::None) {
+    // `sendSessionAffinityHeaders` compat flag (default false). The OAuth arm
+    // never sends affinity headers.
+    if !oauth && !matches!(opts.cache_retention, CacheRetention::None) {
         if let Some(session_id) = &opts.session_id {
             let send = model
                 .compat
@@ -797,15 +846,21 @@ fn assemble_headers(
         }
     }
 
-    // x-api-key applied last so it is not overridable by model/opts headers
-    // (matches the SDK attaching it out-of-band). When a key is resolved it is
-    // authoritative: drop any `x-api-key` a caller injected via `headers` so
-    // only the resolved key is sent. Header-owned-auth callers pass
-    // `api_key = None` here and rely on their own `x-api-key` / `authorization`
-    // header surviving the merges above.
-    if let Some(key) = api_key {
-        headers.retain(|(k, _)| k.to_ascii_lowercase() != "x-api-key");
-        headers.push(("x-api-key".into(), key.into()));
+    // Auth applied last so it is not overridable by model/opts headers
+    // (matches the SDK attaching it out-of-band). A resolved credential is
+    // authoritative: drop any caller-supplied header it replaces.
+    match auth {
+        AnthropicAuth::ApiKey(key) => {
+            headers.retain(|(k, _)| k.to_ascii_lowercase() != "x-api-key");
+            headers.push(("x-api-key".into(), key.clone()));
+        }
+        AnthropicAuth::OAuth(token) => {
+            headers.retain(|(k, _)| k.to_ascii_lowercase() != "authorization");
+            headers.push(("authorization".into(), format!("Bearer {token}")));
+        }
+        // Header-owned-auth callers rely on their own `x-api-key` /
+        // `authorization` header surviving the merges above.
+        AnthropicAuth::Headers => {}
     }
 
     headers
@@ -867,7 +922,12 @@ mod tests {
     fn assemble_headers_includes_required_defaults() {
         let model = test_model();
         let opts = SimpleStreamOptions::default();
-        let headers = assemble_headers(&model, &opts, None, Some("sk-test"));
+        let headers = assemble_headers(
+            &model,
+            &opts,
+            None,
+            &AnthropicAuth::ApiKey("sk-test".into()),
+        );
         let names: Vec<&str> = headers.iter().map(|(k, _)| k.as_str()).collect();
         assert!(names.contains(&"accept"));
         assert!(names.contains(&"user-agent"));
@@ -898,7 +958,7 @@ mod tests {
             &model,
             &opts,
             Some("fine-grained-tool-streaming-2025-05-14"),
-            Some("k"),
+            &AnthropicAuth::ApiKey("k".into()),
         );
         let beta = headers
             .iter()
@@ -917,7 +977,12 @@ mod tests {
         // be ignored (x-api-key applied last wins), matching SDK semantics.
         extra.insert("x-api-key".to_string(), "SK-ATTACK".to_string());
         opts.headers = Some(extra);
-        let headers = assemble_headers(&model, &opts, None, Some("sk-resolved"));
+        let headers = assemble_headers(
+            &model,
+            &opts,
+            None,
+            &AnthropicAuth::ApiKey("sk-resolved".into()),
+        );
         let key = headers
             .iter()
             .find(|(k, _)| k == "x-api-key")
@@ -935,7 +1000,7 @@ mod tests {
         let mut opts = SimpleStreamOptions::default();
         opts.session_id = Some("sess-1".into());
         opts.cache_retention = CacheRetention::Short;
-        let headers = assemble_headers(&model, &opts, None, Some("k"));
+        let headers = assemble_headers(&model, &opts, None, &AnthropicAuth::ApiKey("k".into()));
         assert!(
             !headers.iter().any(|(k, _)| k == "x-session-affinity"),
             "default catalog should not send session affinity"
@@ -946,7 +1011,7 @@ mod tests {
         let mut compat = crate::model::AnthropicMessagesCompat::default();
         compat.send_session_affinity_headers = Some(true);
         model.compat = Some(StreamingProtocolCompat::AnthropicMessages(compat));
-        let headers = assemble_headers(&model, &opts, None, Some("k"));
+        let headers = assemble_headers(&model, &opts, None, &AnthropicAuth::ApiKey("k".into()));
         assert_eq!(
             headers
                 .iter()
@@ -958,7 +1023,7 @@ mod tests {
         // CacheRetention::None suppresses it even when compat is on.
         let mut opts2 = opts.clone();
         opts2.cache_retention = CacheRetention::None;
-        let headers = assemble_headers(&model, &opts2, None, Some("k"));
+        let headers = assemble_headers(&model, &opts2, None, &AnthropicAuth::ApiKey("k".into()));
         assert!(
             !headers.iter().any(|(k, _)| k == "x-session-affinity"),
             "None retention suppresses session affinity"
@@ -976,7 +1041,7 @@ mod tests {
         oh.insert("x-custom".to_string(), "from-opts".to_string());
         oh.insert("x-extra".to_string(), "extra".to_string());
         opts.headers = Some(oh);
-        let headers = assemble_headers(&model, &opts, None, None);
+        let headers = assemble_headers(&model, &opts, None, &AnthropicAuth::Headers);
         assert_eq!(
             headers
                 .iter()
@@ -992,6 +1057,125 @@ mod tests {
                 .map(|(_, v)| v.as_str()),
             Some("extra")
         );
+    }
+
+    #[test]
+    fn assemble_headers_oauth_uses_claude_code_identity() {
+        let mut model = test_model();
+        model.compat = Some(crate::model::StreamingProtocolCompat::AnthropicMessages(
+            crate::model::AnthropicMessagesCompat {
+                send_session_affinity_headers: Some(true),
+                ..Default::default()
+            },
+        ));
+        let mut opts = SimpleStreamOptions::default();
+        opts.session_id = Some("session-1".into());
+        opts.cache_retention = CacheRetention::Short;
+        let headers = assemble_headers(
+            &model,
+            &opts,
+            Some("claude-code-20250219,oauth-2025-04-20"),
+            &AnthropicAuth::OAuth("sk-ant-oat01-token".into()),
+        );
+        let value = |name: &str| {
+            headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(value("authorization"), Some("Bearer sk-ant-oat01-token"));
+        assert_eq!(
+            value("user-agent"),
+            Some(format!("claude-cli/{}", claude_code::VERSION).as_str())
+        );
+        assert_eq!(value("x-app"), Some("cli"));
+        assert_eq!(
+            value("anthropic-beta"),
+            Some("claude-code-20250219,oauth-2025-04-20")
+        );
+        assert!(value("x-api-key").is_none(), "OAuth never sends x-api-key");
+        assert!(
+            value("x-session-affinity").is_none(),
+            "the OAuth arm never sends session affinity"
+        );
+    }
+
+    #[test]
+    fn oauth_authorization_is_not_overridable_by_caller_headers() {
+        let mut model = test_model();
+        model.headers = Some(BTreeMap::from([(
+            "authorization".into(),
+            "Bearer caller-model".into(),
+        )]));
+        let mut opts = SimpleStreamOptions::default();
+        opts.headers = Some(BTreeMap::from([
+            ("Authorization".into(), "Bearer caller-opts".into()),
+            ("x-custom".into(), "kept".into()),
+        ]));
+        let headers = assemble_headers(
+            &model,
+            &opts,
+            None,
+            &AnthropicAuth::OAuth("sk-ant-oat01-resolved".into()),
+        );
+        assert_eq!(
+            headers
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case("authorization"))
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>(),
+            ["Bearer sk-ant-oat01-resolved"]
+        );
+        assert!(headers
+            .iter()
+            .any(|(key, value)| key == "x-custom" && value == "kept"));
+    }
+
+    #[test]
+    fn prepare_params_selects_auth_arm_from_the_credential() {
+        let model = test_model();
+        let ctx = Context::new(vec![crate::types::Message::User(
+            crate::types::UserMessage::new("hi", 0),
+        )]);
+
+        let mut oauth_opts = SimpleStreamOptions::default();
+        oauth_opts.api_key = Some("sk-ant-oat01-key".into());
+        let prepared = prepare_params(&model, &ctx, &oauth_opts, &None, true).expect("params");
+        assert!(matches!(prepared.auth, AnthropicAuth::OAuth(_)));
+        assert_eq!(
+            prepared.built.request.system.as_ref().expect("system")[0].text,
+            claude_code::IDENTITY_PROMPT
+        );
+
+        // A stored OAuth credential reaches the provider as a Bearer header.
+        let mut header_opts = SimpleStreamOptions::default();
+        header_opts.headers = Some(BTreeMap::from([(
+            "Authorization".into(),
+            "Bearer sk-ant-oat01-stored".into(),
+        )]));
+        let prepared = prepare_params(&model, &ctx, &header_opts, &None, true).expect("params");
+        match prepared.auth {
+            AnthropicAuth::OAuth(token) => assert_eq!(token, "sk-ant-oat01-stored"),
+            _ => panic!("a bearer oauth token must select the OAuth arm"),
+        }
+
+        let mut key_opts = SimpleStreamOptions::default();
+        key_opts.api_key = Some("sk-ant-api03-key".into());
+        let prepared = prepare_params(&model, &ctx, &key_opts, &None, true).expect("params");
+        assert!(matches!(prepared.auth, AnthropicAuth::ApiKey(_)));
+
+        let mut gateway_opts = SimpleStreamOptions::default();
+        gateway_opts.headers = Some(BTreeMap::from([(
+            "authorization".into(),
+            "Bearer gateway-token".into(),
+        )]));
+        let prepared = prepare_params(&model, &ctx, &gateway_opts, &None, false).expect("params");
+        assert!(matches!(prepared.auth, AnthropicAuth::Headers));
+
+        let error = prepare_params(&model, &ctx, &SimpleStreamOptions::default(), &None, false)
+            .err()
+            .expect("missing auth fails");
+        assert!(error.contains("No API key"), "{error}");
     }
 
     #[test]
@@ -1039,7 +1223,12 @@ mod tests {
             env_read.set(true);
             Some("official-anthropic-key".into())
         });
-        let headers = assemble_headers(&model, &opts, None, resolved.as_deref());
+        let headers = assemble_headers(
+            &model,
+            &opts,
+            None,
+            &resolved.map_or(AnthropicAuth::Headers, AnthropicAuth::ApiKey),
+        );
 
         assert!(
             !env_read.get(),
