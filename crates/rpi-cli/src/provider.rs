@@ -221,6 +221,16 @@ fn factories_from_session(session: &rpi_extensions::ExtensionSession) -> Runtime
 pub fn catalog_all(home: &config::AgentHome) -> Result<Vec<Model>, config::ConfigError> {
     catalog_with_manifests(home, &[])
 }
+// Resolve ordered fallback names against the host environment each time a
+// catalog is built. The credential resolver still owns precedence and values.
+fn select_env_name(names: &[String], values: &dyn rpi_runtime::ValueSource) -> Option<String> {
+    names
+        .iter()
+        .find(|name| values.env(name).is_some_and(|v| !v.trim().is_empty()))
+        .or_else(|| names.first())
+        .cloned()
+}
+
 pub fn manifests_from_snapshot(
     snapshot: &rpi_extensions::RegistrySnapshot,
 ) -> Vec<rpi_extensions::ProviderManifest> {
@@ -232,6 +242,13 @@ pub fn manifests_from_snapshot(
             seen.insert(provider.provider_id.as_str())
                 .then(|| snapshot.effective_provider_manifest(&provider.provider_id))
                 .flatten()
+                .map(|mut manifest| {
+                    let names = snapshot.provider_env_names(&manifest.id);
+                    if names.len() > 1 {
+                        manifest.api_key_env = select_env_name(names, &CliValues);
+                    }
+                    manifest
+                })
         })
         .collect()
 }

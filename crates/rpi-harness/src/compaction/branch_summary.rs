@@ -321,7 +321,7 @@ pub async fn generate_branch_summary(
         None,
         instructions,
         focus,
-        rpi_ai::request_budget::max_request_bytes(),
+        options.llm.model.request_byte_limit(),
     )?;
 
     let mut req_opts = rpi_ai::SimpleStreamOptions::default();

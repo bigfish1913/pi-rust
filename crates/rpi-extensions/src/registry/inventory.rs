@@ -40,6 +40,9 @@ pub struct RegistrationInventory {
     pub autocomplete: usize,
     pub argument_suggesters: Vec<String>,
     pub providers: Vec<String>,
+    /// Session-local image APIs must not be cached as tool-only registrations.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub image_providers: Vec<String>,
     pub provider_manifests: Vec<String>,
     pub oauth_providers: usize,
     pub renderers: usize,
@@ -70,6 +73,7 @@ impl Default for RegistrationInventory {
             autocomplete: 0,
             argument_suggesters: Vec::new(),
             providers: Vec::new(),
+            image_providers: Vec::new(),
             provider_manifests: Vec::new(),
             oauth_providers: 0,
             renderers: 0,
@@ -118,6 +122,11 @@ impl ExtensionRegistry {
                 .argument_suggesters
                 .iter()
                 .map(|item| item.command.clone())
+                .collect(),
+            image_providers: self
+                .images_providers
+                .iter()
+                .map(|p| p.api_style.clone())
                 .collect(),
             providers: self
                 .providers

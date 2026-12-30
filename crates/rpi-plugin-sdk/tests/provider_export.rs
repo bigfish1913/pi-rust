@@ -189,6 +189,7 @@ fn api() -> sdk::PluginApi {
         register_live_command_handler: None,
         edit_live_commands: None,
         update_provider_catalog: None,
+        register_images_provider: None,
     }
 }
 
