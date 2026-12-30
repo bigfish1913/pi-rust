@@ -115,7 +115,9 @@ impl PluggableProvider {
                 manifest
                     .models
                     .iter()
-                    .filter(|model| model.api == api)
+                    .filter(|model| {
+                        model.api == api && model.model_type == rpi_ai::model::ModelType::Chat
+                    })
                     .cloned()
                     .collect()
             })
@@ -264,6 +266,16 @@ async fn drive_plugin_provider(
     }
 
     let request_json = request_envelope_json(model, ctx, opts);
+    if request_json.len() > model.request_byte_limit() {
+        return AssistantMessage::terminal(
+            model.api.clone(),
+            record.provider_id.clone(),
+            model.id.clone(),
+            rpi_ai::types::StopReason::Error,
+            rpi_ai::request_budget::SIZE_ADVICE,
+            0,
+        );
+    }
 
     // The fn pointers + user_data are `Copy`-able (fn ptrs) or plain raw (ud);
     // clone what spawn_blocking needs. `record` is `Clone` (owned strings).
@@ -516,6 +528,16 @@ async fn drive_streaming_plugin_provider(
     // honor: the agent loop cancels this token when the user aborts the run.
     let cancel = opts.signal.clone();
     let request_json = request_envelope_json(model, ctx, opts);
+    if request_json.len() > model.request_byte_limit() {
+        return AssistantMessage::terminal(
+            model.api.clone(),
+            record.provider_id.clone(),
+            model.id.clone(),
+            rpi_ai::types::StopReason::Error,
+            rpi_ai::request_budget::SIZE_ADVICE,
+            0,
+        );
+    }
 
     // The callback bridge. It is moved (not shared) into the blocking task, and
     // it owns the chunk channel's **only** sender: when that task drops it, the
