@@ -131,7 +131,7 @@ impl fmt::Debug for SimpleStreamOptions {
             .field("max_retries", max_retries)
             .field("max_retry_delay", max_retry_delay)
             .field("headers", &headers.as_ref().map(RedactedHeaders))
-            .field("metadata", metadata)
+            .field("metadata_count", &metadata.as_ref().map(BTreeMap::len))
             .field("cache_retention", cache_retention)
             .field("session_id", session_id)
             .field("signal", signal)
@@ -247,6 +247,49 @@ mod tests {
             options.stream_idle_timeout(),
             Some(Duration::from_secs(300))
         );
+    }
+
+    #[test]
+    fn charter_debug_omits_private_model_and_patch_values() {
+        let mut model = crate::Model::new(
+            "id",
+            "name",
+            crate::Api::OpenaiResponses,
+            "test",
+            "https://example.invalid/?q=fixture-private-url",
+        );
+        let patch = super::SimpleStreamOptionsPatch {
+            headers: Some(
+                [
+                    ("X-Portkey-Key".into(), Some("fixture-private-key".into())),
+                    ("X-Custom".into(), Some("fixture-private-custom".into())),
+                ]
+                .into(),
+            ),
+            metadata: Some([("note".into(), Some("fixture-private-note".into()))].into()),
+            ..Default::default()
+        };
+        let mut options = SimpleStreamOptions::default();
+        patch.apply(&mut options);
+        assert_eq!(
+            options.headers.as_ref().unwrap()["X-Portkey-Key"],
+            "fixture-private-key"
+        );
+        model.headers = options.headers.clone();
+        for value in [&model as &dyn std::fmt::Debug, &patch, &options] {
+            assert!(!format!("{value:?}").contains("fixture-private"));
+            assert!(!format!("{value:#?}").contains("fixture-private"));
+        }
+    }
+
+    #[cfg(feature = "providers")]
+    #[test]
+    fn charter_debug_omits_private_image_model_values() {
+        let mut image = crate::images::ImagesModel::openrouter("image");
+        image.headers = Some([("X-Custom".into(), "fixture-private-header".into())].into());
+        image.base_url = "https://example.invalid/?q=fixture-private-url".into();
+        assert!(!format!("{image:?}").contains("fixture-private"));
+        assert!(!format!("{image:#?}").contains("fixture-private"));
     }
 
     #[test]
@@ -539,7 +582,7 @@ impl ContextPatch {
 /// (which lives in rpi-harness and patches `AgentHarnessStreamOptions`). Both
 /// exist; this one is the rpi-ai seam so provider hooks can be defined without
 /// a rpi-harness cycle.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SimpleStreamOptionsPatch {
     pub timeout: Option<Option<Duration>>,
     /// Replace the idle timeout, reset its default with inner `None`, or disable with zero.
@@ -554,6 +597,18 @@ pub struct SimpleStreamOptionsPatch {
     pub max_tokens: Option<Option<u64>>,
     pub temperature: Option<Option<f64>>,
     pub session_id: Option<Option<String>>,
+}
+
+impl std::fmt::Debug for SimpleStreamOptionsPatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SimpleStreamOptionsPatch")
+            .field("timeout", &self.timeout)
+            .field("stream_idle_timeout", &self.stream_idle_timeout)
+            .field("max_retries", &self.max_retries)
+            .field("max_retry_delay", &self.max_retry_delay)
+            .field("cache_retention", &self.cache_retention)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SimpleStreamOptionsPatch {

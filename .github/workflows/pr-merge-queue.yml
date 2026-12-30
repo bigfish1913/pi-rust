@@ -1,0 +1,50 @@
+name: Serial PR updates
+
+on:
+  push:
+    branches: [main]
+  pull_request_target:
+    branches: [main]
+    types: [auto_merge_enabled, auto_merge_disabled, closed, converted_to_draft, ready_for_review]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: 'Request one branch update (default is dry run)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  checks: read
+  statuses: read
+  pull-requests: read
+
+# Each event re-reads the complete queue, so superseded pending wakeups can coalesce.
+concurrency:
+  group: serial-pr-updates-main
+  cancel-in-progress: false
+
+jobs:
+  advance:
+    if: >-
+      github.repository == 'bigfish1913/pi-rust' && github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request')
+    environment: automation-merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Only load the trusted main script. Never check out a PR or use its artifacts.
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          sparse-checkout: scripts/pr_merge_queue.py
+          sparse-checkout-cone-mode: false
+      - name: Select and update the queue head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYNC_TOKEN: ${{ (github.event_name != 'workflow_dispatch' || inputs.apply) && secrets.RELEASE_AUTOMATION_TOKEN || '' }}
+        run: python3 -I scripts/pr_merge_queue.py ${{ (github.event_name != 'workflow_dispatch' || inputs.apply) && '--apply' || '' }}

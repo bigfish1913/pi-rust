@@ -127,7 +127,7 @@ jobs:
                   status, name = job['conclusion'], job['name']
                   if status in ('success', 'skipped'):
                       continue
-                  if status == 'failure' and name == 'Release PR validation':
+                  if status == 'failure' and name in ('Release PR validation', 'Release PR validation (preflight)'):
                       continue
                   if (status != 'cancelled' or job['steps'] != [] or job['runner_name']
                           or job['run_attempt'] != attempt or job['head_sha'] != sha

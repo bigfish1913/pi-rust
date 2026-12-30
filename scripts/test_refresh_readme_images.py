@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline regressions for the daily README image refresh and support layout."""
+"""Offline regressions for the weekly README image refresh and support layout."""
 
 from datetime import datetime, timezone
 import importlib.util
@@ -343,6 +343,14 @@ class ImagePRTests(unittest.TestCase):
 
 
 class WorkflowPolicyTests(unittest.TestCase):
+    def test_schedule_defers_for_the_queue_and_manual_dispatch_still_works(self):
+        text = (SCRIPT.parent.parent / ".github/workflows/readme-images.yml").read_text()
+        self.assertIn("cron: '17 16 * * 0'", text)
+        self.assertIn("busy: ${{ steps.queue.outputs.busy }}", text)
+        self.assertIn('python3 -I scripts/pr_merge_queue.py --busy >> "$GITHUB_OUTPUT"', text)
+        self.assertIn("github.event_name == 'workflow_dispatch' || needs.test.outputs.busy == 'false'", text)
+        self.assertNotIn("secrets.", text.split("  refresh:\n", 1)[0])
+
     def test_refresh_uses_existing_automation_token_with_read_only_job_token(self):
         workflow = SCRIPT.parent.parent / ".github/workflows/readme-images.yml"
         text = workflow.read_text(encoding="utf-8")

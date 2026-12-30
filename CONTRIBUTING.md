@@ -1,5 +1,7 @@
 # Contributing to rpi
 
+[简体中文](CONTRIBUTING.zh-CN.md)
+
 Thanks for taking the time to contribute. This document covers the practical
 details: how to build, what CI requires, and how to get a change merged.
 
@@ -105,6 +107,7 @@ crate name; the directory name is not part of the public API.
 | `crates/rpi-runtime`                | `rpi-runtime`    |
 | `crates/rpi-agent`                  | `rpi-agent`      |
 | `crates/rpi-tools`                  | `rpi-tools`      |
+| `crates/rpi-durable`                | `rpi-durable`    |
 | `crates/rpi-harness`                | `rpi-harness`    |
 | `crates/rpi-cli`                    | `rpi-cli`        |
 | `crates/rpi-tui`                    | `rpi-tui`        |
@@ -114,11 +117,12 @@ crate name; the directory name is not part of the public API.
 Dependency direction is one-way and must stay that way:
 
 ```
-rpi-telemetry → rpi-ai → rpi-agent → rpi-tools → rpi-harness → rpi-cli
+rpi-ai → rpi-agent → rpi-tools → rpi-harness → rpi-cli
 ```
 
-`rpi-plugin-sdk` is a zero-dependency leaf so that plugins do not pull the
-whole runtime; `rpi-extensions` sits on top of it. Adding a dependency that
+`rpi-telemetry` is independent. The default `rpi-plugin-sdk` has no other
+`rpi-*` dependencies. Its optional `provider` feature uses `rpi-ai`.
+`rpi-extensions` hosts plugins using the SDK. Adding a dependency that
 points backwards (for example `rpi-agent` depending on `rpi-cli`) will be
 rejected.
 
@@ -165,8 +169,8 @@ keep the type prefix and scope in the conventional form.
    when you edit the description. Maintainer-owned PRs, the repository owner and
    repository automation (release PRs, dependency bots) are exempt.
 2. Fork, branch from `main`, and keep the branch focused on one change.
-3. Fill in the PR template — including which crates are affected and how you
-   verified the change.
+3. Fill in the PR template with affected crates, applicable [charter](AGENTS.en.md)
+   IDs, verification results and any gaps. You can link an existing task record.
 4. Make sure CI is green. `Cargo test` and both `Cargo check` jobs (Linux and
    Windows) must pass without warnings.
 5. Expect review comments on API additions; the public surface of these crates

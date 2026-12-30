@@ -24,8 +24,8 @@ register your own `AgentTool`.
 
 ```toml
 [dependencies]
-rpi-tools = "0.3"
-rpi-agent = "0.3"
+rpi-tools = "1.5"
+rpi-agent = "1.5"
 ```
 
 ## Execution environments

@@ -1,5 +1,7 @@
 # Security Policy
 
+[简体中文](SECURITY.zh-CN.md)
+
 ## Supported versions
 
 Security fixes are issued for the latest published version of each `rpi-*`
@@ -56,8 +58,9 @@ it. The following areas are treated as security-relevant:
 - **Untrusted input handling.** Provider error bodies and model output are
   sanitized before they reach the terminal, because terminal control sequences
   can corrupt or spoof the TUI. Regressions here are in scope.
-- **Package installation.** `rpi install` builds and installs a crate with
-  Cargo. Build scripts in a third-party extension execute arbitrary code, so
+- **Package installation.** `rpi install` verifies prebuilt extensions by default.
+  Explicit `--build` or `--path` installs use Cargo. Third-party build scripts
+  can execute arbitrary code, so
   the provenance and trust checks around installation are in scope.
 
 ## Out of scope
