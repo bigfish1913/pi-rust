@@ -19,6 +19,12 @@ pub mod openai_responses;
 #[cfg(feature = "providers")]
 mod request;
 
+/// Reasoning belongs to the exact provider, API and model that generated it.
+#[cfg(feature = "providers")]
+fn is_same_model(msg: &crate::AssistantMessage, model: &crate::Model) -> bool {
+    msg.provider == model.provider && msg.api == model.api && msg.model == model.id
+}
+
 /// Preserve legacy provider defaults for standard requests. Models with an explicit
 /// list and provider-native requests use the same clamp as runtime selection.
 #[cfg(feature = "providers")]
