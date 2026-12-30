@@ -24,9 +24,9 @@ Use `config::tests` and `agent_dir_home` to check invalid sources, retry, origin
 
 ### SIM-01, DIP-01, DEP-01, QA-03
 
-按实际引用核对依赖，移除未使用的直接依赖声明，将 `codepage` 限于 Windows。遥测库仍是工作区成员。检查锁文件没有新增依赖或版本升级。参数解析测试显式提供扩展目录，更新路径测试用规范化后的目标校验错误信息，保留对链接本身的拒绝断言。
+按实际引用核对依赖，移除未使用的直接依赖声明，将 `codepage` 限于 Windows。遥测库仍是工作区成员。保留根清单中的 `rpi-telemetry` 版本声明，供发布助手校验。发布分组测试同时核对内部依赖路径和版本。检查锁文件没有新增依赖或版本升级。参数解析测试显式提供扩展目录，更新路径测试用规范化后的目标校验错误信息，保留对链接本身的拒绝断言。
 
-Source and manifest checks identified unused direct dependencies. `codepage` is now Windows-only. Telemetry remains a workspace member. The lockfile has no new packages or upgrades. Argument tests supply explicit extension paths. Update tests compare the canonical target in diagnostics while retaining assertions that reject link leaves.
+Source and manifest checks identified unused direct dependencies. `codepage` is now Windows-only. Telemetry remains a workspace member. The root manifest retains the `rpi-telemetry` version pin required by the release helper. The release group test also checks internal dependency paths and versions. The lockfile has no new packages or upgrades. Argument tests supply explicit extension paths. Update tests compare the canonical target in diagnostics while retaining assertions that reject link leaves.
 
 ### GOV-01, GOV-02, GOV-04, GOV-05
 
