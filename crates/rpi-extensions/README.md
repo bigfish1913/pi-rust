@@ -15,7 +15,7 @@ other half.
 
 ```toml
 [dependencies]
-rpi-extensions = "0.3"
+rpi-extensions = "1.5"
 ```
 
 Most users never depend on this directly — the `rpi` CLI uses it, and the

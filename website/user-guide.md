@@ -83,11 +83,13 @@ rpi @README.md "给出这个项目的改进建议"
 当多个来源同时存在时，优先级为：
 
 1. `--api-key`
-2. `~/.rpi/auth.json`（由 `rpi auth login` 写入）
+2. `~/.rpi/agent/auth.json`（由 `rpi auth login` 写入）
 3. `~/.rpi/agent/models.json` 中对应 provider 的 `apiKey`
 4. 环境变量
 
-Anthropic 使用 `ANTHROPIC_API_KEY` 或 `ANTHROPIC_AUTH_TOKEN`；OpenAI-compatible provider 使用 `OPENAI_API_KEY`。检查凭据时不会发起网络请求：
+未设置 `RPI_CODING_AGENT_DIR` 且 `~/.rpi/agent/` 尚不存在时，常规启动和 `rpi auth` 会将 `~/.rpi/` 下旧版的 `auth.json`、`models.json` 和可选的 `.setup_done` 一起迁移。源文件必须是普通文件。迁移失败时命令会停止，请检查两个目录并保留旧文件，修正问题后重试。如果新目录已经发布，清理失败时不会回滚或自动覆盖它。
+
+内置 Anthropic 优先读取 `ANTHROPIC_AUTH_TOKEN`，其次读取 `ANTHROPIC_API_KEY`。内置 OpenAI 读取 `OPENAI_API_KEY`。扩展包通过 `apiKeyEnv` 声明环境变量。自定义服务可在 `models.json` 中显式引用变量，仅选择 OpenAI 兼容协议不会继承 `OPENAI_API_KEY`。检查凭据时不会发起网络请求：
 
 ```bash
 rpi auth check
@@ -434,8 +436,8 @@ cargo test --workspace
 发布 crate 时按依赖顺序：
 
 ```text
-rpi-telemetry → rpi-ai → rpi-agent → rpi-tools → rpi-harness →
-rpi-plugin-sdk → rpi-extensions → rpi-tui → rpi-cli
+rpi-telemetry → rpi-ai → rpi-runtime → rpi-agent → rpi-plugin-sdk →
+rpi-extensions → rpi-tools → rpi-durable → rpi-harness → rpi-tui → rpi-cli
 ```
 
 发布前更新版本号和 `docs/release-vX.Y.Z.md`，确认 README、官网 `website/data/docs.json` 和本手册中的命令一致。官网是静态站点，文档文件提交到仓库后仍需按项目部署流程重新部署。

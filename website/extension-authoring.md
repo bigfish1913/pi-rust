@@ -34,7 +34,7 @@
 
 ```toml
 [dependencies]
-rpi-plugin-sdk = "0.8"
+rpi-plugin-sdk = "1.5"
 rpi-extcore = "0.1" # 需要共享 native RPC 服务时再添加
 ```
 
@@ -70,7 +70,7 @@ repository = "https://github.com/example/my-rpi-extension"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-rpi-plugin-sdk = "0.8"
+rpi-plugin-sdk = "1.5"
 serde_json = "1"
 ```
 

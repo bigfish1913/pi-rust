@@ -12,7 +12,7 @@ nothing unless you supply a real context.
 
 ```toml
 [dependencies]
-rpi-telemetry = "0.3"
+rpi-telemetry = "1.5"
 ```
 
 ## Why a whole crate

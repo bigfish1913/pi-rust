@@ -41,7 +41,7 @@ pub enum ConfigError {
 /// A stored credential. Mirrors the TS `Credential` union
 /// (`packages/ai/src/auth/types.ts`). OAuth credentials are provider-scoped
 /// and must never be logged or exposed to the agent transcript.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum Credential {
     /// An API key, optionally sourced from an env var map. v1 stores only the
@@ -62,6 +62,18 @@ pub enum Credential {
     },
 }
 
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ApiKey { .. } => f.debug_struct("ApiKey").finish_non_exhaustive(),
+            Self::Oauth { expires, .. } => f
+                .debug_struct("Oauth")
+                .field("expires", expires)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 /// The auth store: `providerId -> Credential`. Mirrors upstream
 /// `Record<providerId, Credential>`.
 pub type AuthStore = BTreeMap<String, Credential>;
@@ -79,7 +91,7 @@ pub struct ModelsConfig {
 
 /// A provider entry in `models.json`. The fields mirror the TS `ProviderConfig`
 /// for protocol, endpoint, headers, credentials and model metadata.
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,8 +112,18 @@ pub struct ProviderConfig {
     pub models: Vec<ModelDefinition>,
 }
 
+impl std::fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("api", &self.api)
+            .field("auth_header", &self.auth_header)
+            .field("models", &self.models)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One model under a provider. `id` is required (mirrors TS `ModelDefinition`).
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelDefinition {
     pub id: String,
@@ -146,6 +168,17 @@ pub struct ModelDefinition {
     pub headers: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat: Option<serde_json::Value>,
+}
+
+impl std::fmt::Debug for ModelDefinition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelDefinition")
+            .field("id", &self.id)
+            .field("reasoning", &self.reasoning)
+            .field("context_window", &self.context_window)
+            .field("max_tokens", &self.max_tokens)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Default, serde::Deserialize, serde::Serialize)]
