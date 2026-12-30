@@ -627,6 +627,43 @@ pub fn load_models_config() -> Result<ModelsConfig, ConfigError> {
 /// [`load_models_config`] against an explicit agent home.
 pub(crate) fn load_models_config_at(agent_dir: Option<&Path>) -> Result<ModelsConfig, ConfigError> {
     let path = models_path_at(agent_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        static CACHE: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<PathBuf, ((u64, u64, i128, u64), ModelsConfig)>>,
+        > = std::sync::OnceLock::new();
+        let sig_of = |p: &Path| -> Option<(u64, u64, i128, u64)> {
+            let m = std::fs::metadata(p).ok()?;
+            Some((m.dev(), m.ino(), i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()), m.size()))
+        };
+        let sig = sig_of(&path);
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Some(sig) = &sig {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((csig, cfg)) = guard.get(&path) {
+                if csig == sig {
+                    return Ok(cfg.clone());
+                }
+            }
+        }
+        let read_result = read_text_with_fallback(path.clone(), None)?;
+        let loaded = match read_result {
+            Some((source_path, text)) => {
+                parse_models_json(&text).map_err(|source| ConfigError::Json { path: source_path, source })?
+            }
+            None => ModelsConfig::default(),
+        };
+        if let Some(sig) = sig_of(&path) {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() > 64 {
+                guard.clear();
+            }
+            guard.insert(path.clone(), (sig, loaded.clone()));
+        }
+        return Ok(loaded);
+    }
+    #[cfg(not(unix))]
     match read_text_with_fallback(path, None)? {
         Some((path, text)) => {
             parse_models_json(&text).map_err(|source| ConfigError::Json { path, source })

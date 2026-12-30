@@ -780,7 +780,7 @@ async fn parity_run(
     let results: Vec<_> = messages
         .into_iter()
         .filter_map(|m| match m {
-            rpi_agent::AgentMessage::ToolResult(r) => Some(*r),
+            rpi_agent::AgentMessage::ToolResult(r) => Some(r.as_ref().clone()),
             _ => None,
         })
         .collect();

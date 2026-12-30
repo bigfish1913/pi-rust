@@ -101,7 +101,7 @@ struct State {
 pub struct ToolProgram {
     context: Arc<AgentContext>,
     assistant: Arc<AssistantMessage>,
-    config: AgentLoopConfig,
+    config: std::sync::Arc<AgentLoopConfig>,
     ancestors: Vec<String>,
     identity: NestedParent,
     child_scope: Option<Arc<crate::tool_execution_scope::ToolExecutionScope>>,
@@ -128,7 +128,7 @@ impl ToolProgram {
         assistant: &Arc<AssistantMessage>,
         call: &ToolCall,
         selected: &dyn crate::AgentTool,
-        config: &AgentLoopConfig,
+        config: &std::sync::Arc<AgentLoopConfig>,
         signal: CancellationToken,
         on_update: Arc<dyn Fn(crate::ToolResultPartial) + Send + Sync>,
         emit: &Arc<dyn AgentEmitter>,
@@ -171,7 +171,7 @@ impl ToolProgram {
         Arc::new(Self {
             context: context.clone(),
             assistant: assistant.clone(),
-            config: config.clone(),
+            config: std::sync::Arc::clone(config),
             ancestors,
             identity,
             child_scope: crate::tool_execution_scope::current_scope(),
@@ -492,8 +492,8 @@ impl ToolProgram {
                                 namespace: None,
                                 recorded: None,
                             };
-                            let mut config = this.config.clone();
-                            config.signal = signal.clone();
+                            let mut config = std::sync::Arc::new(this.config.as_ref().clone());
+                            std::sync::Arc::get_mut(&mut config).expect("freshly allocated").signal = signal.clone();
                             let emit: Arc<dyn AgentEmitter> = Arc::new(ProgressEmitter {
                                 program: Arc::downgrade(&this),
                                 request_id: request_id.clone(),

@@ -36,7 +36,7 @@ fn assistant() -> AssistantMessage {
     message
 }
 fn result(call: &str, name: &str) -> AgentMessage {
-    AgentMessage::ToolResult(Box::new(ToolResultMessage {
+    AgentMessage::ToolResult(std::sync::Arc::new(ToolResultMessage {
         role: ToolResultRole,
         tool_call_id: call.into(),
         tool_name: name.into(),
@@ -81,7 +81,7 @@ async fn start(session: &Session) {
         session,
         "assistant",
         "main",
-        AgentMessage::Assistant(Box::new(assistant())),
+        AgentMessage::Assistant(std::sync::Arc::new(assistant())),
     )
     .await;
     session
@@ -122,7 +122,7 @@ async fn runtime_requires_the_reserved_result_not_a_reused_provider_call_id() {
                     &session,
                     "older-assistant",
                     "main",
-                    AgentMessage::Assistant(Box::new(assistant())),
+                    AgentMessage::Assistant(std::sync::Arc::new(assistant())),
                 )
                 .await;
                 append(
@@ -154,7 +154,7 @@ async fn runtime_requires_the_reserved_result_not_a_reused_provider_call_id() {
                         &session,
                         "newer-assistant",
                         "main",
-                        AgentMessage::Assistant(Box::new(assistant())),
+                        AgentMessage::Assistant(std::sync::Arc::new(assistant())),
                     )
                     .await;
                     append(
@@ -418,7 +418,7 @@ fn provider_context_rejects_wrong_names_on_fast_and_repair_paths() {
     let mut observed = Vec::new();
     for has_correct_result in [false, true] {
         let mut messages = vec![
-            AgentMessage::Assistant(Box::new(assistant())),
+            AgentMessage::Assistant(std::sync::Arc::new(assistant())),
             result("reused-call", "external"),
         ];
         if has_correct_result {

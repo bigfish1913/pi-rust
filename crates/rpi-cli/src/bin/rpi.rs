@@ -10,6 +10,29 @@
 
 use std::process::ExitCode;
 
+// Global mimalloc allocator: thread-local heaps avoid glibc arena contention and
+// retain far less freed memory across long-lived multi-session hosts.
+// `no_thp` avoids 2 MiB transparent-hugepage mapping residency on idle heaps.
+#[cfg(unix)]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+// Configure mimalloc for immediate purging/decommit of free pages so idle
+// resident memory stays at the physical boundary (especially in multi-session
+// shared Host daemons and lightweight CLI/TUI processes).
+#[cfg(unix)]
+fn configure_mimalloc_low_residency() {
+    unsafe extern "C" {
+        fn mi_option_set(option: core::ffi::c_int, value: core::ffi::c_long);
+    }
+    // Enum indices from libmimalloc-sys 0.1.49 (mimalloc v3) `mi_option_e`:
+    //   mi_option_purge_delay = 15, mi_option_page_full_retain = 36.
+    unsafe {
+        mi_option_set(15, 0);
+        mi_option_set(36, 1);
+    }
+}
+
 /// Windows debug 构建下主线程的栈大小。
 ///
 /// Windows 给主线程的默认栈只有 1MB，而 debug 构建下的启动路径
@@ -43,6 +66,10 @@ fn main() -> ExitCode {
 
 /// 创建多线程 tokio runtime 并驱动整个 CLI，返回进程退出码。
 fn run() -> ExitCode {
+    #[cfg(unix)]
+    configure_mimalloc_low_residency();
+    #[cfg(unix)]
+    configure_mimalloc_low_residency();
     // Read and consume this process's opt-in before starting any runtime
     // threads. Tool and extension subprocesses must not inherit it.
     const CANCEL_ON_EOF_ENV: &str = "RPI_RPC_CANCEL_ON_EOF";
@@ -101,3 +128,4 @@ fn run() -> ExitCode {
     }
     ExitCode::from(code as u8)
 }
+

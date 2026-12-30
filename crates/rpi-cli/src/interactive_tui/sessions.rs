@@ -576,7 +576,7 @@ fn next_history_message_id() -> u64 {
 pub(super) async fn previous_assistant_for_history_page(
     tree: &dyn rpi_harness::session::types::SessionTree,
     page: &rpi_harness::session::types::BranchEntryPage,
-) -> Option<Box<rpi_ai::types::AssistantMessage>> {
+) -> Option<std::sync::Arc<rpi_ai::types::AssistantMessage>> {
     use rpi_harness::session::types::{BranchBounds, EntryOrder, EntryQuery};
 
     if !page.has_more_before {
@@ -1123,7 +1123,7 @@ mod tests {
                     parent_id: None,
                     timestamp: 1,
                 },
-                message: AgentMessage::Assistant(Box::new(assistant)),
+                message: AgentMessage::Assistant(std::sync::Arc::new(assistant)),
                 terminate: None,
             }),
             Entry::Message(MessageEntry {
@@ -1134,7 +1134,7 @@ mod tests {
                     parent_id: Some("e1".into()),
                     timestamp: 2,
                 },
-                message: AgentMessage::ToolResult(Box::new(ToolResultMessage {
+                message: AgentMessage::ToolResult(std::sync::Arc::new(ToolResultMessage {
                     role: ToolResultRole,
                     tool_call_id: "call-read".into(),
                     tool_name: "read".into(),
@@ -1155,7 +1155,7 @@ mod tests {
                     parent_id: Some("e2".into()),
                     timestamp: 3,
                 },
-                message: AgentMessage::ToolResult(Box::new(ToolResultMessage {
+                message: AgentMessage::ToolResult(std::sync::Arc::new(ToolResultMessage {
                     role: ToolResultRole,
                     tool_call_id: "call-bash".into(),
                     tool_name: "bash".into(),

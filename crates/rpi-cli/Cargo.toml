@@ -74,6 +74,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [target.'cfg(unix)'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"] }
 # `nix::sys::signal::raise` for the Ctrl+Z suspend (`app.suspend`).
 nix = { version = "0.29", features = ["process", "signal", "user"] }
 

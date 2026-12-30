@@ -235,12 +235,12 @@ mod tests {
             user_msg("hi", 1),
             Entry::Message(MessageEntry {
                 base: base(2),
-                message: AgentMessage::Assistant(Box::new(assistant)),
+                message: AgentMessage::Assistant(std::sync::Arc::new(assistant)),
                 terminate: None,
             }),
             Entry::Message(MessageEntry {
                 base: base(3),
-                message: AgentMessage::ToolResult(Box::new(rpi_ai::types::ToolResultMessage {
+                message: AgentMessage::ToolResult(std::sync::Arc::new(rpi_ai::types::ToolResultMessage {
                     role: rpi_ai::types::ToolResultRole,
                     tool_call_id: "c1".into(),
                     tool_name: "read".into(),

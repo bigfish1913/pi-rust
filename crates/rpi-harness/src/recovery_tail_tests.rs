@@ -42,7 +42,7 @@ fn custom() -> ProvisionedKind {
 }
 fn tool_result() -> ProvisionedKind {
     ProvisionedKind::Message {
-        message: AgentMessage::ToolResult(Box::new(rpi_ai::types::ToolResultMessage {
+        message: AgentMessage::ToolResult(std::sync::Arc::new(rpi_ai::types::ToolResultMessage {
             role: rpi_ai::types::ToolResultRole,
             tool_call_id: "call".into(),
             tool_name: "effect".into(),
@@ -111,7 +111,7 @@ async fn tail_pages_match_full_scan_across_custom_results_and_metadata_barriers(
         &session,
         "assistant",
         ProvisionedKind::Message {
-            message: AgentMessage::Assistant(Box::new(assistant())),
+            message: AgentMessage::Assistant(std::sync::Arc::new(assistant())),
             terminate: None,
         },
     )
@@ -175,7 +175,7 @@ async fn user_tip_crosses_pages_but_does_not_skip_an_assistant_or_context_marker
         &session,
         "answer",
         ProvisionedKind::Message {
-            message: AgentMessage::Assistant(Box::new(assistant())),
+            message: AgentMessage::Assistant(std::sync::Arc::new(assistant())),
             terminate: None,
         },
     )
@@ -259,7 +259,7 @@ async fn cold_recovery_rereads_selected_payloads_and_propagates_corruption_and_s
         &source,
         "assistant",
         ProvisionedKind::Message {
-            message: AgentMessage::Assistant(Box::new(assistant())),
+            message: AgentMessage::Assistant(std::sync::Arc::new(assistant())),
             terminate: None,
         },
     )
@@ -424,7 +424,7 @@ async fn batch_ranges_preserve_anchor_membership_boundaries_and_reused_call_ids(
             &session,
             id,
             ProvisionedKind::Message {
-                message: AgentMessage::Assistant(Box::new(partial.clone())),
+                message: AgentMessage::Assistant(std::sync::Arc::new(partial.clone())),
                 terminate: None,
             },
         )

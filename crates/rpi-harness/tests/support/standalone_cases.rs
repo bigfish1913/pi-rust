@@ -10,7 +10,7 @@ async fn imported_inspection_does_not_pair_a_result_across_a_later_turn_boundary
             "read",
             serde_json::json!({}),
         ));
-        h.append_message(AgentMessage::Assistant(Box::new(assistant)))
+        h.append_message(AgentMessage::Assistant(std::sync::Arc::new(assistant)))
             .await
             .unwrap();
         if user_boundary {
@@ -18,14 +18,14 @@ async fn imported_inspection_does_not_pair_a_result_across_a_later_turn_boundary
                 .await
                 .unwrap();
         } else {
-            h.append_message(AgentMessage::Assistant(Box::new(faux_assistant_message(
+            h.append_message(AgentMessage::Assistant(std::sync::Arc::new(faux_assistant_message(
                 "a later assistant turn",
                 StopReason::Stop,
             ))))
             .await
             .unwrap();
         }
-        h.append_message(AgentMessage::ToolResult(Box::new(ToolResultMessage {
+        h.append_message(AgentMessage::ToolResult(std::sync::Arc::new(ToolResultMessage {
             role: ToolResultRole,
             tool_call_id: "imported-id".into(),
             tool_name: "read".into(),
@@ -58,7 +58,7 @@ async fn inspection_uses_checkpoint_result_identity_and_the_current_branch() {
         serde_json::json!({}),
     ));
     let call = h
-        .append_message(AgentMessage::Assistant(Box::new(assistant)))
+        .append_message(AgentMessage::Assistant(std::sync::Arc::new(assistant)))
         .await
         .unwrap();
     h.session()
@@ -81,7 +81,7 @@ async fn inspection_uses_checkpoint_result_identity_and_the_current_branch() {
         .await
         .unwrap();
     let result = |name: &str| {
-        AgentMessage::ToolResult(Box::new(ToolResultMessage {
+        AgentMessage::ToolResult(std::sync::Arc::new(ToolResultMessage {
             role: ToolResultRole,
             tool_call_id: "checkpoint-call".into(),
             tool_name: name.into(),
@@ -436,10 +436,10 @@ async fn tool_inspection_does_not_reuse_a_prior_calls_result() {
         message
             .content
             .push(Content::tool_call("same-id", "read", serde_json::json!({})));
-        AgentMessage::Assistant(Box::new(message))
+        AgentMessage::Assistant(std::sync::Arc::new(message))
     };
     h.append_message(assistant()).await.unwrap();
-    h.append_message(AgentMessage::ToolResult(Box::new(ToolResultMessage {
+    h.append_message(AgentMessage::ToolResult(std::sync::Arc::new(ToolResultMessage {
         role: ToolResultRole,
         tool_call_id: "same-id".into(),
         tool_name: "read".into(),

@@ -1,4 +1,5 @@
 //! Single-owner bounded stdout writer for the native RPC transport.
+#[cfg(test)]
 use std::io::Write;
 use tokio_util::sync::CancellationToken;
 
@@ -9,6 +10,7 @@ pub(crate) struct RpcWriter {
     mode: crate::args::RpcMessageUpdates,
 }
 
+#[cfg(test)]
 pub(crate) fn start_rpc_writer<W: Write + Send + 'static>(
     mut output: W,
     mode: crate::args::RpcMessageUpdates,
@@ -24,16 +26,31 @@ pub(crate) fn start_rpc_writer<W: Write + Send + 'static>(
     let task = tokio::task::spawn_blocking(move || {
         let result = (|| {
             loop {
-                let line = runtime.block_on(async {
+                let first = runtime.block_on(async {
                     tokio::select! {
                         biased;
                         _ = failure_signal.cancelled() => None,
                         line = rx.recv() => line,
                     }
                 });
-                let Some(line) = line else { break };
-                // An OS write already in progress cannot be hard-preempted.
-                output.write_all(&line)?;
+                let Some(first) = first else { break };
+                // Coalesce queued frames into one write+flush burst. Streamed
+                // deltas and batched responses otherwise pay a syscall pair per
+                // frame on the blocking writer thread.
+                output.write_all(&first)?;
+                let mut batch_bytes = first.len();
+                for _ in 1..64 {
+                    if batch_bytes >= 256 * 1024 || failure_signal.is_cancelled() {
+                        break;
+                    }
+                    match rx.try_recv() {
+                        Ok(next) => {
+                            batch_bytes += next.len();
+                            output.write_all(&next)?;
+                        }
+                        Err(_) => break,
+                    }
+                }
                 output.flush()?;
             }
             if failure_signal.is_cancelled() {
@@ -61,8 +78,73 @@ pub(crate) fn start_rpc_writer<W: Write + Send + 'static>(
     )
 }
 
+
+/// Non-blocking async transport writer: runs as a Tokio task on the runtime
+/// instead of pinning a `spawn_blocking` OS thread for the session lifetime.
+/// This lets a shared Host hold hundreds of socket sessions on only a handful
+/// of worker threads.
+pub(crate) fn start_async_rpc_writer<W>(
+    mut output: W,
+    mode: crate::args::RpcMessageUpdates,
+) -> (
+    RpcWriter,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+    CancellationToken,
+)
+where
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio::io::AsyncWriteExt;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(128);
+    let failed = CancellationToken::new();
+    let failure_signal = failed.clone();
+    let task = tokio::spawn(async move {
+        let result: std::io::Result<()> = async {
+            loop {
+                let first = tokio::select! {
+                    biased;
+                    _ = failure_signal.cancelled() => None,
+                    line = rx.recv() => line,
+                };
+                let Some(first) = first else { break };
+                output.write_all(&first).await?;
+                // Coalesce queued frames into a single flush burst.
+                let mut batch_bytes = first.len();
+                for _ in 1..64 {
+                    if batch_bytes >= 256 * 1024 || failure_signal.is_cancelled() {
+                        break;
+                    }
+                    match rx.try_recv() {
+                        Ok(next) => {
+                            batch_bytes += next.len();
+                            output.write_all(&next).await?;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                output.flush().await?;
+            }
+            output.flush().await
+        }
+        .await;
+        if result.is_err() {
+            failure_signal.cancel();
+        }
+        result
+    });
+    (
+        RpcWriter {
+            sender: tx,
+            failed: failed.clone(),
+            mode,
+        },
+        task,
+        failed,
+    )
+}
+
 fn encode_line(value: &serde_json::Value) -> Vec<u8> {
-    let mut line = value.to_string().into_bytes();
+    let mut line = serde_json::to_vec(value).unwrap_or_else(|_| b"null".to_vec());
     line.push(b'\n');
     line
 }

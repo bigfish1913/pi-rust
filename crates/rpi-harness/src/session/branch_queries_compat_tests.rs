@@ -131,7 +131,7 @@ async fn default_tree_overview_uses_fixed_leaf_and_bounded_batches() {
     message.stop_reason = rpi_ai::types::StopReason::Stop;
     message.usage.input = 8;
     tree.session
-        .append_message(rpi_agent::message::AgentMessage::Assistant(Box::new(
+        .append_message(rpi_agent::message::AgentMessage::Assistant(std::sync::Arc::new(
             message,
         )))
         .await
