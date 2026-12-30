@@ -14,6 +14,7 @@ keywords = ["agent", "llm", "ai", "terminal", "tui"]
 categories = ["command-line-interface", "api-bindings"]
 
 [dependencies]
+libc = "0.2"
 crossterm = { version = "0.27", features = ["events", "bracketed-paste"] }
 unicode-width = "0.1"
 unicode-segmentation = "1"

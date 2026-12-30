@@ -2349,6 +2349,7 @@ dependencies = [
  "base64",
  "crossterm",
  "ignore",
+ "libc",
  "pulldown-cmark",
  "regex",
  "serde_json",

@@ -248,7 +248,12 @@ impl ProcessTerminal {
 
     /// Update terminal size.
     fn update_size(&self) {
-        if let Ok(size) = cterm::size() {
+        if let Some(size) = direct_term_size() {
+            if let Ok(mut info) = self.info.lock() {
+                info.columns = size.0 as usize;
+                info.rows = size.1 as usize;
+            }
+        } else if let Ok(size) = cterm::size() {
             if let Ok(mut info) = self.info.lock() {
                 info.columns = size.0 as usize;
                 info.rows = size.1 as usize;
@@ -458,6 +463,12 @@ impl Terminal for ProcessTerminal {
     }
 
     fn window_size(&self) -> Option<crossterm::terminal::WindowSize> {
+        #[cfg(unix)]
+        {
+            if let Some(win) = direct_window_size() {
+                return Some(win);
+            }
+        }
         cterm::window_size().ok()
     }
 
@@ -651,6 +662,67 @@ fn normalize_legacy_iterm_arrow(
         key.modifiers.insert(KeyModifiers::ALT);
     }
     key
+}
+
+#[cfg(unix)]
+#[repr(C)]
+#[derive(Default)]
+struct DirectWinsize {
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16,
+    ws_ypixel: u16,
+}
+
+#[cfg(unix)]
+fn direct_window_size() -> Option<crossterm::terminal::WindowSize> {
+    extern "C" {
+        // libc's `ioctl(int, unsigned long, ...)` takes an unsigned long request.
+        fn ioctl(fd: i32, request: libc::c_ulong, ...) -> i32;
+    }
+    // TIOCGWINSZ = _IOR('T', 19, struct winsize) on BSD/macOS (0x40087468);
+    // Linux uses asm-generic/ioctls.h (0x5413 on generic Linux ABIs).
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const TIOCGWINSZ: libc::c_ulong = 0x40087468;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    const TIOCGWINSZ: libc::c_ulong = 0x5413;
+    let mut size = DirectWinsize::default();
+    for fd in [1, 2, 0] {
+        // SAFETY: ioctl(TIOCGWINSZ) writes a `winsize` struct into a valid stack buffer.
+        let rc = unsafe { ioctl(fd, TIOCGWINSZ, &mut size as *mut DirectWinsize) };
+        if rc == 0 && (size.ws_row > 0 || size.ws_col > 0) {
+            return Some(crossterm::terminal::WindowSize {
+                columns: size.ws_col,
+                rows: size.ws_row,
+                width: size.ws_xpixel,
+                height: size.ws_ypixel,
+            });
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn direct_window_size() -> Option<crossterm::terminal::WindowSize> {
+    None
+}
+
+fn direct_term_size() -> Option<(u16, u16)> {
+    direct_window_size().map(|w| (w.columns, w.rows))
 }
 
 /// SSH sessions deliver a remote user's keys; a physical-keyboard check on this
