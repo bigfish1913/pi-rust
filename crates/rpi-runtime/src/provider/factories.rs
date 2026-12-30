@@ -667,6 +667,50 @@ mod tests {
         assert_eq!(calls.lock().unwrap().len(), 2);
     }
 
+    #[test]
+    fn only_three_protocols_are_builtin_and_custom_protocols_require_registration() {
+        let mut factories = RuntimeFactories::default();
+        assert_eq!(
+            factories
+                .protocols
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "anthropic-messages",
+                "openai-completions",
+                "openai-responses"
+            ]
+        );
+        let api = Api::Other("example-protocol".into());
+        let resolve = |factories: &RuntimeFactories, id: &str| {
+            factories.configure(
+                id,
+                &api,
+                vec![Model::new(
+                    "chat",
+                    "Chat",
+                    api.clone(),
+                    id,
+                    "https://example.invalid",
+                )],
+                RequestAuth::None,
+                &crate::RuntimeSettings::default(),
+                &BTreeMap::<String, String>::new(),
+            )
+        };
+        assert!(matches!(
+            resolve(&factories, "recording"),
+            Err(ResolveError::UnsupportedApi { .. })
+        ));
+        factories.register(Arc::new(RecordingProvider(Calls::default())), api.clone());
+        assert!(resolve(&factories, "recording").is_ok());
+        assert!(matches!(
+            resolve(&factories, "other"),
+            Err(ResolveError::UnsupportedApi { .. })
+        ));
+    }
+
     #[tokio::test]
     async fn extension_factory_only_handles_its_registered_wire_api() {
         let extension_calls = Calls::default();
