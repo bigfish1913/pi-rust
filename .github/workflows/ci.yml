@@ -29,6 +29,11 @@ on:
 permissions:
   contents: read
 
+# Superseded PR heads cannot merge. Leave push, release and manual runs independent.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   scope:
     name: Classify CI scope
@@ -36,6 +41,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       mode: ${{ steps.files.outputs.mode || 'full' }}
+      preflight: ${{ steps.stage.outputs.preflight || 'false' }}
     steps:
       - uses: actions/checkout@v4
         if: github.event_name == 'pull_request'
@@ -72,8 +78,8 @@ jobs:
                   if change not in (b'A', b'M', b'D') or {before, after} - {b'100644', b'000000'}:
                       return False
                   if not re.fullmatch(
-                          rb'(?:README(?:\.zh-CN)?|AGENTS(?:\.en)?|CONTRIBUTING|CODE_OF_CONDUCT|'
-                          rb'ROADMAP|SECURITY|RPI_SELF_REVIEW|docs/(?:[\w.-]+/)*[\w.-]+)\.md', path):
+                          rb'(?:README(?:\.zh-CN)?|AGENTS(?:\.en)?|CONTRIBUTING(?:\.zh-CN)?|CODE_OF_CONDUCT|'
+                          rb'ROADMAP|SECURITY(?:\.zh-CN)?|RPI_SELF_REVIEW|docs/(?:[\w.-]+/)*[\w.-]+)\.md', path):
                       return False
                   # Embedded documentation affects the executable. ToolProgram docs
                   # also have their own native protocol qualification workflow.
@@ -85,6 +91,25 @@ jobs:
           print(f'Validation scope: {mode}')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               print(f'mode={mode}', file=output)
+
+      - name: Select PR validation stage
+        id: stage
+        if: github.event_name == 'pull_request' && github.base_ref == 'main' && steps.files.outputs.mode == 'full'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # An unavailable comparison falls back to full coverage. A stale or
+          # draft head cannot satisfy the final protected gate with a short run.
+          relation=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA?per_page=1" \
+            --jq .status || echo unknown)
+          if [[ "$DRAFT" == true || "$relation" == diverged ]]; then
+            echo 'preflight=true' >> "$GITHUB_OUTPUT"
+          fi
 
   # Draft Release PRs defer CI until prepared. The dedicated merge App validates
   # the two upstream automation branches when enabled. Every main push runs CI.
@@ -317,6 +342,7 @@ jobs:
           python3 -B scripts/test_channel_drift.py
           python3 -B scripts/test_workflow_infrastructure.py
           python3 -B scripts/test_ci_transient_recovery.py
+          python3 -B scripts/test_pr_merge_queue.py
 
       - name: Test the linked-issue check
         run: python3 -B scripts/test_pr_issue_link.py
@@ -355,9 +381,9 @@ jobs:
 
   platform-startup:
     name: Platform startup (${{ matrix.target }})
-    needs: scope
+    needs: [scope, check, msrv]
     if: >-
-      ${{ needs.scope.outputs.mode != 'docs' && !(github.event_name == 'pull_request' &&
+      ${{ needs.scope.outputs.mode != 'docs' && needs.scope.outputs.preflight != 'true' && !(github.event_name == 'pull_request' &&
       github.repository == 'bigfish1913/pi-rust' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -458,9 +484,9 @@ jobs:
 
   resources:
     name: Offline resource regression
-    needs: scope
+    needs: [scope, check, msrv]
     if: >-
-      ${{ needs.scope.outputs.mode != 'docs' && !(github.event_name == 'pull_request' &&
+      ${{ needs.scope.outputs.mode != 'docs' && needs.scope.outputs.preflight != 'true' && !(github.event_name == 'pull_request' &&
       github.repository == 'bigfish1913/pi-rust' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -619,9 +645,9 @@ jobs:
 
   extension-compatibility:
     name: Official extension compatibility (${{ matrix.os }})
-    needs: scope
+    needs: [scope, check, msrv]
     if: >-
-      ${{ needs.scope.outputs.mode != 'docs' && !(github.event_name == 'pull_request' &&
+      ${{ needs.scope.outputs.mode != 'docs' && needs.scope.outputs.preflight != 'true' && !(github.event_name == 'pull_request' &&
       github.repository == 'bigfish1913/pi-rust' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -854,12 +880,13 @@ jobs:
           include-hidden-files: true
 
   release-validation:
-    name: Release PR validation
+    # Only complete or validated documentation runs can provide the required name.
+    name: Release PR validation${{ needs.scope.outputs.preflight == 'true' && ' (preflight)' || '' }}
     if: always()
     needs: [scope, msrv, check, test, resources, platform-startup, windows-installer, extension-compatibility]
     runs-on: ubuntu-latest
     env:
-      CI_SCOPE: ${{ needs.scope.outputs.mode }}
+      CI_SCOPE: ${{ needs.scope.outputs.preflight == 'true' && 'preflight' || needs.scope.outputs.mode }}
       SCOPE_RESULT: ${{ needs.scope.result }}
     steps:
       # This is a required check for ordinary PRs too. A failed resource or
@@ -883,6 +910,10 @@ jobs:
           case "$CI_SCOPE" in
             full) expected=success ;;
             docs) test "$GITHUB_EVENT_NAME" = pull_request; expected=skipped ;;
+            preflight)
+              test "$GITHUB_EVENT_NAME" = pull_request
+              echo 'Preflight only. Mark ready and sync main for the required Release PR validation.'
+              expected=skipped ;;
             *) exit 1 ;;
           esac
           test "${{ needs.resources.result }}" = "$expected"
