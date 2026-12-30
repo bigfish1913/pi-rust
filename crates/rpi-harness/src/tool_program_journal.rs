@@ -808,7 +808,7 @@ mod tests {
     ) {
         let session = memory("journal");
         let assistant = session
-            .append_message(rpi_agent::AgentMessage::Assistant(Box::new(
+            .append_message(rpi_agent::AgentMessage::Assistant(std::sync::Arc::new(
                 rpi_ai::types::AssistantMessage::empty(
                     rpi_ai::types::Api::OpenaiResponses,
                     "test",

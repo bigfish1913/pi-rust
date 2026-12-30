@@ -118,7 +118,7 @@ async fn reopen_case(
                 ProvisionedEntry {
                     id: "assistant".into(),
                     kind: ProvisionedKind::Message {
-                        message: AgentMessage::Assistant(Box::new(assistant)),
+                        message: AgentMessage::Assistant(std::sync::Arc::new(assistant)),
                         terminate: None,
                     },
                 },
@@ -273,7 +273,7 @@ async fn reopen_case(
         if let Entry::Message(m) = entry {
             if let AgentMessage::ToolResult(r) = &mut m.message {
                 if r.details == Some(Value::Null) {
-                    r.details = None;
+                    std::sync::Arc::make_mut(r).details = None;
                 }
             }
         }

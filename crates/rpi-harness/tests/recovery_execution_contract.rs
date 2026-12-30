@@ -40,7 +40,7 @@ fn assistant(calls: usize) -> AssistantMessage {
     assistant
 }
 fn result(index: usize) -> AgentMessage {
-    AgentMessage::ToolResult(Box::new(ToolResultMessage {
+    AgentMessage::ToolResult(std::sync::Arc::new(ToolResultMessage {
         role: ToolResultRole,
         tool_call_id: format!("call-{index}"),
         tool_name: "effect".into(),
@@ -84,7 +84,7 @@ async fn setup_interrupted(session: &Session, calls: usize, replay: Option<ToolR
     append(
         session,
         "assistant",
-        AgentMessage::Assistant(Box::new(assistant(calls))),
+        AgentMessage::Assistant(std::sync::Arc::new(assistant(calls))),
     )
     .await;
     if let Some(replay) = replay {

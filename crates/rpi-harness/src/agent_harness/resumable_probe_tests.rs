@@ -261,7 +261,7 @@ fn user(text: &str) -> ProvisionedKind {
 }
 fn assistant() -> ProvisionedKind {
     ProvisionedKind::Message {
-        message: AgentMessage::Assistant(Box::new(AssistantMessage::empty(
+        message: AgentMessage::Assistant(std::sync::Arc::new(AssistantMessage::empty(
             rpi_ai::Api::Faux,
             "probe",
             "m",
@@ -272,7 +272,7 @@ fn assistant() -> ProvisionedKind {
 }
 fn tool(terminate: Option<bool>) -> ProvisionedKind {
     ProvisionedKind::Message {
-        message: AgentMessage::ToolResult(Box::new(rpi_ai::types::ToolResultMessage {
+        message: AgentMessage::ToolResult(std::sync::Arc::new(rpi_ai::types::ToolResultMessage {
             role: rpi_ai::types::ToolResultRole,
             tool_call_id: "call".into(),
             tool_name: "probe".into(),

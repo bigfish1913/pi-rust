@@ -227,7 +227,7 @@ async fn loads_real_cdylib_and_drives_echo_tool() {
 
     let snapshot = session.snapshot_arc().expect("snapshot present");
     let emitter = ExtensionEmitter::new(snapshot, session.keepalive());
-    let am = AgentMessage::Assistant(Box::new(AssistantMessage {
+    let am = AgentMessage::Assistant(std::sync::Arc::new(AssistantMessage {
         role: rpi_ai::types::AssistantRole,
         content: vec![Content::text("smoke")],
         api: rpi_ai::types::Api::AnthropicMessages,

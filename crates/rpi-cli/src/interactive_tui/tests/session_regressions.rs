@@ -590,7 +590,7 @@ fn recorded_assistant_turn(
     );
     a.stop_reason = rpi_ai::StopReason::Stop;
     a.usage = usage;
-    AgentMessage::Assistant(Box::new(a))
+    AgentMessage::Assistant(std::sync::Arc::new(a))
 }
 
 /// Switching back to a session must put the lane on THAT session's model: the
@@ -1345,7 +1345,7 @@ async fn footer_reconcile_rebuilds_totals_after_a_dropped_message_end() {
     lane.append_message(user_message_with_images("first", vec![]))
         .await
         .unwrap();
-    lane.append_message(AgentMessage::Assistant(Box::new(assistant_with_usage(
+    lane.append_message(AgentMessage::Assistant(std::sync::Arc::new(assistant_with_usage(
         1_000, 200, 500, 100, 0.010,
     ))))
     .await
@@ -1353,7 +1353,7 @@ async fn footer_reconcile_rebuilds_totals_after_a_dropped_message_end() {
     lane.append_message(user_message_with_images("second", vec![]))
         .await
         .unwrap();
-    lane.append_message(AgentMessage::Assistant(Box::new(assistant_with_usage(
+    lane.append_message(AgentMessage::Assistant(std::sync::Arc::new(assistant_with_usage(
         2_000, 300, 6_000, 0, 0.020,
     ))))
     .await
@@ -1398,12 +1398,12 @@ async fn footer_reconcile_rebuilds_totals_after_a_dropped_message_end() {
 async fn footer_reconcile_is_idempotent_on_top_of_the_live_totals() {
     let harness = AgentHarness::create(Default::default()).await.unwrap();
     let lane: Arc<dyn AgentLane> = harness.lane("main");
-    lane.append_message(AgentMessage::Assistant(Box::new(assistant_with_usage(
+    lane.append_message(AgentMessage::Assistant(std::sync::Arc::new(assistant_with_usage(
         1_000, 200, 500, 100, 0.010,
     ))))
     .await
     .unwrap();
-    lane.append_message(AgentMessage::Assistant(Box::new(assistant_with_usage(
+    lane.append_message(AgentMessage::Assistant(std::sync::Arc::new(assistant_with_usage(
         2_000, 300, 6_000, 0, 0.020,
     ))))
     .await
@@ -1441,14 +1441,14 @@ async fn review_distinct_turn_with_same_timestamp_and_usage_is_not_dropped() {
     let lane: Arc<dyn AgentLane> = harness.lane("main");
     let mut first = assistant_with_usage(1000, 200, 500, 0, 0.01);
     first.content = vec![rpi_ai::types::Content::text("first response")];
-    lane.append_message(AgentMessage::Assistant(Box::new(first)))
+    lane.append_message(AgentMessage::Assistant(std::sync::Arc::new(first)))
         .await
         .unwrap();
     let state = test_tui_state();
     reconcile_footer_from_lane(&lane, &state).await;
     let mut second = assistant_with_usage(1000, 200, 500, 0, 0.01);
     second.content = vec![rpi_ai::types::Content::text("different response")];
-    lane.append_message(AgentMessage::Assistant(Box::new(second.clone())))
+    lane.append_message(AgentMessage::Assistant(std::sync::Arc::new(second.clone())))
         .await
         .unwrap();
     let tui = Arc::new(TuiAltScreen::new(
@@ -1459,7 +1459,7 @@ async fn review_distinct_turn_with_same_timestamp_and_usage_is_not_dropped() {
     handle_agent_event(
         AgentEvent::MessageEnd {
             message_id: None,
-            message: AgentMessage::Assistant(Box::new(second)),
+            message: AgentMessage::Assistant(std::sync::Arc::new(second)),
         },
         &tui,
         &state,
@@ -1487,7 +1487,7 @@ async fn review_distinct_turn_with_same_timestamp_and_usage_is_not_dropped() {
 async fn review_reconcile_at_agent_end_is_not_recounted_by_a_later_identical_event() {
     let harness = AgentHarness::create(Default::default()).await.unwrap();
     let lane: Arc<dyn AgentLane> = harness.lane("main");
-    let message = AgentMessage::Assistant(Box::new(assistant_with_usage(1_000, 200, 500, 0, 0.01)));
+    let message = AgentMessage::Assistant(std::sync::Arc::new(assistant_with_usage(1_000, 200, 500, 0, 0.01)));
     lane.append_message(message.clone()).await.unwrap();
     let state = test_tui_state();
     let tui = Arc::new(TuiAltScreen::new(
@@ -1518,7 +1518,7 @@ async fn review_reconcile_at_agent_end_is_not_recounted_by_a_later_identical_eve
     // rebuild already counted. The old identity ledger would have suppressed
     // this; the barrier makes it a plain, correct accumulation.
     let next_run =
-        AgentMessage::Assistant(Box::new(assistant_with_usage(1_000, 200, 500, 0, 0.01)));
+        AgentMessage::Assistant(std::sync::Arc::new(assistant_with_usage(1_000, 200, 500, 0, 0.01)));
     lane.append_message(next_run.clone()).await.unwrap();
     handle_agent_event(
         AgentEvent::MessageEnd {
@@ -1549,7 +1549,7 @@ async fn review_reconcile_at_agent_end_is_not_recounted_by_a_later_identical_eve
 async fn review_pending_message_end_after_reconcile_does_not_double_usage() {
     let harness = AgentHarness::create(Default::default()).await.unwrap();
     let lane: Arc<dyn AgentLane> = harness.lane("main");
-    let message = AgentMessage::Assistant(Box::new(assistant_with_usage(1_000, 200, 500, 0, 0.01)));
+    let message = AgentMessage::Assistant(std::sync::Arc::new(assistant_with_usage(1_000, 200, 500, 0, 0.01)));
     lane.append_message(message.clone()).await.unwrap();
     let state = test_tui_state();
     let tui = Arc::new(TuiAltScreen::new(
@@ -1596,7 +1596,7 @@ async fn review_unpersisted_message_after_reconcile_still_counts_once() {
     let harness = AgentHarness::create(Default::default()).await.unwrap();
     let lane: Arc<dyn AgentLane> = harness.lane("main");
     // Persisted turn: reconciliation sees it.
-    lane.append_message(AgentMessage::Assistant(Box::new(assistant_with_usage(
+    lane.append_message(AgentMessage::Assistant(std::sync::Arc::new(assistant_with_usage(
         1_000, 200, 500, 0, 0.010,
     ))))
     .await
@@ -1615,7 +1615,7 @@ async fn review_unpersisted_message_after_reconcile_still_counts_once() {
 
     // A later turn that never made it into storage: same shape, different usage.
     let unpersisted =
-        AgentMessage::Assistant(Box::new(assistant_with_usage(4_000, 300, 0, 0, 0.040)));
+        AgentMessage::Assistant(std::sync::Arc::new(assistant_with_usage(4_000, 300, 0, 0, 0.040)));
     handle_agent_event(
         AgentEvent::MessageEnd {
             message_id: None,
@@ -1707,12 +1707,12 @@ async fn a_sessions_name_reaches_footer_line_one() {
 async fn a_dropped_message_end_leaves_the_footer_frozen_without_reconciliation() {
     let harness = AgentHarness::create(Default::default()).await.unwrap();
     let lane: Arc<dyn AgentLane> = harness.lane("main");
-    lane.append_message(AgentMessage::Assistant(Box::new(assistant_with_usage(
+    lane.append_message(AgentMessage::Assistant(std::sync::Arc::new(assistant_with_usage(
         1_000, 200, 500, 100, 0.010,
     ))))
     .await
     .unwrap();
-    lane.append_message(AgentMessage::Assistant(Box::new(assistant_with_usage(
+    lane.append_message(AgentMessage::Assistant(std::sync::Arc::new(assistant_with_usage(
         2_000, 300, 6_000, 0, 0.020,
     ))))
     .await

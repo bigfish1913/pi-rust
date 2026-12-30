@@ -149,7 +149,7 @@ async fn tool(h: &AgentHarness, run: &str, index: usize, replay: ToolReplay) {
         "write",
         json!({"secret":"private arguments"}),
     ));
-    append(h, &assistant, AgentMessage::Assistant(Box::new(msg))).await;
+    append(h, &assistant, AgentMessage::Assistant(std::sync::Arc::new(msg))).await;
     h.session()
         .append_record(LaneRecord::ToolStarted(ToolStartedRecord {
             base: base(&format!("{run}-invocation-{index}")),
@@ -166,7 +166,7 @@ async fn tool(h: &AgentHarness, run: &str, index: usize, replay: ToolReplay) {
         .unwrap();
 }
 fn result(call: &str, name: &str, error: bool, text: &str) -> AgentMessage {
-    AgentMessage::ToolResult(Box::new(ToolResultMessage {
+    AgentMessage::ToolResult(std::sync::Arc::new(ToolResultMessage {
         role: ToolResultRole,
         tool_call_id: call.into(),
         tool_name: name.into(),
@@ -1593,7 +1593,7 @@ async fn future_source_leaf_on_current_branch_is_invalid_not_a_run_anchor() {
     append(
         &h,
         "assistant-anchor",
-        AgentMessage::Assistant(Box::new(faux_assistant_message("anchor", StopReason::Stop))),
+        AgentMessage::Assistant(std::sync::Arc::new(faux_assistant_message("anchor", StopReason::Stop))),
     )
     .await;
     finish_with_identity(
@@ -1626,7 +1626,7 @@ async fn terminal_references_must_preserve_assistant_final_and_leaf_order() {
         };
         for id in order {
             let message = if id == "assistant" {
-                AgentMessage::Assistant(Box::new(faux_assistant_message(
+                AgentMessage::Assistant(std::sync::Arc::new(faux_assistant_message(
                     "answer",
                     StopReason::Stop,
                 )))

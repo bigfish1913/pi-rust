@@ -514,7 +514,7 @@ mod tests {
             "edit",
             serde_json::json!({"path": "/c"}),
         ));
-        let msg = AgentMessage::Assistant(Box::new(a));
+        let msg = AgentMessage::Assistant(std::sync::Arc::new(a));
         let mut ops = create_file_ops();
         extract_file_ops_from_message(&msg, &mut ops);
         assert!(ops.read.contains("/a"));
@@ -547,7 +547,7 @@ mod tests {
     }
 
     fn retained_result(text: &str, additional_turns: u8) -> AgentMessage {
-        AgentMessage::ToolResult(Box::new(rpi_ai::types::ToolResultMessage {
+        AgentMessage::ToolResult(std::sync::Arc::new(rpi_ai::types::ToolResultMessage {
             role: rpi_ai::types::ToolResultRole,
             tool_call_id: "catalog-call".into(),
             tool_name: "catalog".into(),
@@ -568,7 +568,7 @@ mod tests {
             AssistantMessage::empty(rpi_ai::types::Api::Faux, "fixture", "fixture", 0);
         assistant.stop_reason = rpi_ai::types::StopReason::Stop;
         assistant.usage.input = input;
-        AgentMessage::Assistant(Box::new(assistant))
+        AgentMessage::Assistant(std::sync::Arc::new(assistant))
     }
 
     #[test]
@@ -641,7 +641,7 @@ mod tests {
         let body = "x".repeat(80_000);
         let mut forget = retained_result("forget", 0);
         if let AgentMessage::ToolResult(result) = &mut forget {
-            result.details = Some(serde_json::json!({"rpi.providerContext": {
+            std::sync::Arc::make_mut(result).details = Some(serde_json::json!({"rpi.providerContext": {
                 "action": "forget", "group": "catalog", "target": "fixture", "item": "schema"
             }}));
         }
@@ -678,7 +678,7 @@ mod tests {
         a.stop_reason = rpi_ai::types::StopReason::Stop;
         let msgs = vec![
             user("abcdefgh"),                     // 2
-            AgentMessage::Assistant(Box::new(a)), // usage 110, index 1
+            AgentMessage::Assistant(std::sync::Arc::new(a)), // usage 110, index 1
             user("abcdefghi"),                    // 3 trailing
         ];
         let est = estimate_context_tokens(&msgs);

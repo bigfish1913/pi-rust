@@ -420,7 +420,7 @@ mod tests {
         );
         a.content = vec![rpi_ai::types::Content::text(text)];
         a.stop_reason = rpi_ai::types::StopReason::Stop;
-        AgentMessage::Assistant(Box::new(a))
+        AgentMessage::Assistant(std::sync::Arc::new(a))
     }
 
     /// Build a message entry with a given id/parent (storage fields stamped
@@ -670,7 +670,7 @@ mod tests {
             msg_entry_p(
                 "deferred",
                 "new-model",
-                AgentMessage::Assistant(Box::new(deferred)),
+                AgentMessage::Assistant(std::sync::Arc::new(deferred)),
                 6,
             ),
             {
@@ -827,7 +827,7 @@ mod tests {
             msg_entry_p(
                 "deferred",
                 "user",
-                AgentMessage::Assistant(Box::new(deferred)),
+                AgentMessage::Assistant(std::sync::Arc::new(deferred)),
                 2,
             ),
             custom_entry("custom", "deferred", "note", "project me", 3),

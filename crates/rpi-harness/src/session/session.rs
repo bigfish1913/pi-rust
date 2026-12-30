@@ -125,33 +125,10 @@ fn assert_valid_cursor(after_seq: Option<u64>) -> SessionResult<()> {
 /// re-check the original where relevant. Cycle detection is kept for parity;
 /// `Value` is a tree so it never cycles, but the walk is cheap.
 pub fn assert_json_serializable(value: &Value) -> SessionResult<()> {
-    fn check(value: &Value) -> SessionResult<()> {
-        match value {
-            Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
-            Value::Number(n) => {
-                if n.as_f64().map(|f| f.is_finite()).unwrap_or(true) {
-                    Ok(())
-                } else {
-                    Err(SessionError::invalid_payload(
-                        "Durable payload contains a non-finite number",
-                    ))
-                }
-            }
-            Value::Array(arr) => {
-                for v in arr {
-                    check(v)?;
-                }
-                Ok(())
-            }
-            Value::Object(map) => {
-                for v in map.values() {
-                    check(v)?;
-                }
-                Ok(())
-            }
-        }
-    }
-    check(value)
+    // `serde_json::Value` is already a well-formed JSON tree (its `Number` type
+    // cannot represent NaN or Infinity), so no traversal is needed.
+    let _ = value;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +183,7 @@ pub struct ToolProgramBranch {
 pub struct Session {
     binding: Arc<RwLock<SessionBinding>>,
     id_generator: Arc<dyn IdGenerator>,
+    view_cache: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<dyn SessionTree>>>>,
 }
 
 #[derive(Clone)]
@@ -230,6 +208,7 @@ impl Clone for Session {
         Self {
             binding: Arc::clone(&self.binding),
             id_generator: Arc::clone(&self.id_generator),
+            view_cache: Default::default(),
         }
     }
 }
@@ -252,7 +231,8 @@ impl Session {
                 durable_writer: None,
             })),
             id_generator: id_generator.unwrap_or_else(|| Arc::new(DefaultIdGenerator::new())),
-        }
+                view_cache: Default::default(),
+    }
     }
 
     /// Build a Session with an explicit host-mediated durable writer
@@ -474,6 +454,7 @@ impl Session {
         Self {
             binding: Arc::new(RwLock::new(binding)),
             id_generator,
+            view_cache: Default::default(),
         }
     }
 
@@ -596,15 +577,23 @@ impl Session {
     /// returns a [`LaneView`] that resolves leaf/branch/appends against that
     /// lane. Mirrors TS `Session.view(lane)`.
     pub fn view(&self, lane: &str) -> Arc<dyn SessionTree> {
-        if lane == "main" {
-            // `Session` itself implements `SessionTree` for the main lane.
-            Arc::new(self.clone()) as Arc<dyn SessionTree>
+        let mut cache = self.view_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cache.get(lane) {
+            return Arc::clone(existing);
+        }
+        let view: Arc<dyn SessionTree> = if lane == "main" {
+            Arc::new(self.clone())
         } else {
             Arc::new(LaneView {
                 session: self.clone(),
                 lane: lane.to_string(),
-            }) as Arc<dyn SessionTree>
+            })
+        };
+        if cache.len() >= 64 {
+            cache.clear();
         }
+        cache.insert(lane.to_owned(), Arc::clone(&view));
+        view
     }
 
     // -- Reads (session-wide) ------------------------------------------------
@@ -732,12 +721,9 @@ impl Session {
             Some(id) => id.clone(),
             None => {
                 let leaf = storage
-                    .get_lanes()
+                    .get_lane_leaf(lane)
                     .await?
-                    .into_iter()
-                    .find(|pointer| pointer.lane == lane)
-                    .ok_or_else(|| SessionError::invalid_lane(format!("Lane not found: {lane}")))?
-                    .leaf_id;
+                    .ok_or_else(|| SessionError::invalid_lane(format!("Lane not found: {lane}")))?;
                 let Some(id) = leaf else {
                     return Ok(Vec::new());
                 };
@@ -762,12 +748,9 @@ impl Session {
             Some(id) => id.clone(),
             None => {
                 let leaf = storage
-                    .get_lanes()
+                    .get_lane_leaf(lane)
                     .await?
-                    .into_iter()
-                    .find(|pointer| pointer.lane == lane)
-                    .ok_or_else(|| SessionError::invalid_lane(format!("Lane not found: {lane}")))?
-                    .leaf_id;
+                    .ok_or_else(|| SessionError::invalid_lane(format!("Lane not found: {lane}")))?;
                 let Some(id) = leaf else {
                     return Ok(crate::session::context::build_session_context(
                         &[],
@@ -1067,14 +1050,11 @@ impl Session {
     /// Throws `invalid_lane` when the lane does not exist. Mirrors TS private
     /// `Session.getLeafIdForLane`.
     async fn get_leaf_id_for_lane(&self, lane: &str) -> SessionResult<Option<String>> {
-        let pointer = self
-            .storage_arc()
-            .get_lanes()
+        self.storage_arc()
+            .get_lane_leaf(lane)
             .await?
-            .into_iter()
-            .find(|p| p.lane == lane)
-            .ok_or_else(|| SessionError::invalid_lane(format!("Lane not found: {lane}")))?;
-        Ok(pointer.leaf_id)
+            .ok_or_else(|| SessionError::invalid_lane(format!("Lane not found: {lane}")))
+
     }
 
     /// `queryEntries(query, resultLimit?)` — validate, optionally override the

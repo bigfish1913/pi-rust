@@ -190,6 +190,43 @@ async fn run_inner() -> i32 {
         return crate::local_host::run_daemon_command(&argv[1..]).await;
     }
 
+    // Opt-in transparent shared-Host proxy for `rpi --mode rpc` launchers.
+    #[cfg(unix)]
+    if std::env::var_os("RPI_RPC_SHARED_HOST").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let parsed = crate::args::parse_args(&argv);
+        if parsed.mode == crate::args::Mode::Rpc
+            && parsed.host.is_none()
+            && !parsed.print
+            && parsed.errors.is_empty()
+        {
+            let unsupported = parsed.native_tui
+                || parsed.continue_session
+                || parsed.resume
+                || parsed.no_session
+                || parsed.name.is_some()
+                || parsed.thinking.is_some()
+                || parsed.system_prompt.is_some()
+                || !parsed.append_system_prompt.is_empty()
+                || !parsed.extension.is_empty()
+                || !parsed.skill.is_empty()
+                || !parsed.prompt_template.is_empty()
+                || parsed.tools.is_some()
+                || parsed.exclude_tools.is_some()
+                || parsed.no_tools
+                || parsed.no_extensions
+                || parsed.no_skills
+                || parsed.no_builtin_tools
+                || parsed.no_context_files
+                || parsed.no_prompt_templates
+                || parsed.offline
+                || parsed.api_key.is_some()
+                || parsed.base_url.is_some();
+            if !unsupported {
+                return crate::local_host::run_rpc_proxy(parsed).await;
+            }
+        }
+    }
+
     // ---- `rpi --connect <addr>` — pure remote client ----
     // Intercepted before any provider / harness / session / extension work so
     // the client holds no local agent resources at all: it only connects to a
