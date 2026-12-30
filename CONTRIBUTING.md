@@ -163,6 +163,11 @@ keep the type prefix and scope in the conventional form.
 
 ## Pull requests
 
+Before requesting review, follow the [PR submission and review rules](docs/maintaining/pull-requests/README.md).
+Review the final diff, run the full workspace checks above and verify actual usage.
+Record findings, resolutions and test evidence in the [PR template](.github/PULL_REQUEST_TEMPLATE.md).
+Keep the PR in Draft until you finish the author checks.
+
 1. **Open or find the issue first.** Every PR must reference an existing issue
    in this repository, for example `Closes #123`. The **Require linked issue**
    check (`.github/workflows/pr-issue-link.yml`) fails without one and re-runs
@@ -172,7 +177,7 @@ keep the type prefix and scope in the conventional form.
 3. Fill in the PR template with affected crates, applicable [charter](AGENTS.en.md)
    IDs, verification results and any gaps. You can link an existing task record.
 4. Make sure CI is green. `Cargo test` and both `Cargo check` jobs (Linux and
-   Windows) must pass without warnings.
+   Windows) must pass without warnings. `Release PR validation` must also pass.
 5. Expect review comments on API additions; the public surface of these crates
    is intended to be small and stable.
 
