@@ -723,7 +723,7 @@ Join us to ask questions, share ideas and try early builds.
 </table>
 
 <sub>The <a href=".github/workflows/readme-images.yml">README image refresh workflow</a>
-updates the WeChat image URL daily (UTC+8) to keep the cached image current.
+refreshes the WeChat image URL on Mondays (UTC+8), deferring scheduled refreshes while PRs are queued.
 Please open an issue if the group invitation expires.</sub>
 
 ## Star history
