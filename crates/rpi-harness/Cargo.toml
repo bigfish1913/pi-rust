@@ -18,7 +18,6 @@ categories = ["api-bindings", "asynchronous", "artificial-intelligence"]
 durable-sqlite = ["rpi-durable/sqlite"]
 
 [dependencies]
-rpi-telemetry = { workspace = true }
 rpi-ai = { workspace = true }
 rpi-agent = { workspace = true }
 rpi-tools = { workspace = true }
@@ -48,7 +47,6 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { workspace = true }
 async-trait = { workspace = true }
-rpi-telemetry = { workspace = true }
 rpi-ai = { workspace = true, features = ["providers"] }
 rpi-agent = { workspace = true }
 reqwest = { workspace = true }

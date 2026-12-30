@@ -22,7 +22,7 @@ name = "my-rpi-extension"
 crate-type = ["cdylib"]
 
 [dependencies]
-rpi-plugin-sdk = "0.3"
+rpi-plugin-sdk = "1.5"
 serde_json = "1"
 ```
 

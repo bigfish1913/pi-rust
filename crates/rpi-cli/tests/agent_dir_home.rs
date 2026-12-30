@@ -275,3 +275,56 @@ async fn builds_two_explicit_homes_in_one_process() {
         .iter()
         .any(|skill| skill.name == "skill-process"));
 }
+
+#[cfg(unix)]
+#[test]
+fn legacy_config_can_retry_before_resource_leases_create_the_agent_home() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".rpi");
+    let agent = root.join("agent");
+    let auth = root.join("auth.json");
+    let models = root.join("models.json");
+    let original = r#"{"openai":{"type":"api_key","key":"fixture-private-key"}}"#;
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(&auth, original).unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_rpi"))
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("TMPDIR", home.path())
+            .env("RPI_OFFLINE", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        for bytes in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains("fixture-private"));
+        }
+        output
+    };
+    let list = ["--no-extensions", "--no-approve", "--list-models"];
+    let failed = run(&list);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("migration incomplete"));
+    assert!(!agent.exists());
+    assert_eq!(std::fs::read_to_string(&auth).unwrap(), original);
+    std::fs::remove_dir(&models).unwrap();
+    let check = run(&["auth", "check", "--provider", "openai", "--json"]);
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let status: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(status["source"], "auth.json");
+    assert!(run(&list).status.success());
+    let migrated = agent.join("auth.json");
+    assert!(!auth.exists());
+    assert_eq!(std::fs::read_to_string(&migrated).unwrap(), original);
+    assert_eq!(
+        migrated.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}

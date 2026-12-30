@@ -40,11 +40,12 @@ rpi --mode json -p &quot;List the risks in this project&quot;
 <p>When several sources are present, rpi checks them in this order:</p>
 <ol>
 <li><code>--api-key</code></li>
-<li><code>~/.rpi/auth.json</code>, written by <code>rpi auth login</code></li>
+<li><code>~/.rpi/agent/auth.json</code>, written by <code>rpi auth login</code></li>
 <li>The provider's <code>apiKey</code> in <code>~/.rpi/agent/models.json</code></li>
 <li>Environment variables</li>
 </ol>
-<p>Anthropic providers accept <code>ANTHROPIC_API_KEY</code> or <code>ANTHROPIC_AUTH_TOKEN</code>. OpenAI-compatible providers use <code>OPENAI_API_KEY</code> unless a custom provider configuration supplies another value. Credential checks do not make a network request:</p>
+<p>When <code>RPI_CODING_AGENT_DIR</code> is unset and <code>~/.rpi/agent/</code> does not exist, normal startup and <code>rpi auth</code> migrate legacy <code>auth.json</code> and <code>models.json</code> files from <code>~/.rpi/</code> together with any <code>.setup_done</code> marker. Sources must be regular files. On failure the command stops. Check both directories, preserve the originals and correct the problem before retrying. Once published, the new directory remains in place even if cleanup fails. Retries leave existing directories alone.</p>
+<p>Built-in Anthropic checks <code>ANTHROPIC_AUTH_TOKEN</code> before <code>ANTHROPIC_API_KEY</code>. Built-in OpenAI uses <code>OPENAI_API_KEY</code>. Provider packages declare their own <code>apiKeyEnv</code>. Custom providers can reference a variable explicitly in <code>models.json</code>. Selecting an OpenAI-compatible protocol alone does not grant access to <code>OPENAI_API_KEY</code>. Credential checks do not make a network request.</p>
 <pre><code class="language-bash">rpi auth check
 rpi auth check --provider gateway --json
 rpi auth login
@@ -240,8 +241,8 @@ cargo check --workspace
 cargo test --workspace
 </code></pre>
 <p>The normal dependency publication order is:</p>
-<pre><code class="language-text">rpi-telemetry -&gt; rpi-ai -&gt; rpi-agent -&gt; rpi-tools -&gt; rpi-harness
-rpi-plugin-sdk -&gt; rpi-extensions -&gt; rpi-tui -&gt; rpi-cli
+<pre><code class="language-text">rpi-telemetry -&gt; rpi-ai -&gt; rpi-runtime -&gt; rpi-agent -&gt; rpi-plugin-sdk -&gt;
+rpi-extensions -&gt; rpi-tools -&gt; rpi-durable -&gt; rpi-harness -&gt; rpi-tui -&gt; rpi-cli
 </code></pre>
 <p>When a release changes user-visible behavior, update the release notes, README, website <code>data/docs.json</code>, and both language versions of this guide. The website is a static site; updating the Markdown source does not publish it automatically—run the repository's deployment task after building.</p>
 <h2 id="10-documentation-map">10. Documentation map</h2>
