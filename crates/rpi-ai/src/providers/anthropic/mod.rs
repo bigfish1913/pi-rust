@@ -487,7 +487,7 @@ async fn run_anthropic_stream(
 
     let http_started = diagnostics.enabled.then(Instant::now);
     let response_result = retry_provider_request(
-        || request.send(idle_timeout),
+        || request.send(idle_timeout, model.request_byte_limit()),
         opts.max_retries,
         opts.max_retry_delay,
         &opts.signal,

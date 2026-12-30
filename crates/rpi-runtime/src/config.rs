@@ -1,6 +1,8 @@
 //! Host-supplied configuration and provider-scoped credentials. No file access.
 use rpi_ai::{
-    Api, InputModality, Model, ModelCost, StreamingProtocolCompat, ThinkingLevel, ThinkingLevelMap,
+    model::{ModelInputLimits, ModelPromptCache, ModelType, SamplingParamsByThinkingLevel},
+    Api, ImageOutputModality, InputModality, Model, ModelCost, StreamingProtocolCompat,
+    ThinkingLevel, ThinkingLevelMap,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
@@ -146,6 +148,22 @@ pub struct ModelDefinition {
     /// to text-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Vec<String>>,
+    #[serde(default, rename = "type", skip_serializing_if = "is_chat")]
+    pub model_type: ModelType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Vec<ImageOutputModality>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_limits: Option<ModelInputLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<ModelPromptCache>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_params: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_params_by_thinking_level: Option<SamplingParamsByThinkingLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -299,6 +317,10 @@ pub fn provider_to_models(
     });
     let mut merged: Vec<Model> = Vec::with_capacity(cfg.models.len());
     for def in &cfg.models {
+        // Filter before resolving headers or overriding another model's chat route.
+        if def.model_type != ModelType::Chat {
+            continue;
+        }
         let base_url = def
             .base_url
             .clone()
@@ -324,7 +346,15 @@ pub fn provider_to_models(
             m.cost = cost.clone();
             m.cost_configured = true;
         }
+        m.model_type = def.model_type;
         m.input = parse_input_modalities(def.input.as_deref());
+        m.output = def.output.clone();
+        m.input_limits = def.input_limits.clone();
+        m.rank = def.rank;
+        m.label = def.label.clone();
+        m.prompt_cache = def.prompt_cache.clone();
+        m.sampling_params = def.sampling_params.clone();
+        m.sampling_params_by_thinking_level = def.sampling_params_by_thinking_level.clone();
         // Merge: model-level headers, then provider-level headers (provider wins
         // on conflict — it's the more specific-to-this-endpoint declaration).
         // Values are resolved via `resolve_headers` (`$ENV`/`!command` expansion,
@@ -378,8 +408,11 @@ pub fn provider_to_models(
     Some(merged)
 }
 
-/// Parse `["text","image"]`-style modality strings into [`InputModality`]s;
-/// unknown values drop to text-only. `None` ⇒ text (the [`Model::new`] default).
+fn is_chat(model_type: &ModelType) -> bool {
+    *model_type == ModelType::Chat
+}
+
+/// Parse input modalities. Unknown values fall back to text.
 fn parse_input_modalities(input: Option<&[String]>) -> Vec<InputModality> {
     match input {
         None => vec![InputModality::Text],
