@@ -1876,7 +1876,7 @@ fn build_params_internal(
         convert_messages(
             &transformed,
             cache_ref,
-            compat.empty_signature(),
+            compat.empty_signature_for(&model.provider),
             &deferred_names,
             &|name: &str| name.to_string(),
         )
@@ -1884,7 +1884,7 @@ fn build_params_internal(
         let (wire, canonical) = convert_messages_checked(
             &ctx.messages,
             cache_ref,
-            compat.empty_signature(),
+            compat.empty_signature_for(&model.provider),
             &|name: &str| name.to_string(),
             model,
         );
@@ -1895,7 +1895,7 @@ fn build_params_internal(
             convert_messages(
                 &transformed,
                 cache_ref,
-                compat.empty_signature(),
+                compat.empty_signature_for(&model.provider),
                 &BTreeSet::new(),
                 &|name: &str| name.to_string(),
             )
@@ -3020,6 +3020,85 @@ mod tests {
                     content: Some(ToolResultContent::Text(text)),
                     ..
                 } if text == "loaded")
+        ));
+    }
+
+    /// Assistant wire blocks after replaying one unsigned thinking block plus a
+    /// finished tool call, the shape a MiMo-like endpoint produces on turn one.
+    fn replay_unsigned_thinking(
+        provider: &str,
+        allow_empty_signature: Option<bool>,
+    ) -> Vec<AnthropicContentBlock> {
+        let mut compat = AnthropicMessagesCompat::default();
+        compat.allow_empty_signature = allow_empty_signature;
+        let mut model = model_with_compat(compat);
+        model.provider = provider.to_string();
+        let mut assistant =
+            AssistantMessage::empty(model.api.clone(), &model.provider, &model.id, 0);
+        assistant.content = vec![
+            Content::thinking("internal reasoning"),
+            Content::tool_call("call", "read", json!({"path": "a"})),
+        ];
+        assistant.stop_reason = StopReason::ToolUse;
+        let result = ToolResultMessage {
+            role: crate::types::ToolResultRole,
+            tool_call_id: "call".into(),
+            tool_name: "read".into(),
+            content: vec![Content::text("ok")],
+            details: None,
+            usage: None,
+            added_tool_names: vec![],
+            is_error: false,
+            timestamp: 0,
+        };
+        let ctx = crate::types::Context {
+            system_prompt: None,
+            messages: vec![
+                UserMessage::new("prompt", 0).into(),
+                Message::Assistant(Box::new(assistant)),
+                Message::ToolResult(Box::new(result)),
+            ],
+            tools: vec![sample_tool("read")],
+        };
+        let request = build_params(&model, &ctx, false, &SimpleStreamOptions::default()).request;
+        let message = request
+            .messages
+            .iter()
+            .find(|message| message.role == "assistant")
+            .expect("assistant message");
+        match message.content.clone() {
+            AnthropicMessageContent::Blocks(blocks) => blocks,
+            AnthropicMessageContent::Text(text) => panic!("unexpected text content: {text}"),
+        }
+    }
+
+    #[test]
+    fn third_party_providers_replay_unsigned_thinking_and_anthropic_degrades_it() {
+        let mimo = replay_unsigned_thinking("mimo", None);
+        assert!(
+            matches!(&mimo[0], AnthropicContentBlock::Thinking { thinking, signature }
+                if thinking == "internal reasoning" && signature.is_empty()),
+            "third-party unsigned thinking must replay with an empty signature: {mimo:?}"
+        );
+        assert!(matches!(&mimo[1], AnthropicContentBlock::ToolUse { name, .. } if name == "read"));
+
+        let anthropic = replay_unsigned_thinking("anthropic", None);
+        assert!(
+            matches!(&anthropic[0], AnthropicContentBlock::Text { text, .. }
+                if text == "internal reasoning"),
+            "first-party Anthropic rejects empty signatures: {anthropic:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_allow_empty_signature_overrides_either_default() {
+        let declined = replay_unsigned_thinking("mimo", Some(false));
+        assert!(matches!(&declined[0], AnthropicContentBlock::Text { .. }));
+
+        let forced = replay_unsigned_thinking("anthropic", Some(true));
+        assert!(matches!(
+            &forced[0],
+            AnthropicContentBlock::Thinking { signature, .. } if signature.is_empty()
         ));
     }
 

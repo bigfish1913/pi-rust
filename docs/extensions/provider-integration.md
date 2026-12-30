@@ -108,6 +108,10 @@ serde_json::json!({
   `openrouter`、`together`、`string-thinking`）及对应的请求改写和 `chatTemplateKwargs` /
   `chatTemplateArgs` 变量。`compat` 中的 mid-conversation 能力标志会保留并参与 schema
   校验，但不会让宿主支持尚未实现的会话中途工具/系统消息更新。
+- Anthropic 兼容端点的 `compat.allowEmptySignature` 按 provider 给出不同默认值：内置
+  `anthropic` 默认 `false`（真实 Anthropic 拒绝空签名 thinking，无签名块回放时降级为
+  文本）；其他 provider 默认 `true`，把无签名 thinking 以 `signature: ""` 回放（例如小米
+  MiMo 的 `/anthropic` 端点）。显式配置始终优先。
 - provider 声明与内置目录按 `(provider, api, model id)` 去重：声明项替换内置项，用户
   `models.json` 最后覆盖声明项。
 - `apiKeyEnv` 数组允许 1–32 个环境变量名。注册快照仅保存名称，`provider_env_names` 按声明顺序返回候选项。原有 `ProviderManifest` 和 `ProviderDeclaration` 的 `api_key_env` 仍为 `Option<String>`。CLI 构建目录时选用第一个非空值对应的名称，已存储凭据和用户配置仍优先。
@@ -117,6 +121,8 @@ serde_json::json!({
 ### Model metadata and session-scoped image calls
 
 Declarations and `models.json` preserve `inputLimits`, `rank`, `label`, `promptCache`, `samplingParams` and `samplingParamsByThinkingLevel`. The default type is `chat`. Image and classifier entries stay out of the chat catalog. A declaration replaces the matching built-in `(provider, api, model id)` and user chat configuration wins last. Explicit `thinkingFormat` metadata selects an OpenAI-compatible JSON shape. Catalogs, login and provider-specific policy remain in the provider package. Mid-conversation flags describe capabilities only.
+
+`compat.allowEmptySignature` defaults per provider: the built-in `anthropic` provider keeps `false` (real Anthropic rejects empty thinking signatures, so unsigned thinking replays as text), while other Anthropic-compatible providers keep `true` and replay unsigned thinking as `signature: ""` (Xiaomi MiMo's `/anthropic` endpoint, for example). An explicit value always wins. Only endpoints that emit unsigned thinking rely on this replay.
 
 `apiKeyEnv` accepts a single name or 1–32 ordered names. The registry keeps names only. `provider_env_names` exposes the list and the existing Rust fields remain `Option<String>`. The CLI selects the first nonblank environment value by name when building its catalog. Stored credentials and configured keys retain precedence.
 

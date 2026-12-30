@@ -2184,6 +2184,35 @@ mod tests {
     }
 
     #[test]
+    fn models_json_compat_reaches_the_model_for_anthropic_messages() {
+        let config: ModelsConfig = serde_json::from_str(
+            r#"{
+                "providers": {
+                    "mimo": {
+                        "api": "anthropic-messages",
+                        "baseUrl": "https://api.xiaomimimo.com/anthropic",
+                        "apiKey": "secret",
+                        "models": [{
+                            "id": "mimo-v2.6-pro",
+                            "reasoning": true,
+                            "compat": { "allowEmptySignature": true }
+                        }]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(model_compat_warnings(&config).is_empty());
+        let models = provider_to_models("mimo", &config.providers["mimo"]).unwrap();
+        match models[0].compat.as_ref().expect("compat must survive") {
+            StreamingProtocolCompat::AnthropicMessages(compat) => {
+                assert_eq!(compat.allow_empty_signature, Some(true));
+            }
+            other => panic!("expected AnthropicMessages compat, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn models_json_accepts_pi_deepseek_compat_and_warns_on_unknown_or_invalid_fields() {
         let mut config: ModelsConfig = serde_json::from_value(serde_json::json!({
             "providers": { "deepseek": {
