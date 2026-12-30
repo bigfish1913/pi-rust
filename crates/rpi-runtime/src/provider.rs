@@ -174,6 +174,7 @@ fn provider_http_client(
         )
     })
     .collect();
+    #[cfg(not(unix))]
     let builder = reqwest::Client::builder().no_proxy();
     // A redirect can leave the configured NO_PROXY hosts. Validate both proxy
     // routes independently of those hosts, unless every URL is explicitly
@@ -212,20 +213,72 @@ fn provider_http_client(
         rpi_ai::http::resolve_http_proxy_url_for_target(target, Some(&env))
             .map_err(|_| ResolveError::HttpConfiguration)?;
     }
-    let mut builder = builder.proxy(reqwest::Proxy::custom(move |url| {
-        rpi_ai::http::resolve_http_proxy_url_for_target(url.as_str(), Some(&env))
-            .ok()
-            .flatten()
-    }));
     let timeout = settings
         .http_idle_timeout_ms
         .unwrap_or(rpi_ai::http::DEFAULT_HTTP_IDLE_TIMEOUT_MS);
-    builder = builder.pool_idle_timeout(if timeout > 0 {
-        Some(std::time::Duration::from_millis(timeout as u64))
-    } else {
-        None
-    });
-    builder.build().map_err(|_| ResolveError::HttpConfiguration)
+    // Reuse one reqwest::Client per (proxy policy, pool idle timeout). Building a
+    // fresh client per session re-loads hundreds of CA trust anchors and builds
+    // a separate rustls config/session cache (~350+ KiB per session), which
+    // dominates per-session memory in a multi-session shared Host. Sharing the
+    // client also shares HTTP keep-alive / TLS connection pools.
+    #[cfg(unix)]
+    {
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        struct ClientKey {
+            env: Vec<(String, String)>,
+            timeout: u64,
+        }
+        static CLIENTS: std::sync::OnceLock<
+            std::sync::Mutex<Vec<(ClientKey, reqwest::Client)>>,
+        > = std::sync::OnceLock::new();
+        let mut env_entries: Vec<(String, String)> =
+            env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        env_entries.sort();
+        let key = ClientKey { env: env_entries, timeout: timeout as u64 };
+        let cache = CLIENTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some((_, client)) = guard.iter().find(|(k, _)| *k == key) {
+                return Ok(client.clone());
+            }
+        }
+        let builder = reqwest::Client::builder()
+            .no_proxy()
+            .proxy(reqwest::Proxy::custom({
+                let env = env.clone();
+                move |url| {
+                    rpi_ai::http::resolve_http_proxy_url_for_target(url.as_str(), Some(&env))
+                        .ok()
+                        .flatten()
+                }
+            }))
+            .pool_idle_timeout(if timeout > 0 {
+                Some(std::time::Duration::from_millis(timeout as u64))
+            } else {
+                None
+            });
+        let client = builder.build().map_err(|_| ResolveError::HttpConfiguration)?;
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= 32 {
+                guard.clear();
+            }
+            guard.push((key, client.clone()));
+        }
+        return Ok(client);
+    }
+    #[cfg(not(unix))]
+    {
+        let mut builder = builder.proxy(reqwest::Proxy::custom(move |url| {
+            rpi_ai::http::resolve_http_proxy_url_for_target(url.as_str(), Some(&env))
+                .ok()
+                .flatten()
+        }));
+        builder = builder.pool_idle_timeout(if timeout > 0 {
+            Some(std::time::Duration::from_millis(timeout as u64))
+        } else {
+            None
+        });
+        builder.build().map_err(|_| ResolveError::HttpConfiguration)
+    }
 }
 
 pub(crate) fn resolve_with_factories(
@@ -720,10 +773,8 @@ pub(crate) fn resolve_with_factories(
     }
     let mut snapshot_catalog: Vec<_> = full_catalog.iter().map(binding::descriptor).collect();
     snapshot_catalog.sort_by(|a, b| {
-        a.provider
-            .to_ascii_lowercase()
-            .cmp(&b.provider.to_ascii_lowercase())
-            .then_with(|| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()))
+        cmp_ascii_case_insensitive(&a.provider, &b.provider)
+            .then_with(|| cmp_ascii_case_insensitive(&a.id, &b.id))
     });
     // Explicit capabilities can promote even the default medium request to max.
     // Surface the fallback without changing what a provider declares it accepts.
@@ -863,10 +914,8 @@ pub(crate) fn execution_catalog_with_diagnostics(
     let warnings = config::model_compat_warnings(cfg);
     let mut catalog = build_catalog(cfg, manifests, values);
     catalog.sort_by(|a, b| {
-        a.provider
-            .to_ascii_lowercase()
-            .cmp(&b.provider.to_ascii_lowercase())
-            .then_with(|| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()))
+        cmp_ascii_case_insensitive(&a.provider, &b.provider)
+            .then_with(|| cmp_ascii_case_insensitive(&a.id, &b.id))
     });
     (catalog, warnings)
 }
@@ -1511,3 +1560,12 @@ fn pick_default_model(
 
 #[cfg(test)]
 mod tests;
+
+
+/// Allocation-free ASCII case-insensitive comparison matching
+/// `a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())`.
+fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|b| b.to_ascii_lowercase())
+        .cmp(b.bytes().map(|b| b.to_ascii_lowercase()))
+}
