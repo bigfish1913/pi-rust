@@ -9,7 +9,7 @@ fn append(state: &mut SessionState, id: &str, user: bool) {
         let mut msg = AssistantMessage::empty(Api::AnthropicMessages, "fixture", "fixture", 0);
         msg.content
             .push(Content::text("tool-heavy output ".repeat(100)));
-        AgentMessage::Assistant(Box::new(msg))
+        AgentMessage::Assistant(std::sync::Arc::new(msg))
     };
     let entry = Entry::Message(MessageEntry {
         base: EntryBase {

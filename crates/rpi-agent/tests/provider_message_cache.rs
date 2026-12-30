@@ -62,7 +62,7 @@ fn permissive_incremental(calls: Arc<AtomicUsize>) -> IncrementalConvertToLlm {
 }
 
 fn late_tool_result() -> AgentMessage {
-    AgentMessage::ToolResult(Box::new(ToolResultMessage {
+    AgentMessage::ToolResult(std::sync::Arc::new(ToolResultMessage {
         role: ToolResultRole,
         tool_call_id: "orphan-late-result".into(),
         tool_name: "echo".into(),

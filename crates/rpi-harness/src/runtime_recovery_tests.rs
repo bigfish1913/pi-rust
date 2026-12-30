@@ -301,7 +301,7 @@ fn user(text: &str) -> ProvisionedKind {
 }
 fn result(call: &str, name: &str) -> ProvisionedKind {
     ProvisionedKind::Message {
-        message: AgentMessage::ToolResult(Box::new(ToolResultMessage {
+        message: AgentMessage::ToolResult(std::sync::Arc::new(ToolResultMessage {
             role: ToolResultRole,
             tool_call_id: call.into(),
             tool_name: name.into(),

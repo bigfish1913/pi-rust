@@ -63,7 +63,7 @@ fn item(n: usize) -> ProvisionedEntry {
                 .content
                 .push(Content::text("unselected assistant text"));
             ProvisionedKind::Message {
-                message: rpi_agent::AgentMessage::Assistant(Box::new(assistant)),
+                message: rpi_agent::AgentMessage::Assistant(std::sync::Arc::new(assistant)),
                 terminate: None,
             }
         }

@@ -308,7 +308,7 @@ mod tests {
                 timestamp: 0,
                 parent_id: None,
             },
-            message: AgentMessage::Assistant(Box::new(AssistantMessage {
+            message: AgentMessage::Assistant(std::sync::Arc::new(AssistantMessage {
                 role: Default::default(),
                 content: vec![Content::Text(TextContent {
                     kind: TextContentType,

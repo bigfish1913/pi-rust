@@ -104,8 +104,8 @@ pub fn edit_input(message: &mut AgentMessage, replacement: &Value) -> bool {
 
 fn edit_content(message: &mut AgentMessage, replacement: &Value) {
     let content = match message {
-        AgentMessage::ToolResult(m) => &mut m.content,
-        AgentMessage::Assistant(m) => &mut m.content,
+        AgentMessage::ToolResult(m) => &mut std::sync::Arc::make_mut(m).content,
+        AgentMessage::Assistant(m) => &mut std::sync::Arc::make_mut(m).content,
         AgentMessage::Custom(m) => &mut m.content,
         AgentMessage::User(m) => match &mut m.content {
             rpi_ai::types::UserContent::Text(text) => {

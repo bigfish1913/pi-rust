@@ -126,7 +126,7 @@ async fn park(session: &Session, provider: &CountingFaux, open: bool) {
         data: None,
     });
     session
-        .append_message(AgentMessage::Assistant(Box::new(message)))
+        .append_message(AgentMessage::Assistant(std::sync::Arc::new(message)))
         .await
         .unwrap();
 }
