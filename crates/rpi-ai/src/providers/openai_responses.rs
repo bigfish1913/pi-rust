@@ -1315,7 +1315,7 @@ async fn run_stream(
     };
     drop(body);
     let response = retry_provider_request(
-        || request.send(idle_timeout),
+        || request.send(idle_timeout, model.request_byte_limit()),
         opts.max_retries,
         opts.max_retry_delay,
         &opts.signal,
@@ -1922,14 +1922,20 @@ fn build_request_with_summary(
     if let Some(s) = &ctx.system_prompt {
         body["instructions"] = Value::String(s.clone());
     }
+    let requested = opts.reasoning_level();
+    let level = super::request_reasoning_level(model, requested);
+    let supports_max_output_tokens = match model.compat.as_ref() {
+        Some(crate::model::StreamingProtocolCompat::OpenaiResponses(compat)) => {
+            compat.supports_max_output_tokens.unwrap_or(true)
+        }
+        _ => true,
+    };
     let max = opts.max_tokens.unwrap_or(model.max_tokens);
-    if max > 0 {
+    if max > 0 && supports_max_output_tokens {
         // OpenAI rejects Responses requests with max_output_tokens < 16.
         body["max_output_tokens"] = Value::from(max.max(16));
     }
     if model.reasoning {
-        let requested = opts.reasoning_level();
-        let level = super::request_reasoning_level(model, requested);
         if let Some(effort) = super::openai_reasoning_effort(model, level) {
             body["reasoning"] = json!({"effort": effort});
             if request_summary
@@ -1974,10 +1980,10 @@ fn build_request_with_summary(
             }
         }).collect());
     }
-    if let Some(params) = &model.sampling_params {
+    if let Some(params) = model.resolved_sampling_params(level) {
         if let Value::Object(map) = &mut body {
             for (k, v) in params {
-                map.insert(k.clone(), v.clone());
+                map.insert(k, v);
             }
         }
     }
@@ -2567,6 +2573,25 @@ mod tests {
         TextContentType, ToolResultMessage, ToolResultRole,
     };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn sampling_cannot_replace_host_request_fields() {
+        let mut model = model();
+        model.reasoning = true;
+        let options = SimpleStreamOptions {
+            reasoning: Some(ThinkingLevel::High),
+            ..Default::default()
+        };
+        let context = Context::default();
+        let original = build_request(&model, &context, &options);
+        model.sampling_params=Some(serde_json::from_value(json!({"temperature":0.4,"stream":false,"store":true,"tools":[],"instructions":"override"})).unwrap());
+        model.sampling_params_by_thinking_level=Some(BTreeMap::from([(ThinkingLevel::High,serde_json::from_value(json!({"temperature":4,"top_p":0.8,"model":"other","input":[1],"messages":[1],"max_tokens":50})).unwrap())]));
+        let mut actual = build_request(&model, &context, &options);
+        let fields = actual.as_object_mut().unwrap();
+        assert_eq!(fields.remove("temperature"), Some(json!(0.4)));
+        assert_eq!(fields.remove("top_p"), Some(json!(0.8)));
+        assert_eq!(actual, original);
+    }
 
     fn model() -> Model {
         Model::new(
