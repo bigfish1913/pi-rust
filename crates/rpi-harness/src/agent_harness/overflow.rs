@@ -30,7 +30,9 @@ impl AgentHarness {
         {
             path.pop();
         }
-        let Ok(Some(prep)) = prepare_compaction(&path, snap.compaction) else {
+        let Ok(Some(prep)) =
+            prepare_with_budget(&path, snap.compaction, snap.model.request_byte_limit())
+        else {
             return Ok(false);
         };
         if prep.messages_to_summarize.is_empty() && prep.turn_prefix_messages.is_empty() {

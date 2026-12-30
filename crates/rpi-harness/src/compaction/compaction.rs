@@ -263,7 +263,7 @@ pub fn prepare_compaction(
     )
 }
 
-fn prepare_with_budget(
+pub(crate) fn prepare_with_budget(
     path_entries: &[Entry],
     settings: CompactionSettings,
     max_bytes: usize,
@@ -947,7 +947,7 @@ pub async fn generate_summary_with_usage(
             SUMMARIZATION_PROMPT
         },
         opts.custom_instructions.as_deref(),
-        rpi_ai::request_budget::max_request_bytes(),
+        opts.model.request_byte_limit(),
     )?;
     let options = build_summary_options(opts, max_tokens)?;
 
@@ -1000,7 +1000,7 @@ pub async fn generate_turn_prefix_summary(
         None,
         TURN_PREFIX_SUMMARIZATION_PROMPT,
         None,
-        rpi_ai::request_budget::max_request_bytes(),
+        opts.model.request_byte_limit(),
     )?;
     let options = build_summary_options(opts, max_tokens)?;
 
@@ -1151,6 +1151,37 @@ mod tests {
         assert_eq!(options.request_timeout(), Duration::from_secs(30));
         assert_eq!(options.stream_idle_timeout(), None);
         assert_eq!(options.max_tokens, Some(42));
+    }
+
+    #[tokio::test]
+    async fn summary_respects_smaller_model_limit_before_dispatch() {
+        use rpi_ai::providers::faux::{FauxProvider, FauxScript};
+        let provider = FauxProvider::new(FauxScript::new().with_text("unexpected"));
+        let mut model = provider.default_model().clone();
+        model.input_limits = Some(rpi_ai::model::ModelInputLimits {
+            max_request_bytes: Some(128),
+            ..Default::default()
+        });
+        let opts = CompactionLlmOptions {
+            model,
+            provider,
+            api_key: None,
+            signal: CancellationToken::new(),
+            thinking_level: None,
+            retry: None,
+            custom_instructions: None,
+            stream_options: Default::default(),
+        };
+        for error in [
+            generate_summary_with_usage(&[], 512, None, &opts)
+                .await
+                .unwrap_err(),
+            generate_turn_prefix_summary(&[], 512, &opts)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(error.message.contains("byte budget too small"), "{error:?}");
+        }
     }
 
     #[tokio::test]

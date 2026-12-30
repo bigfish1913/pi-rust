@@ -707,6 +707,11 @@ impl ExtensionSession {
 
     /// Cancel plugin background work. Call outside host/session locks.
     pub fn begin_shutdown(&self) {
+        if let Some(snapshot) = self.snapshot() {
+            snapshot
+                .active_flag()
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         self.keepalive.begin_shutdown();
     }
 

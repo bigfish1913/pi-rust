@@ -876,19 +876,21 @@ fn apply_manifest_defaults(
     for manifest in manifests {
         // Give package ids their own configuration namespace. User configuration
         // overrides package defaults; no credentials are stored by declarations.
+        let first_chat = manifest
+            .models
+            .iter()
+            .find(|model| model.model_type == rpi_ai::model::ModelType::Chat);
         if !models_cfg.providers.contains_key(&manifest.id) {
-            let first = manifest.models.first();
             let config = serde_json::from_value(serde_json::json!({
-                "api": first.map(|model| model.api.as_str()),
+                "api": first_chat.map(|model| model.api.as_str()),
                 "models":[]
             }))
             .expect("provider config defaults");
             models_cfg.providers.insert(manifest.id.clone(), config);
         }
-        if let (Some(default), Some(config)) = (
-            manifest.models.first(),
-            models_cfg.providers.get_mut(&manifest.id),
-        ) {
+        if let (Some(default), Some(config)) =
+            (first_chat, models_cfg.providers.get_mut(&manifest.id))
+        {
             let api = config
                 .api
                 .get_or_insert_with(|| default.api.as_str().to_string());
@@ -898,7 +900,10 @@ fn apply_manifest_defaults(
                 let route = manifest
                     .models
                     .iter()
-                    .find(|model| model.api.as_str() == api)
+                    .find(|model| {
+                        model.model_type == rpi_ai::model::ModelType::Chat
+                            && model.api.as_str() == api
+                    })
                     .unwrap_or(default);
                 for model in &mut config.models {
                     model.base_url.get_or_insert_with(|| route.base_url.clone());
@@ -944,6 +949,9 @@ fn build_catalog(
     for manifest in manifests {
         let config = cfg.providers.get(&manifest.id);
         for mut model in manifest.models.clone() {
+            if model.model_type != rpi_ai::model::ModelType::Chat {
+                continue;
+            }
             if let Some(base) = config.and_then(|config| config.base_url.as_ref()) {
                 model.base_url = base.clone();
             }
@@ -953,7 +961,15 @@ fn build_catalog(
                     &crate::values::resolve_headers(headers, None, values),
                 );
             }
-            catalog.push(model);
+            if let Some(existing) = catalog.iter_mut().find(|candidate| {
+                candidate.api == model.api
+                    && candidate.provider == model.provider
+                    && candidate.id == model.id
+            }) {
+                *existing = model;
+            } else {
+                catalog.push(model);
+            }
         }
     }
     merge_user_catalog(&mut catalog, cfg, values);
