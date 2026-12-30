@@ -722,7 +722,7 @@ pub fn transform_messages(messages: &[Message], model: &Model) -> Vec<Message> {
             }
             Message::ToolResult(tr) => {
                 // Normalize toolCallId via the map built in the assistant pass.
-                let mut tr = *tr.clone();
+                let mut tr = tr.as_ref().clone();
                 if let Some(remapped) = tool_call_id_map.get(&tr.tool_call_id) {
                     if remapped != &tr.tool_call_id {
                         tr.tool_call_id = remapped.clone();
@@ -731,7 +731,7 @@ pub fn transform_messages(messages: &[Message], model: &Model) -> Vec<Message> {
                 if !supports_images {
                     tr.content = downgrade_tool_result_images(&tr.content);
                 }
-                transformed.push(Message::ToolResult(Box::new(tr)));
+                transformed.push(Message::ToolResult(std::sync::Arc::new(tr)));
             }
             Message::Assistant(a) => {
                 let a = a.as_ref();
@@ -795,7 +795,7 @@ pub fn transform_messages(messages: &[Message], model: &Model) -> Vec<Message> {
                 }
                 let mut new_msg = a.clone();
                 new_msg.content = new_content;
-                transformed.push(Message::Assistant(Box::new(new_msg)));
+                transformed.push(Message::Assistant(std::sync::Arc::new(new_msg)));
             }
         }
     }
@@ -815,7 +815,7 @@ pub fn transform_messages(messages: &[Message], model: &Model) -> Vec<Message> {
                          out: &mut Vec<Message>| {
         for tc in pending.drain(..) {
             if !existing.contains(&tc.id) {
-                out.push(Message::ToolResult(Box::new(ToolResultMessage {
+                out.push(Message::ToolResult(std::sync::Arc::new(ToolResultMessage {
                     role: crate::types::ToolResultRole,
                     tool_call_id: tc.id.clone(),
                     tool_name: tc.name.clone(),
@@ -2165,8 +2165,8 @@ mod tests {
         };
         let messages = vec![
             UserMessage::new("prompt", 0).into(),
-            Message::Assistant(Box::new(assistant)),
-            Message::ToolResult(Box::new(result)),
+            Message::Assistant(std::sync::Arc::new(assistant)),
+            Message::ToolResult(std::sync::Arc::new(result)),
         ];
         let borrowed = request_messages(&messages, &model);
         assert!(matches!(borrowed, std::borrow::Cow::Borrowed(_)));
@@ -2201,8 +2201,8 @@ mod tests {
         };
         let messages = vec![
             UserMessage::new("prompt", 0).into(),
-            Message::Assistant(Box::new(assistant)),
-            Message::ToolResult(Box::new(result)),
+            Message::Assistant(std::sync::Arc::new(assistant)),
+            Message::ToolResult(std::sync::Arc::new(result)),
         ];
         let expected_messages = request_messages(&messages, &model);
         let expected = convert_messages(
@@ -2236,7 +2236,7 @@ mod tests {
             Content::tool_call("two", "echo", json!({})),
         ];
         let result = |id: &str| {
-            Message::ToolResult(Box::new(ToolResultMessage {
+            Message::ToolResult(std::sync::Arc::new(ToolResultMessage {
                 role: crate::types::ToolResultRole,
                 tool_call_id: id.into(),
                 tool_name: "echo".into(),
@@ -2250,7 +2250,7 @@ mod tests {
         };
         let messages = vec![
             UserMessage::new("prompt", 0).into(),
-            Message::Assistant(Box::new(assistant)),
+            Message::Assistant(std::sync::Arc::new(assistant)),
             result("one"),
             result("two"),
         ];
@@ -2311,10 +2311,10 @@ mod tests {
                                     content: crate::types::UserContent::Blocks(vec![image.clone()]),
                                     timestamp: 0,
                                 }),
-                                Message::Assistant(Box::new(assistant)),
+                                Message::Assistant(std::sync::Arc::new(assistant)),
                             ];
                             if let Some(id) = result_id {
-                                messages.push(Message::ToolResult(Box::new(ToolResultMessage {
+                                messages.push(Message::ToolResult(std::sync::Arc::new(ToolResultMessage {
                                     role: crate::types::ToolResultRole,
                                     tool_call_id: id.into(),
                                     tool_name: "echo".into(),
@@ -2495,7 +2495,7 @@ mod tests {
             is_error: false,
             timestamp: 0,
         };
-        let messages = vec![Message::ToolResult(Box::new(tr))];
+        let messages = vec![Message::ToolResult(std::sync::Arc::new(tr))];
         let tools = vec![sample_tool("a"), sample_tool("b")];
         let placement = split_deferred_tools(&messages, &tools, true, &|n| n.to_string());
         assert_eq!(placement.immediate.len(), 1);
@@ -2737,7 +2737,7 @@ mod tests {
         a.stop_reason = StopReason::ToolUse;
         a.content = vec![Content::tool_call("t1", "search", json!({}))];
         // Same model so the tool call id isn't remapped.
-        let messages = vec![Message::Assistant(Box::new(a))];
+        let messages = vec![Message::Assistant(std::sync::Arc::new(a))];
         let out = transform_messages(&messages, &model);
         // Assistant + synthetic toolResult.
         assert_eq!(out.len(), 2);
@@ -2775,8 +2775,8 @@ mod tests {
         };
         let messages = vec![
             UserMessage::new("go", 0).into(),
-            Message::Assistant(Box::new(aborted)),
-            Message::ToolResult(Box::new(recovery)),
+            Message::Assistant(std::sync::Arc::new(aborted)),
+            Message::ToolResult(std::sync::Arc::new(recovery)),
             UserMessage::new("wait", 0).into(),
         ];
         let out = transform_messages(&messages, &model);
@@ -2799,8 +2799,8 @@ mod tests {
             messages: vec![
                 UserMessage::new("  prompt  ", 0).into(),
                 UserMessage::new("   ", 0).into(),
-                Message::Assistant(Box::new(assistant)),
-                Message::Assistant(Box::new(empty_assistant)),
+                Message::Assistant(std::sync::Arc::new(assistant)),
+                Message::Assistant(std::sync::Arc::new(empty_assistant)),
             ],
             tools: vec![sample_tool("search")],
         };
@@ -2896,7 +2896,7 @@ mod tests {
         let mut assistant =
             AssistantMessage::empty(model.api.clone(), &model.provider, &model.id, 0);
         assistant.content = vec![Content::thinking("reasoning")];
-        let ctx = crate::types::Context::new(vec![Message::Assistant(Box::new(assistant))]);
+        let ctx = crate::types::Context::new(vec![Message::Assistant(std::sync::Arc::new(assistant))]);
         let legacy = build_params(&model, &ctx, false, &SimpleStreamOptions::default());
         let prepared =
             build_params_prepared(&model, &ctx, false, &SimpleStreamOptions::default(), true);
@@ -2913,7 +2913,7 @@ mod tests {
         let model = model_with_compat(AnthropicMessagesCompat::default());
         let ctx = crate::types::Context {
             system_prompt: None,
-            messages: vec![Message::ToolResult(Box::new(ToolResultMessage {
+            messages: vec![Message::ToolResult(std::sync::Arc::new(ToolResultMessage {
                 role: crate::types::ToolResultRole,
                 tool_call_id: "call".into(),
                 tool_name: "loader".into(),

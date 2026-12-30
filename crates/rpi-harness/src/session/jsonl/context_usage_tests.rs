@@ -130,7 +130,7 @@ fn assistant(tokens: i64, reason: StopReason) -> AgentMessage {
     assistant
         .content
         .push(rpi_ai::types::Content::text("assistant body"));
-    AgentMessage::Assistant(Box::new(assistant))
+    AgentMessage::Assistant(std::sync::Arc::new(assistant))
 }
 fn summary(text: &str) -> Entry {
     Entry::BranchSummary(BranchSummaryEntry {
@@ -160,7 +160,7 @@ fn compaction(tail: Vec<AgentMessage>) -> Entry {
 }
 
 fn retained_catalog(bytes: usize, additional_turns: u8) -> AgentMessage {
-    AgentMessage::ToolResult(Box::new(rpi_ai::types::ToolResultMessage {
+    AgentMessage::ToolResult(std::sync::Arc::new(rpi_ai::types::ToolResultMessage {
         role: rpi_ai::types::ToolResultRole,
         tool_call_id: "catalog-call".into(),
         tool_name: "catalog".into(),
@@ -439,6 +439,7 @@ async fn context_usage_matches_canonical_usage_components_stop_reasons_and_negat
                 let mut f = Fixture::default();
                 let mut candidate = assistant(input, reason);
                 if let AgentMessage::Assistant(a) = &mut candidate {
+                    let a = std::sync::Arc::make_mut(a);
                     a.usage.cache_read = 5;
                     a.usage.cache_write = 2;
                     a.usage.output = 4;

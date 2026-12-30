@@ -87,7 +87,7 @@ fn apply(context: &mut Cow<'_, Context>, value: Value) -> Result<(), String> {
                     UserContent::Blocks(blocks) => unsigned(blocks, edit.block),
                     _ => None,
                 },
-                Some(Message::ToolResult(r)) if tool => unsigned(&mut r.content, edit.block),
+                Some(Message::ToolResult(r)) if tool => unsigned(&mut std::sync::Arc::make_mut(r).content, edit.block),
                 _ => None,
             }
             .ok_or("expected an unsigned text block of the selected role")?;

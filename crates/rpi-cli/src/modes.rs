@@ -32,7 +32,9 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::args::Args;
 use crate::rpc::protocol as rpc_protocol;
-use crate::rpc::writer::{start_rpc_writer, write_agent_event, write_line, RpcWriter};
+use crate::rpc::writer::{start_async_rpc_writer, write_agent_event, write_line, RpcWriter};
+#[cfg(test)]
+use crate::rpc::writer::start_rpc_writer;
 use crate::session_branch::{branch_entry_query, branch_snapshot};
 
 /// Extract the concatenated text content from an assistant message. Mirrors the
@@ -445,7 +447,7 @@ pub async fn rpc_with_durable_home(
             ..RpcLifetime::stdio(controller)
         },
         tokio::io::BufReader::new(tokio::io::stdin()),
-        std::io::stdout(),
+        tokio::io::stdout(),
     )
     .await
 }
@@ -458,10 +460,11 @@ pub(crate) async fn rpc_host_session<R, W>(
     context: &crate::session::ReloadContext,
     home: crate::config::AgentHome,
     lifetime: crate::local_host::SessionLifetime,
+    local_user_shell: bool,
     (input, output): (R, W),
 ) where
     R: tokio::io::AsyncBufRead + Unpin,
-    W: Write + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     if let Some(reason) = crate::session::dispatch_session_event_async(
         context,
@@ -492,7 +495,7 @@ pub(crate) async fn rpc_host_session<R, W>(
             cancel_on_eof: true,
             idle_timeout: lifetime.idle_timeout,
             controller_gone: lifetime.shutdown,
-            ..RpcLifetime::default()
+            local_user_shell,
         },
         input,
         output,
@@ -583,7 +586,7 @@ async fn rpc_with_io<R, W>(
 ) -> i32
 where
     R: tokio::io::AsyncBufRead + Unpin,
-    W: Write + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     rpc_with_io_and_lifecycle(
         harness,
@@ -615,7 +618,7 @@ async fn rpc_with_io_and_lifecycle<R, W>(
 ) -> i32
 where
     R: tokio::io::AsyncBufRead + Unpin,
-    W: Write + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     rpc_with_native_durable_io(
         harness,
@@ -751,7 +754,7 @@ async fn rpc_with_native_durable_io<R, W>(
 ) -> i32
 where
     R: tokio::io::AsyncBufRead + Unpin,
-    W: Write + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let RpcOptions {
         ui_dialog,
@@ -773,7 +776,7 @@ where
     let lane: Arc<dyn AgentLane> = harness.lane("main");
     // One blocking writer owns stdout. Producers only enqueue bounded messages,
     // so pipe backpressure never blocks a Tokio worker on IO or a std mutex.
-    let (stdout, writer_task, writer_failed) = start_rpc_writer(output, message_updates);
+    let (stdout, writer_task, writer_failed) = start_async_rpc_writer(output, message_updates);
     let writer_task = RetainedRpcTask::new(writer_task, writer_failed.clone());
     let pump_stop = tokio_util::sync::CancellationToken::new();
     let external_tools =
@@ -798,7 +801,7 @@ where
     // event is intentionally not a durable-state payload: consumers reread
     // the canonical branch and use this only as an invalidation signal.
     let reset_cache = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (commit_tx, mut commit_rx) = tokio::sync::broadcast::channel::<SessionEntryCommit>(256);
+    let (commit_tx, mut commit_rx) = tokio::sync::broadcast::channel::<SessionEntryCommit>(32);
     harness
         .session()
         .set_entry_commit_publisher(Some(commit_tx.clone()));
@@ -831,6 +834,10 @@ where
             }
         }
     }
+    // `agent_events` (the broadcast receiver from session build) has been
+    // drained and dropped; RPC streams use `execution_events` instead. Release
+    // the 256-slot broadcast ring buffer immediately when nothing else listens.
+    harness.release_idle_emitter_resources();
     let (execution_observer, mut execution_events) =
         rpi_harness::execution::ExecutionObserver::channel(256, writer_failed.clone());
     let execution_observation =
@@ -5967,6 +5974,18 @@ mod tests {
             Ok(())
         }
     }
+impl tokio::io::AsyncWrite for RpcOutput {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(std::io::Write::write(&mut *self, buf))
+    }
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(std::io::Write::flush(&mut *self))
+    }
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 
     impl RpcOutput {
         pub(super) fn messages(&self) -> Vec<serde_json::Value> {
@@ -7377,6 +7396,18 @@ mod tests {
             Ok(())
         }
     }
+impl tokio::io::AsyncWrite for BackpressuredOutput {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(std::io::Write::write(&mut *self, buf))
+    }
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(std::io::Write::flush(&mut *self))
+    }
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rpc_output_backpressure_is_bounded_and_keeps_workers_responsive() {
@@ -7511,6 +7542,18 @@ mod tests {
                 Ok(())
             }
         }
+impl tokio::io::AsyncWrite for BrokenOutput {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(std::io::Write::write(&mut *self, buf))
+    }
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(std::io::Write::flush(&mut *self))
+    }
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
         let harness = AgentHarness::create(Default::default()).await.unwrap();
         let (_client, input) = tokio::io::duplex(4096);
         let ui = rpi_extensions::UiDialogMailbox::new();

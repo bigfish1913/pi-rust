@@ -1643,7 +1643,7 @@ mod tree_preview_tests {
             a.content = text_blocks(&["very long assistant reply that must not appear"]);
             a
         };
-        let tool_result = rpi_agent::message::AgentMessage::ToolResult(Box::new(
+        let tool_result = rpi_agent::message::AgentMessage::ToolResult(std::sync::Arc::new(
             rpi_ai::types::ToolResultMessage {
                 role: rpi_ai::types::ToolResultRole,
                 tool_call_id: "tc1".to_string(),
@@ -1660,7 +1660,7 @@ mod tree_preview_tests {
             message_entry(
                 6,
                 "e6",
-                rpi_agent::message::AgentMessage::Assistant(Box::new(assistant)),
+                rpi_agent::message::AgentMessage::Assistant(std::sync::Arc::new(assistant)),
             ),
             message_entry(7, "e7", tool_result),
             Entry::ModelChange(rpi_harness::session::types::ModelChangeEntry {

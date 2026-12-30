@@ -238,7 +238,7 @@ async fn real_explicit_compaction_preserves_native_state_receipts_and_audit_in_m
                 .await
                 .unwrap();
             h.session()
-                .append_message(AgentMessage::Assistant(Box::new(faux_assistant_message(
+                .append_message(AgentMessage::Assistant(std::sync::Arc::new(faux_assistant_message(
                     "short synthetic reply",
                     StopReason::Stop,
                 ))))

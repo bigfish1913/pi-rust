@@ -132,8 +132,8 @@ async fn capture_request(content: Vec<Content>, vision: bool, deferred: bool) ->
         timestamp: 1,
     };
     let mut context = Context::new(vec![
-        Message::Assistant(Box::new(assistant)),
-        Message::ToolResult(Box::new(result)),
+        Message::Assistant(std::sync::Arc::new(assistant)),
+        Message::ToolResult(std::sync::Arc::new(result)),
     ]);
     context.tools = vec![tool("screenshot"), tool("inspect")];
     let options = SimpleStreamOptions {

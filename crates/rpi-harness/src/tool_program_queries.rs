@@ -959,7 +959,7 @@ mod tests {
             ProvisionedEntry {
                 id: "assistant".into(),
                 kind: ProvisionedKind::Message {
-                    message: AgentMessage::Assistant(Box::new(m)),
+                    message: AgentMessage::Assistant(std::sync::Arc::new(m)),
                     terminate: None,
                 },
             },

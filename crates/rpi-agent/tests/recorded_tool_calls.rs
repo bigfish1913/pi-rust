@@ -159,7 +159,7 @@ async fn run_turn_with(
     let results = new_messages
         .into_iter()
         .filter_map(|message| match message {
-            rpi_agent::AgentMessage::ToolResult(result) => Some(*result),
+            rpi_agent::AgentMessage::ToolResult(result) => Some(result.as_ref().clone()),
             _ => None,
         })
         .collect();
@@ -342,7 +342,7 @@ async fn an_explicit_retry_of_a_recorded_call_runs_once() {
     let results: Vec<_> = new_messages
         .into_iter()
         .filter_map(|message| match message {
-            rpi_agent::AgentMessage::ToolResult(result) => Some(*result),
+            rpi_agent::AgentMessage::ToolResult(result) => Some(result.as_ref().clone()),
             _ => None,
         })
         .collect();
