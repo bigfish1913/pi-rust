@@ -92,7 +92,7 @@ impl AnthropicMessagesCompat {
 ///
 /// - `openai-completions`: with `compat.requiresThinkingAsText` (text parts) or
 ///   `compat.requiresReasoningContent` (a separate reasoning_content field).
-/// - `openai-responses`: visible thinking is replayed as input content.
+/// - `openai-responses`: valid same-model reasoning items are replayed as input.
 /// - `anthropic-messages`: thinking blocks are echoed back with their signature.
 /// - everything else: reasoning is dropped, so the model cannot see it again.
 pub fn prior_reasoning_is_replayed(model: &Model) -> bool {

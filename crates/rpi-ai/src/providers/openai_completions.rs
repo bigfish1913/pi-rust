@@ -317,12 +317,15 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
                 last_was_tool_result = false;
             }
             Message::Assistant(message) => {
+                let same = super::is_same_model(message, model);
                 let assistant_content = if requires_thinking_as_text(model) {
                     let parts: Vec<Value> = message
                         .content
                         .iter()
                         .filter_map(|content| match content {
-                            Content::Thinking(thinking) if !thinking.thinking.is_empty() => {
+                            Content::Thinking(thinking)
+                                if same && !thinking.thinking.is_empty() =>
+                            {
                                 Some(json!({ "type": "text", "text": thinking.thinking }))
                             }
                             Content::Text(text) if !text.text.is_empty() => {
@@ -386,7 +389,7 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
                         .content
                         .iter()
                         .filter_map(|content| match content {
-                            Content::Thinking(thinking) => Some(thinking.thinking.as_str()),
+                            Content::Thinking(thinking) if same => Some(thinking.thinking.as_str()),
                             _ => None,
                         })
                         .collect();
@@ -1948,6 +1951,37 @@ mod tests {
         assert!(messages
             .iter()
             .all(|message| message["role"] != "assistant"));
+    }
+
+    #[test]
+    fn foreign_thinking_never_becomes_assistant_text_or_reasoning_content() {
+        let mut model = model();
+        let mut msg = AssistantMessage::empty(model.api.clone(), "another", &model.id, 1);
+        msg.content = vec![
+            Content::thinking("private"),
+            Content::text("answer"),
+            Content::tool_call("call", "read", json!({})),
+        ];
+        let context = Context::new(vec![msg.into()]);
+        for as_text in [false, true] {
+            model.compat = Some(StreamingProtocolCompat::OpenaiCompletions(
+                OpenaiCompletionsCompat {
+                    requires_thinking_as_text: Some(as_text),
+                    requires_reasoning_content: Some(true),
+                    ..Default::default()
+                },
+            ));
+            let body = build_request(&model, &context, &SimpleStreamOptions::default());
+            let reply = &body["messages"][0];
+            assert_eq!(reply["reasoning_content"], "");
+            assert_eq!(reply["tool_calls"][0]["id"], "call");
+            assert!(!body.to_string().contains("private"));
+            if as_text {
+                assert_eq!(reply["content"], json!([{"type":"text","text":"answer"}]));
+            } else {
+                assert_eq!(reply["content"], "answer");
+            }
+        }
     }
 
     #[test]

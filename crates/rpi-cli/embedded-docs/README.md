@@ -147,6 +147,12 @@ Use `--stream-idle-timeout 0` to disable the idle timer. You can also set
 takes precedence. `httpIdleTimeout` only expires unused pooled connections and
 does not control an active response.
 
+The host implements three HTTP protocols, `anthropic-messages`, `openai-completions`
+and `openai-responses`. Extensions register and implement other protocols.
+These three protocols replay prior reasoning only when the provider, API and model ID
+all match. After a switch the next request keeps visible replies and tool interactions
+and omits other models' thinking and reasoning signatures. The transcript is unchanged.
+
 For providers with `"api": "openai-completions"`, put compatibility flags in
 each model's `compat` object in `~/.rpi/agent/models.json`, for example:
 

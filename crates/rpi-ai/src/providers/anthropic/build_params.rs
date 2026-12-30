@@ -12,6 +12,7 @@
 
 use crate::model::{AnthropicMessagesCompat, Model, StreamingProtocolCompat};
 use crate::provider::SimpleStreamOptions;
+use crate::providers::is_same_model;
 use crate::strict_schema::make_strict_json_schema;
 use crate::types::{
     AssistantMessage, Content, ImageContent, InputModality, Message, ThinkingLevel, Tool,
@@ -547,12 +548,6 @@ pub fn normalize_tool_call_id(id: &str) -> String {
 // transformMessages — transform-messages.ts
 // ----------------------------------------------------------------------------
 
-/// Same-model predicate: an assistant message is "same model" when provider +
-/// api + id all match the request model. Mirrors the TS `isSameModel` check.
-fn is_same_model(msg: &AssistantMessage, model: &Model) -> bool {
-    msg.provider == model.provider && msg.api == model.api && msg.model == model.id
-}
-
 /// Common histories already satisfy the transform contract. Inspect them by
 /// reference and retain the full normalizer for migrations and interrupted runs.
 fn request_messages<'a>(messages: &'a [Message], model: &Model) -> std::borrow::Cow<'a, [Message]> {
@@ -740,31 +735,14 @@ pub fn transform_messages(messages: &[Message], model: &Model) -> Vec<Message> {
                 for block in &a.content {
                     match block {
                         Content::Thinking(t) => {
-                            if t.redacted {
-                                if same {
-                                    new_content.push(block.clone());
-                                }
-                                // cross-model: drop redacted thinking.
-                                continue;
-                            }
-                            let has_sig = t
-                                .thinking_signature
-                                .as_deref()
-                                .map(|s| !s.trim().is_empty())
-                                .unwrap_or(false);
-                            if t.thinking.trim().is_empty() && !has_sig {
-                                // empty thinking → drop.
-                                continue;
-                            }
-                            if same && has_sig {
+                            if same
+                                && (t.redacted
+                                    || !t.thinking.trim().is_empty()
+                                    || t.thinking_signature
+                                        .as_deref()
+                                        .is_some_and(|sig| !sig.trim().is_empty()))
+                            {
                                 new_content.push(block.clone());
-                            } else if same {
-                                // same model, no signature but non-empty thinking: keep as-is
-                                // (TS keeps the thinking block when isSameModel alone).
-                                new_content.push(block.clone());
-                            } else {
-                                // cross-model: convert to plain text (signature dropped).
-                                new_content.push(Content::text(t.thinking.clone()));
                             }
                         }
                         Content::Text(t) => {
@@ -2154,6 +2132,43 @@ mod tests {
         m.cost = ModelCost::default();
         m.compat = Some(StreamingProtocolCompat::AnthropicMessages(compat));
         m
+    }
+
+    #[test]
+    fn thinking_is_scoped_to_the_original_provider_api_and_model() {
+        let model = model_with_compat(AnthropicMessagesCompat {
+            allow_empty_signature: Some(true),
+            ..Default::default()
+        });
+        let mut assistant =
+            AssistantMessage::empty(model.api.clone(), &model.provider, &model.id, 0);
+        assistant.content = vec![Content::thinking("private"), Content::text("answer")];
+        let ctx = crate::types::Context::new(vec![assistant.into()]);
+        for mismatch in ["none", "provider", "api", "model"] {
+            let mut ctx = ctx.clone();
+            let Message::Assistant(msg) = &mut ctx.messages[0] else {
+                unreachable!()
+            };
+            match mismatch {
+                "provider" => msg.provider = "other".into(),
+                "api" => msg.api = Api::OpenaiCompletions,
+                "model" => msg.model = "other".into(),
+                _ => {}
+            }
+            let built = build_params(&model, &ctx, false, &SimpleStreamOptions::default());
+            let messages = serde_json::to_value(built.request.messages).unwrap();
+            let blocks = messages[0]["content"].as_array().unwrap();
+            assert_eq!(blocks.last().unwrap()["text"], "answer");
+            if mismatch == "none" {
+                assert_eq!(
+                    blocks[0],
+                    json!({"type":"thinking","thinking":"private","signature":""})
+                );
+            } else {
+                assert_eq!(blocks.len(), 1);
+                assert!(!messages.to_string().contains("private"));
+            }
+        }
     }
 
     #[test]

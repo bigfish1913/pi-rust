@@ -244,6 +244,9 @@ RPI_AGENT_DIAGNOSTICS=1 RPI_FRAME_DIAGNOSTICS=1 \
 `--stream-idle-timeout 0` 可关闭空闲计时器。也可在 `~/.rpi/agent/settings.json` 中设置 `"streamIdleTimeout": 300`（单位为秒），命令行参数优先。
 `httpIdleTimeout` 用于回收连接池内未使用的连接。
 
+宿主内置三种 HTTP 协议，分别为 `anthropic-messages`、`openai-completions` 和 `openai-responses`。其他协议由扩展注册和实现。
+这三种协议只会向提供方、协议和模型 ID 均相同的模型回传历史思考。切换其中任一项后，请求仍保留可见回复和工具交互，省略其他模型的思考内容和签名。会话记录保持原样。
+
 对于使用 `"api": "openai-completions"` 的提供方，在 `~/.rpi/agent/models.json` 中为每个模型设置 `compat` 对象，例如：
 
 ```json

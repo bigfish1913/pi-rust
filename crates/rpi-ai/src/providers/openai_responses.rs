@@ -1783,9 +1783,7 @@ fn build_request_with_summary(
                 // uses the reasoning item signature to validate a subsequent
                 // fc_* function-call item; dropping it can produce a 400 even
                 // when the call_id itself is correct.
-                let can_replay_reasoning = assistant.provider == model.provider
-                    && assistant.api == model.api
-                    && assistant.model == model.id;
+                let can_replay_reasoning = super::is_same_model(assistant, model);
                 let mut text_block_index = 0usize;
                 pending.clear();
                 for content in &assistant.content {
@@ -1803,18 +1801,6 @@ fn build_request_with_summary(
                                 {
                                     input.push(item);
                                 }
-                            } else if !thinking.redacted && !thinking.thinking.trim().is_empty() {
-                                // Reasoning signatures are model-bound. Preserve
-                                // readable thinking when switching models by
-                                // replaying it as an ordinary assistant message.
-                                let fallback_id = if text_block_index == 0 {
-                                    format!("msg_pi_{message_index}")
-                                } else {
-                                    format!("msg_pi_{message_index}_{text_block_index}")
-                                };
-                                text_block_index = text_block_index.saturating_add(1);
-                                input
-                                    .push(text_message_item_text(&thinking.thinking, &fallback_id));
                             }
                         }
                         Content::Text(text) => {
@@ -2017,20 +2003,6 @@ fn text_message_item(text: &crate::types::TextContent, fallback_id: &str) -> Val
         item["phase"] = Value::String(phase);
     }
     item
-}
-
-fn text_message_item_text(text: &str, id: &str) -> Value {
-    json!({
-        "type": "message",
-        "role": "assistant",
-        "content": [{
-            "type": "output_text",
-            "text": text,
-            "annotations": []
-        }],
-        "status": "completed",
-        "id": bounded_message_id(id),
-    })
 }
 
 /// Parse both the current `TextSignatureV1` JSON representation and the legacy
@@ -4034,23 +4006,30 @@ mod tests {
     }
 
     #[test]
-    fn visible_thinking_is_replayed_as_text_across_models() {
+    fn cross_model_history_preserves_only_the_visible_answer() {
         let mut assistant = AssistantMessage::empty(Api::OpenaiResponses, "openai", "gpt-old", 1);
-        assistant.content = vec![Content::Thinking(crate::types::ThinkingContent {
-            kind: Default::default(),
-            thinking: "visible reasoning".to_string(),
-            thinking_signature: Some(
-                json!({"type":"reasoning","id":"rs_old","encrypted_content":"opaque"}).to_string(),
-            ),
-            redacted: false,
-        })];
+        assistant.content = vec![
+            Content::Thinking(crate::types::ThinkingContent {
+                kind: Default::default(),
+                thinking: "visible reasoning".to_string(),
+                thinking_signature: Some(
+                    json!({"type":"reasoning","id":"rs_old","encrypted_content":"opaque"})
+                        .to_string(),
+                ),
+                redacted: false,
+            }),
+            Content::text("public answer"),
+        ];
         let body = build_request(
             &model(),
             &Context::new(vec![Message::Assistant(Box::new(assistant))]),
             &SimpleStreamOptions::default(),
         );
         assert_eq!(body["input"][0]["type"], "message");
-        assert_eq!(body["input"][0]["content"][0]["text"], "visible reasoning");
+        assert_eq!(body["input"].as_array().unwrap().len(), 1);
+        assert_eq!(body["input"][0]["content"][0]["text"], "public answer");
+        assert!(!body.to_string().contains("visible reasoning"));
+        assert!(!body.to_string().contains("rs_old"));
     }
 
     #[tokio::test]
