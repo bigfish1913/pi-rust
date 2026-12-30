@@ -166,7 +166,9 @@ stale indexes to look successful. An existing musl compiler avoids apt access,
 but must still link and run a static probe. Release setup stays inline because
 recovery checks out an old tag that cannot contain a newly added helper script.
 
-A hosted runner can also be cancelled before it executes its first step, especially while a macOS runner is being allocated. The required `Release PR validation` check continues to reject `cancelled` validation jobs; it never treats infrastructure cancellation as a passing test. The separate `CI transient recovery` workflow watches only trusted upstream `main` CI runs from `schedule`, `push`, or explicit dispatch. If the first attempt has no failed validation family and has at least one cancelled validation job, it requests one complete rerun of the same CI run. It reruns the whole run rather than only failed jobs because the release job was skipped behind the failed aggregate. The second attempt is not automatically retried, preventing loops; maintainers must inspect and rerun a repeated runner outage manually. The recovery workflow checks job conclusions through the GitHub API and never checks out or executes the failed run source, so it cannot turn an untrusted PR into a privileged release action.
+`Release PR validation` rejects cancelled jobs. `CI transient recovery` retains the trusted `main` release policy for scheduled, push and manual CI. If the first attempt has a cancelled validation job and no failed validation family, it reruns the entire workflow once so downstream release preparation can run. For PRs, [the recovery policy](testing.md#pr-ci) requires a confirmed hosted runner allocation failure. Recovery reads GitHub metadata without checking out the triggering branch.
+
+`Release PR validation` 会拒绝取消的任务。`CI transient recovery` 保留 `main` 定时、推送和手动 CI 的发布恢复策略。首次运行有验证任务取消且没有验证组失败时，完整重跑一次，以便继续后续发布准备。PR 的[恢复策略](testing.md#pr-ci)要求确认托管执行器分配失败。恢复流程只读取 GitHub 元数据，不检出触发分支。
 
 The daily README image refresh updates `automation/readme-images` and reuses
 its upstream PR. Before merging, the App verifies that the English and Chinese
