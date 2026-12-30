@@ -23,6 +23,16 @@ Code PRs run minimum-version and stable compiler checks before the platform, ext
 - After `CI` or `Native tool program checks` completes for a PR, recovery checks the open PR’s source repository, branch and current commit. Every affected validation job must have no assigned runner, zero steps and an explicit GitHub hosted runner allocation failure. One affected job reruns with its dependents. Multiple affected jobs trigger a single full rerun. Only attempts 1 and 2 can each trigger one retry. Test failures, ordinary user cancellations and stale commits do not qualify. Inspect persistent failures in Actions.
 - Run `python3 -B scripts/test_workflow_infrastructure.py` and `python3 -B scripts/test_ci_transient_recovery.py` offline.
 
+#### macOS 官方扩展兼容性 / macOS official extension compatibility
+
+为减少 macOS ARM64 排队，普通 `main` PR 只有在合并差异完全落入 `ci.yml` 的限定范围时，才省去 `Official extension compatibility (macos-15)`。范围包括列出的队列、重试和 README 工具，已有协议转换、上下文压缩模块及相关测试的修改，可同时含普通文档。Linux 和 Windows 的官方扩展检查、两种 macOS 启动检查和最终汇总仍须通过。纯文档和预检沿用上面的规则。
+
+未知路径、构建依赖、插件 SDK、动态加载、安装器和 CI 主工作流均保留三平台扩展检查。分类器还会检查修改前后的 Rust 文件，若发现平台条件编译或原生接口标记就保留 macOS。路径和源码标记是保守的筛选依据，不能替代 ABI 审查。主线推送、预览分支、定时、手动和发布验证不使用这项裁剪。
+
+To reduce macOS ARM64 queueing, ordinary PRs to `main` omit `Official extension compatibility (macos-15)` only when every change in the merge diff qualifies. The allowlist in `ci.yml` covers selected queue, retry and README tooling and edits to existing protocol conversion, context compaction and test files. Ordinary docs may accompany them. Both Linux and Windows compatibility jobs, both macOS startup checks and the aggregate must still pass. Documentation-only and preflight rules above are unchanged.
+
+Unknown paths, build dependencies, the plugin SDK, dynamic loading, the installer and the CI workflow retain the three-platform matrix. The classifier also checks both revisions of eligible Rust files for platform conditions and native interface markers. These checks support ABI review but cannot prove platform independence. Main pushes, preview branches, scheduled runs, manual runs and release validation keep their existing coverage.
+
 ### 已接入默认 CI
 
 | 场景组 | 本地入口 / 主要测试 | CI 位置与边界 |
