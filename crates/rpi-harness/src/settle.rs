@@ -714,7 +714,7 @@ impl SettlingEmitter {
         let entry = ProvisionedEntry {
             id: self.state.reserve_entry_id(index, &self.harness),
             kind: ProvisionedKind::Message {
-                message: AgentMessage::Assistant(Box::new(message.clone())),
+                message: AgentMessage::Assistant(std::sync::Arc::new(message.clone())),
                 terminate: None,
             },
         };
@@ -793,7 +793,7 @@ impl SettlingEmitter {
                 let entry = ProvisionedEntry {
                     id: assistant_id.clone(),
                     kind: ProvisionedKind::Message {
-                        message: AgentMessage::Assistant(Box::new(assistant)),
+                        message: AgentMessage::Assistant(std::sync::Arc::new(assistant)),
                         terminate: None,
                     },
                 };
@@ -865,7 +865,7 @@ impl SettlingEmitter {
         let entry = ProvisionedEntry {
             id: result_entry_id.clone(),
             kind: ProvisionedKind::Message {
-                message: AgentMessage::ToolResult(Box::new(message.clone())),
+                message: AgentMessage::ToolResult(std::sync::Arc::new(message.clone())),
                 terminate: None,
             },
         };
@@ -1118,7 +1118,7 @@ impl SettlingEmitter {
         let entry = ProvisionedEntry {
             id: assistant_id.clone(),
             kind: ProvisionedKind::Message {
-                message: AgentMessage::Assistant(Box::new(assistant)),
+                message: AgentMessage::Assistant(std::sync::Arc::new(assistant)),
                 terminate: None,
             },
         };

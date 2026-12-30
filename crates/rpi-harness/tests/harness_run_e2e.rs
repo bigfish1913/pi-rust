@@ -2600,14 +2600,14 @@ async fn a_run_that_keeps_dying_is_not_resumed_forever() {
     // A branch that ends mid-loop: the interrupted run's tool result is the tip.
     session
         .view("main")
-        .append_message(AgentMessage::Assistant(Box::new(
+        .append_message(AgentMessage::Assistant(std::sync::Arc::new(
             assistant_with_one_tool_call("call-1", "flaky_read"),
         )))
         .await
         .expect("append assistant");
     session
         .view("main")
-        .append_message(AgentMessage::ToolResult(Box::new(tool_result_of(
+        .append_message(AgentMessage::ToolResult(std::sync::Arc::new(tool_result_of(
             "call-1",
             "flaky_read",
         ))))
@@ -4110,7 +4110,7 @@ async fn a_deferred_response_suspends_and_then_resumes_through_its_tools() {
     harness
         .session()
         .view("main")
-        .append_message(AgentMessage::Assistant(Box::new(parked)))
+        .append_message(AgentMessage::Assistant(std::sync::Arc::new(parked)))
         .await
         .expect("park the deferred message");
 
@@ -4219,7 +4219,7 @@ async fn a_still_deferred_poll_keeps_the_run_parked() {
     harness
         .session()
         .view("main")
-        .append_message(AgentMessage::Assistant(Box::new(parked)))
+        .append_message(AgentMessage::Assistant(std::sync::Arc::new(parked)))
         .await
         .expect("park the deferred message");
 
@@ -4263,7 +4263,7 @@ async fn resuming_through_a_provider_without_the_capability_is_an_error() {
     harness
         .session()
         .view("main")
-        .append_message(AgentMessage::Assistant(Box::new(parked)))
+        .append_message(AgentMessage::Assistant(std::sync::Arc::new(parked)))
         .await
         .expect("park the deferred message");
 

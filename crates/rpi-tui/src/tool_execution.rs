@@ -76,6 +76,7 @@ pub struct ToolExecutionComponent {
     /// Complete todo snapshot, rendered as a single compact task list.
     todo_state: Mutex<Option<Vec<(String, String)>>>,
     plan_state: Mutex<Option<(String, bool)>>,
+    header_note: Mutex<Option<String>>,
     /// Bumped by every mutator. A finished tool panel is immutable (no live
     /// elapsed timer), so its rendered lines are memoized by width; the
     /// revision drops the cache when args/result/expand change.
@@ -112,6 +113,7 @@ impl ToolExecutionComponent {
             result_markdown: Mutex::new(false),
             todo_state: Mutex::new(None),
             plan_state: Mutex::new(None),
+            header_note: Mutex::new(None),
             revision: AtomicU64::new(0),
             cache: Mutex::new(None),
         }
@@ -183,6 +185,20 @@ impl ToolExecutionComponent {
     /// Get the tool name.
     pub fn name(&self) -> String {
         self.name.lock().unwrap().clone()
+    }
+
+    /// Set the compact note shown in the collapsed header after the elapsed
+    /// time. Use the first nonempty line as plain text. Empty text clears it.
+    pub fn set_header_note(&self, note: impl Into<String>) {
+        let note = crate::ansi::sanitize_terminal_text(&note.into().replace('\r', "\n"));
+        if let Ok(mut slot) = self.header_note.lock() {
+            *slot = note
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(|line| line.replace('\t', " "));
+        }
+        self.bump();
     }
 
     /// Override the title shown in the header without changing the underlying
@@ -403,6 +419,7 @@ impl ToolExecutionComponent {
         let result_markdown = self.result_markdown.lock().unwrap();
         let started_at = self.started_at.lock().unwrap();
         let finished_at = self.finished_at.lock().unwrap();
+        let header_note = self.header_note.lock().unwrap();
 
         // Skill invocation mode: render as native-Pi's `[skill]` box rather
         // than a generic tool panel — custom-message background, collapsed to
@@ -474,39 +491,19 @@ impl ToolExecutionComponent {
         } else {
             String::new()
         };
-        let head_parts = if summary.is_empty() && elapsed_str.is_empty() {
-            format!(
-                "{} {} {}",
-                status_color.fg(status_icon),
-                colors.tool_title.fg(&bold(&label)),
-                colors.muted.fg(chevron),
-            )
-        } else if summary.is_empty() {
-            format!(
-                "{} {} {} {}",
-                status_color.fg(status_icon),
-                colors.tool_title.fg(&bold(&label)),
-                colors.muted.fg(&elapsed_str),
-                colors.muted.fg(chevron),
-            )
-        } else if elapsed_str.is_empty() {
-            format!(
-                "{} {} {} {}",
-                status_color.fg(status_icon),
-                colors.tool_title.fg(&bold(&label)),
-                colors.tool_output.fg(&summary),
-                colors.muted.fg(chevron),
-            )
-        } else {
-            format!(
-                "{} {} {} {} {}",
-                status_color.fg(status_icon),
-                colors.tool_title.fg(&bold(&label)),
-                colors.tool_output.fg(&summary),
-                colors.muted.fg(&elapsed_str),
-                colors.muted.fg(chevron),
-            )
-        };
+        let mut head_parts = Vec::with_capacity(5);
+        head_parts.push(format!("{} {}", status_color.fg(status_icon), colors.tool_title.fg(&bold(&label))));
+        if !summary.is_empty() {
+            head_parts.push(colors.tool_output.fg(&summary));
+        }
+        if !elapsed_str.is_empty() {
+            head_parts.push(colors.muted.fg(&elapsed_str));
+        }
+        if let Some(note) = header_note.as_deref().filter(|_| !*expanded) {
+            head_parts.push(colors.muted.fg(note));
+        }
+        head_parts.push(colors.muted.fg(chevron));
+        let head_parts = head_parts.join(" ");
         // Do not sacrifice a long tool name/path summary for the running
         // indicator. Tool calls often carry generated paths or extension
         // names; wrap the header into panel rows so it remains inspectable.

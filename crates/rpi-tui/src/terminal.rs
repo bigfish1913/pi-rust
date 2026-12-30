@@ -248,7 +248,12 @@ impl ProcessTerminal {
 
     /// Update terminal size.
     fn update_size(&self) {
-        if let Ok(size) = cterm::size() {
+        if let Some(size) = direct_term_size() {
+            if let Ok(mut info) = self.info.lock() {
+                info.columns = size.0 as usize;
+                info.rows = size.1 as usize;
+            }
+        } else if let Ok(size) = cterm::size() {
             if let Ok(mut info) = self.info.lock() {
                 info.columns = size.0 as usize;
                 info.rows = size.1 as usize;
@@ -458,6 +463,12 @@ impl Terminal for ProcessTerminal {
     }
 
     fn window_size(&self) -> Option<crossterm::terminal::WindowSize> {
+        #[cfg(unix)]
+        {
+            if let Some(win) = direct_window_size() {
+                return Some(win);
+            }
+        }
         cterm::window_size().ok()
     }
 
@@ -587,6 +598,54 @@ impl Terminal for ProcessTerminal {
 /// The information is gone by the time the record exists; only
 /// `win32-input-mode` (`CSI ? 9001 h`) would put it back, and it leaves the
 /// user's shell unusable if rpi dies without resetting it
+
+#[cfg(unix)]
+#[repr(C)]
+#[derive(Default)]
+struct DirectWinsize {
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16,
+    ws_ypixel: u16,
+}
+
+#[cfg(unix)]
+fn direct_window_size() -> Option<crossterm::terminal::WindowSize> {
+    extern "C" {
+        fn ioctl(fd: i32, request: usize, ...) -> i32;
+    }
+    // Linux TIOCGWINSZ is 0x5413 (glibc ABI constant on all Linux archs except
+    // MIPS/sparc which use the same request encoding through libc's _IOW('T', 19, ...)).
+    // Use ioctl via raw syscall number derived from Linux generic asm-generic/ioctls.h.
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+    const TIOCGWINSZ: usize = 0x40087468;
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
+    const TIOCGWINSZ: usize = 0x5413;
+    let mut size = DirectWinsize::default();
+    for fd in [1, 2, 0] {
+        // SAFETY: ioctl(TIOCGWINSZ) writes a `winsize` struct into a valid stack buffer.
+        let rc = unsafe { ioctl(fd, TIOCGWINSZ, &mut size as *mut DirectWinsize) };
+        if rc == 0 {
+            return Some(crossterm::terminal::WindowSize {
+                columns: size.ws_col,
+                rows: size.ws_row,
+                width: size.ws_xpixel,
+                height: size.ws_ypixel,
+            });
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn direct_window_size() -> Option<crossterm::terminal::WindowSize> {
+    None
+}
+
+fn direct_term_size() -> Option<(u16, u16)> {
+    direct_window_size().map(|w| (w.columns, w.rows))
+}
+
 /// (microsoft/terminal#19576, fish-shell#11877), so it is deliberately not
 /// enabled for one keybinding. Consequences, accepted deliberately:
 ///

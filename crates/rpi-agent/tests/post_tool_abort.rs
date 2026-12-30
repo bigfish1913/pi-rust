@@ -43,7 +43,7 @@ async fn post_tool_abort_case(resume: bool, steering: bool) {
         vec![("call-1", "pending", serde_json::json!({}))],
         StopReason::ToolUse,
     );
-    let original = AgentMessage::Assistant(Box::new(assistant.clone()));
+    let original = AgentMessage::Assistant(std::sync::Arc::new(assistant.clone()));
     let tool = PendingTool {
         schema: Tool {
             name: "pending".into(),

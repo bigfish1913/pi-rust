@@ -164,9 +164,10 @@ impl Projection {
         }
         let mut original = Vec::with_capacity(expire.len());
         for index in expire {
-            let Message::ToolResult(result) = &mut messages[index] else {
+            let Message::ToolResult(slot) = &mut messages[index] else {
                 unreachable!("projection only selects tool results");
             };
+            let result = std::sync::Arc::make_mut(slot);
             let replacement = vec![Content::text(EXPIRED_TOOL_RESULT_TEXT)];
             original.push((
                 index,
@@ -179,9 +180,10 @@ impl Projection {
 
     pub(crate) fn restore(self, messages: &mut [Message]) {
         for (index, content, details) in self.0 {
-            let Message::ToolResult(result) = &mut messages[index] else {
+            let Message::ToolResult(slot) = &mut messages[index] else {
                 unreachable!("provider opening only borrows the messages");
             };
+            let result = std::sync::Arc::make_mut(slot);
             result.content = content;
             result.details = details;
         }
@@ -195,7 +197,7 @@ mod tests {
     use serde_json::{json, Value};
 
     fn tool(id: &str, details: Value) -> Message {
-        Message::ToolResult(Box::new(ToolResultMessage {
+        Message::ToolResult(std::sync::Arc::new(ToolResultMessage {
             role: ToolResultRole,
             tool_call_id: id.into(),
             tool_name: "fixture".into(),
@@ -209,7 +211,7 @@ mod tests {
     }
 
     fn completed() -> Message {
-        Message::Assistant(Box::new(AssistantMessage::terminal(
+        Message::Assistant(std::sync::Arc::new(AssistantMessage::terminal(
             Api::OpenaiCompletions,
             "fixture",
             "fixture",

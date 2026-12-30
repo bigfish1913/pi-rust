@@ -291,6 +291,7 @@ fn tool_results(record: &AgentRecord) -> Vec<String> {
                 AgentMessage::ToolResult(message) => Some(
                     message
                         .content
+                        .clone()
                         .into_iter()
                         .filter_map(|content| match content {
                             rpi_ai::types::Content::Text(text) => Some(text.text),

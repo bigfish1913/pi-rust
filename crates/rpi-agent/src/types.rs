@@ -96,6 +96,19 @@ impl AgentToolResult {
             })
             .collect()
     }
+
+    /// Borrowing twin of [`into_content`]: converts only content blocks without
+    /// cloning `details`, `structured_content` or other metadata.
+    pub fn content_blocks(&self) -> Vec<rpi_ai::types::Content> {
+        self.content
+            .iter()
+            .cloned()
+            .map(|c| match c {
+                TextContentOrImage::Text(t) => rpi_ai::types::Content::Text(t),
+                TextContentOrImage::Image(i) => rpi_ai::types::Content::Image(i),
+            })
+            .collect()
+    }
 }
 
 impl From<AgentToolResult> for Result<AgentToolResult, crate::AgentError> {

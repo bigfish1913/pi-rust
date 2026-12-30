@@ -129,7 +129,7 @@ async fn async_continue_and_unanswered_assistant_run_tools_before_next_open() {
         ctx.messages.push(user_message("hi"));
         if pending_assistant {
             ctx.messages
-                .push(AgentMessage::Assistant(Box::new(assistant_tool_calls(
+                .push(AgentMessage::Assistant(std::sync::Arc::new(assistant_tool_calls(
                     vec![("call", "echo", serde_json::json!({}))],
                     StopReason::ToolUse,
                 ))));

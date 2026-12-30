@@ -119,7 +119,7 @@ async fn compact_with_model_override(summary: Option<&str>) -> CompactionOutcome
     assistant.stop_reason = StopReason::Stop;
     assistant.content = vec![Content::text("old reply")];
     harness
-        .append_message(AgentMessage::Assistant(Box::new(assistant)))
+        .append_message(AgentMessage::Assistant(std::sync::Arc::new(assistant)))
         .await
         .unwrap();
     let source_leaf = harness.append_message(user("new question")).await.unwrap();
