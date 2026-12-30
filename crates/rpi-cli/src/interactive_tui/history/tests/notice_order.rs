@@ -2,7 +2,7 @@
 use super::*;
 
 fn failed_message(reason: rpi_ai::types::StopReason, error: &str) -> AgentMessage {
-    AgentMessage::Assistant(Box::new(AssistantMessage {
+    AgentMessage::Assistant(std::sync::Arc::new(AssistantMessage {
         role: Default::default(),
         content: vec![],
         api: rpi_ai::Api::AnthropicMessages,

@@ -47,11 +47,11 @@ fn assistant_message(
     msg.content = content;
     msg.stop_reason = stop_reason;
     msg.usage = usage_fixture();
-    AgentMessage::Assistant(std::boxed::Box::new(msg))
+    AgentMessage::Assistant(std::sync::Arc::new(msg))
 }
 
 fn tool_result_message(tool_call_id: &str, tool_name: &str) -> AgentMessage {
-    AgentMessage::ToolResult(std::boxed::Box::new(rpi_ai::types::ToolResultMessage {
+    AgentMessage::ToolResult(std::sync::Arc::new(rpi_ai::types::ToolResultMessage {
         role: rpi_ai::types::ToolResultRole,
         tool_call_id: tool_call_id.to_string(),
         tool_name: tool_name.to_string(),
@@ -816,7 +816,7 @@ fn reducer_invalid_deferred_handle() {
     // An assistant message with stop_reason=Deferred but no deferred handle.
     let mut msg = assistant_message(vec![], StopReason::Deferred);
     if let AgentMessage::Assistant(ref mut a) = msg {
-        a.deferred = None;
+        std::sync::Arc::make_mut(a).deferred = None;
     }
     let persisted = msg_entry("assistant-deferred", msg, 2, None);
     let slice = recovery_slice(

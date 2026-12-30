@@ -65,7 +65,7 @@ async fn first_and_second_reply_keep_startup_logo_tools_and_notes_in_scroll_hist
             &storage,
             turn * 2 + 1,
             ProvisionedKind::Message {
-                message: AgentMessage::Assistant(Box::new(AssistantMessage {
+                message: AgentMessage::Assistant(std::sync::Arc::new(AssistantMessage {
                     role: Default::default(),
                     content: vec![Content::text(&reply)],
                     api: rpi_ai::Api::AnthropicMessages,

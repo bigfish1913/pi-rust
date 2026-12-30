@@ -763,7 +763,7 @@ mod tests {
         let session = session();
         let assistant_id = session
             .view("main")
-            .append_message(AgentMessage::Assistant(Box::new(assistant_with_tool_call(
+            .append_message(AgentMessage::Assistant(std::sync::Arc::new(assistant_with_tool_call(
                 "call-1", "write",
             ))))
             .await
@@ -788,7 +788,7 @@ mod tests {
                 ProvisionedEntry {
                     id: "result-1".to_string(),
                     kind: ProvisionedKind::Message {
-                        message: AgentMessage::ToolResult(Box::new(tool_result("call-1", "write"))),
+                        message: AgentMessage::ToolResult(std::sync::Arc::new(tool_result("call-1", "write"))),
                         terminate: None,
                     },
                 },
@@ -824,7 +824,7 @@ mod tests {
         let session = session();
         let assistant_id = session
             .view("main")
-            .append_message(AgentMessage::Assistant(Box::new(assistant_with_tool_call(
+            .append_message(AgentMessage::Assistant(std::sync::Arc::new(assistant_with_tool_call(
                 "call-1", "write",
             ))))
             .await
@@ -872,7 +872,7 @@ mod tests {
         let session = session();
         let assistant_id = session
             .view("main")
-            .append_message(AgentMessage::Assistant(Box::new(assistant_with_tool_call(
+            .append_message(AgentMessage::Assistant(std::sync::Arc::new(assistant_with_tool_call(
                 "call-1", "write",
             ))))
             .await

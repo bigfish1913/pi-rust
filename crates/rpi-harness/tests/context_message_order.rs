@@ -1132,7 +1132,7 @@ async fn retry_success_with_silent_context_must_not_schedule_another_resume() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queued_stored_assistant_keeps_its_reserved_entry_id() {
     let mut emitter = AppendDuringEvent::new(on_tool);
-    emitter.message = AgentMessage::Assistant(Box::new(faux_assistant_message(
+    emitter.message = AgentMessage::Assistant(std::sync::Arc::new(faux_assistant_message(
         "extension assistant",
         StopReason::Stop,
     )));
@@ -1250,11 +1250,11 @@ async fn all_accepted_message_roles_keep_delivery_ids_across_restart() {
     let messages = vec![
         AgentMessage::User(rpi_ai::types::UserMessage::new("injected user", 0)),
         context_message(),
-        AgentMessage::Assistant(Box::new(faux_assistant_message(
+        AgentMessage::Assistant(std::sync::Arc::new(faux_assistant_message(
             "injected assistant",
             StopReason::Stop,
         ))),
-        AgentMessage::ToolResult(Box::new(rpi_ai::types::ToolResultMessage {
+        AgentMessage::ToolResult(std::sync::Arc::new(rpi_ai::types::ToolResultMessage {
             role: rpi_ai::types::ToolResultRole,
             tool_call_id: "extension-result".into(),
             tool_name: "extension".into(),

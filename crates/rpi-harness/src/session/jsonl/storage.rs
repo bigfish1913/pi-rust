@@ -2145,45 +2145,76 @@ impl JsonlSessionStorage {
                     .await?,
             ]);
         }
+        // Validate and stamp the whole batch against current state without
+        // cloning the entire reducer index (entries/metadata/used_ids/records
+        // grow O(N) with session history). `apply_mutation` for `Record` only
+        // rejects on a missing lane or duplicate id; both are checked exactly
+        // here (including intra-batch duplicates), then applied once to the
+        // live state after the file append succeeds, just like the single
+        // append paths.
         let state = self.state.lock().await;
-        let mut candidate = state.clone();
+        let mut next_seq = state.next_sequence();
+        let mut batch_ids = std::collections::HashSet::with_capacity(records.len());
+        let mut open_by_lane: std::collections::HashMap<String, std::collections::HashSet<String>> = std::collections::HashMap::new();
         let mut mutations = Vec::with_capacity(records.len());
         let mut encoded_lines = Vec::with_capacity(records.len() * 256);
-        let mut stamped_records = Vec::with_capacity(records.len());
 
         for record in records {
             let lane = record.lane().to_string();
-            candidate.require_lane(&lane)?;
-            candidate.validate_unused_id(record.id())?;
+            state.require_lane(&lane)?;
+            state.validate_unused_id(record.id())?;
+            if !batch_ids.insert(record.id().to_owned()) {
+                return Err(SessionError::already_exists(format!(
+                    "Session id already exists: {}",
+                    record.id()
+                )));
+            }
             if matches!(record, LaneRecord::OperationStarted(_)) {
-                if let Some(current) = candidate.find_open_operations(&lane, Some(1))?.first() {
+                let open_map = open_by_lane.entry(lane.clone()).or_insert_with(|| {
+                    state
+                        .find_open_operations(&lane, None)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|op| op.base.id.clone())
+                        .collect()
+                });
+                if let Some(current) = open_map.iter().next() {
                     return Err(SessionError::storage(format!(
                         "Lane {} already has an open operation {}",
-                        lane, current.base.id
+                        lane, current
                     )));
                 }
             }
-            let seq = candidate.next_sequence();
+            let seq = next_seq;
+            next_seq += 1;
             let timestamp = self.clock.now_ms();
-            let stamped = stamp_record(record, seq, lane, timestamp);
+            let stamped = stamp_record(record, seq, lane.clone(), timestamp);
+            match &stamped {
+                LaneRecord::OperationStarted(started) => {
+                    if let Some(open_set) = open_by_lane.get_mut(lane.as_str()) {
+                        open_set.insert(started.base.id.clone());
+                    }
+                }
+                LaneRecord::OperationFinished(finished) => {
+                    if let Some(open_set) = open_by_lane.get_mut(lane.as_str()) {
+                        open_set.remove(&finished.run_id);
+                    }
+                }
+                _ => {}
+            }
             let mutation = SessionMutation::Record { record: stamped };
             encode_mutation_into(&mutation, &mut encoded_lines);
-            mutations.push(mutation.clone());
-            match candidate.apply_mutation(mutation)? {
-                ApplyOutcome::Record(stamped) => stamped_records.push(stamped),
-                _ => {
-                    return Err(SessionError::storage(
-                        "append_record_batch did not persist a record",
-                    ));
-                }
-            }
+            mutations.push(mutation);
         }
         drop(state);
 
         self.append_encoded_bytes(encoded_lines).await?;
         let mut state = self.state.lock().await;
+        let mut stamped_records = Vec::with_capacity(mutations.len());
         for mutation in mutations {
-            state.apply_mutation(mutation)?;
+            if let ApplyOutcome::Record(stamped) = state.apply_mutation(mutation)? {
+                stamped_records.push(stamped);
+            }
         }
         Ok(stamped_records)
     }
@@ -2321,6 +2352,11 @@ impl SessionStorage for JsonlSessionStorage {
     async fn get_lanes(&self) -> SessionResult<Vec<LanePointer>> {
         let state = self.state.lock().await;
         Ok(state.get_lanes())
+    }
+
+    async fn get_lane_leaf(&self, lane: &str) -> SessionResult<Option<Option<String>>> {
+        let state = self.state.lock().await;
+        state.require_lane(lane).map(Some)
     }
 
     async fn lane_branch(

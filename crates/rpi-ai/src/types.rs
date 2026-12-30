@@ -860,8 +860,8 @@ impl AssistantMessage {
 #[serde(tag = "role", rename_all = "camelCase")]
 pub enum Message {
     User(UserMessage),
-    Assistant(Box<AssistantMessage>),
-    ToolResult(Box<ToolResultMessage>),
+    Assistant(std::sync::Arc<AssistantMessage>),
+    ToolResult(std::sync::Arc<ToolResultMessage>),
 }
 
 // The concrete message structs intentionally retain their `role` field so
@@ -881,10 +881,10 @@ impl<'de> Deserialize<'de> for Message {
                 .map(Message::User)
                 .map_err(serde::de::Error::custom),
             "assistant" => serde_json::from_value(value)
-                .map(|message| Message::Assistant(Box::new(message)))
+                .map(|message| Message::Assistant(std::sync::Arc::new(message)))
                 .map_err(serde::de::Error::custom),
             "toolResult" => serde_json::from_value(value)
-                .map(|message| Message::ToolResult(Box::new(message)))
+                .map(|message| Message::ToolResult(std::sync::Arc::new(message)))
                 .map_err(serde::de::Error::custom),
             other => Err(serde::de::Error::unknown_variant(
                 other,
@@ -901,12 +901,12 @@ impl From<UserMessage> for Message {
 }
 impl From<AssistantMessage> for Message {
     fn from(m: AssistantMessage) -> Self {
-        Message::Assistant(Box::new(m))
+        Message::Assistant(std::sync::Arc::new(m))
     }
 }
 impl From<ToolResultMessage> for Message {
     fn from(m: ToolResultMessage) -> Self {
-        Message::ToolResult(Box::new(m))
+        Message::ToolResult(std::sync::Arc::new(m))
     }
 }
 

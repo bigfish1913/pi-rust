@@ -429,7 +429,63 @@ impl Entry {
 
 impl Serialize for Entry {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.to_flat_json().serialize(s)
+        // Serialize directly to the target formatter instead of materializing a
+        // full `serde_json::Value` DOM (which cloned every string and message on
+        // every JSONL append). Field order matches `to_flat_json` byte-for-byte.
+        use serde::ser::SerializeMap;
+        let base = self.base();
+        let mut map = s.serialize_map(None)?;
+        map.serialize_entry("type", self.entry_type())?;
+        map.serialize_entry("id", &base.id)?;
+        map.serialize_entry("seq", &base.seq)?;
+        map.serialize_entry("parentId", &base.parent_id)?;
+        map.serialize_entry("timestamp", &base.timestamp)?;
+        match self {
+            Entry::Message(e) => {
+                map.serialize_entry("message", &e.message)?;
+                if let Some(t) = &e.terminate {
+                    map.serialize_entry("terminate", t)?;
+                }
+            }
+            Entry::ModelChange(e) => {
+                map.serialize_entry("provider", &e.provider)?;
+                map.serialize_entry("modelId", &e.model_id)?;
+            }
+            Entry::ThinkingLevel(e) => {
+                map.serialize_entry("thinkingLevel", &e.thinking_level)?;
+            }
+            Entry::ActiveTools(e) => {
+                map.serialize_entry("activeToolNames", &e.active_tool_names)?;
+            }
+            Entry::Compaction(e) => {
+                map.serialize_entry("summary", &e.summary)?;
+                map.serialize_entry("retainedTail", &e.retained_tail)?;
+                map.serialize_entry("tokensBefore", &e.tokens_before)?;
+                if let Some(d) = &e.details {
+                    map.serialize_entry("details", d)?;
+                }
+                if let Some(u) = &e.usage {
+                    map.serialize_entry("usage", u)?;
+                }
+            }
+            Entry::BranchSummary(e) => {
+                map.serialize_entry("fromId", &e.from_id)?;
+                map.serialize_entry("summary", &e.summary)?;
+                if let Some(d) = &e.details {
+                    map.serialize_entry("details", d)?;
+                }
+                if let Some(u) = &e.usage {
+                    map.serialize_entry("usage", u)?;
+                }
+            }
+            Entry::Custom(e) => {
+                map.serialize_entry("customType", &e.custom_type)?;
+                if let Some(d) = &e.data {
+                    map.serialize_entry("data", d)?;
+                }
+            }
+        }
+        map.end()
     }
 }
 
@@ -1747,6 +1803,17 @@ pub trait SessionStorage: Send + Sync {
 
     // Lanes
     async fn get_lanes(&self) -> SessionResult<Vec<LanePointer>>;
+
+    /// Single-lane leaf lookup. Built-in storages answer without allocating
+    /// and cloning every lane pointer; custom storages fall back to `get_lanes`.
+    async fn get_lane_leaf(&self, lane: &str) -> SessionResult<Option<Option<String>>> {
+        Ok(self
+            .get_lanes()
+            .await?
+            .into_iter()
+            .find(|pointer| pointer.lane == lane)
+            .map(|pointer| pointer.leaf_id))
+    }
     async fn create_lane(&self, lane: &str, at: Option<&str>) -> SessionResult<()>;
     async fn move_lane(&self, lane: &str, to: Option<&str>) -> SessionResult<()>;
 
@@ -2001,7 +2068,7 @@ pub trait SessionStorage: Send + Sync {
         let rpi_agent::message::AgentMessage::ToolResult(result) = message.message else {
             return Ok(None);
         };
-        Ok(Some((result.tool_call_id, result.tool_name)))
+        Ok(Some((result.tool_call_id.clone(), result.tool_name.clone())))
     }
 
     /// Return one settlement flag per check, in order. The first error in
@@ -2278,3 +2345,81 @@ pub trait SessionTree: Send + Sync {
 /// Used by `SuspendedOperation` snapshots and `AbortResult`. Carries a deferred
 /// provider handle returned from a long-poll stream.
 pub type SuspendedDeferred = DeferredHandle;
+
+#[cfg(test)]
+mod direct_entry_serialize_tests {
+    use super::*;
+
+    #[test]
+    fn direct_serialize_matches_flat_json_bytes_for_all_variants() {
+        let base = |t: &str| EntryBase {
+            entry_type: t.into(),
+            id: "id-1".into(),
+            seq: 42,
+            parent_id: Some("p-0".into()),
+            timestamp: 123456,
+        };
+        let entries = vec![
+            Entry::Message(MessageEntry {
+                base: base("message"),
+                message: rpi_agent::message::AgentMessage::User(rpi_ai::UserMessage::new("hi", 5)),
+                terminate: Some(true),
+            }),
+            Entry::ModelChange(ModelChangeEntry {
+                base: base("model_change"),
+                provider: "p".into(),
+                model_id: "m".into(),
+            }),
+            Entry::ThinkingLevel(ThinkingLevelEntry {
+                base: base("thinking_level"),
+                thinking_level: "high".into(),
+            }),
+            Entry::ActiveTools(ActiveToolsEntry {
+                base: base("active_tools"),
+                active_tool_names: vec!["read".into(), "bash".into()],
+            }),
+            Entry::Compaction(CompactionEntry {
+                base: base("compaction"),
+                summary: "sum".into(),
+                retained_tail: vec![],
+                tokens_before: 100,
+                details: None,
+                usage: None,
+            }),
+            Entry::BranchSummary(BranchSummaryEntry {
+                base: base("branch_summary"),
+                from_id: "f".into(),
+                summary: "bs".into(),
+                details: Some(serde_json::json!({"k": 1})),
+                usage: None,
+            }),
+            Entry::Custom(CustomEntry {
+                base: base("custom"),
+                custom_type: "note".into(),
+                data: Some(serde_json::json!({"a": [1, 2]})),
+            }),
+        ];
+        for entry in entries {
+            let canonical_type = entry.entry_type();
+            // Use the canonical entry_type matching each variant.
+            let mut entry = entry;
+            match &mut entry {
+                Entry::Message(e) => e.base.entry_type = canonical_type.into(),
+                Entry::ModelChange(e) => e.base.entry_type = canonical_type.into(),
+                Entry::ThinkingLevel(e) => e.base.entry_type = canonical_type.into(),
+                Entry::ActiveTools(e) => e.base.entry_type = canonical_type.into(),
+                Entry::Compaction(e) => e.base.entry_type = canonical_type.into(),
+                Entry::BranchSummary(e) => e.base.entry_type = canonical_type.into(),
+                Entry::Custom(e) => e.base.entry_type = canonical_type.into(),
+            }
+            let direct = serde_json::to_vec(&entry).unwrap();
+            let via_value = serde_json::to_vec(&entry.to_flat_json()).unwrap();
+            assert_eq!(
+                String::from_utf8(direct.clone()).unwrap(),
+                String::from_utf8(via_value).unwrap(),
+            );
+            let decoded: Entry = serde_json::from_slice(&direct).unwrap();
+            assert_eq!(decoded, entry);
+        }
+    }
+}

@@ -109,7 +109,7 @@ pub type IncrementalConvertToLlm = Arc<dyn Fn(&[AgentMessage]) -> Vec<Message> +
 /// fields the loop stuffs into a `SimpleStreamOptions` per turn.
 #[derive(Clone)]
 pub struct AgentLoopConfig {
-    pub model: Model,
+    pub model: std::sync::Arc<Model>,
 
     /// Required: `AgentMessage[]` → `Message[]`. Never `None` at call time; the
     /// `AgentBuilder` installs `default_convert_to_llm` (drop custom roles) when
