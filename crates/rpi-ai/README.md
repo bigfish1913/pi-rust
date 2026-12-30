@@ -15,19 +15,19 @@ deterministic in-process `faux` provider.
 ```toml
 [dependencies]
 # Types + the faux provider only. No HTTP stack, no network at build time.
-rpi-ai = "0.3"
+rpi-ai = "1.5"
 ```
 
 ```toml
 [dependencies]
 # Adds the real HTTP providers (Anthropic Messages, OpenAI-compatible Chat
 # Completions / Responses, and OpenAI-compatible gateways).
-rpi-ai = { version = "0.3", features = ["providers"] }
+rpi-ai = { version = "1.5", features = ["providers"] }
 ```
 
 | Feature | Default | What it enables |
 | ------- | ------- | --------------- |
-| `providers` | off | HTTP providers, `reqwest` + `eventsource-stream`, `images`, `http` |
+| `providers` | off | HTTP providers, `reqwest` + SSE decoding, `images`, `http` |
 | `smoke` | off | `providers` plus a live network smoke test, gated at runtime on `ANTHROPIC_API_KEY` |
 
 Core builds stay network-free on purpose: a test double is not a special case,

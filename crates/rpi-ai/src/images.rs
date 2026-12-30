@@ -66,7 +66,7 @@ pub use crate::types::ImageOutputModality as ImagesOutputModality;
 #[derive(PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 /// An image-generation model (native `ImagesModel`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ImagesModel {
     pub id: String,
     pub api: ImagesApi,
@@ -76,6 +76,17 @@ pub struct ImagesModel {
     pub headers: Option<std::collections::BTreeMap<String, String>>,
     /// Cost is $ per million tokens (same convention as [`ModelCost`]).
     pub cost: ModelCost,
+}
+
+impl std::fmt::Debug for ImagesModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImagesModel")
+            .field("id", &self.id)
+            .field("api", &self.api)
+            .field("provider", &self.provider)
+            .field("output", &self.output)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ImagesModel {

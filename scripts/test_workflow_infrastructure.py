@@ -275,13 +275,15 @@ class ValidationGateTests(unittest.TestCase):
         heavy = {"platform-startup", "extension-compatibility", "resources"}
         for name in heavy:
             block = job(self.ci, name)
-            self.assertIn("needs: scope", block)
+            self.assertIn("needs: [scope, check, msrv]", block)
+            self.assertIn("needs.scope.outputs.preflight != 'true'", block)
             self.assertIn("needs.scope.outputs.mode != 'docs'", block)
         for name in ("check", "test", "msrv", "windows-installer", "windows-plugin-lifecycle"):
             self.assertNotIn("needs.scope", job(self.ci, name))
         gate = job(self.ci, "release-validation")
         self.assertIn("needs: [scope,", gate)
-        self.assertIn("CI_SCOPE: ${{ needs.scope.outputs.mode }}", gate)
+        self.assertIn("CI_SCOPE: ${{ needs.scope.outputs.preflight == 'true' && 'preflight' || needs.scope.outputs.mode }}", gate)
+        self.assertIn("name: Release PR validation${{ needs.scope.outputs.preflight == 'true' && ' (preflight)' || '' }}", gate)
         self.assertIn("SCOPE_RESULT: ${{ needs.scope.result }}", gate)
         code = script(self.ci, "Require every validation job to pass")
         fields = re.findall(r"\$\{\{ (needs[^}]+) \}\}", code)
@@ -296,6 +298,9 @@ class ValidationGateTests(unittest.TestCase):
             return subprocess.run(["bash"], input=shell, text=True, env=env).returncode == 0
 
         self.assertTrue(passes(results))
+        self.assertTrue(passes(results, scope="preflight"))
+        self.assertFalse(passes(results, scope="preflight", event="push"))
+        self.assertFalse(passes(results | {"needs.test.result": "failure"}, scope="preflight"))
         for field in fields:
             for status in ("failure", "cancelled", "skipped", "success"):
                 with self.subTest(field=field, status=status):
@@ -306,6 +311,21 @@ class ValidationGateTests(unittest.TestCase):
         self.assertFalse(passes(results, scope="full"))
         for event in ("push", "workflow_dispatch", "schedule"):
             self.assertFalse(passes(results, event=event))
+
+    def test_only_drafts_and_confirmed_behind_code_use_preflight(self):
+        code = script(self.ci, "Select PR validation stage")
+        self.assertIn("github.base_ref == 'main' && steps.files.outputs.mode == 'full'", self.ci)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", self.ci)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "outputs"
+            for draft, status, expected in (("false", "ahead", False), ("true", "ahead", True),
+                                            ("false", "diverged", True), ("false", "error", False)):
+                output.write_bytes(b"")
+                env = os.environ | {"DRAFT": draft, "RELATION": status, "GITHUB_OUTPUT": str(output),
+                                    "BASE_SHA": "a" * 40, "HEAD_SHA": "b" * 40, "GITHUB_REPOSITORY": "o/r"}
+                mock = 'gh() { [[ "$RELATION" != error ]] || return 1; echo "$RELATION"; }\n'
+                subprocess.run(["bash"], input=mock + code, env=env, text=True, check=True)
+                self.assertEqual(output.read_text().strip(), "preflight=true" if expected else "")
 
     def test_scope_uses_the_complete_merge_diff_and_both_names_of_renames(self):
         import sys
@@ -360,6 +380,7 @@ class ValidationGateTests(unittest.TestCase):
                 return output.read_text().strip()
 
             self.assertEqual(classify(["AGENTS.md", "AGENTS.en.md", "docs/guides/intro.en.md"]), "mode=docs")
+            self.assertEqual(classify(["CONTRIBUTING.zh-CN.md", "SECURITY.zh-CN.md"]), "mode=docs")
             self.assertEqual(classify(["README.md"], remove=True), "mode=full")
             self.assertEqual(classify(["README.md"], stale=True), "mode=full")
             self.assertEqual(classify([]), "mode=full")

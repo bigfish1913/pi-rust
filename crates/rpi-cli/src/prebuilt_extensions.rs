@@ -878,6 +878,39 @@ pub(crate) async fn install_published(
     install_prebuilt(name, None, None, false, cdn_base, Some(release)).await
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ArchiveAction {
+    Install,
+    Force,
+    Repair(Box<crate::install::InstalledNativePackage>),
+}
+
+fn archive_action(
+    destination: &Path,
+    existing: Option<&crate::install::InstalledNativePackage>,
+    package: &ResolvedPackage,
+    force: bool,
+) -> Result<Option<ArchiveAction>, String> {
+    if force {
+        return Ok(Some(ArchiveAction::Force));
+    }
+    let Some(record) = existing else {
+        return Ok(Some(ArchiveAction::Install));
+    };
+    if crate::install::should_install_version(
+        &package.name,
+        Some(&record.version),
+        &package.version,
+        false,
+    )? {
+        return Ok(Some(ArchiveAction::Install));
+    }
+    if crate::install::missing_assets(destination, record)?.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ArchiveAction::Repair(Box::new(record.clone()))))
+}
+
 async fn install_prebuilt(
     name: &str,
     version: Option<&str>,
@@ -921,22 +954,18 @@ async fn install_prebuilt(
             );
         }
     }
-    if !crate::install::should_install_version(
-        name,
-        existing.map(|p| p.version.as_str()),
-        &package.version,
-        force,
-    )? {
-        if let Some(record) = existing {
-            let root = crate::config::agent_dir().map_err(|e| e.to_string())?;
-            if let Some(relative) =
-                crate::install::unavailable_asset(&root.join("extensions"), record)
-            {
-                eprintln!("warning: {name} has a missing or invalid runtime asset {relative:?}. Reinstall with --force to restore packaged files.");
-            }
-        }
+    let agent_dir = crate::config::agent_dir().map_err(|e| e.to_string())?;
+    let Some(action) = archive_action(&agent_dir.join("extensions"), existing, &package, force)?
+    else {
         crate::install::print_already_installed(name, &package.version);
         return Ok(());
+    };
+    let repairing = matches!(action, ArchiveAction::Repair(_));
+    if repairing {
+        eprintln!(
+            "{name} {} has missing runtime assets, restoring from the recorded archive",
+            package.version
+        );
     }
     println!(
         "downloading prebuilt {} {} for {target}",
@@ -978,7 +1007,6 @@ async fn install_prebuilt(
         )
         .await?
     };
-    let agent_dir = crate::config::agent_dir().map_err(|e| e.to_string())?;
     let agent_dir_for_gc = agent_dir.clone();
     let target = target.to_string();
     let installed = tokio::task::spawn_blocking(move || {
@@ -989,13 +1017,16 @@ async fn install_prebuilt(
             &archive,
             &target,
             &agent_dir,
-            force,
+            action,
         )
     })
     .await
     .map_err(|e| format!("prebuilt installation failed: {e}"))??;
     for path in installed {
         println!("installed {}", path.display());
+    }
+    if repairing {
+        return Ok(());
     }
     if matches!(
         crate::install::gc_retired_native_artifacts(&agent_dir_for_gc),
@@ -1016,7 +1047,7 @@ fn install_archive_at(
     archive: &[u8],
     target: &str,
     agent_dir: &Path,
-    force: bool,
+    action: ArchiveAction,
 ) -> Result<Vec<PathBuf>, String> {
     let distribution = validate_manifest(manifest, package, target)?;
     if archive.len() as u64 != distribution.size {
@@ -1046,9 +1077,6 @@ fn install_archive_at(
             })
             .collect(),
     };
-    let temporary = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let artifact = temporary.path().join(&distribution.library.path);
-    std::fs::write(&artifact, &contents.library).map_err(|e| e.to_string())?;
     let assets: Vec<crate::install::NativeAssetFile> = contents
         .assets
         .into_iter()
@@ -1057,6 +1085,21 @@ fn install_archive_at(
             bytes: asset.bytes,
         })
         .collect();
+    if let ArchiveAction::Repair(expected) = action {
+        if expected.name != package.name
+            || expected.version != package.version
+            || expected.prebuilt.as_ref() != Some(&provenance)
+        {
+            return Err(
+                "published archive differs from the installed package; refusing automatic repair"
+                    .into(),
+            );
+        }
+        return crate::install::repair_native_assets_at(agent_dir, &expected, &assets);
+    }
+    let temporary = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let artifact = temporary.path().join(&distribution.library.path);
+    std::fs::write(&artifact, &contents.library).map_err(|e| e.to_string())?;
     let record = crate::install::InstalledNativePackage {
         name: package.name.clone(),
         version: package.version.clone(),
@@ -1072,7 +1115,7 @@ fn install_archive_at(
         record,
         &[artifact],
         &assets,
-        force,
+        action == ArchiveAction::Force,
     )
 }
 
@@ -1768,7 +1811,7 @@ mod tests {
             &archive,
             target,
             agent.path(),
-            false,
+            ArchiveAction::Install,
         )
         .unwrap();
         let extensions = agent.path().join("extensions");
@@ -2320,7 +2363,7 @@ mod tests {
             &archive,
             target,
             agent.path(),
-            false,
+            ArchiveAction::Install,
         )
         .unwrap();
         let metadata = std::fs::read(agent.path().join("native-packages.json")).unwrap();
@@ -2343,7 +2386,7 @@ mod tests {
             &archive,
             target,
             agent.path(),
-            true,
+            ArchiveAction::Force,
         )
         .unwrap_err();
         assert!(
@@ -2406,7 +2449,7 @@ mod tests {
                 &archive,
                 target,
                 agent.path(),
-                false,
+                ArchiveAction::Install,
             )
             .unwrap();
             assert_eq!(paths.len(), 1);
@@ -2433,7 +2476,7 @@ mod tests {
                 &archive,
                 target,
                 agent.path(),
-                false,
+                ArchiveAction::Install,
             )
             .unwrap();
             assert_eq!(paths.len(), 1);
@@ -2470,7 +2513,7 @@ mod tests {
                 &archive,
                 target,
                 agent.path(),
-                false,
+                ArchiveAction::Install,
             )
             .unwrap();
             package.version = "1.2.4".into();
@@ -2500,7 +2543,7 @@ mod tests {
                     &archive,
                     target,
                     agent.path(),
-                    false,
+                    ArchiveAction::Install,
                 )
                 .unwrap()
                 .len(),
@@ -2518,7 +2561,7 @@ mod tests {
                 &archive,
                 target,
                 agent.path(),
-                false,
+                ArchiveAction::Install,
             )
             .unwrap()
             .is_empty());
@@ -2539,7 +2582,7 @@ mod tests {
             &archive,
             target,
             agent.path(),
-            false,
+            ArchiveAction::Install,
         )
         .unwrap()
         .remove(0);
@@ -2567,7 +2610,7 @@ mod tests {
                     &archive,
                     target,
                     agent.path(),
-                    true
+                    ArchiveAction::Force
                 )
                 .is_err(),
                 "{pointer}"
@@ -2585,7 +2628,7 @@ mod tests {
             &archive,
             TARGETS[1],
             agent.path(),
-            true
+            ArchiveAction::Force
         )
         .is_err());
     }
@@ -2610,7 +2653,7 @@ mod tests {
             &archive,
             TARGETS[0],
             agent.path(),
-            false
+            ArchiveAction::Install
         )
         .unwrap_err()
         .contains("shared library"));
@@ -2817,7 +2860,7 @@ mod tests {
             &archive,
             host_target().unwrap(),
             &agent,
-            false,
+            ArchiveAction::Install,
         )
         .unwrap();
     }
@@ -2846,7 +2889,7 @@ mod tests {
             &downloaded,
             target,
             profile.path(),
-            false,
+            ArchiveAction::Install,
         )
         .unwrap();
         assert_eq!(std::fs::read(&paths[0]).unwrap(), object(target));
@@ -3205,5 +3248,222 @@ mod tests {
         let response = client.get(url).send().await.unwrap();
         assert!(body_limited(response, 8).await.is_err());
         server.join().unwrap();
+    }
+
+    /// The archive layout of a UI extension: web assets declared beside the library.
+    fn web_asset_fixture() -> (
+        ResolvedPackage,
+        serde_json::Value,
+        Vec<u8>,
+        Vec<(&'static str, &'static [u8])>,
+    ) {
+        let files: Vec<(&'static str, &'static [u8])> = vec![
+            (
+                "web-assets/rpi_voice_input/manifest.json",
+                br#"{"name":"rpi_voice_input","entry":"ui/voice-input.js"}"#,
+            ),
+            (
+                "web-assets/rpi_voice_input/ui/index.html",
+                b"<!doctype html><title>voice</title>",
+            ),
+            (
+                "web-assets/rpi_voice_input/ui/voice-input.js",
+                b"window.rpiVoiceInput = {};\n",
+            ),
+        ];
+        let assets: Vec<serde_json::Value> = files
+            .iter()
+            .map(|(path, bytes)| {
+                serde_json::json!({
+                    "path": path,
+                    "size": bytes.len(),
+                    "sha256": hash(bytes),
+                })
+            })
+            .collect();
+        let index = serde_json::to_vec(&serde_json::json!({"schema_version": 1, "assets": assets}))
+            .unwrap();
+        let mut entries: Vec<(&str, &[u8])> = vec![("runtime-assets.json", &index[..])];
+        entries.extend(files.iter().copied());
+        let (package, value, archive) = fixture_with_entries(TARGETS[0], &entries);
+        (package, value, archive, files)
+    }
+
+    fn apply_web_assets(agent: &Path, action: ArchiveAction) -> Result<Vec<PathBuf>, String> {
+        let (package, value, archive, _) = web_asset_fixture();
+        let manifest: Manifest = serde_json::from_value(value.clone()).unwrap();
+        install_archive_at(
+            &package,
+            &manifest,
+            &serde_json::to_vec(&value).unwrap(),
+            &archive,
+            TARGETS[0],
+            agent,
+            action,
+        )
+    }
+
+    fn installed_record(agent: &Path) -> crate::install::InstalledNativePackage {
+        let data = std::fs::read(agent.join("native-packages.json")).unwrap();
+        let mut records: Vec<crate::install::InstalledNativePackage> =
+            serde_json::from_slice(&data).unwrap();
+        assert_eq!(records.len(), 1);
+        records.remove(0)
+    }
+
+    fn web_action(agent: &Path) -> Result<Option<ArchiveAction>, String> {
+        let (package, _, _, _) = web_asset_fixture();
+        archive_action(
+            &agent.join("extensions"),
+            Some(&installed_record(agent)),
+            &package,
+            false,
+        )
+    }
+
+    const JS: &str = "web-assets/rpi_voice_input/ui/voice-input.js";
+
+    #[test]
+    fn web_asset_sidecars_install_beside_the_library_and_record_their_paths() {
+        let agent = crate::config::test_support::tempdir();
+        let agent = agent.path();
+        apply_web_assets(agent, ArchiveAction::Install).unwrap();
+        let extensions = agent.join("extensions");
+        let (package, _, _, files) = web_asset_fixture();
+        let record = installed_record(agent);
+        for (path, bytes) in &files {
+            assert_eq!(
+                &std::fs::read(extensions.join(path)).unwrap(),
+                bytes,
+                "{path}"
+            );
+        }
+        assert!(!extensions.join("runtime-assets.json").exists());
+        let recorded: Vec<_> = record
+            .prebuilt
+            .as_ref()
+            .unwrap()
+            .assets
+            .iter()
+            .map(|asset| asset.path.as_str())
+            .collect();
+        assert_eq!(
+            recorded,
+            files.iter().map(|(path, _)| *path).collect::<Vec<_>>()
+        );
+        assert_eq!(web_action(agent).unwrap(), None);
+        assert_eq!(
+            archive_action(&extensions, None, &package, false).unwrap(),
+            Some(ArchiveAction::Install)
+        );
+        assert_eq!(
+            archive_action(&extensions, Some(&record), &package, true).unwrap(),
+            Some(ArchiveAction::Force)
+        );
+    }
+
+    #[test]
+    fn same_version_install_repairs_only_missing_recorded_assets() {
+        let agent = crate::config::test_support::tempdir();
+        let agent = agent.path();
+        apply_web_assets(agent, ArchiveAction::Install).unwrap();
+        let record = installed_record(agent);
+        let store = agent.join("extensions");
+        let missing = store.join(JS);
+        let sibling = missing.with_file_name("index.html");
+        std::fs::write(&sibling, b"local change").unwrap();
+        let original = std::fs::read(&missing).unwrap();
+        std::fs::remove_file(&missing).unwrap();
+        let action = web_action(agent).unwrap().unwrap();
+        assert!(matches!(action, ArchiveAction::Repair(_)));
+        assert_eq!(apply_web_assets(agent, action).unwrap(), [missing.clone()]);
+        assert_eq!(std::fs::read(&missing).unwrap(), original);
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"local change");
+        assert_eq!(installed_record(agent), record);
+        assert_eq!(web_action(agent).unwrap(), None);
+        std::fs::remove_file(&missing).unwrap();
+        let stale = web_action(agent).unwrap().unwrap();
+        std::fs::write(&missing, b"created during download").unwrap();
+        assert!(apply_web_assets(agent, stale).unwrap().is_empty());
+        assert_eq!(std::fs::read(missing).unwrap(), b"created during download");
+    }
+
+    #[test]
+    fn repair_rejects_concurrent_upgrade_removal_and_different_archive() {
+        let agent = crate::config::test_support::tempdir();
+        let agent = agent.path();
+        apply_web_assets(agent, ArchiveAction::Install).unwrap();
+        let metadata = agent.join("native-packages.json");
+        let original = installed_record(agent);
+        let missing = agent.join("extensions").join(JS);
+        std::fs::remove_file(&missing).unwrap();
+        let mut newer = original.clone();
+        newer.version = "2.0.0".into();
+        for concurrent in [vec![newer], vec![]] {
+            std::fs::write(&metadata, serde_json::to_vec(&[&original]).unwrap()).unwrap();
+            let action = web_action(agent).unwrap().unwrap();
+            let changed = serde_json::to_vec(&concurrent).unwrap();
+            std::fs::write(&metadata, &changed).unwrap();
+            assert!(apply_web_assets(agent, action)
+                .unwrap_err()
+                .contains("installed package changed"));
+            assert_eq!(std::fs::read(&metadata).unwrap(), changed);
+            assert!(!missing.exists());
+        }
+        let mut different = original;
+        different.prebuilt.as_mut().unwrap().archive_sha256 = "0".repeat(64);
+        std::fs::write(&metadata, serde_json::to_vec(&[different]).unwrap()).unwrap();
+        let action = web_action(agent).unwrap().unwrap();
+        assert!(apply_web_assets(agent, action)
+            .unwrap_err()
+            .contains("published archive differs"));
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn repair_rejects_unowned_archive_targets_and_unsafe_files_before_writing() {
+        let agent = crate::config::test_support::tempdir();
+        let agent = agent.path();
+        apply_web_assets(agent, ArchiveAction::Install).unwrap();
+        let original = installed_record(agent);
+        let missing = agent.join("extensions").join(JS);
+        std::fs::remove_file(&missing).unwrap();
+        let sibling = missing.with_file_name("index.html");
+        let mut incomplete = original.clone();
+        incomplete
+            .prebuilt
+            .as_mut()
+            .unwrap()
+            .assets
+            .retain(|a| !a.path.ends_with("index.html"));
+        let metadata = agent.join("native-packages.json");
+        std::fs::write(&metadata, serde_json::to_vec(&[incomplete]).unwrap()).unwrap();
+        std::fs::write(&sibling, b"unowned").unwrap();
+        let action = web_action(agent).unwrap().unwrap();
+        assert!(apply_web_assets(agent, action)
+            .unwrap_err()
+            .contains("published archive differs"));
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"unowned");
+        assert!(!missing.exists());
+        std::fs::write(&metadata, serde_json::to_vec(&[&original]).unwrap()).unwrap();
+        let action = web_action(agent).unwrap().unwrap();
+        std::fs::create_dir(&missing).unwrap();
+        assert!(web_action(agent).unwrap_err().contains("non-regular"));
+        assert!(apply_web_assets(agent, action)
+            .unwrap_err()
+            .contains("non-regular"));
+        assert!(missing.is_dir());
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(&missing).unwrap();
+            let action = web_action(agent).unwrap().unwrap();
+            std::os::unix::fs::symlink(&sibling, &missing).unwrap();
+            assert!(web_action(agent).unwrap_err().contains("non-regular"));
+            assert!(apply_web_assets(agent, action)
+                .unwrap_err()
+                .contains("non-regular"));
+            assert_eq!(std::fs::read_link(&missing).unwrap(), sibling);
+        }
+        assert_eq!(installed_record(agent), original);
     }
 }

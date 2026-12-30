@@ -3260,7 +3260,10 @@ mod tests {
             let error = super::validated_regular_file(&link_file, "linked file").unwrap_err();
             assert!(error.contains("link or junction"), "{error}");
             assert!(error.contains(&link_file.display().to_string()), "{error}");
-            assert!(error.contains(&real_file.display().to_string()), "{error}");
+            assert!(
+                error.contains(&as_production_resolves(&real_file).display().to_string()),
+                "{error}"
+            );
         }
 
         // The link leaf check must not be a blanket refusal: the real targets

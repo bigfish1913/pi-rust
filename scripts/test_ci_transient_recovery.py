@@ -157,6 +157,11 @@ class PrRecoveryTests(unittest.TestCase):
         native = self.job | {"name": "tool-program (macos-15)", "run_attempt": 2}
         self.assertEqual(self.run_script(run=retry, attempt=2, jobs=[native]), "actions/jobs/111/rerun")
 
+    def test_preflight_aggregate_never_hides_an_actual_failed_check(self):
+        gate = self.gate | {"name": "Release PR validation (preflight)"}
+        self.assertEqual(self.run_script(jobs=[self.job, gate]), "actions/jobs/111/rerun")
+        self.assertIsNone(self.run_script(jobs=[self.job, gate, dict(name="Cargo test", conclusion="failure")]))
+
     def test_stale_run_or_unrelated_pr_cannot_trigger_retry(self):
         for change in (dict(event="push"), dict(status="in_progress"), dict(conclusion="success"),
                        dict(path=".github/workflows/other.yml"), dict(head_repository=None),

@@ -132,7 +132,7 @@ pub enum TuiFooter {
 
 /// The parsed argument set. Mirrors TS `Args`. Unknown long flags are retained
 /// for extension consumption; unknown short flags remain hard errors.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Args {
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -290,6 +290,17 @@ pub struct Args {
     pub errors: Vec<String>,
 }
 
+impl std::fmt::Debug for Args {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Args")
+            .field("mode", &self.mode)
+            .field("print", &self.print)
+            .field("offline", &self.offline)
+            .field("mini", &self.mini)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Args {
     // Like --server, this is a launcher switch. Keep the public 1.x Args shape.
     pub(crate) fn console(&self) -> bool {
@@ -369,6 +380,11 @@ pub fn parse_args(args: &[String]) -> Args {
 }
 
 pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
+    let dirs = std::env::var("RPI_EXTENSIONS_DIR").unwrap_or_default();
+    parse_with_extension_dirs(args, package, &dirs)
+}
+
+fn parse_with_extension_dirs(args: &[String], package: bool, dirs: &str) -> Args {
     // Native durable is the CLI default. Keep `Args::default()` unchanged for
     // embedded/test hosts that construct programmatic options explicitly.
     let mut result = Args {
@@ -379,18 +395,13 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
     // `RPI_EXTENSIONS_DIR` env: an extra list of plugin dirs prepended to any
     // `--extensions-dir` flags. Semicolon-separated on Windows, colon-separated
     // on Unix (PATH-style). Empty entries skipped. `--no-extensions` still wins.
-    let mut env_extension_dirs = Vec::new();
-    if let Ok(raw) = std::env::var("RPI_EXTENSIONS_DIR") {
-        if !raw.is_empty() {
-            let sep = if cfg!(windows) { ';' } else { ':' };
-            for part in raw.split(sep) {
-                let trimmed = part.trim();
-                if !trimmed.is_empty() {
-                    env_extension_dirs.push(PathBuf::from(trimmed));
-                }
-            }
-        }
-    }
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let mut env_extension_dirs: Vec<_> = dirs
+        .split(sep)
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .collect();
     let mut i = 0;
     let mut host_arg_count = 0;
     let mut host_tui_arg_count = 0;
@@ -1085,7 +1096,7 @@ pub fn print_help() {
   updates warnings --json       Consume local self-update failure notices for startup
   updates check --json          Report cached host/extension update state as JSON
   updates refresh --json        Check registries, then report update state as JSON
-  auth login|check|logout        Manage persisted credentials in ~/.rpi/auth.json
+  auth login|check|logout        Manage credentials in ~/.rpi/agent/auth.json by default
                                 (see `rpi auth --help`)
   trust [yes|no|clear]            Set or clear trust for the current project
   events path|tail               Inspect the extension event journal (needs
@@ -1225,6 +1236,22 @@ mod tests {
 
     fn s(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn charter_debug_omits_cli_credentials_and_prompt_content() {
+        let args = parse_args(&s(&[
+            "--api-key",
+            "fixture-private-key",
+            "--base-url",
+            "https://example.invalid/?q=fixture-private-url",
+            "--system-prompt",
+            "fixture-private-system",
+            "fixture-private-message",
+        ]));
+        assert_eq!(args.api_key.as_deref(), Some("fixture-private-key"));
+        assert!(!format!("{args:?}").contains("fixture-private"));
+        assert!(!format!("{args:#?}").contains("fixture-private"));
     }
 
     #[test]
@@ -1847,7 +1874,11 @@ mod tests {
 
     #[test]
     fn extensions_dir_flag_collects_dirs() {
-        let a = parse_args(&s(&["--extensions-dir", "/a/b", "-ed", "/c/d"]));
+        let a = super::parse_with_extension_dirs(
+            &s(&["--extensions-dir", "/a/b", "-ed", "/c/d"]),
+            false,
+            "",
+        );
         assert_eq!(
             a.extensions_dir,
             vec![PathBuf::from("/a/b"), PathBuf::from("/c/d")]
@@ -1857,22 +1888,23 @@ mod tests {
 
     #[test]
     fn extensions_dir_inline_equals_form() {
-        let a = parse_args(&s(&["--extensions-dir=/x/y"]));
+        let a = super::parse_with_extension_dirs(&s(&["--extensions-dir=/x/y"]), false, "");
         assert_eq!(a.extensions_dir, vec![PathBuf::from("/x/y")]);
     }
 
     #[test]
     fn extensions_dir_env_is_merged() {
-        // The env var contributes its split list. We can't fully control env in
-        // a unit test without `set_var` (process-global + racy under parallel
-        // tests), so this asserts the flag path only; the env path is exercised
-        // by the B2 smoke. Keep the test green regardless of the host env by
-        // NOT asserting emptiness — just confirm the flag appends after env.
-        let a = parse_args(&s(&["--extensions-dir", "/flag/only"]));
-        assert!(a
-            .extensions_dir
-            .iter()
-            .any(|p| p == &PathBuf::from("/flag/only")));
+        let dirs = if cfg!(windows) {
+            " /first ;; /second "
+        } else {
+            " /first :: /second "
+        };
+        let a =
+            super::parse_with_extension_dirs(&s(&["--extensions-dir", "/flag/only"]), false, dirs);
+        assert_eq!(
+            a.extensions_dir,
+            ["/first", "/second", "/flag/only"].map(PathBuf::from)
+        );
     }
 
     #[test]

@@ -9,12 +9,16 @@
 
 ### PR CI
 
-- 仅当 PR 合并树相对基线的全部变动都是普通 Markdown 文档时，才省去平台启动、官方扩展兼容性和资源基准。范围限于工作流列出的根目录文档和 `docs/` 下的 Markdown。`docs/rpi-tool/`、`docs/extensions/tool-program.md`、变更日志、可执行文件、符号链接和混合改动走完整验证。父提交不匹配走完整验证，分类任务失败会阻止合并。推送、定时和手动运行保留完整检查。
+代码 PR 先执行最低版本和稳定版编译，再启动平台、扩展兼容及资源检查。`main` 的代码 PR 处于草稿或提交已与基线分叉时只做预检，`Release PR validation (preflight)` 不能满足受保护检查。转为就绪并同步 `main` 后才会完整验证。无法确认分叉时保留完整验证。同一 PR 的新 CI 会取消过期运行。推送、定时与手动 CI 互不取消。参见[串行同步](releasing.md#serial-pr-updates)。离线测试使用 `python3 -B scripts/test_pr_merge_queue.py`。
+
+Code PRs run minimum-version and stable compiler checks before the platform, extension compatibility and resource jobs. Draft or diverged code PRs targeting `main` get `Release PR validation (preflight)`, which cannot satisfy the required check. Mark the PR ready and sync `main` for complete validation. An unavailable comparison retains full coverage. A new PR CI run cancels superseded runs of that PR. Pushes, scheduled runs and manual CI remain independent. See [Serial PR updates](releasing.md#serial-pr-updates). Run `python3 -B scripts/test_pr_merge_queue.py` offline.
+
+- 纯文档 PR 省去平台启动、官方扩展兼容性和资源基准。范围限于工作流列出的根目录文档和 `docs/` 下的 Markdown。`docs/rpi-tool/`、`docs/extensions/tool-program.md`、变更日志、可执行文件、符号链接和混合改动走完整验证。父提交不匹配走完整验证，分类任务失败会阻止合并。推送、定时和手动运行保留完整检查。
 - 普通文档 PR 仍实际执行 Linux 和 Windows 的 `Cargo check`、`Cargo test`（含内嵌文档同步）和 `Release PR validation`。汇总检查只接受预定的三组跳过，取消或失败无法通过。原有自动化 PR 例外不变。
 - `CI` 和 `Native tool program checks` 的 PR 运行结束后，恢复工作流核对开放 PR 的来源仓库、分支和当前提交。仅当所有异常验证任务都未分配机器、没有执行步骤且 GitHub 明确报告托管执行器分配失败时，才允许自动重试。单项重跑该任务及下游，多项完整重跑一次。最多在第 1、2 次运行后各重试一次。真实测试失败、普通人工取消和过期提交不会触发。持续故障需人工查看 Actions 日志。
 - 离线验证可运行 `python3 -B scripts/test_workflow_infrastructure.py` 和 `python3 -B scripts/test_ci_transient_recovery.py`。
 
-- A PR skips platform startup, official extension compatibility and resource benchmarks only when its entire merge diff contains regular Markdown files on the root allowlist or under `docs/`. Embedded sources in `docs/rpi-tool/`, `docs/extensions/tool-program.md`, the root changelog, executable files, symlinks and mixed changes get full checks. Unexpected parents select full validation. A failed classifier blocks merging. Pushes, scheduled and manual runs retain full coverage.
+- A documentation PR skips platform startup, official extension compatibility and resource benchmarks when its entire merge diff contains regular Markdown files on the root allowlist or under `docs/`. Embedded sources in `docs/rpi-tool/`, `docs/extensions/tool-program.md`, the root changelog, executable files, symlinks and mixed changes get full checks. Unexpected parents select full validation. A failed classifier blocks merging. Pushes, scheduled and manual runs retain full coverage.
 - Ordinary documentation PRs still run both Linux and Windows `Cargo check` jobs, `Cargo test` including embedded documentation sync, and `Release PR validation`. The aggregate accepts only the three planned skips. Failures and cancellations block it. Existing automation PR exceptions are unchanged.
 - After `CI` or `Native tool program checks` completes for a PR, recovery checks the open PR’s source repository, branch and current commit. Every affected validation job must have no assigned runner, zero steps and an explicit GitHub hosted runner allocation failure. One affected job reruns with its dependents. Multiple affected jobs trigger a single full rerun. Only attempts 1 and 2 can each trigger one retry. Test failures, ordinary user cancellations and stale commits do not qualify. Inspect persistent failures in Actions.
 - Run `python3 -B scripts/test_workflow_infrastructure.py` and `python3 -B scripts/test_ci_transient_recovery.py` offline.
