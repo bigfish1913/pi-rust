@@ -440,8 +440,52 @@ pub fn load_settings() -> Result<Settings, ConfigError> {
 }
 
 /// [`load_settings`] against an explicit agent home.
+#[cfg(unix)]
+fn settings_file_sig(path: &Path) -> Option<(u64, u64, i128, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+    Some((meta.dev(), meta.ino(), mtime, meta.size()))
+}
+
 pub(crate) fn load_settings_at(agent_dir: Option<&Path>) -> Result<Settings, ConfigError> {
     let path = config::settings_path_at(agent_dir)?;
+    // In a shared Host daemon, settings.json is read on every session open.
+    // Cache parsed settings by exact file signature so hot opens avoid disk
+    // reads and JSON parsing; external writes (and our own save_settings)
+    // change mtime/size/inode and invalidate immediately.
+    #[cfg(unix)]
+    {
+        static CACHE: std::sync::OnceLock<
+            std::sync::RwLock<std::collections::HashMap<PathBuf, ((u64, u64, i128, u64), Settings)>>,
+        > = std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+        let sig = settings_file_sig(&path);
+        if let Some(sig) = &sig {
+            if let Some((cached_sig, settings)) = cache.read().unwrap_or_else(|e| e.into_inner()).get(&path) {
+                if cached_sig == sig {
+                    return Ok(settings.clone());
+                }
+            }
+        }
+        let loaded = match std::fs::read_to_string(&path) {
+            Ok(text) => parse_settings(&text).map_err(|e| ConfigError::Json {
+                path: path.clone(),
+                source: e,
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+            Err(e) => Err(ConfigError::Read { path: path.clone(), source: e }),
+        }?;
+        if let Some(sig) = settings_file_sig(&path) {
+            let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+            if guard.len() > 256 {
+                guard.clear();
+            }
+            guard.insert(path.clone(), (sig, loaded.clone()));
+        }
+        return Ok(loaded);
+    }
+    #[cfg(not(unix))]
     match std::fs::read_to_string(&path) {
         Ok(text) => parse_settings(&text).map_err(|e| ConfigError::Json {
             path: path.clone(),

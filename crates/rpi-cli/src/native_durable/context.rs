@@ -659,8 +659,8 @@ mod tests {
             recorded: None,
         })];
         let original = vec![
-            AgentMessage::Assistant(Box::new(assistant)),
-            AgentMessage::ToolResult(Box::new(ToolResultMessage {
+            AgentMessage::Assistant(std::sync::Arc::new(assistant)),
+            AgentMessage::ToolResult(std::sync::Arc::new(ToolResultMessage {
                 role: ToolResultRole,
                 tool_call_id: "call".into(),
                 tool_name: "read".into(),

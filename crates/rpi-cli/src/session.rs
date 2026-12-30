@@ -5779,19 +5779,19 @@ mod tests {
         );
         context
             .messages
-            .push(rpi_agent::message::AgentMessage::Assistant(Box::new(
+            .push(rpi_agent::message::AgentMessage::Assistant(std::sync::Arc::new(
                 assistant,
             )));
         let (collector, events) = rpi_agent::events::CollectorEmitter::new();
         let emit: Arc<dyn rpi_agent::AgentEmitter> = Arc::new(collector);
         let config = rpi_agent::hooks::AgentLoopConfig {
-            model: rpi_ai::model::Model::new(
+            model: std::sync::Arc::new(rpi_ai::model::Model::new(
                 "test",
                 "test",
                 rpi_ai::types::Api::Other("test".into()),
                 "test",
                 "",
-            ),
+            )),
             convert_to_llm: rpi_agent::hooks::default_convert_to_llm_fn(),
             convert_to_llm_incremental: None,
             transform_context: None,
