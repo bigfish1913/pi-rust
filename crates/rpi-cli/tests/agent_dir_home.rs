@@ -367,8 +367,8 @@ async fn shared_agent_skills_follow_rpc_precedence_reload_and_isolation() {
             .env_clear()
             .env("HOME", root)
             .current_dir(root.join("workspace"))
-            .args(["--offline", "--mode", "rpc", "--no-session"])
             .args(flags)
+            .args(["--offline", "--mode", "rpc", "--no-session"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -405,7 +405,7 @@ async fn shared_agent_skills_follow_rpc_precedence_reload_and_isolation() {
             }
             items
         };
-        if !flags.contains(&"--resource-config") {
+        if !flags.contains(&"--resource-config") && !flags.starts_with(&["run", "package"]) {
             assert_eq!(reply(2)["data"]["hadErrors"], false);
             if !root.join(".agents/skills/skill-alpha").exists() {
                 assert_eq!(reply(2)["data"]["hadWarnings"], false, "{}", reply(2));
@@ -430,12 +430,67 @@ async fn shared_agent_skills_follow_rpc_precedence_reload_and_isolation() {
         inventory(&root, &["--project-only"], false).await,
         json!({"local":"project"})
     );
+    assert_eq!(
+        inventory(&root, &["--package-only", "--no-approve"], false).await,
+        json!({})
+    );
+    assert_eq!(
+        inventory(
+            &root,
+            &[
+                "--project-only",
+                "--no-approve",
+                "--skill",
+                "custom/common/SKILL.md"
+            ],
+            false
+        )
+        .await,
+        json!({"common":"explicit"})
+    );
     assert_eq!(inventory(&root, &["--no-skills"], false).await, json!({}));
     assert_eq!(
         inventory(&root, &[], true).await,
         json!({"skill-beta":"beta skill"})
     );
+    // An Agent package uses its own exact selection even while an ordinary
+    // session on the same profile is discovering shared Skills.
+    let bundle = root.join("bundle");
+    skill(&bundle.join("skills"), "inside", "package");
+    std::fs::write(
+        bundle.join("rpi-package.json"),
+        json!({
+            "schema_version":1,"name":"demo","version":"1.0.0",
+            "agent":{"instructions":[],"tools":["read"]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let imported = tokio::process::Command::new(env!("CARGO_BIN_EXE_rpi"))
+        .env_clear()
+        .env("HOME", &root)
+        .current_dir(&cwd)
+        .args(["import", "package", "demo", "--path"])
+        .arg(&bundle)
+        .args(["--scope", "global", "--version", "1.0.0"])
+        .output()
+        .await
+        .unwrap();
+    assert!(imported.status.success(), "{imported:?}");
+    let (package, ordinary) = tokio::join!(
+        inventory(&root, &["run", "package", "demo"], false),
+        inventory(&root, &[], false)
+    );
+    assert_eq!(package, json!({"inside":"package"}));
+    assert_eq!(
+        ordinary,
+        json!({"local":"project","skill-alpha":"alpha skill","common":"shared"})
+    );
     set_trust(&agent, &cwd, false);
+    assert_eq!(
+        inventory(&root, &["--project-only"], false).await,
+        json!({})
+    );
     assert_eq!(
         inventory(&root, &[], false).await,
         json!({"skill-alpha":"alpha skill","common":"shared"})

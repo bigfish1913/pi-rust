@@ -1019,9 +1019,11 @@ fn resource_root_dirs(
     {
         return Vec::new();
     }
-    let mut dirs = if kind == ResourceRootKind::Extensions && args.dev_local_only {
-        // `dev-local` never imports unrelated global/project extension dirs;
-        // explicit `--extensions-dir` paths are appended below.
+    // A project-only request cannot authorize a denied project. As with
+    // dev-local extension loading, explicit paths are still appended below.
+    let mut dirs = if (args.project_only && !project_trusted)
+        || (kind == ResourceRootKind::Extensions && args.dev_local_only)
+    {
         Vec::new()
     } else if args.project_only {
         match kind {
@@ -7785,6 +7787,29 @@ mod tests {
         assert!(apply(&initial["toolRevision"]).await.is_err());
         apply(&fresh["toolRevision"]).await.unwrap();
         assert!(!harness.tool_registry_snapshot().unwrap().follows_registry);
+    }
+
+    #[test]
+    fn project_only_respects_trust_for_all_automatic_resource_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let home = crate::config::AgentHome::from_option(Some(root.path().join("agent"))).unwrap();
+        let args = Args {
+            project_only: true,
+            extensions_dir: vec![root.path().join("explicit-extensions")],
+            skill: vec![root.path().join("explicit-skills")],
+            prompt_template: vec![root.path().join("explicit-prompts")],
+            ..Default::default()
+        };
+        for (kind, explicit) in [
+            (ResourceRootKind::Extensions, &args.extensions_dir),
+            (ResourceRootKind::Skills, &args.skill),
+            (ResourceRootKind::PromptTemplates, &args.prompt_template),
+        ] {
+            assert_eq!(
+                &resource_root_dirs(&home, &args, root.path(), false, kind),
+                explicit
+            );
+        }
     }
 
     #[tokio::test]
