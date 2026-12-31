@@ -1459,6 +1459,42 @@ fn models_json_adds_custom_model() {
 }
 
 #[test]
+fn models_json_defaults_only_missing_chat_limits() {
+    let _env = TestEnv::new();
+    std::fs::write(
+        config::models_path().unwrap(),
+        r#"{
+          "providers": {
+            "ollama": {
+              "api": "openai-completions",
+              "baseUrl": "http://127.0.0.1:11434/v1",
+              "apiKey": "ollama",
+              "models": [
+                { "id": "minimal", "name": "Minimal" },
+                { "id": "small", "contextWindow": 2048 },
+                { "id": "output", "maxTokens": 8192 },
+                { "id": "both", "contextWindow": 65536, "maxTokens": 1024 }
+              ]
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+
+    for (id, expected) in [
+        ("minimal", (128_000, 4096)),
+        ("small", (2048, 2048)),
+        ("output", (128_000, 8192)),
+        ("both", (65_536, 1024)),
+    ] {
+        let model = resolve(Some("ollama"), Some(id), None, None, None)
+            .unwrap()
+            .model;
+        assert_eq!((model.context_window, model.max_tokens), expected, "{id}");
+    }
+}
+
+#[test]
 fn resolved_providers_include_all_authenticated_runtimes() {
     let _env = TestEnv::new();
     std::fs::write(
