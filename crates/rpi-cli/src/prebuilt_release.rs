@@ -298,7 +298,7 @@ mod tests {
                 .env(CHILD, "1")
                 .env(crate::config::CONFIG_DIR_ENV, profile.path())
                 .env("RPI_GITHUB_DOWNLOAD_PREFIX", "https://mirror.invalid")
-                .env("NO_PROXY", "127.0.0.1")
+                .env("NO_PROXY", "cdn.invalid")
                 .status().unwrap();
             assert!(status.success());
             return;
@@ -309,8 +309,13 @@ mod tests {
         let staging = tempfile::tempdir().unwrap();
         let (value, archive) = fixture();
         let manifest = serde_json::from_value(value).unwrap();
-        let cdn = reqwest::Url::parse(&format!("http://{address}")).unwrap();
-        let client = crate::install_http::client(std::time::Duration::from_secs(5)).unwrap();
+        std::env::set_var("HTTP_PROXY", format!("http://{address}"));
+        let cdn = reqwest::Url::parse(&format!("http://cdn.invalid:{}", address.port())).unwrap();
+        let client = crate::install_http::client_builder(std::time::Duration::from_secs(5))
+            .unwrap()
+            .resolve("cdn.invalid", address)
+            .build()
+            .unwrap();
         let serve = async {
             let mut tried_mirror = false;
             loop {

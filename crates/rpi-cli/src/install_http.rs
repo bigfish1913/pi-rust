@@ -6,32 +6,45 @@ const PROXY_HINT: &str = "check HTTPS_PROXY, NO_PROXY or global httpProxy";
 /// Install and update commands run before session setup. Only the user's global
 /// settings may supply a proxy here. Never export it to the process or plugins.
 pub(crate) fn client_builder(timeout: Duration) -> Result<reqwest::ClientBuilder, String> {
-    let builder = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
+        // Implicit environment proxies would bypass our loopback exclusions,
+        // particularly when only HTTP_PROXY is set.
+        .no_proxy()
         .timeout(timeout)
         .user_agent(format!("rpi/{}", crate::VERSION));
-    let saved = crate::settings::load_settings()
-        .map_err(|_| "cannot read global settings.json for download proxy")?
-        .http_proxy;
+    let bypass = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    if bypass.split(',').any(|entry| entry.trim() == "*") {
+        return Ok(builder);
+    }
+    // reqwest applies this list to each redirect as well as the initial URL.
+    let no_proxy =
+        reqwest::NoProxy::from_string(&format!("localhost,localhost.,127.0.0.0/8,::1,{bypass}"));
     let configured = |upper, lower| {
         [upper, lower, "ALL_PROXY", "all_proxy"]
             .into_iter()
             .filter_map(|key| std::env::var(key).ok())
-            .chain(saved.clone())
             .find(|value| !value.trim().is_empty())
     };
-    let Some(https) = configured("HTTPS_PROXY", "https_proxy") else {
-        // Preserve reqwest's standard environment handling when no HTTPS
-        // route is configured (including HTTP-only proxy settings).
-        return Ok(builder);
+    let https = configured("HTTPS_PROXY", "https_proxy");
+    let saved = if https.is_none() {
+        crate::settings::download_proxy()
+            .map_err(|_| "cannot read global settings.json for download proxy")?
+            .filter(|value| !value.trim().is_empty())
+    } else {
+        None
     };
-    let no_proxy = reqwest::NoProxy::from_env();
-    // Never silently switch a misconfigured HTTPS route to a direct request.
-    let https = proxy_url(&https)
-        .and_then(|url| reqwest::Proxy::https(url).ok())
-        .ok_or_else(|| format!("invalid HTTPS download proxy, {PROXY_HINT}"))?;
-    let mut builder = builder.proxy(https.no_proxy(no_proxy.clone()));
+    if let Some(value) = https.as_ref().or(saved.as_ref()) {
+        // Never silently switch a misconfigured HTTPS route to a direct request.
+        let proxy = proxy_url(value)
+            .and_then(|url| reqwest::Proxy::https(url).ok())
+            .ok_or_else(|| format!("invalid HTTPS download proxy, {PROXY_HINT}"))?;
+        builder = builder.proxy(proxy.no_proxy(no_proxy.clone()));
+    }
     if std::env::var_os("REQUEST_METHOD").is_none() {
         if let Some(http) = configured("HTTP_PROXY", "http_proxy")
+            .or(saved)
             .and_then(|url| proxy_url(&url))
             .and_then(|url| reqwest::Proxy::http(url).ok())
         {

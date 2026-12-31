@@ -588,7 +588,7 @@ while let Some(event) = events.recv().await {
 }
 ```
 
-临时覆盖可用 `HTTPS_PROXY=http://127.0.0.1:7890 rpi update`。PowerShell 可先运行 `$env:HTTPS_PROXY = "http://127.0.0.1:7890"`。按协议优先读取 `HTTPS_PROXY` 或 `HTTP_PROXY`，之后是 `ALL_PROXY`、全局 `httpProxy`，也支持小写变量。`NO_PROXY` 指定直连主机。HTTPS 代理地址无效时请修正配置。全局设置还可能影响模型请求。
+临时覆盖可用 `HTTPS_PROXY=http://127.0.0.1:7890 rpi update`。PowerShell 可先运行 `$env:HTTPS_PROXY = "http://127.0.0.1:7890"`。按协议优先读取 `HTTPS_PROXY` 或 `HTTP_PROXY`，之后是 `ALL_PROXY`、全局 `httpProxy`，也支持小写变量。下载客户端默认直连 `localhost`、`127.0.0.0/8` 和 `::1`，包括重定向后的目标。`NO_PROXY` 可添加其他直连主机，`*` 表示全部直连。显式 HTTPS 环境代理优先，回退到全局配置时仅解析 `httpProxy`。若代理配置无效或 JSON 损坏，请修正配置。全局设置还可能影响模型请求。
 
 已知类型时，`rpi install rpi-todo --kind extension` 可省去 Agent 包查询。知道仓库和精确版本时，可用 `rpi install my-extension --github owner/repo --version 1.2.3` 减少标签查询。仍需获取发布清单。
 
