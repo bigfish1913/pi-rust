@@ -384,6 +384,32 @@ Automatic compaction considers estimated request bytes at 80% of this budget and
 
 Built-in HTTP providers also check the final encoded JSON body. Plugin providers receive the bounded context and may add protocol fields. A gateway HTTP 413 before output can trigger one smaller request. After successful recovery the session uses the rejected size as a hint for the same lane, provider, model, API and endpoint. If the request still cannot fit, reduce attachments or tool output, run `/compact`, or start a new session.
 
+### Install or update fails with 403, 429 or a connection error
+
+Check the stage and host in the error. A `403` can indicate permissions, proxy policy or rate limiting. If `retry-after` (seconds) is present or `x-ratelimit-remaining=0`, wait until requests are allowed again. `x-ratelimit-reset` is a Unix timestamp in seconds.
+
+**For version or manifest failures**, use an HTTP or HTTPS proxy that can reach the indicated host. Replace the example address with your own and merge this field into the global `~/.rpi/agent/settings.json`. Download clients ignore project `httpProxy` settings so a project cannot redirect download traffic.
+
+```json
+{
+  "httpProxy": "http://127.0.0.1:7890"
+}
+```
+
+For a temporary override, run `HTTPS_PROXY=http://127.0.0.1:7890 rpi update`. In PowerShell, set `$env:HTTPS_PROXY = "http://127.0.0.1:7890"` first. The protocol-specific `HTTPS_PROXY` or `HTTP_PROXY` takes priority over `ALL_PROXY`, then global `httpProxy`. Lowercase variables also work. Use `NO_PROXY` for direct connections to specific hosts. Correct invalid HTTPS proxy addresses before retrying. The global setting can also affect model requests.
+
+If you know the type, `rpi install rpi-todo --kind extension` skips the Agent package lookup. With an exact repository and version, `rpi install my-extension --github owner/repo --version 1.2.3` can reduce tag lookups. The release manifest is still required.
+
+**For archive failures**, choose a trusted HTTPS accelerator that accepts the full GitHub Release URL after the prefix, such as `https://mirror.example/https://github.com/owner/repo/releases/download/v1/file.zip`. Omit credentials, query strings and fragments from the prefix.
+
+```bash
+export RPI_GITHUB_DOWNLOAD_PREFIX=https://mirror.example
+rpi update
+rpi install rpi-todo --kind extension
+```
+
+The CLI and prebuilt extensions try the prefix first, then any configured CDN for supported official repositories (`--cdn`, `RPI_CDN_BASE_URL` or `cdnBaseUrl`), then the original URL. GitHub archives for Agent packages also support the prefix. Each candidate must match the manifest size and SHA-256. Versions, indexes and manifests still come from their original sources so a mirror cannot supply both the archive and its expected digest. `--offline` disables network access. If you already have a trusted compiled library for your platform, [import it locally](../local-resource-management.md) with `rpi import extension NAME --path PATH --scope global`.
+
 ### Model or endpoint errors
 
 Run `rpi auth check`, verify the provider name, model id, `models.json`, environment variables, and `baseUrl`. Use an explicit `provider/model` pattern to avoid ambiguity. Check authentication headers and endpoint compatibility before changing Agent code.

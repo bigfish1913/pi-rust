@@ -247,11 +247,10 @@ pub(crate) async fn download_github_mirror(
         };
         // Use a separate client so authenticated metadata requests and request
         // headers can never carry over to the mirror.
-        let client = reqwest::Client::builder()
+        let client = crate::install_http::client_builder(timeout)?
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(15))
             .referer(false)
-            .user_agent(concat!("rpi/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 10 || !https_without_credentials(attempt.url()) {
                     attempt.error("invalid GitHub archive mirror redirect")
@@ -292,7 +291,14 @@ async fn download_one(
 ) -> Result<Vec<u8>, String> {
     let bytes = crate::install_http::download(|| client.get(url), limit, timeout)
         .await
-        .map_err(|error| format!("{label} at {url}: {error}"))?;
+        .map_err(|error| {
+            let hint = if url.starts_with("https://github.com/") {
+                ". Try RPI_GITHUB_DOWNLOAD_PREFIX or --cdn for supported repositories"
+            } else {
+                ""
+            };
+            format!("{label} at {url}: {error}{hint}")
+        })?;
     if bytes.len() as u64 != limit {
         return Err(format!(
             "{label} size {} does not match expected size {limit}",
@@ -303,8 +309,8 @@ async fn download_one(
     Ok(bytes)
 }
 
-/// Try the untrusted CDN first, then always fall back to the canonical GitHub
-/// release asset on any CDN transport, status, size, or hash failure.
+/// CLI and extension archives share the same verified order: optional GitHub
+/// prefix, configured CDN candidates, then the original release asset.
 pub(crate) async fn download_with_fallback(
     client: &reqwest::Client,
     cdn_urls: &[Url],
@@ -313,6 +319,11 @@ pub(crate) async fn download_with_fallback(
     expected_hash: &str,
     label: &str,
 ) -> Result<Vec<u8>, String> {
+    if let Some(bytes) =
+        download_github_mirror(github_url, limit, expected_hash, ARCHIVE_TIMEOUT).await
+    {
+        return Ok(bytes);
+    }
     for cdn_url in cdn_urls {
         match download_one(
             client,

@@ -1,10 +1,70 @@
 use reqwest::{RequestBuilder, Response, StatusCode};
 use std::{fmt, time::Duration};
 
+const PROXY_HINT: &str = "check HTTPS_PROXY, NO_PROXY or global httpProxy";
+
+/// Install and update commands run before session setup. Only the user's global
+/// settings may supply a proxy here. Never export it to the process or plugins.
+pub(crate) fn client_builder(timeout: Duration) -> Result<reqwest::ClientBuilder, String> {
+    let builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .user_agent(format!("rpi/{}", crate::VERSION));
+    let saved = crate::settings::load_settings()
+        .map_err(|_| "cannot read global settings.json for download proxy")?
+        .http_proxy;
+    let configured = |upper, lower| {
+        [upper, lower, "ALL_PROXY", "all_proxy"]
+            .into_iter()
+            .filter_map(|key| std::env::var(key).ok())
+            .chain(saved.clone())
+            .find(|value| !value.trim().is_empty())
+    };
+    let Some(https) = configured("HTTPS_PROXY", "https_proxy") else {
+        // Preserve reqwest's standard environment handling when no HTTPS
+        // route is configured (including HTTP-only proxy settings).
+        return Ok(builder);
+    };
+    let no_proxy = reqwest::NoProxy::from_env();
+    // Never silently switch a misconfigured HTTPS route to a direct request.
+    let https = proxy_url(&https)
+        .and_then(|url| reqwest::Proxy::https(url).ok())
+        .ok_or_else(|| format!("invalid HTTPS download proxy, {PROXY_HINT}"))?;
+    let mut builder = builder.proxy(https.no_proxy(no_proxy.clone()));
+    if std::env::var_os("REQUEST_METHOD").is_none() {
+        if let Some(http) = configured("HTTP_PROXY", "http_proxy")
+            .and_then(|url| proxy_url(&url))
+            .and_then(|url| reqwest::Proxy::http(url).ok())
+        {
+            builder = builder.proxy(http.no_proxy(no_proxy));
+        }
+    }
+    Ok(builder)
+}
+
+fn proxy_url(value: &str) -> Option<reqwest::Url> {
+    let value = value.trim();
+    let url = if value.contains("://") {
+        reqwest::Url::parse(value)
+    } else {
+        reqwest::Url::parse(&format!("http://{value}"))
+    }
+    .ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+        return None;
+    }
+    Some(url)
+}
+
+pub(crate) fn client(timeout: Duration) -> Result<reqwest::Client, String> {
+    client_builder(timeout)?
+        .build()
+        .map_err(|e| e.without_url().to_string())
+}
+
 #[derive(Debug)]
 pub(crate) enum TransferError {
     Request(reqwest::Error),
-    Status(StatusCode),
+    Status(StatusCode, String),
     Body(reqwest::Error),
     SizeLimit,
     Deadline,
@@ -14,15 +74,44 @@ impl fmt::Display for TransferError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Request(error) => format_transport_error(f, error),
-            Self::Status(status) => write!(f, "HTTP {status}"),
+            Self::Status(status, detail) => write!(f, "HTTP {status}{detail}"),
             Self::Body(error) => {
                 f.write_str("download failed: ")?;
                 format_transport_error(f, error)
             }
             Self::SizeLimit => f.write_str("download exceeds size limit"),
-            Self::Deadline => f.write_str("download timed out"),
+            Self::Deadline => write!(f, "download timed out, {PROXY_HINT}"),
         }
     }
+}
+
+/// Only report the host and numeric rate-limit headers. A redirect URL may
+/// contain a private signature, and an error body may contain arbitrary text.
+pub(crate) fn status_error(response: &Response) -> TransferError {
+    let status = response.status();
+    let mut detail = String::new();
+    if let Some(host) = response.url().host_str() {
+        detail.push_str(&format!(" from {host}"));
+    }
+    if matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+    ) {
+        for name in ["retry-after", "x-ratelimit-remaining", "x-ratelimit-reset"] {
+            if let Some(number) = response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                detail.push_str(&format!(", {name}={number}"));
+            }
+        }
+        detail.push_str(&format!(
+            ". Check access and rate limits, then {PROXY_HINT}"
+        ));
+    }
+    TransferError::Status(status, detail)
 }
 
 // Preserve the final HTTP response so lookups can distinguish a missing release.
@@ -39,7 +128,7 @@ pub(crate) async fn download(
         || request().timeout(budget),
         async |response| {
             if !response.status().is_success() {
-                return Err(TransferError::Status(response.status()));
+                return Err(status_error(&response));
             }
             read_limited_body(response, limit).await
         },
@@ -137,7 +226,7 @@ fn format_transport_error(f: &mut fmt::Formatter<'_>, error: &reqwest::Error) ->
         "request failed"
     };
     // Transfer errors have already had any signed redirect URL removed.
-    write!(f, "{kind} ({error})")
+    write!(f, "{kind} ({error}), {PROXY_HINT}")
 }
 
 #[cfg(test)]
