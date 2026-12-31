@@ -27,12 +27,31 @@ still depends on that run passing. Without the App, scheduled Release PRs and
 image PRs request ordinary GitHub Auto-merge. Draft Release PRs defer full CI
 until preparation finishes in either mode.
 
-Host releases and previews stay on **1.x**. Keep public Rust APIs compatible
-with existing 1.x callers, including exhaustive enum matches and struct literals.
-If release-plz requests a major bump, stop and restore compatibility before
-retrying. Never relabel a breaking change as a minor or patch release. The
-release gate checks the series before allowing an identical-commit retry.
-Independent extension packages keep their own versions.
+### Rust compatibility and the release baseline / Rust 兼容性与发布基线
+
+`release-plz` prepares PRs using the shared stable Git tag `vX.Y.Z` for all
+core crates. Keep `git_only` and API checks enabled. The registry still has
+yanked 2.0.0 packages with unresolvable dependencies. The separate release
+helper continues to publish to crates.io after the tested Release PR merges.
+
+Host releases and previews stay on **1.x**. Preserve struct literals and
+exhaustive matches. Stop on a proposed major bump and restore compatibility.
+The only exception here is the reviewed Rust source migration from 1.5.0 to
+1.6.0 with plugin ABI 4 preserved. Use the explicit-version Release PR procedure
+below for that transition. Include the affected APIs, caller changes and Rust
+1.101 requirement in the changelog. Verify old plugin loading and review any
+additional incompatibilities before merging. The 1.x gate also applies to
+retries. Independent extensions keep their own versions.
+
+`release-plz` 准备 PR 时，所有核心 crate 都以同一个稳定 Git 标签 `vX.Y.Z` 为基线。
+保留 `git_only` 和 API 检查，避免选中依赖已无法解析的撤回版 2.0.0。
+Release PR 合并并通过测试后，仍由独立的发布助手上传到 crates.io。
+
+宿主正式版与预览版均限 **1.x**，重试也受此限制。保持结构体字面量和穷尽匹配兼容。
+遇到主版本升级建议应停止并恢复兼容性。唯一例外是已评估的 1.5.0 到 1.6.0 的 Rust
+源码迁移，前提是插件 ABI 4 保持兼容。此次按下文指定版本的 Release PR 流程准备，
+在更新日志列出涉及的接口、调用方改法和 Rust 1.101 要求。合并前验证旧插件加载，
+另行评估任何新增的不兼容项。独立扩展自行管理版本。
 
 An ordinary merge runs CI. To prepare a Release PR outside the three-day
 schedule, use **Actions → CI → Run workflow**, select

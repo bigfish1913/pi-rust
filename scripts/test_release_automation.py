@@ -120,6 +120,16 @@ class ReleaseGateTests(unittest.TestCase):
             automation.main()
             output.assert_called_once_with(release="false")
 
+    def test_release_plz_checks_core_apis_against_the_shared_stable_tag(self):
+        root = Path(__file__).resolve().parent.parent
+        config = tomllib.loads((root / "release-plz.toml").read_text(encoding="utf-8"))
+        for package in config["package"]:
+            with self.subTest(package=package["name"]):
+                effective = config["workspace"] | package
+                self.assertIs(effective.get("git_only"), True)
+                self.assertEqual(effective.get("git_tag_name"), "v{{ version }}")
+                self.assertIs(effective.get("semver_check", True), True)
+
     def test_all_core_crates_share_one_release_group(self):
         root = Path(__file__).resolve().parent.parent
         config = tomllib.loads((root / "release-plz.toml").read_text(encoding="utf-8"))
