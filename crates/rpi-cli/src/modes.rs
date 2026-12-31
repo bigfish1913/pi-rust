@@ -1112,12 +1112,21 @@ where
             .unwrap()
             .remove("executionLifecycle");
     }
-    ready["compactionSettings"] = serde_json::json!({
-        "enabled": harness.compaction_settings().enabled,
-        "reserveTokens": harness.compaction_settings().reserve_tokens,
-        "keepRecentTokens": harness.compaction_settings().keep_recent_tokens,
-        "changes": "live-and-persisted"
-    });
+    // Keep the static advertisement (`command`, `field`) from protocol::ready
+    // and add the live values the Web Settings UI reads on attach.
+    let compaction = harness.compaction_settings();
+    let advertised = ready["compactionSettings"]
+        .as_object_mut()
+        .expect("ready advertises compaction settings");
+    advertised.insert("enabled".into(), serde_json::json!(compaction.enabled));
+    advertised.insert(
+        "reserveTokens".into(),
+        serde_json::json!(compaction.reserve_tokens),
+    );
+    advertised.insert(
+        "keepRecentTokens".into(),
+        serde_json::json!(compaction.keep_recent_tokens),
+    );
     ready["durable"] =
         crate::native_durable::experimental_epoch::capabilities_for(harness, native_durable);
     ready["resourceState"] = serde_json::json!({
@@ -2538,7 +2547,7 @@ where
                 if run_active.load(std::sync::atomic::Ordering::Acquire) {
                     Err("cannot change compaction settings while a run or prompt validation is active".into())
                 } else {
-                    rpc_set_compaction_settings(harness, &msg)
+                    rpc_set_compaction_settings(harness, &home, &msg)
                 }
             }
             "get_compaction_settings" => {
@@ -4385,12 +4394,13 @@ pub(crate) async fn rpc_set_thinking_level(
 }
 
 /// Update auto-compaction settings live in the harness and persist them to
-/// `~/.rpi/agent/settings.json`. `reserveTokens` is the number of tokens kept
-/// free in the model context window; compaction triggers when usage exceeds
-/// `window - reserveTokens`. `keepRecentTokens` is the recent tail retained
-/// after a compaction summary.
+/// this session's `settings.json`. `reserveTokens` is the number of tokens
+/// kept free in the model context window; compaction triggers when usage
+/// exceeds `window - reserveTokens`. `keepRecentTokens` is the recent tail
+/// retained after a compaction summary.
 pub(crate) fn rpc_set_compaction_settings(
     harness: &AgentHarness,
+    home: &crate::config::AgentHome,
     msg: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let enabled = msg
@@ -4415,9 +4425,9 @@ pub(crate) fn rpc_set_compaction_settings(
                 .ok_or("keepRecentTokens must be a non-negative integer")
         })
         .transpose()?;
-    let mut settings = crate::settings::load_settings().map_err(|e| e.to_string())?;
+    let mut settings = home.settings().map_err(|e| e.to_string())?;
     let resolved =
-        settings.update_compaction_settings(enabled, reserve_tokens, keep_recent_tokens)?;
+        settings.update_compaction_settings(home, enabled, reserve_tokens, keep_recent_tokens)?;
     harness.set_compaction_settings(resolved);
     Ok(serde_json::json!({
         "enabled": resolved.enabled,
@@ -6605,6 +6615,19 @@ mod tests {
         let (harness, _) = rpc_test_harness("unused", 0.0).await;
         let (mut client, output, task) =
             start_test_rpc(harness, rpi_extensions::UiDialogMailbox::new());
+        // The ready frame advertises the static capability metadata alongside
+        // the live values the Web Settings UI reads on attach.
+        let ready = output.wait_for(|message| message["type"] == "ready").await;
+        assert_eq!(
+            ready["compactionSettings"]["command"],
+            "set_compaction_settings"
+        );
+        assert_eq!(
+            ready["compactionSettings"]["field"],
+            "compaction.reserveTokens"
+        );
+        assert_eq!(ready["compactionSettings"]["enabled"], true);
+        assert_eq!(ready["compactionSettings"]["reserveTokens"], 16_384);
         client
             .write_all(
                 b"{\"type\":\"set_compaction_settings\",\"id\":1,\"enabled\":false,\"reserveTokens\":24000,\"keepRecentTokens\":12000}\n",
@@ -6629,8 +6652,25 @@ mod tests {
         let response = output.wait_for(|message| message["id"] == 2).await;
         assert_eq!(response["data"]["reserveTokens"], 24_000);
         assert_eq!(response["data"]["enabled"], false);
+        // A below-minimum reserveTokens leaves no summary budget and is rejected
+        // before touching the live settings or the file on disk.
         client
-            .write_all(b"{\"type\":\"stop\",\"id\":3}\n")
+            .write_all(
+                b"{\"type\":\"set_compaction_settings\",\"id\":3,\"enabled\":true,\"reserveTokens\":1}\n",
+            )
+            .await
+            .unwrap();
+        let response = output.wait_for(|message| message["id"] == 3).await;
+        assert_eq!(response["success"], false, "{response}");
+        client
+            .write_all(b"{\"type\":\"get_compaction_settings\",\"id\":4}\n")
+            .await
+            .unwrap();
+        let response = output.wait_for(|message| message["id"] == 4).await;
+        assert_eq!(response["data"]["reserveTokens"], 24_000);
+        assert_eq!(response["data"]["enabled"], false);
+        client
+            .write_all(b"{\"type\":\"stop\",\"id\":5}\n")
             .await
             .unwrap();
         assert_eq!(task.await.unwrap(), 0);

@@ -328,30 +328,34 @@ impl Settings {
         settings
     }
 
-    /// Merge a live compaction-settings change into `~/.rpi/agent/settings.json`,
-    /// preserving unknown fields, and return the resulting effective settings.
-    /// `reserve_tokens` is the auto-compaction threshold measured as tokens left
-    /// unused in the model context window; `keep_recent_tokens` is the tail kept
-    /// after a summary. Both must be non-negative.
+    /// Merge a live compaction-settings change into this home's
+    /// `settings.json`, preserving unknown fields, and return the resulting
+    /// effective settings. `reserve_tokens` is the auto-compaction threshold
+    /// measured as tokens left unused in the model context window;
+    /// `keep_recent_tokens` is the tail kept after a summary. `reserve_tokens`
+    /// must leave a nonzero summary budget (see
+    /// [`CompactionModelOverride::MIN_RESERVE_TOKENS`]) and
+    /// `keep_recent_tokens` must be non-negative.
     pub fn update_compaction_settings(
         &mut self,
+        home: &config::AgentHome,
         enabled: bool,
         reserve_tokens: Option<i64>,
         keep_recent_tokens: Option<i64>,
     ) -> Result<rpi_harness::types::CompactionSettings, String> {
-        if reserve_tokens.is_some_and(|tokens| tokens < 0)
+        if reserve_tokens.is_some_and(|tokens| tokens < CompactionModelOverride::MIN_RESERVE_TOKENS)
             || keep_recent_tokens.is_some_and(|tokens| tokens < 0)
         {
-            return Err("compaction token limits must be non-negative".into());
+            return Err(format!(
+                "compaction reserveTokens must be at least {} and keepRecentTokens non-negative",
+                CompactionModelOverride::MIN_RESERVE_TOKENS
+            ));
         }
-        let path = config::settings_path().map_err(|e| e.to_string())?;
-        let mut raw = match std::fs::read_to_string(&path) {
-            Ok(text) => parse_settings_value(&text).map_err(|e| e.to_string())?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                serde_json::Value::Object(Default::default())
-            }
-            Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
-        };
+        let path = home.settings_path().map_err(|e| e.to_string())?;
+        // Same lock and raw merge as `save_default_fields`: concurrent writers
+        // (TUI, another RPC client) must not lose each other's keys.
+        let _guard = lock_settings_file(&path)?;
+        let mut raw = read_settings_for_save(&path, None)?;
         let obj = raw
             .as_object_mut()
             .ok_or("settings.json is not an object")?;
@@ -368,7 +372,9 @@ impl Settings {
         if let Some(tokens) = keep_recent_tokens {
             compaction.insert("keepRecentTokens".into(), serde_json::Value::from(tokens));
         }
-        let existing = self.compaction.get_or_insert_with(CompactionSettingsJson::default);
+        let existing = self
+            .compaction
+            .get_or_insert_with(CompactionSettingsJson::default);
         existing.enabled = Some(enabled);
         if let Some(tokens) = reserve_tokens {
             existing.reserve_tokens = Some(tokens);
@@ -376,11 +382,7 @@ impl Settings {
         if let Some(tokens) = keep_recent_tokens {
             existing.keep_recent_tokens = Some(tokens);
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let text = serde_json::to_string_pretty(&raw).map_err(|e| e.to_string())?;
-        config::atomic_write(&path, text.as_bytes()).map_err(|e| e.to_string())?;
+        write_settings_value(&path, &raw)?;
         Ok(self.compaction_settings())
     }
 
@@ -1207,9 +1209,10 @@ mod scoped_tests {
     }
 
     #[test]
-    fn update_compaction_settings_preserves_unknown_fields_and_rejects_negatives() {
+    fn update_compaction_settings_preserves_unknown_fields_and_rejects_invalid_tokens() {
         let (_tmp, _guard) = with_temp_env();
-        let path = config::settings_path().unwrap();
+        let home = config::AgentHome::process();
+        let path = home.settings_path().unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,
@@ -1222,7 +1225,7 @@ mod scoped_tests {
 
         let mut settings = load_settings().unwrap();
         let resolved = settings
-            .update_compaction_settings(false, Some(24_000), Some(12_000))
+            .update_compaction_settings(&home, false, Some(24_000), Some(12_000))
             .unwrap();
         assert!(!resolved.enabled);
         assert_eq!(resolved.reserve_tokens, 24_000);
@@ -1237,13 +1240,40 @@ mod scoped_tests {
         assert_eq!(raw["lastChangelogVersion"], "1.0.0");
         assert!(raw["compaction"]["modelOverrides"].is_object());
 
+        // reserveTokens must leave a nonzero summary budget; negatives are
+        // rejected for both fields.
         assert!(settings
-            .update_compaction_settings(true, Some(-1), None)
+            .update_compaction_settings(&home, true, Some(-1), None)
             .is_err());
         assert!(settings
-            .update_compaction_settings(true, None, Some(-1))
+            .update_compaction_settings(&home, true, Some(1), None)
+            .is_err());
+        assert!(settings
+            .update_compaction_settings(&home, true, Some(0), None)
+            .is_err());
+        assert!(settings
+            .update_compaction_settings(&home, true, None, Some(-1))
             .is_err());
         assert_eq!(load_settings().unwrap().compaction_settings(), resolved);
+    }
+
+    #[test]
+    fn update_compaction_settings_writes_the_given_home_not_the_process_home() {
+        let (_tmp, _guard) = with_temp_env();
+        let other = tempfile::TempDir::new().unwrap();
+        let home = config::AgentHome::from_option(Some(other.path().to_path_buf())).unwrap();
+        let mut settings = Settings::default();
+        settings
+            .update_compaction_settings(&home, false, Some(8_000), None)
+            .unwrap();
+        let raw: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(other.path().join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raw["compaction"]["enabled"], false);
+        assert_eq!(raw["compaction"]["reserveTokens"], 8_000);
+        // The process home must stay untouched.
+        assert!(!config::settings_path().unwrap().is_file());
     }
 
     #[test]

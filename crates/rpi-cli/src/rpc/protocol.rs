@@ -846,13 +846,15 @@ mod tests {
             }
         ));
         let request: Request =
-            serde_json::from_value(json!({"type": "get_compaction_settings", "id": 8}))
-                .unwrap();
+            serde_json::from_value(json!({"type": "get_compaction_settings", "id": 8})).unwrap();
         assert!(matches!(request.command, Command::GetCompactionSettings));
         assert!(SUPPORTED_COMMANDS.contains(&"get_compaction_settings"));
         assert!(SUPPORTED_COMMANDS.contains(&"set_compaction_settings"));
         let ready = ready(crate::args::RpcMessageUpdates::default());
-        assert_eq!(ready["compactionSettings"]["command"], "set_compaction_settings");
+        assert_eq!(
+            ready["compactionSettings"]["command"],
+            "set_compaction_settings"
+        );
     }
 
     #[test]
