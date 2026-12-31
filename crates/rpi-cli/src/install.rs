@@ -384,7 +384,7 @@ fn detect_kind<E, P>(
         (Ok(None), Ok(Some(package))) => Ok(Detected::Package(package)),
         (Ok(Some(_)), Ok(Some(_))) => Err(format!("`{name}` matches both a Rust extension and an Agent package; {choose}")),
         (Ok(None), Ok(None)) => Err(format!("no matching Rust extension or Agent package release found for `{name}`")),
-        (Err(extension), Err(package)) => Err(format!("could not check releases for `{name}`: extension lookup failed: {extension}; Agent package lookup failed: {package}")),
+        (Err(extension), Err(package)) => Err(format!("could not check releases for `{name}`: extension lookup failed: {extension}; Agent package lookup failed: {package}. If the type is known, {choose}")),
         (Err(error), Ok(package)) => {
             let hint = if package.is_some() { "; use --kind package to install the matching Agent package" } else { "" };
             Err(format!("could not check releases for `{name}`: extension lookup failed: {error}{hint}"))
@@ -2228,6 +2228,10 @@ Options:
   --scope project|global
                         Select the destination for a Skill (default: global)
   --manifest <URL>      Install an Agent package from a release manifest
+
+Downloads:
+  HTTPS_PROXY or global httpProxy applies to release lookups and downloads.
+  RPI_GITHUB_DOWNLOAD_PREFIX accelerates verified GitHub archives only.
 
 Rust extension options:
   --github <owner/repo> Use this GitHub repository; default version comes from package-specific tags
