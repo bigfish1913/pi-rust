@@ -184,6 +184,10 @@ On macOS the TUI defaults to `regular`, which uses terminal scrollback. Other pl
 
 ### Skill commands
 
+By default, rpi discovers `~/.agents/skills/<name>/SKILL.md` automatically. No copying or installation is needed. In ordinary sessions, the first matching name wins in this order — trusted project, global `skillDirs`, `~/.rpi/agent/skills`, then `~/.agents/skills`. Run `/reload` and check `/skills` to see changes. Project-local `.agents/skills` directories are not scanned automatically.
+
+`--project-only` (or `--package-only`) excludes global resources. `--no-skills` disables Skills. Setting `RPI_CODING_AGENT_DIR` or supplying an explicit agent home in an embedded host keeps profiles isolated. To share Skills in such a profile, add the absolute directory path to `skillDirs` in that profile's `settings.json`. Exact `--resource-config` selections load only the requested resources and skip automatic discovery of the shared directory.
+
 Use `/skill:name [instructions]`, as in pi, to explicitly invoke a discovered skill:
 
 ```text
