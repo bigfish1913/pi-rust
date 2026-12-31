@@ -114,10 +114,12 @@ chore: release v0.3.0
 
 ## 提交 PR
 
+请求评审前，按 [PR 提交与评审规则](docs/maintaining/pull-requests/README.zh-CN.md) 自审最终差异，完成上面的完整工作区检查及实际使用验证。将自审发现、处理结果和测试证据填入 [PR 模板](.github/PULL_REQUEST_TEMPLATE.md)。作者验证尚未完成时请保留草稿。
+
 1. **先查找或创建议题。** PR 必须关联本仓库的已有议题，例如 `Closes #123`。缺少关联会导致 **Require linked issue** 检查失败。修改描述后 `.github/workflows/pr-issue-link.yml` 会重新检查。维护者、仓库所有者和发布或依赖机器人等仓库自动化 PR 可豁免。
 2. 派生仓库，从 `main` 创建分支。每个分支聚焦一项改动。
 3. 按 PR 模板列出受影响的 crate、适用的[宪章](AGENTS.md)编号、验证结果和未覆盖范围。可链接已有任务记录。
-4. 确认 CI 通过。`Cargo test` 及 Linux、Windows 上的 `Cargo check` 任务都必须无警告通过。
+4. 确认 CI 通过。Linux 和 Windows 的 `Cargo check` 以及 Linux 的 `Cargo test` 必须无警告通过，`Release PR validation` 汇总检查也必须通过。
 5. 新增 API 通常会收到评审意见。请保持公共接口精简、稳定。
 
 文档 PR 同样适用议题关联规则。修正错字或链接时关联对应议题，必要时可为整批文档修复新建议题，保留修改原因。
