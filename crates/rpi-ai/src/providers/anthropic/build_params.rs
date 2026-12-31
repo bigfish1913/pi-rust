@@ -2269,6 +2269,132 @@ mod tests {
         ));
     }
 
+    /// Model for an Anthropic-compatible endpoint; `allow_empty_signature` is
+    /// the explicit compat value (`None` leaves it unset).
+    fn unsigned_thinking_model(provider: &str, allow_empty_signature: Option<bool>) -> Model {
+        let mut compat = AnthropicMessagesCompat::default();
+        compat.allow_empty_signature = allow_empty_signature;
+        let mut model = model_with_compat(compat);
+        model.provider = provider.to_string();
+        model
+    }
+
+    /// Assistant wire blocks after replaying one unsigned thinking block plus a
+    /// finished tool call, the shape a MiMo-like endpoint produces on turn one.
+    /// `origin_provider` / `origin_model` identify the model that produced the
+    /// assistant message.
+    fn replay_unsigned_thinking(
+        model: &Model,
+        origin_provider: &str,
+        origin_model: &str,
+    ) -> Vec<AnthropicContentBlock> {
+        let mut assistant =
+            AssistantMessage::empty(model.api.clone(), origin_provider, origin_model, 0);
+        assistant.content = vec![
+            Content::thinking("internal reasoning"),
+            Content::tool_call("call", "read", json!({"path": "a"})),
+        ];
+        assistant.stop_reason = StopReason::ToolUse;
+        let result = ToolResultMessage {
+            role: crate::types::ToolResultRole,
+            tool_call_id: "call".into(),
+            tool_name: "read".into(),
+            content: vec![Content::text("ok")],
+            details: None,
+            usage: None,
+            added_tool_names: vec![],
+            is_error: false,
+            timestamp: 0,
+        };
+        let ctx = crate::types::Context {
+            system_prompt: None,
+            messages: vec![
+                UserMessage::new("prompt", 0).into(),
+                Message::Assistant(Box::new(assistant)),
+                Message::ToolResult(Box::new(result)),
+            ],
+            tools: vec![sample_tool("read")],
+        };
+        let request = build_params(model, &ctx, false, &SimpleStreamOptions::default()).request;
+        let message = request
+            .messages
+            .iter()
+            .find(|message| message.role == "assistant")
+            .expect("assistant message");
+        match message.content.clone() {
+            AnthropicMessageContent::Blocks(blocks) => blocks,
+            AnthropicMessageContent::Text(text) => panic!("unexpected text content: {text}"),
+        }
+    }
+
+    #[test]
+    fn official_anthropic_and_its_aliases_degrade_unsigned_thinking_by_default() {
+        for provider in ["anthropic", "company-anthropic"] {
+            let model = unsigned_thinking_model(provider, None);
+            assert_eq!(model.base_url, "https://api.anthropic.com");
+            let blocks = replay_unsigned_thinking(&model, &model.provider, &model.id);
+            assert!(
+                matches!(&blocks[0], AnthropicContentBlock::Text { text, .. }
+                    if text == "internal reasoning"),
+                "{provider}: a custom name does not establish empty-signature support: {blocks:?}"
+            );
+            assert!(
+                matches!(&blocks[1], AnthropicContentBlock::ToolUse { name, .. } if name == "read")
+            );
+        }
+    }
+
+    #[test]
+    fn compatible_endpoint_with_the_capability_enabled_replays_unsigned_thinking() {
+        let mut model = unsigned_thinking_model("mimo", Some(true));
+        model.base_url = "https://api.xiaomimimo.com/anthropic".into();
+        let blocks = replay_unsigned_thinking(&model, &model.provider, &model.id);
+        assert!(
+            matches!(&blocks[0], AnthropicContentBlock::Thinking { thinking, signature }
+                if thinking == "internal reasoning" && signature.is_empty()),
+            "explicit opt-in must replay unsigned thinking with an empty signature: {blocks:?}"
+        );
+        assert!(
+            matches!(&blocks[1], AnthropicContentBlock::ToolUse { name, .. } if name == "read")
+        );
+    }
+
+    #[test]
+    fn explicit_allow_empty_signature_overrides_the_conservative_default_in_both_directions() {
+        let declined_model = unsigned_thinking_model("mimo", Some(false));
+        let declined = replay_unsigned_thinking(&declined_model, "mimo", &declined_model.id);
+        assert!(matches!(&declined[0], AnthropicContentBlock::Text { .. }));
+
+        let forced_model = unsigned_thinking_model("anthropic", Some(true));
+        let forced = replay_unsigned_thinking(&forced_model, "anthropic", &forced_model.id);
+        assert!(matches!(
+            &forced[0],
+            AnthropicContentBlock::Thinking { signature, .. } if signature.is_empty()
+        ));
+    }
+
+    #[test]
+    fn unsigned_thinking_replays_for_the_same_model_and_drops_for_cross_model_history() {
+        let model = unsigned_thinking_model("mimo", Some(true));
+        let same = replay_unsigned_thinking(&model, &model.provider, &model.id);
+        assert!(matches!(&same[0], AnthropicContentBlock::Thinking { .. }));
+
+        for (provider, model_id) in [
+            ("other-provider", model.id.as_str()),
+            ("mimo", "other-model"),
+        ] {
+            let cross = replay_unsigned_thinking(&model, provider, model_id);
+            assert!(
+                cross.iter().all(|block| !matches!(
+                    block,
+                    AnthropicContentBlock::Thinking { .. } | AnthropicContentBlock::Text { .. }
+                )),
+                "cross-model history must drop unsigned thinking: {cross:?}"
+            );
+            assert!(matches!(&cross[0], AnthropicContentBlock::ToolUse { .. }));
+        }
+    }
+
     #[test]
     fn thinking_is_scoped_to_the_original_provider_api_and_model() {
         let model = model_with_compat(AnthropicMessagesCompat {

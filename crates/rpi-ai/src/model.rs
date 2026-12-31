@@ -28,7 +28,11 @@ pub struct AnthropicMessagesCompat {
     pub supports_temperature: Option<bool>,
     /// Default: false.
     pub force_adaptive_thinking: Option<bool>,
-    /// Default: false.
+    /// Replay unsigned thinking as `{type:"thinking", signature:""}` instead of
+    /// degrading it to text. Default: false, because real Anthropic rejects
+    /// empty signatures; endpoints that emit unsigned thinking (for example
+    /// Xiaomi MiMo's `/anthropic`) opt in through `models.json` or a provider
+    /// declaration.
     pub allow_empty_signature: Option<bool>,
     /// Default: false.
     pub supports_strict_tools: Option<bool>,
@@ -68,6 +72,8 @@ impl AnthropicMessagesCompat {
     pub fn adaptive_thinking(&self) -> bool {
         self.force_adaptive_thinking.unwrap_or(false)
     }
+    /// Default: false. Unsigned thinking degrades to text unless a model
+    /// explicitly opts in.
     pub fn empty_signature(&self) -> bool {
         self.allow_empty_signature.unwrap_or(false)
     }
