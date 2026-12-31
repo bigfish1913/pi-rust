@@ -78,6 +78,21 @@ async fn capture(
     opts: SimpleStreamOptions,
     response_tool_name: &str,
 ) -> (Captured, rpi_ai::types::AssistantMessage) {
+    let mut context = Context::new(vec![Message::User(rpi_ai::types::UserMessage::new(
+        "use the read tool",
+        0,
+    ))]);
+    context.system_prompt = Some("be brief".into());
+    context.tools = vec![tool("read"), tool("glob")];
+    capture_context(provider_key, opts, response_tool_name, context).await
+}
+
+async fn capture_context(
+    provider_key: Option<&str>,
+    opts: SimpleStreamOptions,
+    response_tool_name: &str,
+    context: Context,
+) -> (Captured, rpi_ai::types::AssistantMessage) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let sse = sse_tool_use(response_tool_name);
@@ -138,12 +153,6 @@ async fn capture(
         reqwest::Client::builder().no_proxy().build().unwrap(),
         vec![model.clone()],
     );
-    let mut context = Context::new(vec![Message::User(rpi_ai::types::UserMessage::new(
-        "use the read tool",
-        0,
-    ))]);
-    context.system_prompt = Some("be brief".into());
-    context.tools = vec![tool("read"), tool("glob")];
     let stream = provider.stream_simple(&model, &context, &opts).await;
     let terminal = tokio::time::timeout(Duration::from_secs(10), stream.result())
         .await
@@ -270,4 +279,73 @@ async fn api_keys_keep_the_existing_request_identity() {
     assert!(tool_names.contains(&"read"), "{tool_names:?}");
     assert_eq!(terminal.stop_reason, StopReason::ToolUse);
     assert_eq!(tool_call_name(&terminal), Some("read"));
+}
+
+fn nested_tool_reference(body: &serde_json::Value) -> Option<String> {
+    body["messages"]
+        .as_array()?
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .find_map(|block| {
+            (block["type"] == "tool_result")
+                .then(|| block["content"].as_array())
+                .flatten()
+                .and_then(|content| {
+                    content
+                        .iter()
+                        .find(|inner| inner["type"] == "tool_reference")
+                        .and_then(|inner| inner["tool_name"].as_str())
+                        .map(str::to_string)
+                })
+        })
+}
+
+#[tokio::test]
+async fn oauth_rewrites_nested_tool_references_and_api_keys_keep_declared_names() {
+    let result = rpi_ai::types::ToolResultMessage {
+        role: Default::default(),
+        tool_call_id: "call".into(),
+        tool_name: "loader".into(),
+        content: vec![Content::text("loaded")],
+        details: None,
+        usage: None,
+        added_tool_names: vec!["read".into()],
+        is_error: false,
+        timestamp: 0,
+    };
+    let mut context = Context::new(vec![
+        Message::User(rpi_ai::types::UserMessage::new("load the read tool", 0)),
+        Message::ToolResult(Box::new(result)),
+    ]);
+    context.tools = vec![tool("read"), tool("glob")];
+
+    let mut oauth_opts = base_opts();
+    oauth_opts.api_key = Some(OAUTH_KEY.into());
+    let (captured, _) = capture_context(None, oauth_opts, "Read", context.clone()).await;
+    let tool_names: Vec<&str> = captured.body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(tool_names.contains(&"Read"), "{tool_names:?}");
+    assert_eq!(
+        nested_tool_reference(&captured.body).as_deref(),
+        Some("Read"),
+        "the nested tool reference must match the OAuth declaration"
+    );
+
+    let (captured_api, _) = capture_context(Some(API_KEY), base_opts(), "read", context).await;
+    let tool_names: Vec<&str> = captured_api.body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(tool_names.contains(&"read"), "{tool_names:?}");
+    assert_eq!(
+        nested_tool_reference(&captured_api.body).as_deref(),
+        Some("read"),
+        "API-key requests keep the declared tool name"
+    );
 }

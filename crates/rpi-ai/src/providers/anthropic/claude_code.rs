@@ -1,6 +1,9 @@
 //! Claude Code client identity for Anthropic OAuth tokens. Mirrors the OAuth
 //! arms of `packages/ai/src/api/anthropic-messages.ts`.
 
+use super::client_identity::ClientIdentity;
+use std::sync::Arc;
+
 /// Claude Code release reported in `user-agent` on OAuth requests.
 pub(super) const VERSION: &str = "2.1.322";
 
@@ -9,7 +12,7 @@ pub(super) const IDENTITY_PROMPT: &str =
     "You are Claude Code, Anthropic's official CLI for Claude.";
 
 /// Anthropic beta flags required alongside an OAuth token.
-pub(super) const OAUTH_BETAS: [&str; 2] = ["claude-code-20250219", "oauth-2025-04-20"];
+const OAUTH_BETAS: [&str; 2] = ["claude-code-20250219", "oauth-2025-04-20"];
 
 /// Claude Code 2.x tool names in their canonical casing.
 const TOOL_NAMES: [&str; 17] = [
@@ -37,23 +40,44 @@ pub(super) fn is_oauth_token(token: &str) -> bool {
     token.contains("sk-ant-oat")
 }
 
+/// The Claude Code client identity applied to `sk-ant-oat*` credentials.
+struct ClaudeCodeIdentity;
+
+impl ClientIdentity for ClaudeCodeIdentity {
+    fn identity_prompt(&self) -> &str {
+        IDENTITY_PROMPT
+    }
+
+    fn betas(&self) -> &'static [&'static str] {
+        &OAUTH_BETAS
+    }
+
+    fn user_agent(&self) -> String {
+        format!("claude-cli/{VERSION}")
+    }
+
+    fn headers(&self) -> &'static [(&'static str, &'static str)] {
+        &[("x-app", "cli")]
+    }
+
+    fn wire_tool_name(&self, name: &str) -> String {
+        wire_tool_name(name)
+    }
+}
+
+/// Shared Claude Code identity for OAuth requests.
+pub(super) fn identity() -> Arc<dyn ClientIdentity> {
+    Arc::new(ClaudeCodeIdentity)
+}
+
 /// Wire tool name for an OAuth request: Claude Code casing when the declared
 /// name matches one, otherwise the declared name unchanged.
-pub(super) fn wire_tool_name(name: &str) -> String {
+fn wire_tool_name(name: &str) -> String {
     TOOL_NAMES
         .iter()
         .find(|known| known.eq_ignore_ascii_case(name))
         .map(|known| (*known).to_string())
         .unwrap_or_else(|| name.to_string())
-}
-
-/// Declared tool name for a wire name, matched case-insensitively against the
-/// tools declared for the request (upstream `fromClaudeCodeName`).
-pub(super) fn declared_tool_name<'a>(wire: &str, declared: &'a [String]) -> Option<&'a str> {
-    declared
-        .iter()
-        .find(|name| name.eq_ignore_ascii_case(wire))
-        .map(String::as_str)
 }
 
 #[cfg(test)]
@@ -78,13 +102,12 @@ mod tests {
     }
 
     #[test]
-    fn declared_names_restore_case_insensitively() {
-        let declared = ["read".to_string(), "customTool".to_string()];
-        assert_eq!(declared_tool_name("Read", &declared), Some("read"));
-        assert_eq!(
-            declared_tool_name("CUSTOMTOOL", &declared),
-            Some("customTool")
-        );
-        assert_eq!(declared_tool_name("Bash", &declared), None);
+    fn claude_code_identity_exposes_prompt_betas_and_headers() {
+        let identity = identity();
+        assert_eq!(identity.identity_prompt(), IDENTITY_PROMPT);
+        assert_eq!(identity.betas(), &OAUTH_BETAS);
+        assert_eq!(identity.user_agent(), format!("claude-cli/{VERSION}"));
+        assert_eq!(identity.headers(), &[("x-app", "cli")]);
+        assert_eq!(identity.wire_tool_name("read"), "Read");
     }
 }

@@ -81,9 +81,9 @@ pub struct MapperState {
     pending_thinking_index: Option<usize>,
     /// When a batched delta was last emitted, for [`DELTA_FLUSH_INTERVAL`].
     last_flush: std::time::Instant,
-    /// Declared tool names when the request used an OAuth token; restores the
-    /// declared casing for wire names Claude Code canonicalized.
-    oauth_declared_tools: Vec<String>,
+    /// Declared tool names when the request carried a client identity policy;
+    /// restores the declared casing for canonicalized wire names.
+    declared_tool_names: Vec<String>,
 }
 
 impl MapperState {
@@ -105,13 +105,13 @@ impl MapperState {
             pending_thinking: String::new(),
             pending_thinking_index: None,
             last_flush: std::time::Instant::now(),
-            oauth_declared_tools: Vec::new(),
+            declared_tool_names: Vec::new(),
         }
     }
 
-    /// Restore declared tool-name casing on responses to OAuth requests.
-    pub(crate) fn set_oauth_declared_tools(&mut self, names: Vec<String>) {
-        self.oauth_declared_tools = names;
+    /// Restore declared tool-name casing on responses to identity-policy requests.
+    pub(crate) fn set_declared_tool_names(&mut self, names: Vec<String>) {
+        self.declared_tool_names = names;
     }
 
     /// Whether a pending batch should be emitted now: past the byte threshold,
@@ -393,9 +393,9 @@ impl MapperState {
                     .unwrap_or("")
                     .to_string();
                 let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let name = crate::providers::anthropic::claude_code::declared_tool_name(
+                let name = crate::providers::anthropic::client_identity::declared_tool_name(
                     name,
-                    &self.oauth_declared_tools,
+                    &self.declared_tool_names,
                 )
                 .unwrap_or(name)
                 .to_string();
@@ -1021,7 +1021,7 @@ mod tests {
         let (mut prod, stream) = create_assistant_message_event_stream();
         let mut state =
             MapperState::new(Api::AnthropicMessages, "anthropic", "claude-haiku-4-5", 0);
-        state.set_oauth_declared_tools(vec!["read".into(), "customTool".into()]);
+        state.set_declared_tool_names(vec!["read".into(), "customTool".into()]);
         let frames = vec![
             frame(
                 "message_start",
