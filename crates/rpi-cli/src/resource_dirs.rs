@@ -289,14 +289,7 @@ pub async fn load_prompt_templates_with_precedence(
 
 /// Project paths first, then the global skill roots in registration order.
 pub fn skill_dirs(cwd: &Path) -> Vec<PathBuf> {
-    skill_dirs_at(cwd, None)
-}
-
-/// [`skill_dirs`] under an explicit agent home.
-fn skill_dirs_at(cwd: &Path, agent_dir: Option<&Path>) -> Vec<PathBuf> {
-    let mut dirs = project_skill_dirs(cwd);
-    dirs.extend(global_skill_dirs_at(agent_dir));
-    dirs
+    crate::config::AgentHome::process().skill_dirs(cwd)
 }
 
 /// Project-only skill directories, excluding user/global configuration. This
@@ -309,31 +302,7 @@ pub fn project_skill_dirs(cwd: &Path) -> Vec<PathBuf> {
 /// Configured global skills and `<agent_dir>/skills`, followed by the shared
 /// `~/.agents/skills` directory for the default CLI home only.
 pub fn global_skill_dirs() -> Vec<PathBuf> {
-    global_skill_dirs_at(None)
-}
-
-/// [`global_skill_dirs`] under an explicit agent home.
-fn global_skill_dirs_at(agent_dir: Option<&Path>) -> Vec<PathBuf> {
-    let mut dirs = global_resource_dirs_at(agent_dir, "skills", ResourceKind::Skills);
-    // Embedded and relocated profiles must never inherit the OS user's skills.
-    if agent_dir.is_some() || std::env::var_os(crate::config::CONFIG_DIR_ENV).is_some() {
-        return dirs;
-    }
-    let Some(home) = dirs::home_dir().filter(|home| home.is_absolute()) else {
-        return dirs;
-    };
-    let shared = home.join(".agents").join("skills");
-    // Users may already have linked or configured the shared directory.
-    if let Ok(target) = shared.canonicalize() {
-        if target.is_dir()
-            && !dirs
-                .iter()
-                .any(|path| path == &shared || path.canonicalize().is_ok_and(|p| p == target))
-        {
-            dirs.push(shared);
-        }
-    }
-    dirs
+    crate::config::AgentHome::process().global_skill_dirs()
 }
 
 /// The ordered prompt-template paths for a project: configured paths, then
@@ -515,11 +484,41 @@ impl crate::config::AgentHome {
     /// Ordered skill dirs for a project: project paths, then this home's
     /// configured + conventional global paths.
     pub fn skill_dirs(&self, cwd: &Path) -> Vec<PathBuf> {
-        skill_dirs_at(cwd, self.explicit_path())
+        self.skill_dirs_for(Some(cwd))
     }
 
     pub fn global_skill_dirs(&self) -> Vec<PathBuf> {
-        global_skill_dirs_at(self.explicit_path())
+        self.skill_dirs_for(None)
+    }
+
+    fn skill_dirs_for(&self, project: Option<&Path>) -> Vec<PathBuf> {
+        let mut dirs = self.rpi_skill_dirs(project);
+        if let Some(shared) = self.shared_skill_dir() {
+            if !dirs.contains(&shared) {
+                dirs.push(shared);
+            }
+        }
+        dirs
+    }
+
+    // Sessions insert explicit CLI sources between rpi roots and shared skills.
+    pub(crate) fn rpi_skill_dirs(&self, project: Option<&Path>) -> Vec<PathBuf> {
+        let mut dirs = project.map(project_skill_dirs).unwrap_or_default();
+        dirs.extend(global_resource_dirs_at(
+            self.explicit_path(),
+            "skills",
+            ResourceKind::Skills,
+        ));
+        dirs
+    }
+
+    pub(crate) fn shared_skill_dir(&self) -> Option<PathBuf> {
+        if self.is_explicit() || std::env::var_os(crate::config::CONFIG_DIR_ENV).is_some() {
+            return None;
+        }
+        let home = dirs::home_dir().filter(|home| home.is_absolute())?;
+        let shared = home.join(".agents").join("skills");
+        shared.is_dir().then_some(shared)
     }
 
     pub fn prompt_template_dirs(&self, cwd: &Path) -> Vec<PathBuf> {

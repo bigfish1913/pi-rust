@@ -415,7 +415,13 @@ async fn shared_agent_skills_follow_rpc_precedence_reload_and_isolation() {
         skills(1)
     }
 
+    // An explicit CLI file must beat only the shared fallback, including on reload.
+    skill(&cwd.join("custom"), "common", "explicit");
     skill(&shared, "skill-alpha", "shadowed");
+    assert_eq!(
+        inventory(&root, &["--skill", "custom/common/SKILL.md"], false).await,
+        json!({"local":"project","skill-alpha":"alpha skill","common":"explicit"})
+    );
     assert_eq!(
         inventory(&root, &[], false).await,
         json!({"local":"project","skill-alpha":"alpha skill","common":"shared"})
@@ -452,6 +458,15 @@ async fn shared_agent_skills_follow_rpc_precedence_reload_and_isolation() {
     );
     let expected = json!({"local":"project", "common":"shared"});
     assert_eq!(inventory(&root, &[], false).await, expected);
+    let project_settings = cwd.join(".rpi/settings.json");
+    std::fs::write(&project_settings, json!({"skillDirs":[shared]}).to_string()).unwrap();
+    assert_eq!(inventory(&root, &[], false).await, expected);
+    std::fs::remove_file(project_settings).unwrap();
+    std::os::unix::fs::symlink(&shared, cwd.join("alias")).unwrap();
+    assert_eq!(
+        inventory(&root, &["--skill", "alias"], false).await,
+        expected
+    );
     std::os::unix::fs::symlink(&shared, agent.join("skills")).unwrap();
     assert_eq!(inventory(&root, &[], false).await, expected);
     std::fs::remove_file(agent.join("skills")).unwrap();

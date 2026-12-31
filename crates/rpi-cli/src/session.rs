@@ -975,7 +975,20 @@ async fn load_session_skills(
     dirs: &[PathBuf],
     excluded: &BTreeSet<String>,
 ) -> rpi_harness::skills::LoadSkillsResult {
-    let mut result = load_skills_with_precedence(env, dirs).await;
+    // Resolve relative CLI and plugin paths against the session cwd. Preserve
+    // the first spelling for provenance and leave unreadable paths to the loader.
+    let mut seen = HashSet::new();
+    let mut unique = Vec::with_capacity(dirs.len());
+    for path in dirs {
+        let key = env
+            .canonical_path(&path.to_string_lossy(), None)
+            .await
+            .unwrap_or_else(|_| path.clone());
+        if seen.insert(key) {
+            unique.push(path.clone());
+        }
+    }
+    let mut result = load_skills_with_precedence(env, &unique).await;
     result
         .skills
         .retain(|skill| !excluded.contains(&skill.name));
@@ -1019,19 +1032,24 @@ fn resource_root_dirs(
     } else if project_trusted {
         match kind {
             ResourceRootKind::Extensions => home.extension_dirs(cwd),
-            ResourceRootKind::Skills => home.skill_dirs(cwd),
+            ResourceRootKind::Skills => home.rpi_skill_dirs(Some(cwd)),
             ResourceRootKind::PromptTemplates => home.prompt_template_dirs(cwd),
         }
     } else {
         match kind {
             ResourceRootKind::Extensions => home.global_extension_dirs(),
-            ResourceRootKind::Skills => home.global_skill_dirs(),
+            ResourceRootKind::Skills => home.rpi_skill_dirs(None),
             ResourceRootKind::PromptTemplates => home.global_prompt_template_dirs(),
         }
     };
     match kind {
         ResourceRootKind::Extensions => dirs.extend(args.extensions_dir.iter().cloned()),
-        ResourceRootKind::Skills => dirs.extend(args.skill.iter().cloned()),
+        ResourceRootKind::Skills => {
+            dirs.extend_from_slice(&args.skill);
+            if !args.project_only {
+                dirs.extend(home.shared_skill_dir());
+            }
+        }
         ResourceRootKind::PromptTemplates => dirs.extend(args.prompt_template.iter().cloned()),
     }
     dirs
@@ -3117,18 +3135,9 @@ where
     let mut skill_diags: Vec<rpi_harness::skills::SkillDiagnostic> = Vec::new();
     let mut resource_diags: Vec<rpi_harness::diagnostics::ResourceDiagnostic> = Vec::new();
     if !effective_args.no_skills {
-        // JS discovery is backed by the session-long lazy Node host. Until
-        // that host is swapped as part of a future full JS reload, preserve
-        // the paths it contributed at startup across `/reload`.
-        let js_paths: &[PathBuf] = &[];
-        let package_paths: &[PathBuf] = &[];
-        let dirs = append_reload_resource_paths(
-            skill_base_dirs,
-            &effective_args.skill,
-            &discovered.skill_paths,
-            js_paths,
-            package_paths,
-        );
+        // The prepared roots already include --skill before the shared fallback.
+        let mut dirs = skill_base_dirs;
+        dirs.extend(discovered.skill_paths.iter().map(PathBuf::from));
         let result = load_session_skills(&env_dyn, &dirs, &effective_args.exclude_skills).await;
         skills = result.skills;
         skill_diags = result.diagnostics;
