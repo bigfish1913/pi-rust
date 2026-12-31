@@ -1,5 +1,6 @@
 //! Replay of unsigned thinking blocks (e.g. Xiaomi MiMo's `/anthropic` endpoint)
-//! through the real provider HTTP path, two turns including a tool call.
+//! through the real provider HTTP path, two turns including a tool call. Only an
+//! explicit `compat.allowEmptySignature` opt-in preserves the thinking block.
 #![cfg(feature = "providers")]
 
 use rpi_ai::model::{AnthropicMessagesCompat, StreamingProtocolCompat};
@@ -25,7 +26,12 @@ fn tool(name: &str) -> Tool {
     }
 }
 
-fn model(provider: &str, model_id: &str, base_url: String) -> Model {
+fn model(
+    provider: &str,
+    model_id: &str,
+    base_url: String,
+    allow_empty_signature: Option<bool>,
+) -> Model {
     let mut model = Model::new(
         model_id,
         "synthetic",
@@ -35,9 +41,9 @@ fn model(provider: &str, model_id: &str, base_url: String) -> Model {
     );
     model.reasoning = true;
     model.max_tokens = 8192;
-    model.compat = Some(StreamingProtocolCompat::AnthropicMessages(
-        AnthropicMessagesCompat::default(),
-    ));
+    let mut compat = AnthropicMessagesCompat::default();
+    compat.allow_empty_signature = allow_empty_signature;
+    model.compat = Some(StreamingProtocolCompat::AnthropicMessages(compat));
     model
 }
 
@@ -124,7 +130,11 @@ async fn respond(socket: &mut tokio::net::TcpStream, body: String) {
 
 /// Run a thinking+tool-call turn, then replay it with the tool result. Returns
 /// the two captured request bodies.
-async fn run_two_turns(provider: &str, model_id: &str) -> (Value, Value) {
+async fn run_two_turns(
+    provider: &str,
+    model_id: &str,
+    allow_empty_signature: Option<bool>,
+) -> (Value, Value) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -143,7 +153,12 @@ async fn run_two_turns(provider: &str, model_id: &str) -> (Value, Value) {
         .expect("loopback server timed out")
     });
 
-    let model = model(provider, model_id, format!("http://{address}"));
+    let model = model(
+        provider,
+        model_id,
+        format!("http://{address}"),
+        allow_empty_signature,
+    );
     let provider = AnthropicProvider::with_models_without_env_api_key(
         Some(KEY.into()),
         reqwest::Client::builder().no_proxy().build().unwrap(),
@@ -219,8 +234,8 @@ fn assistant_blocks(body: &Value) -> &Vec<Value> {
 }
 
 #[tokio::test]
-async fn third_party_unsigned_thinking_round_trips_through_a_tool_turn() {
-    let (_, second) = run_two_turns("mimo", "mimo-v2.6-pro").await;
+async fn compatible_endpoint_with_capability_enabled_round_trips_unsigned_thinking() {
+    let (_, second) = run_two_turns("mimo", "mimo-v2.6-pro", Some(true)).await;
     let blocks = assistant_blocks(&second);
     assert_eq!(
         blocks[0],
@@ -233,12 +248,24 @@ async fn third_party_unsigned_thinking_round_trips_through_a_tool_turn() {
 
 #[tokio::test]
 async fn first_party_anthropic_still_degrades_unsigned_thinking_to_text() {
-    let (_, second) = run_two_turns("anthropic", "claude-haiku-4-5").await;
+    let (_, second) = run_two_turns("anthropic", "claude-haiku-4-5", None).await;
     let blocks = assistant_blocks(&second);
     assert_eq!(
         blocks[0],
         json!({"type": "text", "text": "internal reasoning"}),
         "real Anthropic rejects empty signatures: {blocks:?}"
+    );
+    assert_eq!(blocks[1]["type"], "tool_use");
+}
+
+#[tokio::test]
+async fn custom_provider_alias_without_opt_in_keeps_the_text_fallback() {
+    let (_, second) = run_two_turns("company-anthropic", "claude-haiku-4-5", None).await;
+    let blocks = assistant_blocks(&second);
+    assert_eq!(
+        blocks[0],
+        json!({"type": "text", "text": "internal reasoning"}),
+        "a custom provider name does not enable empty-signature replay: {blocks:?}"
     );
     assert_eq!(blocks[1]["type"], "tool_use");
 }

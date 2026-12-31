@@ -29,10 +29,10 @@ pub struct AnthropicMessagesCompat {
     /// Default: false.
     pub force_adaptive_thinking: Option<bool>,
     /// Replay unsigned thinking as `{type:"thinking", signature:""}` instead of
-    /// degrading it to text. Default: false for first-party `anthropic`
-    /// (which rejects empty signatures); true for other Anthropic-compatible
-    /// providers, which emit unsigned thinking and expect it replayed (for
-    /// example Xiaomi MiMo's `/anthropic` endpoint).
+    /// degrading it to text. Default: false, because real Anthropic rejects
+    /// empty signatures; endpoints that emit unsigned thinking (for example
+    /// Xiaomi MiMo's `/anthropic`) opt in through `models.json` or a provider
+    /// declaration.
     pub allow_empty_signature: Option<bool>,
     /// Default: false.
     pub supports_strict_tools: Option<bool>,
@@ -72,16 +72,10 @@ impl AnthropicMessagesCompat {
     pub fn adaptive_thinking(&self) -> bool {
         self.force_adaptive_thinking.unwrap_or(false)
     }
-    /// Explicit value with the first-party `anthropic` default (false).
+    /// Default: false. Unsigned thinking degrades to text unless a model
+    /// explicitly opts in.
     pub fn empty_signature(&self) -> bool {
         self.allow_empty_signature.unwrap_or(false)
-    }
-    /// Effective value for a request to `provider`. Unset keeps the safe text
-    /// downgrade for first-party `anthropic` and preserves unsigned thinking
-    /// for other Anthropic-compatible providers; an explicit value always wins.
-    pub fn empty_signature_for(&self, provider: &str) -> bool {
-        self.allow_empty_signature
-            .unwrap_or(provider != "anthropic")
     }
     pub fn strict_tools(&self) -> bool {
         self.supports_strict_tools.unwrap_or(false)
