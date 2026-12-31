@@ -266,6 +266,10 @@ Windows 会暂存更新，等待当前进程退出后完成替换。
 
 ### 技能命令
 
+默认启动时，rpi 会自动发现 `~/.agents/skills/<名称>/SKILL.md`。已有的共享 Skill 无需复制或安装。普通会话中，同名 Skill 按可信项目、全局 `skillDirs`、`~/.rpi/agent/skills`、显式 `--skill`、`~/.agents/skills`、扩展发现路径的顺序取首个。多个路径指向同一目录时只扫描一次。运行 `/reload` 后可用 `/skills` 查看列表。项目内的 `.agents/skills` 不会自动扫描。
+
+`--project-only`（或 `--package-only`）排除全局资源，`--no-skills` 禁用 Skill。仅项目模式下，若使用 `--no-approve` 或已拒绝信任该项目，则不会自动加载项目或全局 Skill、扩展和提示模板。显式 `--skill` 仍可用。`rpi run package` 仅加载包选择的资源。设置 `RPI_CODING_AGENT_DIR` 或由嵌入宿主指定独立配置目录时，rpi 保持用户目录隔离。如需共享，可在该配置目录的 `settings.json` 中通过 `skillDirs` 添加共享目录的绝对路径。`--resource-config` 精确资源模式只加载所选资源，不自动扫描共享目录。
+
 与 pi 一样，使用 `/skill:名称 [附加要求]` 显式调用已发现的技能，例如：
 
 ```text
