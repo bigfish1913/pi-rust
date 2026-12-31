@@ -196,33 +196,7 @@ fn report_without_remote_checks() -> UpdateReport {
 }
 
 fn startup_http_client() -> Option<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(REQUEST_TIMEOUT_MS))
-        .user_agent(format!("rpi/{}", crate::VERSION));
-    // The saved Web proxy is a fallback for this client. Keep explicit
-    // environment settings and leave the process environment alone.
-    if let Some(saved) = crate::settings::load_settings()
-        .ok()
-        .and_then(|settings| settings.http_proxy)
-    {
-        let configured_proxy = |upper, lower, parse: fn(String) -> Result<_, _>| {
-            [upper, lower, "ALL_PROXY", "all_proxy"]
-                .into_iter()
-                .filter_map(|key| std::env::var(key).ok())
-                .chain([saved.clone()])
-                .filter(|url| !url.is_empty())
-                .find_map(|url| parse(url).ok())
-        };
-        let no_proxy = reqwest::NoProxy::from_env();
-        // Update endpoints use HTTPS. An unusable HTTP proxy must not disable
-        // that route, and an unusable HTTPS route must not fall back to direct.
-        let https = configured_proxy("HTTPS_PROXY", "https_proxy", reqwest::Proxy::https)?;
-        if let Some(http) = configured_proxy("HTTP_PROXY", "http_proxy", reqwest::Proxy::http) {
-            builder = builder.proxy(http.no_proxy(no_proxy.clone()));
-        }
-        builder = builder.proxy(https.no_proxy(no_proxy));
-    }
-    builder.build().ok()
+    crate::install_http::client(std::time::Duration::from_millis(REQUEST_TIMEOUT_MS)).ok()
 }
 
 async fn check_startup_with_client(client: Option<reqwest::Client>) -> UpdateReport {
@@ -553,31 +527,41 @@ fn stable_version_from_release(release: &GithubRelease) -> Option<String> {
 }
 
 async fn fetch_stable_from_github(client: &reqwest::Client, url: &str) -> RegistryLookup {
-    let response = match client
+    // Startup checks are silent and retain fresh cache entries on failure.
+    stable_release_lookup(client, url)
+        .await
+        .unwrap_or(RegistryLookup::TransientFailure)
+}
+
+async fn github_release_response(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<reqwest::Response, String> {
+    client
         .get(url)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .send()
         .await
-    {
-        Ok(response) => response,
-        Err(_) => return RegistryLookup::TransientFailure,
-    };
-    // Missing, unavailable or malformed release metadata must not invalidate
-    // a fresh cached answer. A release may be temporarily unavailable while
-    // publishing; offline/cache age policy stays with the caller.
+        .map_err(|error| {
+            crate::install_http::TransferError::Request(error.without_url()).to_string()
+        })
+}
+
+async fn stable_release_lookup(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<RegistryLookup, String> {
+    let response = github_release_response(client, url).await?;
     if !response.status().is_success() {
-        return RegistryLookup::TransientFailure;
+        return Err(crate::install_http::status_error(&response).to_string());
     }
-    let release = match response.json::<GithubRelease>().await {
-        Ok(release) => release,
-        Err(_) => return RegistryLookup::TransientFailure,
-    };
-    // A body that is not a usable stable release is an unanswered lookup too,
-    // for the same reason: keep a fresh cache able to serve the request.
-    match stable_version_from_release(&release) {
-        Some(version) => RegistryLookup::Found(version),
-        None => RegistryLookup::TransientFailure,
-    }
+    let release = response
+        .json::<GithubRelease>()
+        .await
+        .map_err(|_| "invalid release metadata")?;
+    Ok(stable_version_from_release(&release)
+        .map(RegistryLookup::Found)
+        .unwrap_or(RegistryLookup::TransientFailure))
 }
 
 fn latest_preview_version(releases: impl IntoIterator<Item = GithubRelease>) -> RegistryLookup {
@@ -594,27 +578,38 @@ fn latest_preview_version(releases: impl IntoIterator<Item = GithubRelease>) -> 
         .unwrap_or(RegistryLookup::Missing)
 }
 
-async fn fetch_rpi_preview_latest(client: &reqwest::Client) -> RegistryLookup {
-    let response = match client
-        .get(GITHUB_RELEASES_API)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await
-    {
-        Ok(response) => response,
-        Err(_) => return RegistryLookup::TransientFailure,
-    };
+async fn fetch_rpi_preview_latest(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<RegistryLookup, String> {
+    let response = github_release_response(client, url).await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return RegistryLookup::Missing;
+        return Ok(RegistryLookup::Missing);
     }
     if !response.status().is_success() {
-        return RegistryLookup::TransientFailure;
+        return Err(crate::install_http::status_error(&response).to_string());
     }
-    let releases = match response.json::<Vec<GithubRelease>>().await {
-        Ok(releases) => releases,
-        Err(_) => return RegistryLookup::TransientFailure,
-    };
-    latest_preview_version(releases)
+    let releases = response
+        .json::<Vec<GithubRelease>>()
+        .await
+        .map_err(|_| "invalid release metadata")?;
+    Ok(latest_preview_version(releases))
+}
+
+/// Manual updates report lookup failures even when a cached answer is available.
+async fn manual_release_lookup(channel: UpdateChannel, url: &str) -> RegistryLookup {
+    let result = async {
+        let client = crate::install_http::client(std::time::Duration::from_secs(15))?;
+        match channel {
+            UpdateChannel::Stable => stable_release_lookup(&client, url).await,
+            UpdateChannel::Preview => fetch_rpi_preview_latest(&client, url).await,
+        }
+    }
+    .await;
+    result.unwrap_or_else(|error| {
+        eprintln!("warning: GitHub release version lookup (api.github.com) failed: {error}");
+        RegistryLookup::TransientFailure
+    })
 }
 
 async fn fetch_crates_latest(client: &reqwest::Client, name: &str) -> RegistryLookup {
@@ -741,6 +736,8 @@ fn print_self_update_help() {
          --build    explicitly compile with Cargo instead of downloading a prebuilt binary\n  \
          --force    reinstall even when this rpi is already the latest release\n  \
          --offline  do not touch the network; report the last known answer only\n\n\
+         Downloads use HTTPS_PROXY or global httpProxy. For verified archives only,\n\
+         set RPI_GITHUB_DOWNLOAD_PREFIX or use --cdn <URL>.\n\n\
          A Homebrew install is upgraded with `brew upgrade rpi`; `rpi update`\n\
          refuses to overwrite the binary Homebrew owns."
     );
@@ -773,14 +770,7 @@ async fn lookup_latest_rpi_from(github_latest_url: &str) -> Option<(String, bool
         .ok()
         .map(|dir| dir.join(CACHE_FILE));
     let cached = cache_path.as_deref().and_then(read_cache);
-    let result = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent(format!("rpi/{}", crate::VERSION))
-        .build()
-    {
-        Ok(client) => fetch_stable_from_github(&client, github_latest_url).await,
-        Err(_) => RegistryLookup::TransientFailure,
-    };
+    let result = manual_release_lookup(UpdateChannel::Stable, github_latest_url).await;
     // Only a live answer from an authoritative source counts as verified; a
     // value that came back from the cache means every request failed and the
     // version is up to six hours old. Only GitHub supplies live CLI versions.
@@ -812,14 +802,7 @@ fn lookup_latest_rpi_blocking() -> Option<(String, bool)> {
 }
 
 async fn lookup_latest_preview() -> Option<(String, bool)> {
-    let result = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent(format!("rpi/{}", crate::VERSION))
-        .build()
-    {
-        Ok(client) => fetch_rpi_preview_latest(&client).await,
-        Err(_) => RegistryLookup::TransientFailure,
-    };
+    let result = manual_release_lookup(UpdateChannel::Preview, GITHUB_RELEASES_API).await;
     let verified = matches!(result, RegistryLookup::Found(_));
     match result {
         RegistryLookup::Found(version) => Some((version, verified)),

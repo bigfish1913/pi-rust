@@ -576,6 +576,32 @@ while let Some(event) = events.recv().await {
 
 内置 HTTP 提供商会在发送前检查最终 JSON 字节数。插件提供商使用宿主传入的上下文预算，插件自行生成的报文可能包含额外字段。网关在输出前返回 HTTP 413 时，只有能缩小请求才会重试一次。恢复成功后，同一会话通道内针对该供应商、模型、协议和端点的请求会参考这次拒绝的大小。仍超限时，请减小附件或工具输出，执行 `/compact`，或新建会话。
 
+### 安装和更新时出现 403、429 或连接失败
+
+先看错误中的阶段和域名。`403` 可能与权限、代理策略或限流有关。若响应包含 `retry-after`（秒）或 `x-ratelimit-remaining=0`，请等到允许重试时再操作。`x-ratelimit-reset` 是 Unix 时间戳（秒）。
+
+**版本查询或清单失败**时，配置能访问对应站点的 HTTP 或 HTTPS 代理。将示例地址替换为自己的代理，并把字段合并到全局 `~/.rpi/agent/settings.json`。下载客户端忽略项目中的 `httpProxy`，防止项目改变下载流量的去向。
+
+```json
+{
+  "httpProxy": "http://127.0.0.1:7890"
+}
+```
+
+临时覆盖可用 `HTTPS_PROXY=http://127.0.0.1:7890 rpi update`。PowerShell 可先运行 `$env:HTTPS_PROXY = "http://127.0.0.1:7890"`。按协议优先读取 `HTTPS_PROXY` 或 `HTTP_PROXY`，之后是 `ALL_PROXY`、全局 `httpProxy`，也支持小写变量。下载客户端默认直连 `localhost`、`127.0.0.0/8` 和 `::1`，包括重定向后的目标。`NO_PROXY` 可添加其他直连主机，`*` 表示全部直连。显式 HTTPS 环境代理优先，回退到全局配置时仅解析 `httpProxy`。若代理配置无效或 JSON 损坏，请修正配置。全局设置还可能影响模型请求。
+
+已知类型时，`rpi install rpi-todo --kind extension` 可省去 Agent 包查询。知道仓库和精确版本时，可用 `rpi install my-extension --github owner/repo --version 1.2.3` 减少标签查询。仍需获取发布清单。
+
+**归档下载失败**时，可指定可信的 HTTPS 加速服务。它需要支持在前缀后拼接完整 GitHub Release URL，例如 `https://mirror.example/https://github.com/owner/repo/releases/download/v1/file.zip`。前缀不能带凭据、查询参数或片段。
+
+```bash
+export RPI_GITHUB_DOWNLOAD_PREFIX=https://mirror.example
+rpi update
+rpi install rpi-todo --kind extension
+```
+
+CLI 和预编译扩展先尝试该前缀，再尝试已配置的官方仓库 CDN（`--cdn`、`RPI_CDN_BASE_URL` 或 `cdnBaseUrl`），最后回到原始地址。Agent 包的 GitHub 归档也支持此前缀。候选文件必须匹配清单中的大小和 SHA-256。版本、索引和清单仍从原始来源获取，避免镜像同时控制归档和校验值。`--offline` 禁止联网。已有可信且匹配平台的编译产物时，可用 `rpi import extension NAME --path PATH --scope global` [从本地导入](../local-resource-management.md)。
+
 ### 找不到模型或接口报错
 
 运行 `rpi auth check`，确认 provider、`models.json`、环境变量和 `baseUrl`。使用 `--provider` 和完整的 `provider/model` 避免同名模型歧义。接口错误会保留 provider 返回的诊断文本；先检查 endpoint、认证头和模型 ID。
