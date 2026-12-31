@@ -68,7 +68,7 @@ impl Server {
     }
 }
 
-async fn route_mixed_endpoints(direct_first: bool) {
+async fn route_mixed_endpoints(direct_first: bool, no_proxy: Option<&str>) {
     let direct = Server::new().await;
     let proxy = Server::new().await;
     let direct_model =
@@ -86,13 +86,13 @@ async fn route_mixed_endpoints(direct_first: bool) {
         .unwrap(),
         ..Default::default()
     };
-    let values = BTreeMap::from([
-        (
-            "HTTP_PROXY".into(),
-            format!("http://user:pass@{}", proxy.address),
-        ),
-        ("NO_PROXY".into(), "127.0.0.1".into()),
-    ]);
+    let mut values = BTreeMap::from([(
+        "HTTP_PROXY".into(),
+        format!("http://user:pass@{}", proxy.address),
+    )]);
+    if let Some(no_proxy) = no_proxy {
+        values.insert("NO_PROXY".into(), no_proxy.into());
+    }
     let result = config
         .resolve(
             &ModelRequest {
@@ -134,7 +134,7 @@ async fn route_mixed_endpoints(direct_first: bool) {
     assert_eq!(
         direct.hits.load(Ordering::SeqCst),
         1,
-        "NO_PROXY must apply to each URL"
+        "direct routing must apply to each URL"
     );
     assert_eq!(
         proxy.hits.load(Ordering::SeqCst),
@@ -182,10 +182,16 @@ fn invalid_proxy_is_rejected_without_exposing_its_credentials() {
 
 #[tokio::test]
 async fn first_direct_model_does_not_disable_proxy_for_other_models() {
-    route_mixed_endpoints(true).await;
+    route_mixed_endpoints(true, Some("127.0.0.1")).await;
 }
 
 #[tokio::test]
 async fn first_proxied_model_does_not_bypass_no_proxy_for_other_models() {
-    route_mixed_endpoints(false).await;
+    route_mixed_endpoints(false, Some("127.0.0.1")).await;
+}
+
+#[tokio::test]
+async fn loopback_models_connect_directly_without_no_proxy() {
+    route_mixed_endpoints(true, None).await;
+    route_mixed_endpoints(false, None).await;
 }

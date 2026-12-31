@@ -14,6 +14,7 @@
 //! idle-timeout setting.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 pub use reqwest::Url;
 
@@ -100,14 +101,31 @@ fn get_proxy_env(env: Option<&HashMap<String, String>>, key: &str) -> String {
     env_get(env, key)
 }
 
-/// `NO_PROXY` matching. Returns true when the host should be proxied. Mirrors
-/// native `shouldProxyHostname`: `*` disables proxying entirely; entries may be
-/// `host`, `host:port`, `.suffix`, or `*suffix`.
+/// True for `localhost`, names under `.localhost` and loopback IP addresses.
+/// Accepts the bracketed IPv6 form that `Url::host_str` returns.
+fn is_loopback_host(hostname: &str) -> bool {
+    let host = hostname.strip_suffix('.').unwrap_or(hostname);
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+/// `NO_PROXY` matching. Returns true when the host should be proxied. Loopback
+/// hosts never are, because a proxy would resolve them to its own machine.
+/// Otherwise mirrors native `shouldProxyHostname`: `*` disables proxying
+/// entirely; entries may be `host`, `host:port`, `.suffix`, or `*suffix`.
 pub fn should_proxy_hostname(
     hostname: &str,
     port: u16,
     env: Option<&HashMap<String, String>>,
 ) -> bool {
+    if is_loopback_host(hostname) {
+        return false;
+    }
     let no_proxy = get_proxy_env(env, "no_proxy").to_lowercase();
     if no_proxy.is_empty() {
         return true;
@@ -256,6 +274,53 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn loopback_targets_bypass_every_proxy_setting() {
+        for proxy_var in ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"] {
+            for no_proxy in [None, Some("x.test")] {
+                let mut e = env(&[(proxy_var, "http://proxy:8080")]);
+                if let Some(value) = no_proxy {
+                    e.insert("no_proxy".into(), value.into());
+                }
+                for target in [
+                    "http://127.0.0.1:11434/v1",
+                    "http://127.8.9.10/v1",
+                    "http://localhost:11434/v1",
+                    "http://LOCALHOST./v1",
+                    "http://ollama.localhost/v1",
+                    "http://[::1]:11434/v1",
+                    "http://[::ffff:127.0.0.1]/v1",
+                ] {
+                    assert_eq!(
+                        resolve_http_proxy_url_for_target(target, Some(&e)),
+                        Ok(None),
+                        "{target} with {proxy_var} and no_proxy {no_proxy:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hosts_that_only_resemble_loopback_are_proxied() {
+        let e = env(&[("http_proxy", "http://proxy:8080")]);
+        for target in [
+            "http://localhost.example.com",
+            "http://mylocalhost",
+            "http://127.0.0.1.example.com",
+            "http://192.168.1.10:11434",
+            "http://0.0.0.0:11434",
+            "http://[::2]",
+        ] {
+            assert!(
+                resolve_http_proxy_url_for_target(target, Some(&e))
+                    .unwrap()
+                    .is_some(),
+                "{target}"
+            );
+        }
     }
 
     #[test]
