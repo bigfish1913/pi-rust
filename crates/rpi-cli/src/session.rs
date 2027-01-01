@@ -172,7 +172,7 @@ pub fn default_system_prompt_with_tool_prompts(
                 .cloned()
                 .unwrap_or_else(|| ToolPromptMetadata {
                     prompt_snippet: builtin_tool_snippet(name).map(str::to_owned),
-                    prompt_guidelines: Vec::new(),
+                    prompt_guidelines: builtin_file_guidelines(name),
                 })
                 .normalized();
             (name.as_str(), prompt)
@@ -213,8 +213,22 @@ pub fn default_system_prompt_with_tool_prompts(
         tool_lines
     };
 
-    // Tool-specific rules (Bash on Windows, docs before guessing) live in the
-    // tool's own line or description, not here a second time.
+    // Pi suggests a shell for discovery only when no dedicated search tool
+    // is active. An extension replacing a shell owns its own guidance.
+    let builtin = |name: &str| metadata.contains_key(name) && !overrides.contains_key(name);
+    let shell_rule = if ["grep", "find", "ls"]
+        .iter()
+        .any(|name| metadata.contains_key(name))
+    {
+        None
+    } else {
+        match (builtin("bash"), builtin("powershell")) {
+            (true, true) => Some("Use bash or PowerShell for file operations like listing, searching, and finding files"),
+            (true, false) => Some("Use bash for file operations like ls, rg, find"),
+            (false, true) => Some("Use PowerShell for file operations like listing, searching, and finding files"),
+            (false, false) => None,
+        }
+    };
     let guidelines = [
         "- Reply in the same language as the user's latest message (the conversation's language when
   that message is too short to tell), unless the user asks for another.",
@@ -235,7 +249,9 @@ pub fn default_system_prompt_with_tool_prompts(
     let core_rules = guidelines
         .iter()
         .map(|rule| rule.strip_prefix("- ").unwrap_or(rule));
-    let guidelines = tool_rules
+    let guidelines = shell_rule
+        .into_iter()
+        .chain(tool_rules)
         .chain(core_rules)
         .map(str::trim)
         .filter(|rule| !rule.is_empty() && seen.insert(*rule))
@@ -294,6 +310,18 @@ fn extension_tool_prompt_metadata(
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn builtin_file_guidelines(name: &str) -> Vec<String> {
+    match name {
+        "read" => vec!["Use read to examine files instead of cat or sed.".into()],
+        "edit" => vec![
+            "Use edit for targeted changes. Batch changes to one file in a single call.".into(),
+            "Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.".into(),
+        ],
+        "write" => vec!["Use write only for new files or complete rewrites.".into()],
+        _ => Vec::new(),
+    }
 }
 
 /// One-line prompt descriptions of the tools rpi itself registers.

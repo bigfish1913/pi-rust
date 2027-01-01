@@ -245,6 +245,8 @@ The server prints a token at startup and enables token authentication by default
 
 The default tool set contains Pi-compatible `read`, `bash`, `edit`, and `write`, plus rpi's read-only `docs` lookup tool. Windows also registers `powershell` by default: it prefers `pwsh` on `PATH`, then `%ProgramFiles%\PowerShell\7\pwsh.exe`, and finally Windows PowerShell 5.1. Set `RPI_POWERSHELL_PATH` to a program path when a host must pin the interpreter.
 
+The default system prompt recommends `read` for inspection, `edit` for targeted changes batched by file, and `write` for new files or complete rewrites. It includes guidance only for active tools. If none of `grep`, `find` or `ls` is active, it suggests an available built-in shell for listing and searching files. The model chooses the tool. An extension that replaces a built-in supplies its own guidance.
+
 Restrict the default tool set in `.rpi/settings.json`:
 
 ```json
