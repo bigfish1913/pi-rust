@@ -266,6 +266,10 @@ Windows 会暂存更新，等待当前进程退出后完成替换。
 
 ### 技能命令
 
+默认启动时，rpi 会自动发现 `~/.agents/skills/<名称>/SKILL.md`。已有的共享 Skill 无需复制或安装。普通会话中，同名 Skill 按可信项目、全局 `skillDirs`、`~/.rpi/agent/skills`、显式 `--skill`、`~/.agents/skills`、扩展发现路径的顺序取首个。多个路径指向同一目录时只扫描一次。运行 `/reload` 后可用 `/skills` 查看列表。项目内的 `.agents/skills` 不会自动扫描。
+
+`--project-only`（或 `--package-only`）排除全局资源，`--no-skills` 禁用 Skill。仅项目模式下，若使用 `--no-approve` 或已拒绝信任该项目，则不会自动加载项目或全局 Skill、扩展和提示模板。显式 `--skill` 仍可用。`rpi run package` 仅加载包选择的资源。设置 `RPI_CODING_AGENT_DIR` 或由嵌入宿主指定独立配置目录时，rpi 保持用户目录隔离。如需共享，可在该配置目录的 `settings.json` 中通过 `skillDirs` 添加共享目录的绝对路径。`--resource-config` 精确资源模式只加载所选资源，不自动扫描共享目录。
+
 与 pi 一样，使用 `/skill:名称 [附加要求]` 显式调用已发现的技能，例如：
 
 ```text
@@ -340,6 +344,8 @@ rpi --connect 127.0.0.1:9899
 ## 4. 内置工具
 
 默认工具包含 Pi 的 `read`、`bash`、`edit`、`write`，以及 rpi 自带的只读 `docs` 文档查询工具。Windows 上还会默认注册 `powershell`，它优先使用 `PATH` 里的 `pwsh`，其次是 `%ProgramFiles%\PowerShell\7\pwsh.exe`，最后回退到 Windows PowerShell 5.1；需要固定解释器时把 `RPI_POWERSHELL_PATH` 设为可执行文件路径。`docs` 可以查询使用手册、扩展开发、Agent 项目结构、Rust 调试和架构说明。
+
+默认系统提示词按启用的工具给出建议。用 `read` 查看文件，用 `edit` 在一次调用中完成同一文件的局部修改，用 `write` 新建或完整重写文件。若未启用 `grep`、`find` 或 `ls` 专用工具，提示词会建议用可用的内置 Shell 列目录和搜索文件。模型自行选择工具。同名扩展替换内置工具时，使用扩展自己的指引。
 
 可以通过 `.rpi/settings.json` 的 `defaultTools` 字段（或简写 `default_tools`）在未指定
 `--tools` 时限定启动工具集：
@@ -575,6 +581,32 @@ while let Some(event) = events.recv().await {
 启用自动压缩时，预计请求达到预算的 80% 也会触发压缩，保留的近期历史以一半预算为目标，并保持工具请求和结果配对。关闭自动压缩时仍会检查发送内容。超限时宿主在发送副本中依次省略旧图片、大型工具结果和过长的早期输入，原始记录不变。最新用户输入不截断。
 
 内置 HTTP 提供商会在发送前检查最终 JSON 字节数。插件提供商使用宿主传入的上下文预算，插件自行生成的报文可能包含额外字段。网关在输出前返回 HTTP 413 时，只有能缩小请求才会重试一次。恢复成功后，同一会话通道内针对该供应商、模型、协议和端点的请求会参考这次拒绝的大小。仍超限时，请减小附件或工具输出，执行 `/compact`，或新建会话。
+
+### 安装和更新时出现 403、429 或连接失败
+
+先看错误中的阶段和域名。`403` 可能与权限、代理策略或限流有关。若响应包含 `retry-after`（秒）或 `x-ratelimit-remaining=0`，请等到允许重试时再操作。`x-ratelimit-reset` 是 Unix 时间戳（秒）。
+
+**版本查询或清单失败**时，配置能访问对应站点的 HTTP 或 HTTPS 代理。将示例地址替换为自己的代理，并把字段合并到全局 `~/.rpi/agent/settings.json`。下载客户端忽略项目中的 `httpProxy`，防止项目改变下载流量的去向。
+
+```json
+{
+  "httpProxy": "http://127.0.0.1:7890"
+}
+```
+
+临时覆盖可用 `HTTPS_PROXY=http://127.0.0.1:7890 rpi update`。PowerShell 可先运行 `$env:HTTPS_PROXY = "http://127.0.0.1:7890"`。按协议优先读取 `HTTPS_PROXY` 或 `HTTP_PROXY`，之后是 `ALL_PROXY`、全局 `httpProxy`，也支持小写变量。下载客户端默认直连 `localhost`、`127.0.0.0/8` 和 `::1`，包括重定向后的目标。`NO_PROXY` 可添加其他直连主机，`*` 表示全部直连。显式 HTTPS 环境代理优先，回退到全局配置时仅解析 `httpProxy`。若代理配置无效或 JSON 损坏，请修正配置。全局设置还可能影响模型请求。
+
+已知类型时，`rpi install rpi-todo --kind extension` 可省去 Agent 包查询。知道仓库和精确版本时，可用 `rpi install my-extension --github owner/repo --version 1.2.3` 减少标签查询。仍需获取发布清单。
+
+**归档下载失败**时，可指定可信的 HTTPS 加速服务。它需要支持在前缀后拼接完整 GitHub Release URL，例如 `https://mirror.example/https://github.com/owner/repo/releases/download/v1/file.zip`。前缀不能带凭据、查询参数或片段。
+
+```bash
+export RPI_GITHUB_DOWNLOAD_PREFIX=https://mirror.example
+rpi update
+rpi install rpi-todo --kind extension
+```
+
+CLI 和预编译扩展先尝试该前缀，再尝试已配置的官方仓库 CDN（`--cdn`、`RPI_CDN_BASE_URL` 或 `cdnBaseUrl`），最后回到原始地址。Agent 包的 GitHub 归档也支持此前缀。候选文件必须匹配清单中的大小和 SHA-256。版本、索引和清单仍从原始来源获取，避免镜像同时控制归档和校验值。`--offline` 禁止联网。已有可信且匹配平台的编译产物时，可用 `rpi import extension NAME --path PATH --scope global` [从本地导入](../local-resource-management.md)。
 
 ### 找不到模型或接口报错
 

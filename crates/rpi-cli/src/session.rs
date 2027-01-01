@@ -172,7 +172,7 @@ pub fn default_system_prompt_with_tool_prompts(
                 .cloned()
                 .unwrap_or_else(|| ToolPromptMetadata {
                     prompt_snippet: builtin_tool_snippet(name).map(str::to_owned),
-                    prompt_guidelines: Vec::new(),
+                    prompt_guidelines: builtin_file_guidelines(name),
                 })
                 .normalized();
             (name.as_str(), prompt)
@@ -213,8 +213,22 @@ pub fn default_system_prompt_with_tool_prompts(
         tool_lines
     };
 
-    // Tool-specific rules (Bash on Windows, docs before guessing) live in the
-    // tool's own line or description, not here a second time.
+    // Pi suggests a shell for discovery only when no dedicated search tool
+    // is active. An extension replacing a shell owns its own guidance.
+    let builtin = |name: &str| metadata.contains_key(name) && !overrides.contains_key(name);
+    let shell_rule = if ["grep", "find", "ls"]
+        .iter()
+        .any(|name| metadata.contains_key(name))
+    {
+        None
+    } else {
+        match (builtin("bash"), builtin("powershell")) {
+            (true, true) => Some("Use bash or PowerShell for file operations like listing, searching, and finding files"),
+            (true, false) => Some("Use bash for file operations like ls, rg, find"),
+            (false, true) => Some("Use PowerShell for file operations like listing, searching, and finding files"),
+            (false, false) => None,
+        }
+    };
     let guidelines = [
         "- Reply in the same language as the user's latest message (the conversation's language when
   that message is too short to tell), unless the user asks for another.",
@@ -235,7 +249,9 @@ pub fn default_system_prompt_with_tool_prompts(
     let core_rules = guidelines
         .iter()
         .map(|rule| rule.strip_prefix("- ").unwrap_or(rule));
-    let guidelines = tool_rules
+    let guidelines = shell_rule
+        .into_iter()
+        .chain(tool_rules)
         .chain(core_rules)
         .map(str::trim)
         .filter(|rule| !rule.is_empty() && seen.insert(*rule))
@@ -294,6 +310,18 @@ fn extension_tool_prompt_metadata(
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn builtin_file_guidelines(name: &str) -> Vec<String> {
+    match name {
+        "read" => vec!["Use read to examine files instead of cat or sed.".into()],
+        "edit" => vec![
+            "Use edit for targeted changes. Batch changes to one file in a single call.".into(),
+            "Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.".into(),
+        ],
+        "write" => vec!["Use write only for new files or complete rewrites.".into()],
+        _ => Vec::new(),
+    }
 }
 
 /// One-line prompt descriptions of the tools rpi itself registers.
@@ -975,7 +1003,20 @@ async fn load_session_skills(
     dirs: &[PathBuf],
     excluded: &BTreeSet<String>,
 ) -> rpi_harness::skills::LoadSkillsResult {
-    let mut result = load_skills_with_precedence(env, dirs).await;
+    // Resolve relative CLI and plugin paths against the session cwd. Preserve
+    // the first spelling for provenance and leave unreadable paths to the loader.
+    let mut seen = HashSet::new();
+    let mut unique = Vec::with_capacity(dirs.len());
+    for path in dirs {
+        let key = env
+            .canonical_path(&path.to_string_lossy(), None)
+            .await
+            .unwrap_or_else(|_| path.clone());
+        if seen.insert(key) {
+            unique.push(path.clone());
+        }
+    }
+    let mut result = load_skills_with_precedence(env, &unique).await;
     result
         .skills
         .retain(|skill| !excluded.contains(&skill.name));
@@ -1006,9 +1047,11 @@ fn resource_root_dirs(
     {
         return Vec::new();
     }
-    let mut dirs = if kind == ResourceRootKind::Extensions && args.dev_local_only {
-        // `dev-local` never imports unrelated global/project extension dirs;
-        // explicit `--extensions-dir` paths are appended below.
+    // A project-only request cannot authorize a denied project. As with
+    // dev-local extension loading, explicit paths are still appended below.
+    let mut dirs = if (args.project_only && !project_trusted)
+        || (kind == ResourceRootKind::Extensions && args.dev_local_only)
+    {
         Vec::new()
     } else if args.project_only {
         match kind {
@@ -1019,19 +1062,24 @@ fn resource_root_dirs(
     } else if project_trusted {
         match kind {
             ResourceRootKind::Extensions => home.extension_dirs(cwd),
-            ResourceRootKind::Skills => home.skill_dirs(cwd),
+            ResourceRootKind::Skills => home.rpi_skill_dirs(Some(cwd)),
             ResourceRootKind::PromptTemplates => home.prompt_template_dirs(cwd),
         }
     } else {
         match kind {
             ResourceRootKind::Extensions => home.global_extension_dirs(),
-            ResourceRootKind::Skills => home.global_skill_dirs(),
+            ResourceRootKind::Skills => home.rpi_skill_dirs(None),
             ResourceRootKind::PromptTemplates => home.global_prompt_template_dirs(),
         }
     };
     match kind {
         ResourceRootKind::Extensions => dirs.extend(args.extensions_dir.iter().cloned()),
-        ResourceRootKind::Skills => dirs.extend(args.skill.iter().cloned()),
+        ResourceRootKind::Skills => {
+            dirs.extend_from_slice(&args.skill);
+            if !args.project_only {
+                dirs.extend(home.shared_skill_dir());
+            }
+        }
         ResourceRootKind::PromptTemplates => dirs.extend(args.prompt_template.iter().cloned()),
     }
     dirs
@@ -3117,18 +3165,9 @@ where
     let mut skill_diags: Vec<rpi_harness::skills::SkillDiagnostic> = Vec::new();
     let mut resource_diags: Vec<rpi_harness::diagnostics::ResourceDiagnostic> = Vec::new();
     if !effective_args.no_skills {
-        // JS discovery is backed by the session-long lazy Node host. Until
-        // that host is swapped as part of a future full JS reload, preserve
-        // the paths it contributed at startup across `/reload`.
-        let js_paths: &[PathBuf] = &[];
-        let package_paths: &[PathBuf] = &[];
-        let dirs = append_reload_resource_paths(
-            skill_base_dirs,
-            &effective_args.skill,
-            &discovered.skill_paths,
-            js_paths,
-            package_paths,
-        );
+        // The prepared roots already include --skill before the shared fallback.
+        let mut dirs = skill_base_dirs;
+        dirs.extend(discovered.skill_paths.iter().map(PathBuf::from));
         let result = load_session_skills(&env_dyn, &dirs, &effective_args.exclude_skills).await;
         skills = result.skills;
         skill_diags = result.diagnostics;
@@ -7776,6 +7815,29 @@ mod tests {
         assert!(apply(&initial["toolRevision"]).await.is_err());
         apply(&fresh["toolRevision"]).await.unwrap();
         assert!(!harness.tool_registry_snapshot().unwrap().follows_registry);
+    }
+
+    #[test]
+    fn project_only_respects_trust_for_all_automatic_resource_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let home = crate::config::AgentHome::from_option(Some(root.path().join("agent"))).unwrap();
+        let args = Args {
+            project_only: true,
+            extensions_dir: vec![root.path().join("explicit-extensions")],
+            skill: vec![root.path().join("explicit-skills")],
+            prompt_template: vec![root.path().join("explicit-prompts")],
+            ..Default::default()
+        };
+        for (kind, explicit) in [
+            (ResourceRootKind::Extensions, &args.extensions_dir),
+            (ResourceRootKind::Skills, &args.skill),
+            (ResourceRootKind::PromptTemplates, &args.prompt_template),
+        ] {
+            assert_eq!(
+                &resource_root_dirs(&home, &args, root.path(), false, kind),
+                explicit
+            );
+        }
     }
 
     #[tokio::test]

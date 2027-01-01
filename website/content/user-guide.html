@@ -179,6 +179,7 @@ rpi --connect 127.0.0.1:9899
 限制见 <a href="../remote/user-guide.md"><code>remote-mode.md</code></a>。</p>
 <h2 id="4">4. 内置工具</h2>
 <p>默认工具包含 Pi 的 <code>read</code>、<code>bash</code>、<code>edit</code>、<code>write</code>，以及 rpi 自带的只读 <code>docs</code> 文档查询工具。Windows 上还会默认注册 <code>powershell</code>。<code>docs</code> 可以查询使用手册、扩展开发、Agent 项目结构、Rust 调试和架构说明。</p>
+<p>默认系统提示词按启用的工具给出建议。用 <code>read</code> 查看文件，用 <code>edit</code> 在一次调用中完成同一文件的局部修改，用 <code>write</code> 新建或完整重写文件。若未启用 <code>grep</code>、<code>find</code> 或 <code>ls</code> 专用工具，提示词会建议用可用的内置 Shell 列目录和搜索文件。模型自行选择工具。同名扩展替换内置工具时，使用扩展自己的指引。</p>
 <p>可以通过 <code>.rpi/settings.json</code> 的 <code>defaultTools</code> 字段（或简写 <code>default_tools</code>）在未指定
 <code>--tools</code> 时限定启动工具集：</p>
 <pre><code class="language-json">{
