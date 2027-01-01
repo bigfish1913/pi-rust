@@ -592,7 +592,9 @@ pub fn ready(mode: crate::args::RpcMessageUpdates) -> Value {
         "limits": {"frameBytes": MAX_FRAME_BYTES, "maxConcurrentPrompts": 1},
         "compactionSettings": {
             "command": "set_compaction_settings",
+            "getCommand": "get_compaction_settings",
             "changes": "live-and-persisted",
+            "scope": "base",
             "field": "compaction.reserveTokens"
         },
         "parityComplete": false
@@ -854,6 +856,15 @@ mod tests {
         assert_eq!(
             ready["compactionSettings"]["command"],
             "set_compaction_settings"
+        );
+        assert_eq!(
+            ready["compactionSettings"]["getCommand"],
+            "get_compaction_settings"
+        );
+        assert_eq!(ready["compactionSettings"]["scope"], "base");
+        assert_eq!(
+            ready["compactionSettings"]["field"],
+            "compaction.reserveTokens"
         );
     }
 

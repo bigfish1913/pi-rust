@@ -1074,6 +1074,9 @@ where
                 serde_json::json!("publish_editor_draft"),
             ]);
     }
+    // Exact resource profiles are owned by their caller; the compaction
+    // setter persists to `settings.json`, so it follows the same authorization
+    // boundary as `set_model_defaults` and `set_http_idle_timeout`.
     if harness.has_exact_resources() {
         ready["supportedCommands"]
             .as_array_mut()
@@ -1082,7 +1085,9 @@ where
                 command != "set_model_defaults"
                     && command != "set_http_idle_timeout"
                     && command != "get_http_idle_timeout"
+                    && command != "set_compaction_settings"
             });
+        ready["compactionSettings"]["scope"] = serde_json::json!("owner-managed");
     }
     let mut session_tools = crate::rpc::session_tools::Calls::default();
     ready["sessionToolsVersion"] = serde_json::json!(1);
@@ -1113,20 +1118,36 @@ where
             .remove("executionLifecycle");
     }
     // Keep the static advertisement (`command`, `field`) from protocol::ready
-    // and add the live values the Web Settings UI reads on attach.
-    let compaction = harness.compaction_settings();
+    // and add the live base and effective values the Web Settings UI reads on
+    // attach. Base and effective differ when a per-model override is active.
+    let base = harness.base_compaction_settings();
+    let effective = harness.compaction_settings();
     let advertised = ready["compactionSettings"]
         .as_object_mut()
         .expect("ready advertises compaction settings");
-    advertised.insert("enabled".into(), serde_json::json!(compaction.enabled));
-    advertised.insert(
-        "reserveTokens".into(),
-        serde_json::json!(compaction.reserve_tokens),
-    );
-    advertised.insert(
-        "keepRecentTokens".into(),
-        serde_json::json!(compaction.keep_recent_tokens),
-    );
+    for (key, value) in [
+        ("enabled", serde_json::json!(base.enabled)),
+        ("reserveTokens", serde_json::json!(base.reserve_tokens)),
+        (
+            "keepRecentTokens",
+            serde_json::json!(base.keep_recent_tokens),
+        ),
+    ] {
+        advertised.insert(key.into(), value);
+    }
+    for (key, value) in [
+        ("effectiveEnabled", serde_json::json!(effective.enabled)),
+        (
+            "effectiveReserveTokens",
+            serde_json::json!(effective.reserve_tokens),
+        ),
+        (
+            "effectiveKeepRecentTokens",
+            serde_json::json!(effective.keep_recent_tokens),
+        ),
+    ] {
+        advertised.insert(key.into(), value);
+    }
     ready["durable"] =
         crate::native_durable::experimental_epoch::capabilities_for(harness, native_durable);
     ready["resourceState"] = serde_json::json!({
@@ -2543,19 +2564,25 @@ where
                 controller_selected_tools |= result.is_ok();
                 result
             }
+            "set_compaction_settings" if harness.has_exact_resources() => {
+                Err("compaction settings are managed by the owner of this resource profile".into())
+            }
+            "set_compaction_settings" if run_active.load(std::sync::atomic::Ordering::Acquire) => {
+                Err("cannot change compaction settings while a run or prompt validation is active".into())
+            }
             "set_compaction_settings" => {
-                if run_active.load(std::sync::atomic::Ordering::Acquire) {
-                    Err("cannot change compaction settings while a run or prompt validation is active".into())
-                } else {
-                    rpc_set_compaction_settings(harness, &home, &msg)
-                }
+                rpc_set_compaction_settings(harness, &home, &msg)
             }
             "get_compaction_settings" => {
-                let settings = harness.compaction_settings();
+                let base = harness.base_compaction_settings();
+                let effective = harness.compaction_settings();
                 Ok(serde_json::json!({
-                    "enabled": settings.enabled,
-                    "reserveTokens": settings.reserve_tokens,
-                    "keepRecentTokens": settings.keep_recent_tokens,
+                    "enabled": base.enabled,
+                    "reserveTokens": base.reserve_tokens,
+                    "keepRecentTokens": base.keep_recent_tokens,
+                    "effectiveEnabled": effective.enabled,
+                    "effectiveReserveTokens": effective.reserve_tokens,
+                    "effectiveKeepRecentTokens": effective.keep_recent_tokens,
                 }))
             }
             "ping" => Ok(serde_json::json!({"pong": true})),
@@ -4393,11 +4420,14 @@ pub(crate) async fn rpc_set_thinking_level(
     Ok(serde_json::json!({"thinkingLevel": level}))
 }
 
-/// Update auto-compaction settings live in the harness and persist them to
-/// this session's `settings.json`. `reserveTokens` is the number of tokens
-/// kept free in the model context window; compaction triggers when usage
-/// exceeds `window - reserveTokens`. `keepRecentTokens` is the recent tail
-/// retained after a compaction summary.
+/// Update the **base** auto-compaction settings (`settings.json`
+/// `compaction`) live in the harness and persist them to this session's
+/// `settings.json`. `reserveTokens` is the number of tokens kept free in the
+/// model context window; compaction triggers when usage exceeds
+/// `window - reserveTokens`. `keepRecentTokens` is the recent tail retained
+/// after a compaction summary. Per-model overrides are never modified here:
+/// `enabled`, `reserveTokens` and `keepRecentTokens` describe the base, while
+/// `effective*` fields describe the active model after applying its override.
 pub(crate) fn rpc_set_compaction_settings(
     harness: &AgentHarness,
     home: &crate::config::AgentHome,
@@ -4426,13 +4456,17 @@ pub(crate) fn rpc_set_compaction_settings(
         })
         .transpose()?;
     let mut settings = home.settings().map_err(|e| e.to_string())?;
-    let resolved =
+    let base =
         settings.update_compaction_settings(home, enabled, reserve_tokens, keep_recent_tokens)?;
-    harness.set_compaction_settings(resolved);
+    harness.set_compaction_settings(base);
+    let effective = harness.compaction_settings();
     Ok(serde_json::json!({
-        "enabled": resolved.enabled,
-        "reserveTokens": resolved.reserve_tokens,
-        "keepRecentTokens": resolved.keep_recent_tokens,
+        "enabled": base.enabled,
+        "reserveTokens": base.reserve_tokens,
+        "keepRecentTokens": base.keep_recent_tokens,
+        "effectiveEnabled": effective.enabled,
+        "effectiveReserveTokens": effective.reserve_tokens,
+        "effectiveKeepRecentTokens": effective.keep_recent_tokens,
     }))
 }
 
@@ -6626,8 +6660,13 @@ mod tests {
             ready["compactionSettings"]["field"],
             "compaction.reserveTokens"
         );
+        assert_eq!(ready["compactionSettings"]["scope"], "base");
         assert_eq!(ready["compactionSettings"]["enabled"], true);
         assert_eq!(ready["compactionSettings"]["reserveTokens"], 16_384);
+        assert_eq!(
+            ready["compactionSettings"]["effectiveReserveTokens"],
+            16_384
+        );
         client
             .write_all(
                 b"{\"type\":\"set_compaction_settings\",\"id\":1,\"enabled\":false,\"reserveTokens\":24000,\"keepRecentTokens\":12000}\n",
@@ -6671,6 +6710,125 @@ mod tests {
         assert_eq!(response["data"]["enabled"], false);
         client
             .write_all(b"{\"type\":\"stop\",\"id\":5}\n")
+            .await
+            .unwrap();
+        assert_eq!(task.await.unwrap(), 0);
+        match prev {
+            Some(value) => std::env::set_var(crate::config::CONFIG_DIR_ENV, value),
+            None => std::env::remove_var(crate::config::CONFIG_DIR_ENV),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_compaction_settings_keep_model_override_precedence() {
+        use tokio::io::AsyncWriteExt;
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let prev = std::env::var_os(crate::config::CONFIG_DIR_ENV);
+        std::env::set_var(crate::config::CONFIG_DIR_ENV, tmp.path());
+        let settings_path = tmp.path().join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{"compaction":{"modelOverrides":{"faux/faux-1":{"reserveTokens":4000,"keepRecentTokens":2000}}}}"#,
+        )
+        .unwrap();
+        let (harness, provider) = rpc_test_harness("unused", 0.0).await;
+        let model = provider.default_model().clone();
+        harness.set_compaction_model_overrides(
+            crate::settings::load_settings()
+                .unwrap()
+                .compaction_model_overrides(),
+        );
+        let (mut client, output, task) =
+            start_test_rpc(harness, rpi_extensions::UiDialogMailbox::new());
+        let ready = output.wait_for(|message| message["type"] == "ready").await;
+        assert_eq!(ready["compactionSettings"]["reserveTokens"], 16_384);
+        assert_eq!(ready["compactionSettings"]["effectiveReserveTokens"], 4_000);
+        assert_eq!(
+            ready["compactionSettings"]["effectiveKeepRecentTokens"],
+            2_000
+        );
+        client
+            .write_all(
+                b"{\"type\":\"set_compaction_settings\",\"id\":1,\"enabled\":true,\"reserveTokens\":24000}\n",
+            )
+            .await
+            .unwrap();
+        let response = output.wait_for(|message| message["id"] == 1).await;
+        assert_eq!(response["success"], true, "{response}");
+        // SET, GET and ready agree: base reserve changed, effective stays overridden.
+        assert_eq!(response["data"]["reserveTokens"], 24_000);
+        assert_eq!(response["data"]["keepRecentTokens"], 20_000);
+        assert_eq!(response["data"]["effectiveReserveTokens"], 4_000);
+        assert_eq!(response["data"]["effectiveKeepRecentTokens"], 2_000);
+        client
+            .write_all(b"{\"type\":\"get_compaction_settings\",\"id\":2}\n")
+            .await
+            .unwrap();
+        let response = output.wait_for(|message| message["id"] == 2).await;
+        assert_eq!(response["data"]["reserveTokens"], 24_000);
+        assert_eq!(response["data"]["effectiveReserveTokens"], 4_000);
+        // Editing the base must not promote the override into a global default.
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(raw["compaction"]["reserveTokens"], 24_000);
+        assert_eq!(
+            raw["compaction"]["modelOverrides"][&format!("{}/{}", model.provider, model.id)]
+                ["reserveTokens"],
+            4_000
+        );
+        client
+            .write_all(b"{\"type\":\"stop\",\"id\":3}\n")
+            .await
+            .unwrap();
+        assert_eq!(task.await.unwrap(), 0);
+        match prev {
+            Some(value) => std::env::set_var(crate::config::CONFIG_DIR_ENV, value),
+            None => std::env::remove_var(crate::config::CONFIG_DIR_ENV),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_compaction_settings_denied_for_exact_resource_owner() {
+        use tokio::io::AsyncWriteExt;
+        let _guard = crate::config::test_support::env_lock().lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let prev = std::env::var_os(crate::config::CONFIG_DIR_ENV);
+        std::env::set_var(crate::config::CONFIG_DIR_ENV, tmp.path());
+        let (harness, _) = rpc_test_harness("unused", 0.0).await;
+        harness.seal_resources(vec![]).unwrap();
+        let (mut client, output, task) =
+            start_test_rpc(harness, rpi_extensions::UiDialogMailbox::new());
+        let ready = output.wait_for(|message| message["type"] == "ready").await;
+        assert!(!ready["supportedCommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command == "set_compaction_settings"));
+        assert!(!ready["supportedCommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command == "set_model_defaults"));
+        assert_eq!(ready["compactionSettings"]["scope"], "owner-managed");
+        client
+            .write_all(
+                b"{\"type\":\"set_compaction_settings\",\"id\":1,\"enabled\":false,\"reserveTokens\":24000}\n",
+            )
+            .await
+            .unwrap();
+        let response = output.wait_for(|message| message["id"] == 1).await;
+        assert_eq!(response["success"], false, "{response}");
+        assert!(!tmp.path().join("settings.json").exists());
+        client
+            .write_all(b"{\"type\":\"get_compaction_settings\",\"id\":2}\n")
+            .await
+            .unwrap();
+        let response = output.wait_for(|message| message["id"] == 2).await;
+        assert_eq!(response["data"]["reserveTokens"], 16_384);
+        assert_eq!(response["data"]["enabled"], true);
+        client
+            .write_all(b"{\"type\":\"stop\",\"id\":3}\n")
             .await
             .unwrap();
         assert_eq!(task.await.unwrap(), 0);

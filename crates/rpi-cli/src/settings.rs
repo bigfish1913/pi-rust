@@ -328,12 +328,14 @@ impl Settings {
         settings
     }
 
-    /// Merge a live compaction-settings change into this home's
-    /// `settings.json`, preserving unknown fields, and return the resulting
-    /// effective settings. `reserve_tokens` is the auto-compaction threshold
-    /// measured as tokens left unused in the model context window;
-    /// `keep_recent_tokens` is the tail kept after a summary. `reserve_tokens`
-    /// must leave a nonzero summary budget (see
+    /// Merge a live compaction-settings change into `home`'s `settings.json`,
+    /// preserving unknown fields, and return the resulting **base** settings
+    /// (`compaction` in `settings.json`, before per-model overrides). `self`
+    /// is refreshed from the locked file, so a partial update never reverts
+    /// fields written by another `Settings` snapshot. `reserve_tokens` is the
+    /// auto-compaction threshold measured as tokens left unused in the model
+    /// context window; `keep_recent_tokens` is the tail kept after a summary.
+    /// `reserve_tokens` must leave a nonzero summary budget (see
     /// [`CompactionModelOverride::MIN_RESERVE_TOKENS`]) and
     /// `keep_recent_tokens` must be non-negative.
     pub fn update_compaction_settings(
@@ -372,16 +374,11 @@ impl Settings {
         if let Some(tokens) = keep_recent_tokens {
             compaction.insert("keepRecentTokens".into(), serde_json::Value::from(tokens));
         }
-        let existing = self
-            .compaction
-            .get_or_insert_with(CompactionSettingsJson::default);
-        existing.enabled = Some(enabled);
-        if let Some(tokens) = reserve_tokens {
-            existing.reserve_tokens = Some(tokens);
-        }
-        if let Some(tokens) = keep_recent_tokens {
-            existing.keep_recent_tokens = Some(tokens);
-        }
+        // Publish the new snapshot only after the write succeeds; a failed
+        // write must not leave `self` (or its caller) ahead of disk.
+        let updated: Settings = serde_json::from_value(raw.clone())
+            .map_err(|error| format!("cannot parse merged settings.json: {error}"))?;
+        *self = updated;
         write_settings_value(&path, &raw)?;
         Ok(self.compaction_settings())
     }
@@ -1255,6 +1252,44 @@ mod scoped_tests {
             .update_compaction_settings(&home, true, None, Some(-1))
             .is_err());
         assert_eq!(load_settings().unwrap().compaction_settings(), resolved);
+    }
+
+    #[test]
+    fn update_compaction_settings_merges_from_disk_and_does_not_publish_failed_writes() {
+        let (_tmp, _guard) = with_temp_env();
+        let home = config::AgentHome::process();
+        let path = home.settings_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Two snapshots of the same home: B's partial update must not be
+        // reverted by A's later partial update.
+        let mut a = load_settings().unwrap();
+        let mut b = load_settings().unwrap();
+        let first = b
+            .update_compaction_settings(&home, true, Some(25_000), Some(6_000))
+            .unwrap();
+        assert_eq!(first.reserve_tokens, 25_000);
+        assert_eq!(first.keep_recent_tokens, 6_000);
+        let second = a
+            .update_compaction_settings(&home, false, None, None)
+            .unwrap();
+        assert!(!second.enabled);
+        assert_eq!(second.reserve_tokens, 25_000);
+        assert_eq!(second.keep_recent_tokens, 6_000);
+        assert_eq!(a.compaction_settings(), second);
+        assert_eq!(load_settings().unwrap().compaction_settings(), second);
+
+        // A write failure (malformed settings.json on disk) must leave the
+        // merged document out of `self` and leave disk untouched.
+        let before = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"{ broken").unwrap();
+        assert!(a
+            .update_compaction_settings(&home, true, Some(9_000), Some(1_000))
+            .is_err());
+        assert_eq!(a.compaction_settings(), second);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ broken");
+        std::fs::write(&path, &before).unwrap();
+        assert_eq!(load_settings().unwrap().compaction_settings(), second);
     }
 
     #[test]
