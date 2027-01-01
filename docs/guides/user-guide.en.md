@@ -110,7 +110,7 @@ The default model catalog is `~/.rpi/agent/models.json`. Set `RPI_CODING_AGENT_D
 }
 ```
 
-For custom chat models, rpi uses a 128,000-token context window and a 4,096-token output limit when omitted. Set `contextWindow` and `maxTokens` independently to match your model. The default output limit never exceeds the configured window.
+For custom chat models, rpi uses a 128,000-token context window and a 4,096-token output limit when omitted. Set `contextWindow` and `maxTokens` independently to match your model. The default output limit never exceeds the configured window. For OpenAI-compatible models that count reasoning toward this limit, rpi adds reasoning tokens only up to the window size. An explicit per-request limit is sent unchanged.
 
 With Ollama, `contextWindow` controls rpi's compaction budget. To set the server's context size, use `OLLAMA_CONTEXT_LENGTH` or `PARAMETER num_ctx` in the Modelfile. Allow room for the prompt, tool definitions and output. rpi does not send `num_ctx` in OpenAI-compatible requests.
 

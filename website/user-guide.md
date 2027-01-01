@@ -127,7 +127,7 @@ rpi auth logout
 }
 ```
 
-自定义聊天模型的上下文窗口 `contextWindow` 默认为 128,000 个 token，输出上限 `maxTokens` 默认为 4,096 个 token。可按模型实际能力分别设置。默认输出上限不会超过已配置的上下文窗口。
+自定义聊天模型的上下文窗口 `contextWindow` 默认为 128,000 个 token，输出上限 `maxTokens` 默认为 4,096 个 token。可按模型实际能力分别设置。默认输出上限不会超过已配置的上下文窗口。对于推理和回答共用输出额度的 OpenAI 兼容模型，rpi 仅在窗口范围内追加推理额度。单次请求显式指定的上限会原样发送。
 
 使用 Ollama 时，`contextWindow` 控制 rpi 的上下文压缩预算。rpi 不会在 OpenAI 兼容请求中发送 `num_ctx`。请另用 `OLLAMA_CONTEXT_LENGTH` 或 Modelfile 中的 `PARAMETER num_ctx` 设置服务端窗口，为提示词、工具定义和输出留足空间。
 
