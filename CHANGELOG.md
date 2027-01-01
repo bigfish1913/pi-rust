@@ -11,6 +11,20 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
+## [1.6.1](https://github.com/bigfish1913/pi-rust/compare/v1.6.0...v1.6.1)
+
+### Added / 新增
+
+- The default CLI profile discovers shared skills in `~/.agents/skills` at startup and on `/reload`. Project-local `.agents/skills` directories remain opt-in. ([#893](https://github.com/bigfish1913/pi-rust/pull/893))
+- CLI 默认用户配置在启动和 `/reload` 时自动发现 `~/.agents/skills` 中的共享技能。项目内的 `.agents/skills` 仍需显式配置。
+
+### Fixed / 修复
+
+- `rpi install` and `rpi update` honor environment proxies and the global `httpProxy` setting. Download errors now identify the failing stage and host, with rate-limit hints when available. ([#892](https://github.com/bigfish1913/pi-rust/pull/892))
+- `rpi install` 和 `rpi update` 遵循环境代理及全局 `httpProxy` 设置。下载失败时显示出错阶段和主机，并在可用时提供限流提示。
+- The default system prompt recommends `read`, `edit` and `write` according to which built-in tools are active. Extensions that replace built-ins keep their own guidance. ([#897](https://github.com/bigfish1913/pi-rust/pull/897))
+- 默认系统提示词根据已启用的内置工具给出 `read`、`edit` 和 `write` 使用建议。替换内置工具的扩展保留自己的提示词。
+
 ## [1.6.0](https://github.com/bigfish1913/pi-rust/compare/v1.5.0...v1.6.0)
 
 ### Rust API migration / Rust API 迁移
