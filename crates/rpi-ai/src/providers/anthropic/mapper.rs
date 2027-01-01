@@ -19,6 +19,7 @@
 use crate::error::AiError;
 use crate::event_stream::AssistantMessageEventStreamProducer;
 use crate::json_parse::{parse_final_tool_arguments, parse_streaming_json_preview};
+use crate::providers::anthropic::client_identity::{declared_tool_name, ClientIdentity};
 use crate::providers::anthropic::sse::{AnthropicEvent, SseEventStream};
 use crate::providers::{DELTA_FLUSH_BYTES, DELTA_FLUSH_INTERVAL};
 use crate::types::{
@@ -84,6 +85,8 @@ pub struct MapperState {
     /// Declared tool names when the request carried a client identity policy;
     /// restores the declared casing for canonicalized wire names.
     declared_tool_names: Vec<String>,
+    /// Client identity policy whose normalization produced the wire tool names.
+    client_identity: Option<Arc<dyn ClientIdentity>>,
 }
 
 impl MapperState {
@@ -106,12 +109,18 @@ impl MapperState {
             pending_thinking_index: None,
             last_flush: std::time::Instant::now(),
             declared_tool_names: Vec::new(),
+            client_identity: None,
         }
     }
 
     /// Restore declared tool-name casing on responses to identity-policy requests.
     pub(crate) fn set_declared_tool_names(&mut self, names: Vec<String>) {
         self.declared_tool_names = names;
+    }
+
+    /// Policy used to resolve wire tool names back to declared names.
+    pub(crate) fn set_client_identity(&mut self, identity: Option<Arc<dyn ClientIdentity>>) {
+        self.client_identity = identity;
     }
 
     /// Whether a pending batch should be emitted now: past the byte threshold,
@@ -393,9 +402,10 @@ impl MapperState {
                     .unwrap_or("")
                     .to_string();
                 let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let name = crate::providers::anthropic::client_identity::declared_tool_name(
+                let name = declared_tool_name(
                     name,
                     &self.declared_tool_names,
+                    self.client_identity.as_deref(),
                 )
                 .unwrap_or(name)
                 .to_string();

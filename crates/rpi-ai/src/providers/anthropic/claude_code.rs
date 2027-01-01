@@ -1,5 +1,9 @@
 //! Claude Code client identity for Anthropic OAuth tokens. Mirrors the OAuth
 //! arms of `packages/ai/src/api/anthropic-messages.ts`.
+//!
+//! The concrete Claude Code identity is owned by the built-in `anthropic`
+//! provider in `rpi-ai`; provider packages own their own catalogs,
+//! login/refresh/revocation and client identities.
 
 use super::client_identity::ClientIdentity;
 use std::sync::Arc;

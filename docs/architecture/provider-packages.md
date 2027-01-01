@@ -6,6 +6,8 @@
 新增接入遵循 [Provider 接入规范](../extensions/provider-integration.md)。
 
 核心保留 Anthropic Messages、OpenAI Chat Completions / Responses，以及离线测试用的 Faux。
+内置 provider 对自身凭据所需的客户端身份（例如内置 `anthropic` 的 Claude Code OAuth 身份）
+属于核心协议适配，由 `rpi-ai` 维护；其他供应商的目录、认证流程和客户端身份仍归 provider package。
 CLI 不依赖供应商实现。通用 ABI / 异步协议桥接由核心仓库的
 `rpi-plugin-sdk::provider` 提供，只有显式开启 SDK 的 `provider` feature 才会引入
 AI、Tokio 与 HTTP 依赖；默认 ABI SDK 保持轻量。桥接层不内置供应商，也不解析宿主凭据。

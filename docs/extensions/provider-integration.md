@@ -113,9 +113,12 @@ serde_json::json!({
   或 `auth.json` 保存的 Claude Code OAuth 访问令牌（`sk-ant-oat*`）走 Bearer，并应用
   Claude Code 客户端身份策略（`user-agent: claude-cli/...`、`x-app: cli`、
   `claude-code-20250219` 与 `oauth-2025-04-20` beta、身份系统提示块、工具名大小写改写并在
-  响应中还原声明名、不发送会话亲和头）。登录、刷新与撤销仍由 provider 包负责，Copilot
-  身份头不在支持范围内。解析出的凭证优先：请求头与模型头中冲突的 `x-api-key` /
-  `authorization` 会被移除，两个来源携带不同 OAuth 令牌时请求直接失败。
+  响应中还原声明名、不发送会话亲和头，包括丢弃调用方请求头或模型头中的同名头）。Claude Code
+  身份的具体实现（`claude_code`）属于核心内置 `anthropic` provider 对自身 OAuth 凭据的协议
+  适配，由 `rpi-ai` 维护，不进入 provider package；`ClientIdentity` 只是 provider 入口注入
+  通用传输的内部策略接口，没有供第三方包注册客户端身份的公共接口，Copilot 身份头不在支持
+  范围内。provider 包继续负责模型目录、登录、刷新与撤销。解析出的凭证优先：请求头与模型头中
+  冲突的 `x-api-key` / `authorization` 会被移除，两个来源携带不同 OAuth 令牌时请求直接失败。
 - Anthropic 兼容端点的 `compat.allowEmptySignature` 默认 `false`：无签名 thinking 在回放时
   降级为文本，因为真实 Anthropic 拒绝空签名。只有确实发出无签名 thinking 的端点（例如小米
   MiMo 的 `/anthropic`）才在 `models.json` 的模型条目或 provider 包的模型声明里显式设置
@@ -130,7 +133,7 @@ serde_json::json!({
 
 Declarations and `models.json` preserve `inputLimits`, `rank`, `label`, `promptCache`, `samplingParams` and `samplingParamsByThinkingLevel`. The default type is `chat`. Image and classifier entries stay out of the chat catalog. A declaration replaces the matching built-in `(provider, api, model id)` and user chat configuration wins last. Explicit `thinkingFormat` metadata selects an OpenAI-compatible JSON shape. Catalogs, login and provider-specific policy remain in the provider package. Mid-conversation flags describe capabilities only.
 
-The built-in `anthropic` authentication boundary: API keys use `x-api-key`; `ANTHROPIC_AUTH_TOKEN` or a `models.json` `Authorization: Bearer` header passes through unchanged; a Claude Code OAuth access token (`sk-ant-oat*`) from `ANTHROPIC_OAUTH_TOKEN`, `--api-key` or a stored `auth.json` OAuth credential switches to Bearer auth with the Claude Code client identity policy (`user-agent: claude-cli/...`, `x-app: cli`, the `claude-code-20250219` and `oauth-2025-04-20` betas, the identity system block, tool-name casing restored to declared names on responses, and no session affinity headers). Login, refresh and revocation stay in provider packages; Copilot identity headers are out of scope. The resolved credential wins: conflicting `x-api-key` / `authorization` caller headers are removed, and two different OAuth tokens in the request and model headers fail the request.
+The built-in `anthropic` authentication boundary: API keys use `x-api-key`; `ANTHROPIC_AUTH_TOKEN` or a `models.json` `Authorization: Bearer` header passes through unchanged; a Claude Code OAuth access token (`sk-ant-oat*`) from `ANTHROPIC_OAUTH_TOKEN`, `--api-key` or a stored `auth.json` OAuth credential switches to Bearer auth with the Claude Code client identity policy (`user-agent: claude-cli/...`, `x-app: cli`, the `claude-code-20250219` and `oauth-2025-04-20` betas, the identity system block, tool-name casing restored to declared names on responses, and no session affinity headers, including caller-supplied request or model headers of that name). The concrete Claude Code identity (`claude_code`) belongs to the built-in `anthropic` provider in `rpi-ai` as protocol handling for its own OAuth credential and is not shipped in a provider package; `ClientIdentity` is an internal policy interface injected by the provider entry point into the generic transport, with no public registration API for third-party client identities, and Copilot identity headers remain out of scope. Provider packages retain ownership of catalogs, login, refresh and revocation. The resolved credential wins: conflicting `x-api-key` / `authorization` caller headers are removed, and two different OAuth tokens in the request and model headers fail the request.
 
 `compat.allowEmptySignature` defaults to `false`: unsigned thinking replays as text because real Anthropic rejects empty signatures. Only endpoints that emit unsigned thinking (Xiaomi MiMo's `/anthropic`, for example) opt in with `allowEmptySignature: true` on the model in `models.json` or in a provider package's model declaration; a provider name alone does not establish support for empty signatures, and an explicit value always wins.
 

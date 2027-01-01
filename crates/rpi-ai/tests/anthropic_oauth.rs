@@ -93,6 +93,16 @@ async fn capture_context(
     response_tool_name: &str,
     context: Context,
 ) -> (Captured, rpi_ai::types::AssistantMessage) {
+    capture_context_with_model_headers(provider_key, opts, response_tool_name, context, None).await
+}
+
+async fn capture_context_with_model_headers(
+    provider_key: Option<&str>,
+    opts: SimpleStreamOptions,
+    response_tool_name: &str,
+    context: Context,
+    model_headers: Option<BTreeMap<String, String>>,
+) -> (Captured, rpi_ai::types::AssistantMessage) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let sse = sse_tool_use(response_tool_name);
@@ -147,7 +157,8 @@ async fn capture_context(
         .expect("loopback capture timed out")
     });
 
-    let model = model(format!("http://{address}"));
+    let mut model = model(format!("http://{address}"));
+    model.headers = model_headers;
     let provider = AnthropicProvider::with_models_without_env_api_key(
         provider_key.map(str::to_string),
         reqwest::Client::builder().no_proxy().build().unwrap(),
@@ -347,5 +358,103 @@ async fn oauth_rewrites_nested_tool_references_and_api_keys_keep_declared_names(
         nested_tool_reference(&captured_api.body).as_deref(),
         Some("read"),
         "API-key requests keep the declared tool name"
+    );
+}
+
+#[tokio::test]
+async fn oauth_restores_exact_declared_tool_name_in_both_declaration_orders() {
+    for tools in [
+        vec![tool("lookup"), tool("Lookup")],
+        vec![tool("Lookup"), tool("lookup")],
+    ] {
+        let mut context = Context::new(vec![Message::User(rpi_ai::types::UserMessage::new(
+            "look up", 0,
+        ))]);
+        context.tools = tools;
+        let mut opts = base_opts();
+        opts.api_key = Some(OAUTH_KEY.into());
+        let (captured, terminal) = capture_context(None, opts, "Lookup", context).await;
+        let tool_names: Vec<&str> = captured.body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert!(tool_names.contains(&"lookup"), "{tool_names:?}");
+        assert!(tool_names.contains(&"Lookup"), "{tool_names:?}");
+        assert_eq!(
+            tool_call_name(&terminal),
+            Some("Lookup"),
+            "an exact wire match must restore the exact declared name"
+        );
+    }
+}
+
+#[tokio::test]
+async fn oauth_leaves_ambiguous_wire_tool_name_unmapped() {
+    let mut context = Context::new(vec![Message::User(rpi_ai::types::UserMessage::new(
+        "look up", 0,
+    ))]);
+    context.tools = vec![tool("lookup"), tool("Lookup")];
+    let mut opts = base_opts();
+    opts.api_key = Some(OAUTH_KEY.into());
+    let (_, terminal) = capture_context(None, opts, "LOOKUP", context).await;
+    assert_eq!(
+        tool_call_name(&terminal),
+        Some("LOOKUP"),
+        "an ambiguous wire name must not resolve to either declared tool"
+    );
+}
+
+#[tokio::test]
+async fn oauth_drops_mixed_case_affinity_headers_but_api_keys_keep_them() {
+    let context = Context::new(vec![Message::User(rpi_ai::types::UserMessage::new(
+        "use a tool",
+        0,
+    ))]);
+    let model_headers = BTreeMap::from([(
+        "X-Session-Affinity".to_string(),
+        "affinity-model".to_string(),
+    )]);
+    let request_headers = BTreeMap::from([(
+        "x-SeSsIoN-aFfInItY".to_string(),
+        "affinity-request".to_string(),
+    )]);
+
+    let mut oauth_opts = base_opts();
+    oauth_opts.api_key = Some(OAUTH_KEY.into());
+    oauth_opts.headers = Some(request_headers.clone());
+    let (captured, _) = capture_context_with_model_headers(
+        None,
+        oauth_opts,
+        "Read",
+        context.clone(),
+        Some(model_headers.clone()),
+    )
+    .await;
+    assert!(
+        !captured.headers.contains_key("x-session-affinity"),
+        "OAuth requests must not send a caller-supplied affinity header: {:?}",
+        captured.headers
+    );
+
+    let mut api_opts = base_opts();
+    api_opts.headers = Some(request_headers);
+    let (captured_api, _) = capture_context_with_model_headers(
+        Some(API_KEY),
+        api_opts,
+        "read",
+        context,
+        Some(model_headers),
+    )
+    .await;
+    assert_eq!(
+        captured_api
+            .headers
+            .get("x-session-affinity")
+            .map(String::as_str),
+        Some("affinity-request"),
+        "API-key requests keep a caller-supplied affinity header: {:?}",
+        captured_api.headers
     );
 }

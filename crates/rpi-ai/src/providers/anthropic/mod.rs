@@ -324,6 +324,14 @@ impl AnthropicAuth {
             _ => None,
         }
     }
+
+    /// Owned client identity policy for mapper state that outlives this value.
+    fn identity_owned(&self) -> Option<Arc<dyn ClientIdentity>> {
+        match self {
+            AnthropicAuth::OAuth { identity, .. } => Some(Arc::clone(identity)),
+            _ => None,
+        }
+    }
 }
 
 /// Wire parameters prepared on the caller's task before the stream starts.
@@ -462,6 +470,7 @@ async fn run_anthropic_stream(
         }
     };
     state.set_declared_tool_names(declared_tool_names);
+    state.set_client_identity(auth.identity_owned());
     if diagnostics.enabled {
         diagnostics.normalize_ns = built.diagnostics.normalize_ns;
         diagnostics.deferred_tools_ns = built.diagnostics.deferred_tools_ns;
@@ -820,7 +829,8 @@ fn has_header_auth(headers: &Option<std::collections::BTreeMap<String, String>>)
 /// `anthropic-beta` (when present), `x-session-affinity` (when enabled), then
 /// `model.headers` and `opts.headers` merged (later wins). OAuth requests take
 /// the client identity headers from the policy carried by [`AnthropicAuth`] and
-/// send no session affinity. Auth is applied LAST and replaces every
+/// send no session affinity, including any caller-supplied affinity header
+/// removed after header merging. Auth is applied LAST and replaces every
 /// caller-supplied credential header, so only one credential reaches the wire.
 fn assemble_headers(
     model: &Model,
@@ -897,6 +907,7 @@ fn assemble_headers(
         }
         AnthropicAuth::OAuth { token, .. } => {
             drop_credential_headers(&mut headers);
+            drop_affinity_headers(&mut headers);
             headers.push(("authorization".into(), format!("Bearer {token}")));
         }
         // Header-owned-auth callers rely on their own `x-api-key` /
@@ -914,6 +925,12 @@ fn drop_credential_headers(headers: &mut Vec<(String, String)>) {
         let name = k.to_ascii_lowercase();
         name != "authorization" && name != "x-api-key"
     });
+}
+
+/// Remove session-affinity headers after merging caller headers; OAuth
+/// requests must never send affinity.
+fn drop_affinity_headers(headers: &mut Vec<(String, String)>) {
+    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-session-affinity"));
 }
 
 /// Insert-or-replace a header by lowercase name. Mirrors TS `mergeHeaders` /
@@ -1188,6 +1205,63 @@ mod tests {
         assert!(headers
             .iter()
             .any(|(key, value)| key == "x-custom" && value == "kept"));
+    }
+
+    #[test]
+    fn oauth_drops_caller_affinity_from_both_header_sources() {
+        let mut model = test_model();
+        model.headers = Some(BTreeMap::from([(
+            "X-Session-Affinity".into(),
+            "affinity-model".into(),
+        )]));
+        let mut opts = SimpleStreamOptions::default();
+        opts.headers = Some(BTreeMap::from([(
+            "x-SeSsIoN-aFfInItY".into(),
+            "affinity-request".into(),
+        )]));
+
+        for (use_model, use_opts, expected_api) in [
+            (true, false, "affinity-model"),
+            (false, true, "affinity-request"),
+            (true, true, "affinity-request"),
+        ] {
+            let mut case_model = test_model();
+            if use_model {
+                case_model.headers = model.headers.clone();
+            }
+            let mut case_opts = SimpleStreamOptions::default();
+            if use_opts {
+                case_opts.headers = opts.headers.clone();
+            }
+
+            let oauth = assemble_headers(
+                &case_model,
+                &case_opts,
+                None,
+                &oauth_auth("sk-ant-oat01-resolved"),
+            );
+            assert!(
+                !oauth
+                    .iter()
+                    .any(|(key, _)| key.eq_ignore_ascii_case("x-session-affinity")),
+                "OAuth must drop caller affinity after header merging: {oauth:?}"
+            );
+
+            let api = assemble_headers(
+                &case_model,
+                &case_opts,
+                None,
+                &AnthropicAuth::ApiKey("sk-ant-api03-resolved".into()),
+            );
+            assert_eq!(
+                api.iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case("x-session-affinity"))
+                    .map(|(_, value)| value.as_str())
+                    .collect::<Vec<_>>(),
+                [expected_api],
+                "API-key requests keep a caller-supplied affinity header: {api:?}"
+            );
+        }
     }
 
     #[test]
