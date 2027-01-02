@@ -4,6 +4,7 @@ struct TestEnv {
     _guard: std::sync::MutexGuard<'static, ()>,
     prev_key: Option<std::ffi::OsString>,
     prev_tok: Option<std::ffi::OsString>,
+    prev_oauth: Option<std::ffi::OsString>,
     prev_base: Option<std::ffi::OsString>,
     prev_openai_key: Option<std::ffi::OsString>,
     prev_dir: Option<std::ffi::OsString>,
@@ -14,11 +15,13 @@ impl TestEnv {
         let guard = env_lock().lock().unwrap();
         let prev_key = std::env::var_os(ANTHROPIC_API_KEY_ENV);
         let prev_tok = std::env::var_os(ANTHROPIC_AUTH_TOKEN_ENV);
+        let prev_oauth = std::env::var_os(rpi_runtime::provider::ANTHROPIC_OAUTH_TOKEN_ENV);
         let prev_base = std::env::var_os(ANTHROPIC_BASE_URL_ENV);
         let prev_openai_key = std::env::var_os(OPENAI_API_KEY_ENV);
         let prev_dir = std::env::var_os(config::CONFIG_DIR_ENV);
         std::env::remove_var(ANTHROPIC_API_KEY_ENV);
         std::env::remove_var(ANTHROPIC_AUTH_TOKEN_ENV);
+        std::env::remove_var(rpi_runtime::provider::ANTHROPIC_OAUTH_TOKEN_ENV);
         std::env::remove_var(ANTHROPIC_BASE_URL_ENV);
         std::env::remove_var(OPENAI_API_KEY_ENV);
         let tmp = tempfile::TempDir::new().unwrap();
@@ -27,6 +30,7 @@ impl TestEnv {
             _guard: guard,
             prev_key,
             prev_tok,
+            prev_oauth,
             prev_base,
             prev_openai_key,
             prev_dir,
@@ -38,6 +42,10 @@ impl Drop for TestEnv {
     fn drop(&mut self) {
         restore(ANTHROPIC_API_KEY_ENV, self.prev_key.take());
         restore(ANTHROPIC_AUTH_TOKEN_ENV, self.prev_tok.take());
+        restore(
+            rpi_runtime::provider::ANTHROPIC_OAUTH_TOKEN_ENV,
+            self.prev_oauth.take(),
+        );
         restore(ANTHROPIC_BASE_URL_ENV, self.prev_base.take());
         restore(OPENAI_API_KEY_ENV, self.prev_openai_key.take());
         restore(config::CONFIG_DIR_ENV, self.prev_dir.take());

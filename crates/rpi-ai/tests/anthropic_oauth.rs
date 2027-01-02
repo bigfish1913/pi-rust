@@ -504,6 +504,96 @@ async fn api_keys_keep_distinct_case_tools_without_collision() {
 }
 
 #[tokio::test]
+async fn oauth_round_trips_canonical_tool_with_duplicate_declarations() {
+    let mut context = Context::new(vec![Message::User(rpi_ai::types::UserMessage::new(
+        "use read", 0,
+    ))]);
+    context.tools = vec![tool("read"), tool("read")];
+    let mut opts = base_opts();
+    opts.api_key = Some(OAUTH_KEY.into());
+    let (captured, terminal) = capture_context(None, opts, "Read", context).await;
+    let names: Vec<&str> = captured.body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Read"]);
+    assert_eq!(terminal.stop_reason, StopReason::ToolUse);
+    assert_eq!(tool_call_name(&terminal), Some("read"));
+}
+
+#[tokio::test]
+async fn oauth_identity_headers_and_betas_survive_caller_headers() {
+    let model_headers = BTreeMap::from([
+        (
+            "anthropic-beta".to_string(),
+            "caller-model-beta".to_string(),
+        ),
+        ("user-agent".to_string(), "caller-model-agent".to_string()),
+        ("x-app".to_string(), "caller-model-app".to_string()),
+    ]);
+    let request_headers = BTreeMap::from([
+        (
+            "Anthropic-Beta".to_string(),
+            "caller-request-beta".to_string(),
+        ),
+        ("User-Agent".to_string(), "caller-request-agent".to_string()),
+        ("X-App".to_string(), "caller-request-app".to_string()),
+    ]);
+
+    let mut oauth_opts = base_opts();
+    oauth_opts.api_key = Some(OAUTH_KEY.into());
+    oauth_opts.headers = Some(request_headers);
+    let context = Context::new(vec![Message::User(rpi_ai::types::UserMessage::new(
+        "hi", 0,
+    ))]);
+    let (captured, _) = capture_context_with_model_headers(
+        None,
+        oauth_opts,
+        "Read",
+        context.clone(),
+        Some(model_headers.clone()),
+    )
+    .await;
+    assert_eq!(
+        captured.headers.get("user-agent").map(String::as_str),
+        Some(CLAUDE_CODE_AGENT)
+    );
+    assert_eq!(
+        captured.headers.get("x-app").map(String::as_str),
+        Some("cli")
+    );
+    let beta = captured
+        .headers
+        .get("anthropic-beta")
+        .map(String::as_str)
+        .unwrap_or_default();
+    assert!(beta.contains("claude-code-20250219"), "{beta}");
+    assert!(beta.contains("oauth-2025-04-20"), "{beta}");
+
+    let (api_captured, _) = capture_context_with_model_headers(
+        Some(API_KEY),
+        base_opts(),
+        "read",
+        context,
+        Some(model_headers),
+    )
+    .await;
+    assert_eq!(
+        api_captured.headers.get("user-agent").map(String::as_str),
+        Some("caller-model-agent")
+    );
+    assert_eq!(
+        api_captured
+            .headers
+            .get("anthropic-beta")
+            .map(String::as_str),
+        Some("caller-model-beta")
+    );
+}
+
+#[tokio::test]
 async fn oauth_drops_mixed_case_affinity_headers_but_api_keys_keep_them() {
     let context = Context::new(vec![Message::User(rpi_ai::types::UserMessage::new(
         "use a tool",

@@ -927,9 +927,31 @@ fn assemble_headers(
             drop_credential_headers(&mut headers);
             headers.push(("x-api-key".into(), key.clone()));
         }
-        AnthropicAuth::OAuth { token, .. } => {
+        AnthropicAuth::OAuth { token, identity } => {
             drop_credential_headers(&mut headers);
             drop_affinity_headers(&mut headers);
+            let policy_headers = identity.headers();
+            headers.retain(|(k, _)| {
+                !k.eq_ignore_ascii_case("user-agent")
+                    && !policy_headers
+                        .iter()
+                        .any(|(name, _)| k.eq_ignore_ascii_case(name))
+            });
+            headers.push(("user-agent".into(), identity.user_agent()));
+            for (name, value) in policy_headers {
+                headers.push(((*name).into(), (*value).into()));
+            }
+            if let Some(beta) = beta_header {
+                let caller_beta = headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta"))
+                    .map(|(_, v)| v.clone());
+                headers.retain(|(k, _)| !k.eq_ignore_ascii_case("anthropic-beta"));
+                let beta = caller_beta
+                    .map(|caller| merge_beta_values(beta, &caller))
+                    .unwrap_or_else(|| beta.to_string());
+                headers.push(("anthropic-beta".into(), beta));
+            }
             headers.push(("authorization".into(), format!("Bearer {token}")));
         }
         // Header-owned-auth callers rely on their own `x-api-key` /
@@ -938,6 +960,18 @@ fn assemble_headers(
     }
 
     headers
+}
+
+/// Merge required OAuth beta flags with caller-supplied beta tokens.
+fn merge_beta_values(required: &str, caller: &str) -> String {
+    let mut tokens: Vec<&str> = Vec::new();
+    for token in required.split(',').chain(caller.split(',')) {
+        let token = token.trim();
+        if !token.is_empty() && !tokens.contains(&token) {
+            tokens.push(token);
+        }
+    }
+    tokens.join(",")
 }
 
 /// Remove caller-supplied credential headers before a resolved credential is

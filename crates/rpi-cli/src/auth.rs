@@ -554,6 +554,7 @@ mod tests {
         prev_dir: Option<std::ffi::OsString>,
         prev_key: Option<std::ffi::OsString>,
         prev_tok: Option<std::ffi::OsString>,
+        prev_oauth: Option<std::ffi::OsString>,
         prev_openai_key: Option<std::ffi::OsString>,
     }
     impl TempConfig {
@@ -562,11 +563,13 @@ mod tests {
             let prev_dir = std::env::var_os(crate::config::CONFIG_DIR_ENV);
             let prev_key = std::env::var_os(crate::provider::ANTHROPIC_API_KEY_ENV);
             let prev_tok = std::env::var_os(crate::provider::ANTHROPIC_AUTH_TOKEN_ENV);
+            let prev_oauth = std::env::var_os(rpi_runtime::provider::ANTHROPIC_OAUTH_TOKEN_ENV);
             let prev_openai_key = std::env::var_os(crate::provider::OPENAI_API_KEY_ENV);
             let tmp = tempfile::TempDir::new().unwrap();
             std::env::set_var(crate::config::CONFIG_DIR_ENV, tmp.path());
             std::env::remove_var(crate::provider::ANTHROPIC_API_KEY_ENV);
             std::env::remove_var(crate::provider::ANTHROPIC_AUTH_TOKEN_ENV);
+            std::env::remove_var(rpi_runtime::provider::ANTHROPIC_OAUTH_TOKEN_ENV);
             std::env::remove_var(crate::provider::OPENAI_API_KEY_ENV);
             Self {
                 _guard: guard,
@@ -574,6 +577,7 @@ mod tests {
                 prev_dir,
                 prev_key,
                 prev_tok,
+                prev_oauth,
                 prev_openai_key,
             }
         }
@@ -585,6 +589,10 @@ mod tests {
             restore(
                 crate::provider::ANTHROPIC_AUTH_TOKEN_ENV,
                 self.prev_tok.take(),
+            );
+            restore(
+                rpi_runtime::provider::ANTHROPIC_OAUTH_TOKEN_ENV,
+                self.prev_oauth.take(),
             );
             restore(
                 crate::provider::OPENAI_API_KEY_ENV,

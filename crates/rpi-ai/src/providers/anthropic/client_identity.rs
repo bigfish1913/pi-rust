@@ -40,7 +40,9 @@ pub(crate) fn declared_tool_name<'a>(
             || identity.is_some_and(|identity| identity.wire_tool_name(name) == wire)
     });
     let first = matches.next()?;
-    matches.next().is_none().then_some(first.as_str())
+    matches
+        .all(|name| name.as_str() == first.as_str())
+        .then_some(first.as_str())
 }
 
 #[cfg(test)]
@@ -98,6 +100,17 @@ mod tests {
                 "a wire name matching two declarations must not pick one"
             );
         }
+    }
+
+    #[test]
+    fn identical_duplicate_declarations_are_not_ambiguous() {
+        let declared = ["read".to_string(), "read".to_string()];
+        assert_eq!(declared_tool_name("Read", &declared, None), Some("read"));
+        let identity = crate::providers::anthropic::claude_code::identity();
+        assert_eq!(
+            declared_tool_name("Read", &declared, Some(identity.as_ref())),
+            Some("read")
+        );
     }
 
     #[test]
