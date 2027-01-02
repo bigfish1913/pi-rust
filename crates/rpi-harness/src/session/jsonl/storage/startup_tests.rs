@@ -1,6 +1,7 @@
 use super::*;
 use crate::session::memory::{CounterIdGenerator, FakeClock};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 
 struct Fixture {
     directory: tempfile::TempDir,
@@ -9,7 +10,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        // Publishing a checkpoint requires a directory that other users cannot
+        // write to, even when the test runner uses a group-friendly umask.
+        let directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let path = directory
             .path()
             .join("history.jsonl")
