@@ -1135,7 +1135,8 @@ pub async fn build_prepared(
     action_host.set_catalog(catalog);
 
     // ---- Execution env + tools ----
-    let env = Arc::new(execution_env(home, cwd));
+    let saved_settings = tool_settings(home);
+    let env = Arc::new(execution_env(&saved_settings, cwd));
     let env_dyn: Arc<dyn rpi_tools::ExecutionEnv> = env.clone();
     let mut_env: Arc<dyn rpi_tools::MutatingEnv> = env.clone();
     let _registry = Arc::new(MutationQueueRegistry::new());
@@ -1148,10 +1149,8 @@ pub async fn build_prepared(
 
     validate_durable_extensions(&extension_session).map_err(BuildError::HarnessCreate)?;
     let durable_binding = Arc::new(std::sync::OnceLock::new());
-    // Use one settings snapshot for built-ins and extension activation.
-    let saved_settings = home.settings().unwrap_or_default();
     let mut tools = build_tools_bound(
-        home,
+        &saved_settings,
         &ctx,
         args,
         saved_settings.default_tools.as_deref(),
@@ -2851,7 +2850,8 @@ where
                 };
             }
         };
-    let env = Arc::new(execution_env(&ctx.home, &ctx.cwd));
+    let shell_settings = tool_settings(&ctx.home);
+    let env = Arc::new(execution_env(&shell_settings, &ctx.cwd));
     after_prepare();
     let PreparedReloadInputs {
         default_tools,
@@ -3046,7 +3046,7 @@ where
     // constructing a fresh OnceLock here would register a durable tool that
     // can never resolve its owning harness.
     let mut tools = build_tools_bound(
-        &ctx.home,
+        &shell_settings,
         &tool_ctx,
         &effective_args,
         default_tools.as_deref(),
@@ -3577,22 +3577,24 @@ fn load_reload_settings_snapshot(
     Ok(Some(ReloadSettingsSnapshot { global, project }))
 }
 
-/// Build the execution environment rooted at `cwd` using the agent home's
-/// `shellPath`. rpi-tools validates the configured path before spawning. On
-/// Windows, it checks `RPI_BASH_PATH` before discovery when the setting is unset.
-fn execution_env(home: &crate::config::AgentHome, cwd: &Path) -> OsExecutionEnv {
+// One snapshot per build or reload keeps the shell binary and command prefix
+// consistent without retaining settings across sessions or file replacements.
+fn tool_settings(home: &crate::config::AgentHome) -> crate::settings::Settings {
+    home.settings().unwrap_or_else(|error| {
+        tracing::warn!("settings unavailable; using default shell options: {error}");
+        crate::settings::Settings::default()
+    })
+}
+
+fn execution_env(settings: &crate::settings::Settings, cwd: &Path) -> OsExecutionEnv {
     let mut env = OsExecutionEnv::with_cwd(cwd.to_path_buf());
-    match home.settings() {
-        Ok(settings) => {
-            if let Some(shell) = settings.shell_path.as_deref().map(str::trim) {
-                if !shell.is_empty() {
-                    env = env.with_shell_path(PathBuf::from(shell));
-                }
-            }
-        }
-        // Missing settings are `Ok(default)`; a broken file must still be
-        // visible, but it should not stop the session from starting.
-        Err(error) => tracing::warn!("settings unavailable; shellPath not applied: {error}"),
+    if let Some(shell) = settings
+        .shell_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        env = env.with_shell_path(PathBuf::from(shell));
     }
     env
 }
@@ -4305,6 +4307,12 @@ pub fn bash_options() -> rpi_tools::tools::bash::BashToolOptions {
 pub fn bash_options_for(
     home: &crate::config::AgentHome,
 ) -> rpi_tools::tools::bash::BashToolOptions {
+    bash_options_from_settings(&home.settings().unwrap_or_default())
+}
+
+fn bash_options_from_settings(
+    settings: &crate::settings::Settings,
+) -> rpi_tools::tools::bash::BashToolOptions {
     use rpi_tools::tools::bash::BashToolOptions;
     let default = std::env::var("RPI_BASH_TIMEOUT")
         .ok()
@@ -4315,7 +4323,6 @@ pub fn bash_options_for(
     // alias/`shopt` setup). `shellPath` is applied earlier, when the session's
     // execution environment is built (see `execution_env`): `BashToolOptions`
     // itself still carries no shell binary.
-    let settings = home.settings().unwrap_or_default();
     BashToolOptions {
         command_prefix: settings.shell_command_prefix.clone(),
         default_timeout: Some(default),
@@ -4325,21 +4332,18 @@ pub fn bash_options_for(
 
 #[cfg(test)]
 fn build_tools(ctx: &ExecutionToolContext, args: &Args) -> Vec<HarnessTool> {
+    let settings = tool_settings(&crate::config::AgentHome::process());
     build_tools_bound(
-        &crate::config::AgentHome::process(),
+        &settings,
         ctx,
         args,
-        crate::config::AgentHome::process()
-            .settings()
-            .ok()
-            .and_then(|settings| settings.default_tools)
-            .as_deref(),
+        settings.default_tools.as_deref(),
         Arc::new(std::sync::OnceLock::new()),
     )
 }
 
 fn build_tools_bound(
-    home: &crate::config::AgentHome,
+    settings: &crate::settings::Settings,
     ctx: &ExecutionToolContext,
     args: &Args,
     default_tools: Option<&[String]>,
@@ -4348,7 +4352,7 @@ fn build_tools_bound(
     if args.no_tools {
         return Vec::new();
     }
-    let bash_options = bash_options_for(home);
+    let bash_options = bash_options_from_settings(settings);
     let mut all: Vec<_> = builtin_tools::DEFAULT_TOOLS
         .iter()
         .map(|tool| (tool.name, tool.create(ctx, &bash_options)))
@@ -6518,6 +6522,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn shell_settings_stay_paired_across_atomic_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let home = crate::config::AgentHome::from_option(Some(root.path().to_owned())).unwrap();
+        let path = home.settings_path().unwrap();
+        assert!(tool_settings(&home).shell_command_prefix.is_none());
+        crate::config::atomic_write(
+            &path,
+            br#"{"shellPath":"shell-a","shellCommandPrefix":"prefix-a"}"#,
+        )
+        .unwrap();
+        let initial = tool_settings(&home);
+        crate::config::atomic_write(
+            &path,
+            br#"{"shellPath":"shell-b","shellCommandPrefix":"prefix-b"}"#,
+        )
+        .unwrap();
+        assert_eq!(initial.shell_path.as_deref(), Some("shell-a"));
+        assert_eq!(
+            bash_options_from_settings(&initial)
+                .command_prefix
+                .as_deref(),
+            Some("prefix-a")
+        );
+        let next = tool_settings(&home);
+        assert_eq!(next.shell_path.as_deref(), Some("shell-b"));
+        assert_eq!(
+            bash_options_from_settings(&next).command_prefix.as_deref(),
+            Some("prefix-b")
+        );
     }
 
     #[test]
