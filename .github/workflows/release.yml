@@ -92,7 +92,7 @@ jobs:
         uses: release-plz/action@8921286633dfa0c4020f7f30bd1c14fe19cbb10e # v0.5.142
         with:
           command: release-pr
-          version: '0.3.172'
+          version: '0.5.1'
         env:
           GITHUB_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN }}
       - name: Sync embedded docs and mark the Release PR ready

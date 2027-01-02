@@ -359,6 +359,8 @@ jobs:
         run: cargo test -p rpi-plugin-sdk --features provider --locked
 
       - name: Exercise the real plugin shared library
+        env:
+          RPI_PLUGIN_STUB_PATH: ${{ github.workspace }}/target/debug/libplugin_stub.so
         run: |
           cargo build -p plugin-stub --locked
           cargo test -p rpi-extensions --features provider-performance --test plugin_stub_smoke --locked

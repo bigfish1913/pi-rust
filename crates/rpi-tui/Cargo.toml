@@ -14,7 +14,6 @@ keywords = ["agent", "llm", "ai", "terminal", "tui"]
 categories = ["command-line-interface", "api-bindings"]
 
 [dependencies]
-libc = "0.2"
 crossterm = { version = "0.27", features = ["events", "bracketed-paste"] }
 unicode-width = "0.1"
 unicode-segmentation = "1"
@@ -26,6 +25,9 @@ similar = { version = "2", features = ["text", "unicode"] }
 pulldown-cmark = { version = "0.12", default-features = false }
 ignore.workspace = true
 serde_json = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["termios"] }
 
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["consoleapi", "processenv", "winbase", "wincon", "winuser"] }

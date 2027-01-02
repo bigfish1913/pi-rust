@@ -69,6 +69,23 @@ impl AiError {
         status.parse().ok().map(Self::is_retryable_http_status)
     }
 
+    /// Recover the pre-header transport decision from the provider's diagnostic.
+    /// A connection failure without a timeout (e.g. refused or invalid TLS)
+    /// must not trigger the established-request retry path.
+    pub fn http_transport_retryability(message: &str) -> Option<bool> {
+        let (flags, _) = message
+            .strip_prefix("http error: http transport error (connect=")?
+            .split_once("): ")?;
+        let (connect, flags) = flags.split_once(", timed_out=")?;
+        let (timeout, flags) = flags.split_once(", request=")?;
+        let (request, body) = flags.split_once(", body=")?;
+        let connect = connect.parse::<bool>().ok()?;
+        let timeout = timeout.parse::<bool>().ok()?;
+        let request = request.parse::<bool>().ok()?;
+        let body = body.parse::<bool>().ok()?;
+        Some(timeout || (!connect && request && !body))
+    }
+
     fn is_retryable_http_status(status: u16) -> bool {
         matches!(status, 408 | 409 | 429) || status >= 500
     }

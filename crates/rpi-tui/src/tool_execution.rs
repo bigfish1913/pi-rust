@@ -419,9 +419,9 @@ impl ToolExecutionComponent {
         let args = self.args.lock().unwrap();
         let result = self.result.lock().unwrap();
         let expanded = self.expanded.lock().unwrap();
-        let header_note = self.header_note.lock().unwrap();
         let diff_lines = self.diff_lines.lock().unwrap();
         let result_markdown = self.result_markdown.lock().unwrap();
+        let header_note = self.header_note.lock().unwrap();
         let started_at = self.started_at.lock().unwrap();
         let finished_at = self.finished_at.lock().unwrap();
 

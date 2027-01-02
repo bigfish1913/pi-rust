@@ -223,10 +223,60 @@ struct KeyboardProtocolState {
     active: Option<KeyboardProtocol>,
 }
 
+fn valid_dimensions(columns: u16, rows: u16) -> bool {
+    columns != 0 && rows != 0
+}
+
+fn first_valid_size(
+    sizes: impl IntoIterator<Item = cterm::WindowSize>,
+) -> Option<cterm::WindowSize> {
+    sizes
+        .into_iter()
+        .find(|size| valid_dimensions(size.columns, size.rows))
+}
+
+// Crossterm 0.27 opens /dev/tty on each query. Try the existing streams
+// first. A redirected stream or a partial size must not mask a usable tty.
+fn stream_size() -> Option<cterm::WindowSize> {
+    #[cfg(all(
+        unix,
+        not(any(target_os = "horizon", target_os = "vita", target_os = "espidf"))
+    ))]
+    {
+        use std::os::fd::AsFd;
+        let (stdout, stderr, stdin) = (io::stdout(), io::stderr(), io::stdin());
+        let sizes = [stdout.as_fd(), stderr.as_fd(), stdin.as_fd()]
+            .into_iter()
+            .filter_map(|fd| {
+                let size = rustix::termios::tcgetwinsize(fd).ok()?;
+                Some(cterm::WindowSize {
+                    columns: size.ws_col,
+                    rows: size.ws_row,
+                    width: size.ws_xpixel,
+                    height: size.ws_ypixel,
+                })
+            });
+        if let Some(size) = first_valid_size(sizes) {
+            return Some(size);
+        }
+    }
+    None
+}
+
+fn terminal_size() -> Option<(u16, u16)> {
+    stream_size()
+        .map(|size| (size.columns, size.rows))
+        .or_else(|| {
+            cterm::size()
+                .ok()
+                .filter(|&(cols, rows)| valid_dimensions(cols, rows))
+        })
+}
+
 impl ProcessTerminal {
     /// Create a new process terminal.
     pub fn new() -> Self {
-        let (cols, rows) = cterm::size().unwrap_or((80, 24));
+        let (cols, rows) = terminal_size().unwrap_or((80, 24));
         let info = TerminalInfo {
             columns: cols as usize,
             rows: rows as usize,
@@ -248,12 +298,7 @@ impl ProcessTerminal {
 
     /// Update terminal size.
     fn update_size(&self) {
-        if let Some(size) = direct_term_size() {
-            if let Ok(mut info) = self.info.lock() {
-                info.columns = size.0 as usize;
-                info.rows = size.1 as usize;
-            }
-        } else if let Ok(size) = cterm::size() {
+        if let Some(size) = terminal_size() {
             if let Ok(mut info) = self.info.lock() {
                 info.columns = size.0 as usize;
                 info.rows = size.1 as usize;
@@ -463,13 +508,7 @@ impl Terminal for ProcessTerminal {
     }
 
     fn window_size(&self) -> Option<crossterm::terminal::WindowSize> {
-        #[cfg(unix)]
-        {
-            if let Some(win) = direct_window_size() {
-                return Some(win);
-            }
-        }
-        cterm::window_size().ok()
+        stream_size().or_else(|| first_valid_size(cterm::window_size().ok()))
     }
 
     fn start(
@@ -664,67 +703,6 @@ fn normalize_legacy_iterm_arrow(
     key
 }
 
-#[cfg(unix)]
-#[repr(C)]
-#[derive(Default)]
-struct DirectWinsize {
-    ws_row: u16,
-    ws_col: u16,
-    ws_xpixel: u16,
-    ws_ypixel: u16,
-}
-
-#[cfg(unix)]
-fn direct_window_size() -> Option<crossterm::terminal::WindowSize> {
-    extern "C" {
-        // libc's `ioctl(int, unsigned long, ...)` takes an unsigned long request.
-        fn ioctl(fd: i32, request: libc::c_ulong, ...) -> i32;
-    }
-    // TIOCGWINSZ = _IOR('T', 19, struct winsize) on BSD/macOS (0x40087468);
-    // Linux uses asm-generic/ioctls.h (0x5413 on generic Linux ABIs).
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    const TIOCGWINSZ: libc::c_ulong = 0x40087468;
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    const TIOCGWINSZ: libc::c_ulong = 0x5413;
-    let mut size = DirectWinsize::default();
-    for fd in [1, 2, 0] {
-        // SAFETY: ioctl(TIOCGWINSZ) writes a `winsize` struct into a valid stack buffer.
-        let rc = unsafe { ioctl(fd, TIOCGWINSZ, &mut size as *mut DirectWinsize) };
-        if rc == 0 && (size.ws_row > 0 || size.ws_col > 0) {
-            return Some(crossterm::terminal::WindowSize {
-                columns: size.ws_col,
-                rows: size.ws_row,
-                width: size.ws_xpixel,
-                height: size.ws_ypixel,
-            });
-        }
-    }
-    None
-}
-
-#[cfg(not(unix))]
-fn direct_window_size() -> Option<crossterm::terminal::WindowSize> {
-    None
-}
-
-fn direct_term_size() -> Option<(u16, u16)> {
-    direct_window_size().map(|w| (w.columns, w.rows))
-}
-
 /// SSH sessions deliver a remote user's keys; a physical-keyboard check on this
 /// machine must never rewrite them. Same gate for both platform fallbacks.
 #[cfg(any(target_os = "macos", windows))]
@@ -790,6 +768,28 @@ fn normalize_native_shift_enter(mut key: KeyEvent, shift_pressed: bool) -> KeyEv
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skip_partial_sizes_and_preserve_the_next_terminal_pixels() {
+        let window = |columns, rows| cterm::WindowSize {
+            columns,
+            rows,
+            width: 800,
+            height: 600,
+        };
+        assert!(first_valid_size([]).is_none());
+        assert!(first_valid_size([window(0, 0), window(0, 12), window(70, 0)]).is_none());
+        let selected = first_valid_size([window(0, 12), window(80, 24), window(99, 33)]).unwrap();
+        assert_eq!(
+            (
+                selected.columns,
+                selected.rows,
+                selected.width,
+                selected.height
+            ),
+            (80, 24, 800, 600)
+        );
+    }
 
     #[test]
     fn legacy_iterm_option_up_matches_dequeue_without_changing_kitty_super() {

@@ -185,9 +185,12 @@ pub(crate) async fn repository_tags(
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
     })
     .await
-    .map_err(|error| format!("GitHub tag lookup for {repo}/{name}: {error}"))?;
+    .map_err(|error| format!("GitHub tag lookup for {repo}/{name} (api.github.com): {error}"))?;
     if !response.status().is_success() {
-        return Err(format!("GitHub tag lookup returned {}", response.status()));
+        return Err(format!(
+            "GitHub tag lookup returned {}",
+            crate::install_http::status_error(&response)
+        ));
     }
     serde_json::from_slice(&body_limited(response, MAX_METADATA).await?)
         .map_err(|e| format!("invalid GitHub tag metadata: {e}"))
@@ -232,7 +235,7 @@ async fn repository_version(
     match best {
         Some((version, repository)) => Ok((version.to_string(), repository)),
         None => Err(match failure {
-            Some(error) => format!("{}: {error}", short_repository(&requested)),
+            Some(error) => format!("{}: {error}. If known, specify --version", short_repository(&requested)),
             None => format!(
                 "no stable {name}-v<version> tag exists in this repository; specify --version explicitly"
             ),
@@ -461,7 +464,7 @@ async fn registry_package(
     if !response.status().is_success() {
         return Err(format!(
             "crates.io lookup for {name} returned {}",
-            response.status()
+            crate::install_http::status_error(&response)
         ));
     }
     let data: RegistryPackage =
@@ -708,7 +711,7 @@ async fn read_manifest_response(
             package.name,
             package.version,
             package.repository,
-            response.status()
+            crate::install_http::status_error(&response)
         ));
     }
     let bytes = body_limited(response, MAX_MANIFEST).await?;
@@ -831,16 +834,8 @@ async fn has_release_tag(
 }
 
 fn install_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        // 60s client-level cap: metadata (crates.io / GitHub API / manifests)
-        // is small but GitHub TLS handshakes intermittently take >15s on lossy
-        // links ("error sending request" clusters). Archives override with a
-        // 300s per-request timeout in cdn::download_one; the size limits +
-        // sha256 verification remain the actual integrity guards.
-        .timeout(std::time::Duration::from_secs(60))
-        .user_agent(format!("rpi/{}", crate::VERSION))
-        .build()
-        .map_err(|e| e.to_string())
+    // Metadata has a shorter budget than verified release archives.
+    crate::install_http::client(std::time::Duration::from_secs(60))
 }
 
 fn custom_repository<'a>(
@@ -976,37 +971,21 @@ async fn install_prebuilt(
         None => fetch_manifest(&client, &package).await?,
     };
     let distribution = validate_manifest(&manifest, &package, target)?;
-    let archive = if let Some(archive) = crate::cdn::download_github_mirror(
+    let cdn_urls = cdn_base
+        .map(|base| {
+            crate::cdn::archive_urls(base, &package.repository, &manifest.tag, &distribution.url)
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let archive = crate::cdn::download_with_fallback(
+        &client,
+        &cdn_urls,
         &distribution.url,
         distribution.size,
         &distribution.sha256,
-        crate::cdn::ARCHIVE_TIMEOUT,
+        "archive",
     )
-    .await
-    {
-        archive
-    } else {
-        let cdn_urls = cdn_base
-            .map(|base| {
-                crate::cdn::archive_urls(
-                    base,
-                    &package.repository,
-                    &manifest.tag,
-                    &distribution.url,
-                )
-            })
-            .transpose()?
-            .unwrap_or_default();
-        crate::cdn::download_with_fallback(
-            &client,
-            &cdn_urls,
-            &distribution.url,
-            distribution.size,
-            &distribution.sha256,
-            "archive",
-        )
-        .await?
-    };
+    .await?;
     let agent_dir_for_gc = agent_dir.clone();
     let target = target.to_string();
     let installed = tokio::task::spawn_blocking(move || {
