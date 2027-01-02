@@ -54,7 +54,7 @@ rpi --mode json -p &quot;列出项目的风险&quot;
 <li>环境变量</li>
 </ol>
 <p>未设置 <code>RPI_CODING_AGENT_DIR</code> 且 <code>~/.rpi/agent/</code> 尚不存在时，常规启动和 <code>rpi auth</code> 会将 <code>~/.rpi/</code> 下旧版的 <code>auth.json</code>、<code>models.json</code> 和可选的 <code>.setup_done</code> 一起迁移。源文件必须是普通文件。迁移失败时命令会停止，请检查两个目录并保留旧文件，修正问题后重试。如果新目录已经发布，清理失败时不会回滚或自动覆盖它。</p>
-<p>内置 Anthropic 优先读取 <code>ANTHROPIC_AUTH_TOKEN</code>，其次读取 <code>ANTHROPIC_API_KEY</code>。内置 OpenAI 读取 <code>OPENAI_API_KEY</code>。扩展包通过 <code>apiKeyEnv</code> 声明环境变量。自定义服务可在 <code>models.json</code> 中显式引用变量，仅选择 OpenAI 兼容协议不会继承 <code>OPENAI_API_KEY</code>。检查凭据时不会发起网络请求：</p>
+<p>内置 Anthropic 优先读取 <code>ANTHROPIC_AUTH_TOKEN</code>，再读取 <code>ANTHROPIC_OAUTH_TOKEN</code>（<code>sk-ant-oat</code> 开头的 Claude Code OAuth 访问令牌），最后读取 <code>ANTHROPIC_API_KEY</code>；OAuth 令牌（含 <code>auth.json</code> 中保存的 OAuth 凭据）按 Bearer 发送并附带 Claude Code 身份头、系统提示前缀和 OAuth beta 标记，登录与刷新仍由扩展提供。内置 OpenAI 读取 <code>OPENAI_API_KEY</code>。扩展包通过 <code>apiKeyEnv</code> 声明环境变量。自定义服务可在 <code>models.json</code> 中显式引用变量，仅选择 OpenAI 兼容协议不会继承 <code>OPENAI_API_KEY</code>。检查凭据时不会发起网络请求：</p>
 <pre><code class="language-bash">rpi auth check
 rpi auth check --provider gateway --json
 rpi auth login

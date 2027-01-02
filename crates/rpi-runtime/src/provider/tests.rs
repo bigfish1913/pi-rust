@@ -411,6 +411,7 @@ struct TestEnv {
     _guard: std::sync::MutexGuard<'static, ()>,
     prev_key: Option<std::ffi::OsString>,
     prev_tok: Option<std::ffi::OsString>,
+    prev_oauth: Option<std::ffi::OsString>,
     prev_base: Option<std::ffi::OsString>,
     prev_openai_key: Option<std::ffi::OsString>,
     prev_dir: Option<std::ffi::OsString>,
@@ -421,11 +422,13 @@ impl TestEnv {
         let guard = env_lock().lock().unwrap();
         let prev_key = std::env::var_os(ANTHROPIC_API_KEY_ENV);
         let prev_tok = std::env::var_os(ANTHROPIC_AUTH_TOKEN_ENV);
+        let prev_oauth = std::env::var_os(crate::provider::ANTHROPIC_OAUTH_TOKEN_ENV);
         let prev_base = std::env::var_os(ANTHROPIC_BASE_URL_ENV);
         let prev_openai_key = std::env::var_os(OPENAI_API_KEY_ENV);
         let prev_dir = std::env::var_os(config::CONFIG_DIR_ENV);
         std::env::remove_var(ANTHROPIC_API_KEY_ENV);
         std::env::remove_var(ANTHROPIC_AUTH_TOKEN_ENV);
+        std::env::remove_var(crate::provider::ANTHROPIC_OAUTH_TOKEN_ENV);
         std::env::remove_var(ANTHROPIC_BASE_URL_ENV);
         std::env::remove_var(OPENAI_API_KEY_ENV);
         let tmp = tempfile::TempDir::new().unwrap();
@@ -434,6 +437,7 @@ impl TestEnv {
             _guard: guard,
             prev_key,
             prev_tok,
+            prev_oauth,
             prev_base,
             prev_openai_key,
             prev_dir,
@@ -445,6 +449,10 @@ impl Drop for TestEnv {
     fn drop(&mut self) {
         restore(ANTHROPIC_API_KEY_ENV, self.prev_key.take());
         restore(ANTHROPIC_AUTH_TOKEN_ENV, self.prev_tok.take());
+        restore(
+            crate::provider::ANTHROPIC_OAUTH_TOKEN_ENV,
+            self.prev_oauth.take(),
+        );
         restore(ANTHROPIC_BASE_URL_ENV, self.prev_base.take());
         restore(OPENAI_API_KEY_ENV, self.prev_openai_key.take());
         restore(config::CONFIG_DIR_ENV, self.prev_dir.take());
@@ -1345,6 +1353,41 @@ fn auth_token_routes_via_bearer_header() {
     // like a models.json gateway key): the default claude-sonnet-5 is picked
     // (it carries the env Bearer) — NOT a gateway model.
     assert_eq!(r.model.id, DEFAULT_MODEL_ID);
+}
+
+#[test]
+fn oauth_token_env_is_the_anthropic_key_before_the_api_key() {
+    let store = config::AuthStore::new();
+    let values = BTreeMap::from([
+        (
+            crate::provider::ANTHROPIC_OAUTH_TOKEN_ENV.to_string(),
+            "sk-ant-oat01-env-token".to_string(),
+        ),
+        (
+            ANTHROPIC_API_KEY_ENV.to_string(),
+            "sk-ant-api03-env-key".to_string(),
+        ),
+    ]);
+    let resolved = crate::credentials::resolve("anthropic", None, &store, None, &values);
+    assert_eq!(resolved.key.as_deref(), Some("sk-ant-oat01-env-token"));
+    assert_eq!(
+        resolved.source,
+        crate::credentials::CredentialSource::Environment(
+            crate::provider::ANTHROPIC_OAUTH_TOKEN_ENV.into()
+        )
+    );
+    assert!(
+        !resolved.bearer,
+        "an OAuth token is consumed as the provider key, not a raw header"
+    );
+
+    // Without the OAuth token variable the API key still wins.
+    let api_only = BTreeMap::from([(
+        ANTHROPIC_API_KEY_ENV.to_string(),
+        "sk-ant-api03-env-key".to_string(),
+    )]);
+    let resolved = crate::credentials::resolve("anthropic", None, &store, None, &api_only);
+    assert_eq!(resolved.key.as_deref(), Some("sk-ant-api03-env-key"));
 }
 
 #[test]

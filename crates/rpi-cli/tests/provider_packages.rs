@@ -43,6 +43,7 @@ fn command_base(temp: &tempfile::TempDir) -> Command {
         .env("RPI_OFFLINE", "1")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("ANTHROPIC_OAUTH_TOKEN")
         .env_remove("ANTHROPIC_BASE_URL")
         .env_remove("OPENAI_API_KEY")
         .env_remove("OPENROUTER_API_KEY")
@@ -507,6 +508,7 @@ async fn reload_updates_the_catalog_endpoint_and_runtime_without_a_restart() {
             .env_remove("OPENAI_API_KEY")
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("ANTHROPIC_AUTH_TOKEN")
+            .env_remove("ANTHROPIC_OAUTH_TOKEN")
             .env_remove("PROXY_API_KEY")
             .output()
             .unwrap();

@@ -212,6 +212,15 @@ pub(crate) fn resolve_refreshable(
                 true,
             );
         }
+        // A Claude Code OAuth access token is consumed as the provider key
+        // ahead of the API key, mirroring upstream provider resolution.
+        if let Some(key) = nonempty(values.env(crate::provider::ANTHROPIC_OAUTH_TOKEN_ENV)) {
+            return credential(
+                key,
+                CredentialSource::Environment(crate::provider::ANTHROPIC_OAUTH_TOKEN_ENV.into()),
+                false,
+            );
+        }
     }
     let env = match manifest {
         Some(manifest) => manifest.api_key_env.as_deref(),

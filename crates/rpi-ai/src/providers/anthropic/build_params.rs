@@ -5,10 +5,9 @@
 //! request-shaping layer that turns a pi `Context` + `SimpleStreamOptions`
 //! into the JSON body POSTed to `/v1/messages`.
 //!
-//! v1 scope (per plan §5.16): API-key auth only. The OAuth/Copilot Claude
-//! Code identity prefix and the Claude-Code tool-name rewriter are TODO; the
-//! `is_oauth` flag flows through the functions so enabling them later is a
-//! localized change, not a re-plumb.
+//! OAuth requests carry a [`ClientIdentity`] policy supplied by the provider:
+//! a leading identity system block, the OAuth beta flags and tool-name casing
+//! come from that policy, not from this generic transport.
 
 use crate::model::{AnthropicMessagesCompat, Model, StreamingProtocolCompat};
 use crate::provider::SimpleStreamOptions;
@@ -30,6 +29,8 @@ use std::time::Instant;
 use crate::providers::anthropic::cache_control::{
     get_cache_control, CacheControlEphemeral, CacheControlOption,
 };
+use crate::providers::anthropic::claude_code;
+use crate::providers::anthropic::client_identity::ClientIdentity;
 
 /// The token budget always reserved for the answer when a thinking budget
 /// shares the response ceiling. Mirrors `simple-options.ts::MIN_ANSWER_TOKENS`.
@@ -1796,23 +1797,23 @@ pub struct BuiltParams {
 /// Build the full Anthropic request body + beta headers from a pi context.
 /// Mirrors `buildParams` + the beta-header assembly in `createClient`.
 ///
-/// `is_oauth` is always `false` in v1 (API-key auth only); it flows through so
-/// the OAuth Claude-Code system-prompt prefix can be slotted in later without
-/// touching this function's signature. When `is_oauth` is false the system
-/// prompt is emitted as a single text block (with cache control when present),
-/// matching the TS `else if (context.systemPrompt)` branch.
+/// `is_oauth` applies the built-in Claude Code client identity policy that
+/// Anthropic requires for OAuth tokens. When it is false the system prompt is
+/// emitted as a single text block (with cache control when present), matching
+/// the TS `else if (context.systemPrompt)` branch.
 pub fn build_params(
     model: &Model,
     ctx: &crate::types::Context,
     is_oauth: bool,
     opts: &SimpleStreamOptions,
 ) -> BuiltParams {
-    build_params_internal(model, ctx, is_oauth, opts, false)
+    let identity = is_oauth.then(claude_code::identity);
+    build_params_internal(model, ctx, identity.as_deref(), opts, false)
 }
 
-/// Build params while allowing the provider to use the borrowed canonical text
-/// serializer. This is kept separate from the public owned projection used by
-/// tests and callers that inspect `BuiltParams.request`.
+/// Test helper: build params with the built-in Claude Code identity policy when
+/// `is_oauth`.
+#[cfg(test)]
 pub(crate) fn build_params_prepared(
     model: &Model,
     ctx: &crate::types::Context,
@@ -1820,13 +1821,32 @@ pub(crate) fn build_params_prepared(
     opts: &SimpleStreamOptions,
     allow_preencoded_canonical_text: bool,
 ) -> BuiltParams {
-    build_params_internal(model, ctx, is_oauth, opts, allow_preencoded_canonical_text)
+    let identity = is_oauth.then(claude_code::identity);
+    build_params_internal(
+        model,
+        ctx,
+        identity.as_deref(),
+        opts,
+        allow_preencoded_canonical_text,
+    )
+}
+
+/// Build params with an explicit client identity policy supplied by the
+/// provider entry point.
+pub(crate) fn build_params_prepared_with_identity(
+    model: &Model,
+    ctx: &crate::types::Context,
+    identity: Option<&dyn ClientIdentity>,
+    opts: &SimpleStreamOptions,
+    allow_preencoded_canonical_text: bool,
+) -> BuiltParams {
+    build_params_internal(model, ctx, identity, opts, allow_preencoded_canonical_text)
 }
 
 fn build_params_internal(
     model: &Model,
     ctx: &crate::types::Context,
-    is_oauth: bool,
+    identity: Option<&dyn ClientIdentity>,
     opts: &SimpleStreamOptions,
     allow_preencoded_canonical_text: bool,
 ) -> BuiltParams {
@@ -1870,7 +1890,7 @@ fn build_params_internal(
     .then(|| canonical_text_message_count(&ctx.messages, model))
     .flatten();
     let direct_text = direct_text_message_count.is_some();
-    let messages = if direct_text {
+    let mut messages = if direct_text {
         Vec::new()
     } else if compat.tool_references() {
         convert_messages(
@@ -1901,6 +1921,9 @@ fn build_params_internal(
             )
         }
     };
+    if let Some(identity) = identity {
+        rewrite_oauth_tool_names(&mut messages, identity);
+    }
     let convert_messages_ns = elapsed_ns(phase_started);
 
     // max_tokens: opts.max_tokens wins; else model.max_tokens. Thinking may
@@ -1954,13 +1977,12 @@ fn build_params_internal(
         Some(AnthropicThinking::Adaptive { .. } | AnthropicThinking::Enabled { .. })
     );
 
-    // System prompt. OAuth (TODO) prepends the Claude Code identity block; v1
-    // emits the caller's system_prompt as a single text block.
-    let system: Option<Vec<AnthropicSystemBlock>> = if is_oauth {
-        // v1 TODO: prepend "You are Claude Code, Anthropic's official CLI for Claude."
+    // System prompt. An OAuth client identity prepends its identity block; the
+    // caller's prompt follows as a second block.
+    let system: Option<Vec<AnthropicSystemBlock>> = if let Some(identity) = identity {
         let mut blocks = vec![AnthropicSystemBlock {
             kind: "text".into(),
-            text: "You are Claude Code, Anthropic's official CLI for Claude.".into(),
+            text: identity.identity_prompt().into(),
             cache_control: cache_ref.cloned(),
         }];
         if let Some(sp) = &ctx.system_prompt {
@@ -2009,6 +2031,11 @@ fn build_params_internal(
                 true,
             ));
         }
+        if let Some(identity) = identity {
+            for tool in &mut all {
+                tool.name = identity.wire_tool_name(&tool.name);
+            }
+        }
         Some(all)
     } else {
         None
@@ -2026,8 +2053,11 @@ fn build_params_internal(
     let use_fine_grained_tool_streaming_beta =
         !ctx.tools.is_empty() && !compat.eager_tool_input_streaming();
     let needs_interleaved_beta = thinking_enabled && !compat.adaptive_thinking();
-    let beta_header =
-        build_beta_header(use_fine_grained_tool_streaming_beta, needs_interleaved_beta);
+    let beta_header = build_beta_header(
+        identity,
+        use_fine_grained_tool_streaming_beta,
+        needs_interleaved_beta,
+    );
 
     let request = AnthropicRequest {
         model: model.id.clone(),
@@ -2075,8 +2105,46 @@ fn build_params_internal(
     }
 }
 
-fn build_beta_header(fine_grained: bool, interleaved: bool) -> Option<String> {
+/// Rewrite assistant tool-call and tool-reference names (including references
+/// nested inside `tool_result` content) to the client identity's wire casing.
+fn rewrite_oauth_tool_names(messages: &mut [AnthropicMessage], identity: &dyn ClientIdentity) {
+    for message in messages {
+        let AnthropicMessageContent::Blocks(blocks) = &mut message.content else {
+            continue;
+        };
+        for block in blocks {
+            match block {
+                AnthropicContentBlock::ToolUse { name, .. } => {
+                    *name = identity.wire_tool_name(name);
+                }
+                AnthropicContentBlock::ToolReference { tool_name } => {
+                    *tool_name = identity.wire_tool_name(tool_name);
+                }
+                AnthropicContentBlock::ToolResult {
+                    content: Some(ToolResultContent::Blocks(inner)),
+                    ..
+                } => {
+                    for block in inner {
+                        if let AnthropicToolResultBlock::ToolReference { tool_name } = block {
+                            *tool_name = identity.wire_tool_name(tool_name);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn build_beta_header(
+    identity: Option<&dyn ClientIdentity>,
+    fine_grained: bool,
+    interleaved: bool,
+) -> Option<String> {
     let mut betas: Vec<&str> = Vec::new();
+    if let Some(identity) = identity {
+        betas.extend(identity.betas());
+    }
     if fine_grained {
         betas.push(FINE_GRAINED_TOOL_STREAMING_BETA);
     }
@@ -2132,6 +2200,199 @@ mod tests {
         m.cost = ModelCost::default();
         m.compat = Some(StreamingProtocolCompat::AnthropicMessages(compat));
         m
+    }
+
+    struct CustomIdentity;
+
+    impl ClientIdentity for CustomIdentity {
+        fn identity_prompt(&self) -> &str {
+            "You are a custom client."
+        }
+
+        fn betas(&self) -> &'static [&'static str] {
+            &["custom-beta"]
+        }
+
+        fn user_agent(&self) -> String {
+            "custom-cli/1.0".into()
+        }
+
+        fn headers(&self) -> &'static [(&'static str, &'static str)] {
+            &[]
+        }
+
+        fn wire_tool_name(&self, name: &str) -> String {
+            name.to_uppercase()
+        }
+    }
+
+    #[test]
+    fn build_params_uses_the_injected_client_identity_policy() {
+        let model = model_with_compat(Default::default());
+        let mut assistant =
+            AssistantMessage::empty(model.api.clone(), &model.provider, &model.id, 0);
+        assistant.content = vec![Content::tool_call("call", "read", json!({"path": "a"}))];
+        assistant.stop_reason = StopReason::ToolUse;
+        let ctx = crate::types::Context {
+            system_prompt: Some("be brief".into()),
+            messages: vec![
+                UserMessage::new("prompt", 0).into(),
+                Message::Assistant(Box::new(assistant)),
+            ],
+            tools: vec![sample_tool("read")],
+        };
+        let identity = CustomIdentity;
+        let built = build_params_prepared_with_identity(
+            &model,
+            &ctx,
+            Some(&identity),
+            &SimpleStreamOptions::default(),
+            false,
+        );
+        let system = built.request.system.as_ref().expect("system blocks");
+        assert_eq!(system[0].text, "You are a custom client.");
+        assert_eq!(system[1].text, "be brief");
+        assert_eq!(built.beta_header.as_deref(), Some("custom-beta"));
+        assert_eq!(built.request.tools.as_ref().expect("tools")[0].name, "READ");
+        let assistant_message = built
+            .request
+            .messages
+            .iter()
+            .find(|message| message.role == "assistant")
+            .expect("assistant message");
+        let AnthropicMessageContent::Blocks(blocks) = &assistant_message.content else {
+            panic!("assistant content is blocks");
+        };
+        assert!(matches!(
+            &blocks[0],
+            AnthropicContentBlock::ToolUse { name, .. } if name == "READ"
+        ));
+    }
+
+    /// Model for an Anthropic-compatible endpoint; `allow_empty_signature` is
+    /// the explicit compat value (`None` leaves it unset).
+    fn unsigned_thinking_model(provider: &str, allow_empty_signature: Option<bool>) -> Model {
+        let mut compat = AnthropicMessagesCompat::default();
+        compat.allow_empty_signature = allow_empty_signature;
+        let mut model = model_with_compat(compat);
+        model.provider = provider.to_string();
+        model
+    }
+
+    /// Assistant wire blocks after replaying one unsigned thinking block plus a
+    /// finished tool call, the shape a MiMo-like endpoint produces on turn one.
+    /// `origin_provider` / `origin_model` identify the model that produced the
+    /// assistant message.
+    fn replay_unsigned_thinking(
+        model: &Model,
+        origin_provider: &str,
+        origin_model: &str,
+    ) -> Vec<AnthropicContentBlock> {
+        let mut assistant =
+            AssistantMessage::empty(model.api.clone(), origin_provider, origin_model, 0);
+        assistant.content = vec![
+            Content::thinking("internal reasoning"),
+            Content::tool_call("call", "read", json!({"path": "a"})),
+        ];
+        assistant.stop_reason = StopReason::ToolUse;
+        let result = ToolResultMessage {
+            role: crate::types::ToolResultRole,
+            tool_call_id: "call".into(),
+            tool_name: "read".into(),
+            content: vec![Content::text("ok")],
+            details: None,
+            usage: None,
+            added_tool_names: vec![],
+            is_error: false,
+            timestamp: 0,
+        };
+        let ctx = crate::types::Context {
+            system_prompt: None,
+            messages: vec![
+                UserMessage::new("prompt", 0).into(),
+                Message::Assistant(Box::new(assistant)),
+                Message::ToolResult(Box::new(result)),
+            ],
+            tools: vec![sample_tool("read")],
+        };
+        let request = build_params(model, &ctx, false, &SimpleStreamOptions::default()).request;
+        let message = request
+            .messages
+            .iter()
+            .find(|message| message.role == "assistant")
+            .expect("assistant message");
+        match message.content.clone() {
+            AnthropicMessageContent::Blocks(blocks) => blocks,
+            AnthropicMessageContent::Text(text) => panic!("unexpected text content: {text}"),
+        }
+    }
+
+    #[test]
+    fn official_anthropic_and_its_aliases_degrade_unsigned_thinking_by_default() {
+        for provider in ["anthropic", "company-anthropic"] {
+            let model = unsigned_thinking_model(provider, None);
+            assert_eq!(model.base_url, "https://api.anthropic.com");
+            let blocks = replay_unsigned_thinking(&model, &model.provider, &model.id);
+            assert!(
+                matches!(&blocks[0], AnthropicContentBlock::Text { text, .. }
+                    if text == "internal reasoning"),
+                "{provider}: a custom name does not establish empty-signature support: {blocks:?}"
+            );
+            assert!(
+                matches!(&blocks[1], AnthropicContentBlock::ToolUse { name, .. } if name == "read")
+            );
+        }
+    }
+
+    #[test]
+    fn compatible_endpoint_with_the_capability_enabled_replays_unsigned_thinking() {
+        let mut model = unsigned_thinking_model("mimo", Some(true));
+        model.base_url = "https://api.xiaomimimo.com/anthropic".into();
+        let blocks = replay_unsigned_thinking(&model, &model.provider, &model.id);
+        assert!(
+            matches!(&blocks[0], AnthropicContentBlock::Thinking { thinking, signature }
+                if thinking == "internal reasoning" && signature.is_empty()),
+            "explicit opt-in must replay unsigned thinking with an empty signature: {blocks:?}"
+        );
+        assert!(
+            matches!(&blocks[1], AnthropicContentBlock::ToolUse { name, .. } if name == "read")
+        );
+    }
+
+    #[test]
+    fn explicit_allow_empty_signature_overrides_the_conservative_default_in_both_directions() {
+        let declined_model = unsigned_thinking_model("mimo", Some(false));
+        let declined = replay_unsigned_thinking(&declined_model, "mimo", &declined_model.id);
+        assert!(matches!(&declined[0], AnthropicContentBlock::Text { .. }));
+
+        let forced_model = unsigned_thinking_model("anthropic", Some(true));
+        let forced = replay_unsigned_thinking(&forced_model, "anthropic", &forced_model.id);
+        assert!(matches!(
+            &forced[0],
+            AnthropicContentBlock::Thinking { signature, .. } if signature.is_empty()
+        ));
+    }
+
+    #[test]
+    fn unsigned_thinking_replays_for_the_same_model_and_drops_for_cross_model_history() {
+        let model = unsigned_thinking_model("mimo", Some(true));
+        let same = replay_unsigned_thinking(&model, &model.provider, &model.id);
+        assert!(matches!(&same[0], AnthropicContentBlock::Thinking { .. }));
+
+        for (provider, model_id) in [
+            ("other-provider", model.id.as_str()),
+            ("mimo", "other-model"),
+        ] {
+            let cross = replay_unsigned_thinking(&model, provider, model_id);
+            assert!(
+                cross.iter().all(|block| !matches!(
+                    block,
+                    AnthropicContentBlock::Thinking { .. } | AnthropicContentBlock::Text { .. }
+                )),
+                "cross-model history must drop unsigned thinking: {cross:?}"
+            );
+            assert!(matches!(&cross[0], AnthropicContentBlock::ToolUse { .. }));
+        }
     }
 
     #[test]
@@ -3020,6 +3281,173 @@ mod tests {
                     content: Some(ToolResultContent::Text(text)),
                     ..
                 } if text == "loaded")
+        ));
+    }
+
+    #[test]
+    fn oauth_params_prepend_identity_and_rewrite_tool_names() {
+        let model = model_with_compat(Default::default());
+        let mut assistant =
+            AssistantMessage::empty(model.api.clone(), &model.provider, &model.id, 0);
+        assistant.content = vec![Content::tool_call("call", "read", json!({"path":"a"}))];
+        assistant.stop_reason = StopReason::ToolUse;
+        let result = ToolResultMessage {
+            role: crate::types::ToolResultRole,
+            tool_call_id: "call".into(),
+            tool_name: "read".into(),
+            content: vec![Content::text("ok")],
+            details: None,
+            usage: None,
+            added_tool_names: vec![],
+            is_error: false,
+            timestamp: 0,
+        };
+        let ctx = crate::types::Context {
+            system_prompt: Some("be brief".into()),
+            messages: vec![
+                UserMessage::new("prompt", 0).into(),
+                Message::Assistant(Box::new(assistant)),
+                Message::ToolResult(Box::new(result)),
+            ],
+            tools: vec![sample_tool("read"), sample_tool("customTool")],
+        };
+        let opts = SimpleStreamOptions::default();
+        let built = build_params(&model, &ctx, true, &opts);
+
+        let system = built.request.system.clone().expect("system blocks");
+        assert_eq!(system.len(), 2);
+        assert_eq!(system[0].text, claude_code::IDENTITY_PROMPT);
+        assert_eq!(system[1].text, "be brief");
+
+        let beta = built.beta_header.expect("beta header");
+        assert!(
+            beta.starts_with("claude-code-20250219,oauth-2025-04-20"),
+            "{beta}"
+        );
+
+        let names: Vec<String> = built
+            .request
+            .tools
+            .as_ref()
+            .expect("tools")
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect();
+        assert!(
+            names.contains(&"Read".to_string()) && names.contains(&"customTool".to_string()),
+            "known tools take Claude Code casing, unknown tools keep their name: {names:?}"
+        );
+
+        let assistant_message = built
+            .request
+            .messages
+            .iter()
+            .find(|message| message.role == "assistant")
+            .expect("assistant message");
+        let AnthropicMessageContent::Blocks(blocks) = &assistant_message.content else {
+            panic!("assistant content is blocks");
+        };
+        assert!(blocks.iter().any(|block| matches!(
+            block,
+            AnthropicContentBlock::ToolUse { name, .. } if name == "Read"
+        )));
+    }
+
+    #[test]
+    fn api_key_params_keep_declared_tool_names_and_plain_system_prompt() {
+        let model = model_with_compat(Default::default());
+        let ctx = crate::types::Context {
+            system_prompt: Some("be brief".into()),
+            messages: vec![UserMessage::new("prompt", 0).into()],
+            tools: vec![sample_tool("read")],
+        };
+        let built = build_params(&model, &ctx, false, &SimpleStreamOptions::default());
+        let system = built.request.system.clone().expect("system block");
+        assert_eq!(system.len(), 1);
+        assert_eq!(system[0].text, "be brief");
+        assert_eq!(built.request.tools.as_ref().expect("tools")[0].name, "read");
+        assert!(built
+            .beta_header
+            .is_none_or(|beta| !beta.contains("oauth-2025-04-20")));
+    }
+
+    #[test]
+    fn oauth_beta_header_keeps_existing_flags_after_the_identity_betas() {
+        let identity = claude_code::identity();
+        let beta = build_beta_header(Some(identity.as_ref()), true, true).expect("beta header");
+        assert_eq!(
+            beta,
+            "claude-code-20250219,oauth-2025-04-20,\
+             fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14"
+        );
+        assert_eq!(
+            build_beta_header(None, true, false).as_deref(),
+            Some("fine-grained-tool-streaming-2025-05-14")
+        );
+    }
+
+    #[test]
+    fn oauth_rewrites_tool_references_alongside_tool_calls() {
+        let mut messages = vec![
+            AnthropicMessage {
+                role: "assistant".into(),
+                content: AnthropicMessageContent::Blocks(vec![
+                    AnthropicContentBlock::ToolUse {
+                        id: "call".into(),
+                        name: "edit".into(),
+                        input: json!({}),
+                        cache_control: None,
+                    },
+                    AnthropicContentBlock::ToolReference {
+                        tool_name: "write".into(),
+                    },
+                    AnthropicContentBlock::Text {
+                        text: "note".into(),
+                        cache_control: None,
+                    },
+                ]),
+            },
+            AnthropicMessage {
+                role: "user".into(),
+                content: AnthropicMessageContent::Blocks(vec![AnthropicContentBlock::ToolResult {
+                    tool_use_id: "call".into(),
+                    content: Some(ToolResultContent::Blocks(vec![
+                        AnthropicToolResultBlock::ToolReference {
+                            tool_name: "read".into(),
+                        },
+                    ])),
+                    is_error: false,
+                }]),
+            },
+        ];
+        rewrite_oauth_tool_names(&mut messages, claude_code::identity().as_ref());
+        let AnthropicMessageContent::Blocks(blocks) = &messages[0].content else {
+            panic!("blocks");
+        };
+        assert!(matches!(
+            &blocks[0],
+            AnthropicContentBlock::ToolUse { name, .. } if name == "Edit"
+        ));
+        assert!(matches!(
+            &blocks[1],
+            AnthropicContentBlock::ToolReference { tool_name } if tool_name == "Write"
+        ));
+        assert!(matches!(
+            &blocks[2],
+            AnthropicContentBlock::Text { text, .. } if text == "note"
+        ));
+        let AnthropicMessageContent::Blocks(blocks) = &messages[1].content else {
+            panic!("blocks");
+        };
+        assert!(matches!(
+            &blocks[0],
+            AnthropicContentBlock::ToolResult {
+                content: Some(ToolResultContent::Blocks(inner)),
+                ..
+            } if matches!(
+                &inner[0],
+                AnthropicToolResultBlock::ToolReference { tool_name } if tool_name == "Read"
+            )
         ));
     }
 

@@ -96,6 +96,13 @@ pub const ANTHROPIC_API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 /// than `x-api-key`.
 pub const ANTHROPIC_AUTH_TOKEN_ENV: &str = "ANTHROPIC_AUTH_TOKEN";
 
+/// The env var consulted for a Claude Code OAuth access token
+/// (`sk-ant-oat*`). Mirrors TS `ANTHROPIC_OAUTH_TOKEN`; checked before
+/// `ANTHROPIC_API_KEY` and consumed as the `anthropic` provider's key, which
+/// switches the Anthropic provider to Bearer auth with the Claude Code
+/// identity.
+pub const ANTHROPIC_OAUTH_TOKEN_ENV: &str = "ANTHROPIC_OAUTH_TOKEN";
+
 /// The env var that overrides the Anthropic endpoint base URL. Mirrors TS
 /// `ANTHROPIC_BASE_URL` — point this at a gateway/proxy that speaks the
 /// `/v1/messages` protocol.
@@ -108,7 +115,7 @@ pub const OPENAI_API_KEY_ENV: &str = "OPENAI_API_KEY";
 /// Hint text surfaced when no credential source is available. Lists every
 /// accepted source so the user can pick the one that fits their setup.
 pub const NO_API_KEY_HINT: &str =
-    "models.json apiKey, OPENAI_API_KEY / ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN env, --api-key, or `rpi auth login`";
+    "models.json apiKey, OPENAI_API_KEY / ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN / ANTHROPIC_OAUTH_TOKEN env, --api-key, or `rpi auth login`";
 
 /// A resolution error. The TS resolver returns `{ error, warning }`; v1 folds
 /// both into a single enum since the CLI treats them the same (print + non-zero
