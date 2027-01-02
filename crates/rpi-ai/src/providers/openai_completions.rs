@@ -5,10 +5,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
+use tokio::time::Instant;
 
 use crate::event_stream::{
     create_assistant_message_event_stream_with_cancellation, AssistantMessageEventStream,
@@ -2626,15 +2626,23 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn tool_batch_flushes_at_interval_and_before_stream_error() {
         let model = model();
         let (mut producer, mut stream) = create_assistant_message_event_stream();
         let mut state = StreamState::new(&model);
         state.start(&mut producer).await;
-        state.last_flush = Instant::now() - DELTA_FLUSH_INTERVAL;
         state
             .push_tool_delta(&mut producer, &json!({"function":{"arguments":"{"}}))
+            .await;
+        tokio::time::advance(DELTA_FLUSH_INTERVAL - Duration::from_millis(1)).await;
+        state
+            .push_tool_delta(&mut producer, &json!({"function":{"arguments":" "}}))
+            .await;
+        assert!(state.pending_tool.is_some());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        state
+            .push_tool_delta(&mut producer, &json!({"function":{"arguments":" "}}))
             .await;
         assert!(state.pending_tool.is_none());
         state
@@ -2645,6 +2653,9 @@ mod tests {
             .await;
         let events = drain(&mut stream).await;
         assert!(
+            matches!(&events[events.len()-3],AssistantMessageEvent::ToolCallDelta {delta,..} if delta=="{  ")
+        );
+        assert!(
             matches!(&events[events.len()-2],AssistantMessageEvent::ToolCallDelta {delta,..} if delta=="}")
         );
         assert!(matches!(
@@ -2653,14 +2664,13 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn large_tool_arguments_preserve_every_byte() {
         let model = model();
         let (mut producer, mut stream) = create_assistant_message_event_stream();
         let mut state = StreamState::new(&model);
         let text = "x".repeat(32768);
         let input = json!({"text": text}).to_string();
-        let start = Instant::now();
         let produce = async {
             state.start(&mut producer).await;
             for bytes in input.as_bytes().chunks(8) {
@@ -2687,12 +2697,8 @@ mod tests {
             (count, deltas)
         };
         let (_, (count, deltas)) = tokio::join!(produce, consume);
-        eprintln!(
-            "tool argument preview: {count} deltas, {:?}",
-            start.elapsed()
-        );
         assert_eq!(deltas, input);
-        assert!(count <= input.len().div_ceil(TOOL_FLUSH_BYTES) + 5);
+        assert_eq!(count, input.len().div_ceil(TOOL_FLUSH_BYTES));
         assert!(
             matches!(&state.output.content[0], Content::ToolCall(call) if call.arguments["text"]==text)
         );
