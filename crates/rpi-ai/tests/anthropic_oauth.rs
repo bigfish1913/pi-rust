@@ -173,6 +173,33 @@ async fn capture_context_with_model_headers(
     (captured, terminal)
 }
 
+async fn terminal_without_request(
+    provider_key: Option<&str>,
+    opts: SimpleStreamOptions,
+    context: Context,
+) -> rpi_ai::types::AssistantMessage {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let model = model(format!("http://{address}"));
+    let provider = AnthropicProvider::with_models_without_env_api_key(
+        provider_key.map(str::to_string),
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        vec![model.clone()],
+    );
+    let stream = provider.stream_simple(&model, &context, &opts).await;
+    let terminal = tokio::time::timeout(Duration::from_secs(10), stream.result())
+        .await
+        .expect("provider did not finish")
+        .expect("terminal result");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err(),
+        "request must fail before any transport connection"
+    );
+    terminal
+}
+
 fn base_opts() -> SimpleStreamOptions {
     SimpleStreamOptions {
         timeout: Some(Duration::from_secs(5)),
@@ -404,6 +431,76 @@ async fn oauth_leaves_ambiguous_wire_tool_name_unmapped() {
         Some("LOOKUP"),
         "an ambiguous wire name must not resolve to either declared tool"
     );
+}
+
+#[tokio::test]
+async fn oauth_rejects_tool_name_collisions_in_both_declaration_orders() {
+    for tools in [
+        vec![tool("read"), tool("Read")],
+        vec![tool("Read"), tool("read")],
+    ] {
+        let mut context = Context::new(vec![Message::User(rpi_ai::types::UserMessage::new(
+            "use a tool",
+            0,
+        ))]);
+        context.tools = tools;
+        let mut opts = base_opts();
+        opts.api_key = Some(OAUTH_KEY.into());
+        let terminal = terminal_without_request(None, opts, context).await;
+        assert_eq!(terminal.stop_reason, StopReason::Error);
+        let message = terminal.error_message.as_deref().unwrap_or_default();
+        assert!(
+            message.contains("Conflicting Anthropic OAuth tool names")
+                && message.contains("`Read`"),
+            "clear collision error expected, got {message:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn oauth_round_trips_a_single_canonical_tool_name() {
+    let mut context = Context::new(vec![Message::User(rpi_ai::types::UserMessage::new(
+        "use read", 0,
+    ))]);
+    context.tools = vec![tool("read")];
+    let mut opts = base_opts();
+    opts.api_key = Some(OAUTH_KEY.into());
+    let (captured, terminal) = capture_context(None, opts, "Read", context).await;
+    let names: Vec<&str> = captured.body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Read"]);
+    assert_eq!(terminal.stop_reason, StopReason::ToolUse);
+    assert_eq!(tool_call_name(&terminal), Some("read"));
+}
+
+#[tokio::test]
+async fn api_keys_keep_distinct_case_tools_without_collision() {
+    for tools in [
+        vec![tool("read"), tool("Read")],
+        vec![tool("Read"), tool("read")],
+    ] {
+        let mut context = Context::new(vec![Message::User(rpi_ai::types::UserMessage::new(
+            "use a tool",
+            0,
+        ))]);
+        context.tools = tools;
+        let (captured, terminal) =
+            capture_context(Some(API_KEY), base_opts(), "Read", context).await;
+        let mut names: Vec<&str> = captured.body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Read", "read"]);
+        assert_eq!(terminal.stop_reason, StopReason::ToolUse);
+        assert_eq!(tool_call_name(&terminal), Some("Read"));
+    }
 }
 
 #[tokio::test]

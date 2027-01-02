@@ -342,6 +342,24 @@ struct PreparedParams {
     declared_tool_names: Vec<String>,
 }
 
+/// Reject duplicate wire tool names rendered by the client identity so a
+/// response tool call maps back to at most one declared tool.
+fn ensure_unique_wire_tool_names(built: &BuiltParams) -> Result<(), String> {
+    let Some(tools) = built.request.tools.as_deref() else {
+        return Ok(());
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for tool in tools {
+        if !seen.insert(tool.name.as_str()) {
+            return Err(format!(
+                "Conflicting Anthropic OAuth tool names: multiple declared tools map to wire name `{}`",
+                tool.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn prepare_params(
     model: &Model,
     ctx: &Context,
@@ -387,14 +405,18 @@ fn prepare_params(
     } else {
         Vec::new()
     };
+    let built = build_params_prepared_with_identity(
+        model,
+        ctx,
+        identity,
+        opts,
+        std::env::var("RPI_ANTHROPIC_NON_STREAM").ok().as_deref() != Some("1"),
+    );
+    if identity.is_some() {
+        ensure_unique_wire_tool_names(&built)?;
+    }
     Ok(PreparedParams {
-        built: build_params_prepared_with_identity(
-            model,
-            ctx,
-            identity,
-            opts,
-            std::env::var("RPI_ANTHROPIC_NON_STREAM").ok().as_deref() != Some("1"),
-        ),
+        built,
         auth,
         declared_tool_names,
     })
