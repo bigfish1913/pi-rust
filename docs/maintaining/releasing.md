@@ -27,12 +27,31 @@ still depends on that run passing. Without the App, scheduled Release PRs and
 image PRs request ordinary GitHub Auto-merge. Draft Release PRs defer full CI
 until preparation finishes in either mode.
 
-Host releases and previews stay on **1.x**. Keep public Rust APIs compatible
-with existing 1.x callers, including exhaustive enum matches and struct literals.
-If release-plz requests a major bump, stop and restore compatibility before
-retrying. Never relabel a breaking change as a minor or patch release. The
-release gate checks the series before allowing an identical-commit retry.
-Independent extension packages keep their own versions.
+### Rust compatibility and the release baseline / Rust 兼容性与发布基线
+
+`release-plz` prepares PRs using the shared stable Git tag `vX.Y.Z` for all
+core crates. Keep `git_only` and API checks enabled. The registry still has
+yanked 2.0.0 packages with unresolvable dependencies. The separate release
+helper continues to publish to crates.io after the tested Release PR merges.
+
+Host releases and previews stay on **1.x**. Preserve struct literals and
+exhaustive matches. Stop on a proposed major bump and restore compatibility.
+The only exception here is the reviewed Rust source migration from 1.5.0 to
+1.6.0 with plugin ABI 4 preserved. Use the explicit-version Release PR procedure
+below for that transition. Include the affected APIs, caller changes and Rust
+1.101 requirement in the changelog. Verify old plugin loading and review any
+additional incompatibilities before merging. The 1.x gate also applies to
+retries. Independent extensions keep their own versions.
+
+`release-plz` 准备 PR 时，所有核心 crate 都以同一个稳定 Git 标签 `vX.Y.Z` 为基线。
+保留 `git_only` 和 API 检查，避免选中依赖已无法解析的撤回版 2.0.0。
+Release PR 合并并通过测试后，仍由独立的发布助手上传到 crates.io。
+
+宿主正式版与预览版均限 **1.x**，重试也受此限制。保持结构体字面量和穷尽匹配兼容。
+遇到主版本升级建议应停止并恢复兼容性。唯一例外是已评估的 1.5.0 到 1.6.0 的 Rust
+源码迁移，前提是插件 ABI 4 保持兼容。此次按下文指定版本的 Release PR 流程准备，
+在更新日志列出涉及的接口、调用方改法和 Rust 1.101 要求。合并前验证旧插件加载，
+另行评估任何新增的不兼容项。独立扩展自行管理版本。
 
 An ordinary merge runs CI. To prepare a Release PR outside the three-day
 schedule, use **Actions → CI → Run workflow**, select
@@ -96,12 +115,11 @@ a documentation-only merge.
 ### One-time setup
 
 The repository already uses `CARGO_REGISTRY_TOKEN` for crates.io. Add one secret,
-`RELEASE_AUTOMATION_TOKEN`, for preparing PRs, refreshing README image dates, and
-writing the external channels.
+`RELEASE_AUTOMATION_TOKEN`, for preparing PRs, updating queued PR branches, refreshing README image dates and writing the external channels.
 Use a maintainer or dedicated bot **classic PAT with `public_repo`**, with access
 to these public repositories:
 
-- `bigfish1913/pi-rust`: create/update Release PRs and the restricted README image PR.
+- `bigfish1913/pi-rust`: prepare Release PRs and the restricted README image PR, and update approved PR branches.
 - `bigfish1913/homebrew-tap` and `bigfish1913/scoop-bucket`: update channel files.
 - The token owner's fork of `microsoft/winget-pkgs`: create/sync the fork, push
   manifest branches, and submit upstream PRs. The upstream repository belongs to
@@ -114,7 +132,7 @@ input). Never put the token in a commit or PR description. The publishing jobs
 use the built-in `GITHUB_TOKEN` for this repository and the Cargo secret only in
 the crates publishing step. The automation token is only supplied to the steps
 that prepare PRs (including the README image refresh), request Auto-merge for the
-Release PR, or write channels.
+Release PR, synchronize one queued branch, or write channels.
 
 Keep **Allow auto-merge** enabled for the fallback path. To enable the validated
 merge path:
@@ -166,11 +184,29 @@ stale indexes to look successful. An existing musl compiler avoids apt access,
 but must still link and run a static probe. Release setup stays inline because
 recovery checks out an old tag that cannot contain a newly added helper script.
 
-A hosted runner can also be cancelled before it executes its first step, especially while a macOS runner is being allocated. The required `Release PR validation` check continues to reject `cancelled` validation jobs; it never treats infrastructure cancellation as a passing test. The separate `CI transient recovery` workflow watches only trusted upstream `main` CI runs from `schedule`, `push`, or explicit dispatch. If the first attempt has no failed validation family and has at least one cancelled validation job, it requests one complete rerun of the same CI run. It reruns the whole run rather than only failed jobs because the release job was skipped behind the failed aggregate. The second attempt is not automatically retried, preventing loops; maintainers must inspect and rerun a repeated runner outage manually. The recovery workflow checks job conclusions through the GitHub API and never checks out or executes the failed run source, so it cannot turn an untrusted PR into a privileged release action.
+`Release PR validation` rejects cancelled jobs. `CI transient recovery` retains the trusted `main` release policy for scheduled, push and manual CI. If the first attempt has a cancelled validation job and no failed validation family, it reruns the entire workflow once so downstream release preparation can run. For PRs, [the recovery policy](testing.md#pr-ci) requires a confirmed hosted runner allocation failure. Recovery reads GitHub metadata without checking out the triggering branch.
 
-The daily README image refresh updates `automation/readme-images` and reuses
-its upstream PR. Before merging, the App verifies that the English and Chinese
-READMEs use the same image cache date and that the PR changes only that date.
+`Release PR validation` 会拒绝取消的任务。`CI transient recovery` 保留 `main` 定时、推送和手动 CI 的发布恢复策略。首次运行有验证任务取消且没有验证组失败时，完整重跑一次，以便继续后续发布准备。PR 的[恢复策略](testing.md#pr-ci)要求确认托管执行器分配失败。恢复流程只读取 GitHub 元数据，不检出触发分支。
+
+The scheduled README image refresh runs on Mondays at 00:17 UTC+8. It skips that week when the queue is busy or cannot be read. Manual dispatch remains available. The App still verifies that `automation/readme-images` changes only the same date in both READMEs.
+
+README 图片每周一北京时间 00:17 定时刷新。队列忙或无法读取时跳过当周刷新，保留手动触发入口。App 仍只允许 `automation/readme-images` 在两份 README 中同步修改同一日期。
+
+### Serial PR updates
+
+**串行同步 PR**
+
+The [queue workflow](../../.github/workflows/pr-merge-queue.yml) follows GitHub Squash Auto-merge requests enabled by the repository owner for ordinary PRs targeting `main`. Disable Auto-merge to leave the queue. External contributors need an owner approval on the current SHA and forks must allow maintainer edits. Owner-authored PRs use the owner’s Auto-merge request. Drafts, changes requested, conflicts and release or image automation branches are excluded.
+
+A main push, Auto-merge change, PR close or readiness change, completed PR CI or manual dispatch wakes one serialized run. Requests are considered in enablement order, then by PR number. A current PR waiting for checks or merge holds the slot. A failed head can yield to another PR. For a behind candidate, the updater reads the queue twice and submits at most one `update-branch` request with `expected_head_sha`. It never merges, approves reviews or authorizes fork workflows. GitHub handles the actual squash under strict protection. Concurrent changes to the base can require another update. Existing current PRs can still merge independently.
+
+The job reads only the script from trusted `main` in the main-restricted `automation-merge` environment. It uses the read-only job token for metadata. The existing non-bypass `RELEASE_AUTOMATION_TOKEN` is passed to the update request so GitHub can start PR CI. Keep the token out of the bypass list. If the fork is read-only, a new commit needs review or a workflow needs approval, resolve that condition manually. Use **Serial PR updates → Run workflow** on `main` to inspect the choice, then enable `apply` to request an update. There is no polling or release dispatch.
+
+[队列工作流](../../.github/workflows/pr-merge-queue.yml) 处理仓库所有者为普通 `main` PR 开启的 Squash 自动合并请求。关闭自动合并即可退出。其他作者的 PR 需要所有者批准当前 SHA，Fork 还须允许维护者编辑。所有者自己的 PR 以其开启自动合并为准。草稿、要求修改、有冲突以及发布和图片自动化分支不参与同步。
+
+主线推送、自动合并变更、关闭 PR、草稿状态切换、PR 的 CI 结束和手动触发都会唤醒串行任务。按开启时间、PR 编号排序。已有最新分支等待检查或合并时不更新其余分支，失败项可让行。工作流写入前再次读取队列，最多为一条落后分支提交带 `expected_head_sha` 的 `update-branch` 请求。合并仍由 GitHub 按严格保护执行。主线并发变化可能需要再次同步，已经是最新的 PR 仍能独立合并。
+
+工作流在仅允许 `main` 的 `automation-merge` 环境中读取主线脚本。只读任务令牌用于查询，更新请求使用现有 `RELEASE_AUTOMATION_TOKEN` 来触发正常 CI。该令牌不能加入绕过名单。队列不会批准评审、代为授权 Fork 工作流、轮询或触发发布。若需处理只读 Fork、重新评审或工作流审批，请先解决对应条件。在 `main` 上手动运行 **Serial PR updates** 默认只预览，勾选 `apply` 才会申请同步。
 
 ### Recovery and release records
 

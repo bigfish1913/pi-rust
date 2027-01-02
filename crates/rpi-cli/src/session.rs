@@ -17,9 +17,8 @@
 //!   parsed by the TUI when selected via settings or `--theme`.**
 //!   Project resources load by default without a prompt. `--no-approve` or a
 //!   stored negative `trust.json` decision disables them explicitly.
-//! - **No `ModelRuntime`/multi-provider registry.** The resolver supports the
-//!   built-in Anthropic/OpenAI-compatible providers and `models.json`, but
-//!   runtime catalog mutation remains outside this layer.
+//! - **Model catalog.** `ReloadModels` refreshes configured providers and the
+//!   selected descriptor while retaining the extension session and emitter.
 //! - **Built-in tools**: `read`, `bash`, `edit`, `write`, and the read-only
 //!   `docs` lookup tool. Windows also registers `powershell`.
 //! - **Session restore (`-c`/`-r`/`--session`)** opens the selected JSONL
@@ -173,7 +172,7 @@ pub fn default_system_prompt_with_tool_prompts(
                 .cloned()
                 .unwrap_or_else(|| ToolPromptMetadata {
                     prompt_snippet: builtin_tool_snippet(name).map(str::to_owned),
-                    prompt_guidelines: Vec::new(),
+                    prompt_guidelines: builtin_file_guidelines(name),
                 })
                 .normalized();
             (name.as_str(), prompt)
@@ -214,8 +213,22 @@ pub fn default_system_prompt_with_tool_prompts(
         tool_lines
     };
 
-    // Tool-specific rules (Bash on Windows, docs before guessing) live in the
-    // tool's own line or description, not here a second time.
+    // Pi suggests a shell for discovery only when no dedicated search tool
+    // is active. An extension replacing a shell owns its own guidance.
+    let builtin = |name: &str| metadata.contains_key(name) && !overrides.contains_key(name);
+    let shell_rule = if ["grep", "find", "ls"]
+        .iter()
+        .any(|name| metadata.contains_key(name))
+    {
+        None
+    } else {
+        match (builtin("bash"), builtin("powershell")) {
+            (true, true) => Some("Use bash or PowerShell for file operations like listing, searching, and finding files"),
+            (true, false) => Some("Use bash for file operations like ls, rg, find"),
+            (false, true) => Some("Use PowerShell for file operations like listing, searching, and finding files"),
+            (false, false) => None,
+        }
+    };
     let guidelines = [
         "- Reply in the same language as the user's latest message (the conversation's language when
   that message is too short to tell), unless the user asks for another.",
@@ -236,7 +249,9 @@ pub fn default_system_prompt_with_tool_prompts(
     let core_rules = guidelines
         .iter()
         .map(|rule| rule.strip_prefix("- ").unwrap_or(rule));
-    let guidelines = tool_rules
+    let guidelines = shell_rule
+        .into_iter()
+        .chain(tool_rules)
         .chain(core_rules)
         .map(str::trim)
         .filter(|rule| !rule.is_empty() && seen.insert(*rule))
@@ -295,6 +310,18 @@ fn extension_tool_prompt_metadata(
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn builtin_file_guidelines(name: &str) -> Vec<String> {
+    match name {
+        "read" => vec!["Use read to examine files instead of cat or sed.".into()],
+        "edit" => vec![
+            "Use edit for targeted changes. Batch changes to one file in a single call.".into(),
+            "Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.".into(),
+        ],
+        "write" => vec!["Use write only for new files or complete rewrites.".into()],
+        _ => Vec::new(),
+    }
 }
 
 /// One-line prompt descriptions of the tools rpi itself registers.
@@ -969,6 +996,33 @@ pub async fn build(
     build_prepared(home, resolved, args, cwd, project_trusted, prepared).await
 }
 
+/// Apply the session filter after deduplication so no lower-priority copy
+/// can reappear. Preserve discovery diagnostics on startup and reload.
+async fn load_session_skills(
+    env: &Arc<dyn rpi_tools::ExecutionEnv>,
+    dirs: &[PathBuf],
+    excluded: &BTreeSet<String>,
+) -> rpi_harness::skills::LoadSkillsResult {
+    // Resolve relative CLI and plugin paths against the session cwd. Preserve
+    // the first spelling for provenance and leave unreadable paths to the loader.
+    let mut seen = HashSet::new();
+    let mut unique = Vec::with_capacity(dirs.len());
+    for path in dirs {
+        let key = env
+            .canonical_path(&path.to_string_lossy(), None)
+            .await
+            .unwrap_or_else(|_| path.clone());
+        if seen.insert(key) {
+            unique.push(path.clone());
+        }
+    }
+    let mut result = load_skills_with_precedence(env, &unique).await;
+    result
+        .skills
+        .retain(|skill| !excluded.contains(&skill.name));
+    result
+}
+
 /// The three resource families that share the same project/global/trust
 /// selection ladder. Keeping one implementation prevents a new family (themes,
 /// packages) from silently missing the explicit home on one of the three call
@@ -993,9 +1047,11 @@ fn resource_root_dirs(
     {
         return Vec::new();
     }
-    let mut dirs = if kind == ResourceRootKind::Extensions && args.dev_local_only {
-        // `dev-local` never imports unrelated global/project extension dirs;
-        // explicit `--extensions-dir` paths are appended below.
+    // A project-only request cannot authorize a denied project. As with
+    // dev-local extension loading, explicit paths are still appended below.
+    let mut dirs = if (args.project_only && !project_trusted)
+        || (kind == ResourceRootKind::Extensions && args.dev_local_only)
+    {
         Vec::new()
     } else if args.project_only {
         match kind {
@@ -1006,19 +1062,24 @@ fn resource_root_dirs(
     } else if project_trusted {
         match kind {
             ResourceRootKind::Extensions => home.extension_dirs(cwd),
-            ResourceRootKind::Skills => home.skill_dirs(cwd),
+            ResourceRootKind::Skills => home.rpi_skill_dirs(Some(cwd)),
             ResourceRootKind::PromptTemplates => home.prompt_template_dirs(cwd),
         }
     } else {
         match kind {
             ResourceRootKind::Extensions => home.global_extension_dirs(),
-            ResourceRootKind::Skills => home.global_skill_dirs(),
+            ResourceRootKind::Skills => home.rpi_skill_dirs(None),
             ResourceRootKind::PromptTemplates => home.global_prompt_template_dirs(),
         }
     };
     match kind {
         ResourceRootKind::Extensions => dirs.extend(args.extensions_dir.iter().cloned()),
-        ResourceRootKind::Skills => dirs.extend(args.skill.iter().cloned()),
+        ResourceRootKind::Skills => {
+            dirs.extend_from_slice(&args.skill);
+            if !args.project_only {
+                dirs.extend(home.shared_skill_dir());
+            }
+        }
         ResourceRootKind::PromptTemplates => dirs.extend(args.prompt_template.iter().cloned()),
     }
     dirs
@@ -1071,7 +1132,7 @@ pub async fn build_prepared(
     let shared_host = host_plugin_images.is_some();
     let build_tools = StartupSpan::start(Phase::BuildTools);
     let catalog = crate::provider::authenticated_catalog(resolved);
-    action_host.set_catalog(catalog.clone());
+    action_host.set_catalog(catalog);
 
     // ---- Execution env + tools ----
     let env = Arc::new(execution_env(home, cwd));
@@ -1280,7 +1341,7 @@ pub async fn build_prepared(
         let mut dirs =
             resource_root_dirs(home, args, cwd, project_trusted, ResourceRootKind::Skills);
         dirs.extend(discovered.skill_paths.iter().map(PathBuf::from));
-        let result = load_skills_with_precedence(&env_dyn, &dirs).await;
+        let result = load_session_skills(&env_dyn, &dirs, &args.exclude_skills).await;
         skills = result.skills;
         skill_diags = result.diagnostics;
         resource_diags.extend(result.resource_diagnostics);
@@ -1837,6 +1898,34 @@ pub async fn build_prepared(
         harness_cell: Arc::clone(&harness_cell),
         applied: Mutex::new(applied),
     });
+    let catalog = Arc::clone(&action_host.catalog);
+    let models_json_snapshot = Arc::new(Mutex::new(ModelsSnapshot::initial(home)));
+    let provider_refresher = Arc::new(ProviderCatalogRefresher {
+        extension_session: Arc::clone(&extension_session_cell),
+        harness_cell: Arc::clone(&harness_cell),
+        action_host: Arc::clone(&action_host),
+        providers: Arc::clone(&providers),
+        models_json_snapshot: Arc::clone(&models_json_snapshot),
+        home: home.clone(),
+        args: reload_args.clone(),
+        cwd: cwd.to_path_buf(),
+        project_trusted,
+        resolved_model: resolved.model.clone(),
+        runtime: runtime.clone(),
+        resources: Arc::clone(&plugin_resources),
+        #[cfg(test)]
+        before_publish: std::sync::Mutex::new(None),
+    });
+    let weak_refresher = Arc::downgrade(&provider_refresher);
+    action_host.set_models_refresh(Arc::new(move || {
+        let weak = weak_refresher.clone();
+        Box::pin(async move {
+            let refresher = weak
+                .upgrade()
+                .ok_or_else(|| "model refresher is unavailable".to_string())?;
+            refresher.run().await
+        })
+    }));
 
     let reload_context = ReloadContext {
         plugin_cleanup,
@@ -1849,7 +1938,7 @@ pub async fn build_prepared(
         tool_context,
         file_io,
         execution_env: Arc::clone(&execution_env_cell),
-        catalog: Arc::new(std::sync::RwLock::new(catalog)),
+        catalog,
         providers,
         runtime: runtime.clone(),
         cwd: cwd.to_path_buf(),
@@ -1858,6 +1947,7 @@ pub async fn build_prepared(
         args: reload_args,
         home: home.clone(),
         resolved_model: resolved.model.clone(),
+        models_json_snapshot,
         broadcast: broadcast_for_context,
         mailbox: reload_mailbox,
         ui_dialog: ui_dialog_mailbox,
@@ -1866,6 +1956,7 @@ pub async fn build_prepared(
         dev_extension: None,
         startup_notices: Vec::new(),
         live_refresher: Arc::clone(&live_refresher),
+        _provider_refresher: provider_refresher,
     };
 
     if !harness.has_exact_resources() || reviewed {
@@ -1981,6 +2072,129 @@ impl LiveToolRefresher {
             .map_err(|e| e.to_string())?;
         *applied = Some(next);
         Ok(())
+    }
+}
+
+/// Re-resolve providers/models without touching the extension registry or emitter.
+pub(crate) struct ProviderCatalogRefresher {
+    extension_session: ExtensionSessionCell,
+    harness_cell: Arc<std::sync::OnceLock<rpi_harness::agent_harness::WeakAgentHarness>>,
+    action_host: Arc<crate::extensions_actions::HarnessActionHost>,
+    providers: Arc<std::sync::RwLock<Vec<Arc<dyn Provider>>>>,
+    models_json_snapshot: Arc<Mutex<ModelsSnapshot>>,
+    home: crate::config::AgentHome,
+    args: Args,
+    cwd: PathBuf,
+    project_trusted: bool,
+    resolved_model: rpi_ai::Model,
+    runtime: tokio::runtime::Handle,
+    resources: Arc<crate::host::cli_resources::CliPluginResources>,
+    #[cfg(test)]
+    before_publish: std::sync::Mutex<Option<ProviderRefreshTestHook>>,
+}
+
+#[cfg(test)]
+type ProviderRefreshTestHook = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+/// Re-resolutions allowed while a concurrent model switch keeps winning.
+const PROVIDER_REFRESH_ATTEMPTS: usize = 8;
+
+impl ProviderCatalogRefresher {
+    async fn run(&self) -> Result<usize, String> {
+        let _permit = self.resources.try_begin_model_refresh().ok_or_else(|| {
+            "session resources are reloading or retiring, retry model refresh".to_string()
+        })?;
+        let Some(harness) = self.harness_cell.get().and_then(|cell| cell.upgrade()) else {
+            return Err("session harness is unavailable".into());
+        };
+        if harness.has_exact_resources()
+            || self.args.resource_config.is_some()
+            || self.args.resource_transition.is_some()
+        {
+            return Err("exact resource selection requires a restart".into());
+        }
+        let session = self
+            .extension_session
+            .lock()
+            .map_err(|_| "extension session lock poisoned".to_string())?
+            .clone();
+        let mut attempts = 0;
+        loop {
+            let current = harness
+                .lane("main")
+                .get_model()
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut args = self.args.clone();
+            target_current_model(&mut args, &self.resolved_model, &current);
+            let (snapshot, config) = ModelsSnapshot::read(&self.home).map_err(|e| e.to_string())?;
+            let trusted =
+                self.project_trusted && resolve_project_trust_for(&self.home, &args, &self.cwd);
+            let resolved = crate::provider::resolve_with_extensions_for_api(
+                &self.home,
+                &args,
+                &self.cwd,
+                trusted,
+                &session,
+                Some(&current.api),
+                config,
+            )
+            .map_err(|error| error.to_string())?;
+            if resolved.model.provider != current.provider
+                || resolved.model.api != current.api
+                || resolved.model.id != current.id
+            {
+                return Err("the active model no longer resolves exactly".into());
+            }
+            let models = build_models_with_extensions_for_reload(
+                &resolved.providers,
+                &session,
+                self.runtime.clone(),
+            );
+            let catalog = crate::provider::authenticated_catalog(&resolved);
+            #[cfg(test)]
+            {
+                let hook = self
+                    .before_publish
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone();
+                if let Some(hook) = hook {
+                    hook().await;
+                }
+            }
+            // Resolution may be slow. Let a model switch win until publication,
+            // then exclude stale catalog selections through the entire swap.
+            let _selection = self.action_host.model_selection.lock().await;
+            match harness
+                .refresh_models_and_model(&current, models, resolved.model.clone())
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                rpi_harness::agent_harness::ModelsRefreshOutcome::Published => {
+                    *self
+                        .providers
+                        .write()
+                        .unwrap_or_else(|error| error.into_inner()) = resolved.providers.clone();
+                    session.commit_provider_catalog();
+                    let count = catalog.len();
+                    self.action_host.set_catalog(catalog);
+                    *self
+                        .models_json_snapshot
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()) = snapshot;
+                    return Ok(count);
+                }
+                rpi_harness::agent_harness::ModelsRefreshOutcome::ModelChanged => {
+                    attempts += 1;
+                    if attempts >= PROVIDER_REFRESH_ATTEMPTS {
+                        return Err("active model changed while refreshing providers".into());
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2253,6 +2467,8 @@ pub type ActionBridgeCell = Arc<Mutex<Option<Arc<rpi_extensions::ActionBridge>>>
 pub struct ReloadContext {
     /// Live-tool refresher; the action host holds only a `Weak` to this.
     pub(crate) live_refresher: Arc<LiveToolRefresher>,
+    /// Keeps the provider-catalog refresher alive; the action host holds a `Weak`.
+    _provider_refresher: Arc<ProviderCatalogRefresher>,
     /// Non-owning evidence includes failed candidates and every reload generation.
     pub(crate) plugin_cleanup: Arc<crate::host::cli_cleanup::PluginCleanupLedger>,
     pub(crate) plugin_resources: Arc<crate::host::cli_resources::CliPluginResources>,
@@ -2286,7 +2502,7 @@ pub struct ReloadContext {
     /// user bubble renders as usual.
     pub editor_text: rpi_extensions::EditorTextMailbox,
     /// Shared authenticated model catalog for runtime actions and the TUI.
-    /// Provider-package reloads replace it together with the runtime bindings.
+    /// Provider and models.json reloads replace it with the runtime bindings.
     pub catalog: Arc<std::sync::RwLock<Vec<rpi_ai::Model>>>,
     /// Current configured provider runtimes. Replaced after package reload so
     /// subsequent reloads cannot recover stale plugin snapshots.
@@ -2316,9 +2532,10 @@ pub struct ReloadContext {
     /// The session's agent home. `/reload` must re-read resources and settings
     /// from this value, never from a startup snapshot or the process home.
     pub home: crate::config::AgentHome,
-    /// The resolved model + thinking level (the harness's active model stays
-    /// unless `set_model` changed it; reload does not touch the model).
+    /// Startup model, used to scope command-line overrides across model switches.
     pub resolved_model: rpi_ai::Model,
+    /// A fingerprint of the configuration used by the last successful refresh.
+    models_json_snapshot: Arc<Mutex<ModelsSnapshot>>,
     /// The broadcast emitter the harness was built with. Reload rebuilds the
     /// `TeeEmitter` over the fresh `ExtensionEmitter` (the old tee's extension
     /// child is dropped, unsubscribing from the old registry). The broadcast
@@ -2478,6 +2695,37 @@ fn append_reload_resource_paths(
     paths.extend(js_paths.iter().cloned());
     paths.extend(package_paths.iter().cloned());
     paths
+}
+
+// Do not retain a second copy of model credentials in the reload context.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelsSnapshot {
+    Unverified,
+    Missing,
+    Loaded([u8; 32]),
+}
+
+impl ModelsSnapshot {
+    fn initial(home: &crate::config::AgentHome) -> Self {
+        // Resolution precedes harness construction. A file observed here may
+        // already differ from the one used to build the startup providers.
+        match home.models_path().map(|p| p.try_exists()) {
+            Ok(Ok(false)) => Self::Missing,
+            _ => Self::Unverified,
+        }
+    }
+
+    fn read(
+        home: &crate::config::AgentHome,
+    ) -> Result<(Self, crate::config::ModelsConfig), crate::config::ConfigError> {
+        use sha2::{Digest, Sha256};
+        let (models, text) = crate::config::read_models_config(home.explicit_path())?;
+        let snapshot = match text {
+            Some(text) => Self::Loaded(Sha256::digest(text.as_bytes()).into()),
+            None => Self::Missing,
+        };
+        Ok((snapshot, models))
+    }
 }
 
 /// Re-run extension + resource discovery and push the rebuilt state into the
@@ -2687,23 +2935,46 @@ where
 
     let has_package_providers = |session: &ExtensionSession| {
         session.snapshot().is_some_and(|snapshot| {
-            snapshot
-                .providers()
-                .iter()
-                .any(|provider| snapshot.provider_manifest(&provider.provider_id).is_some())
+            snapshot.providers().iter().any(|provider| {
+                snapshot
+                    .effective_provider_manifest(&provider.provider_id)
+                    .is_some()
+            })
         })
     };
     let packaged = has_package_providers(&extension_session)
         || has_package_providers(&ctx.extension_session.lock().unwrap());
-    let refreshed = if packaged {
+    let (current_models_json, models) = match ModelsSnapshot::read(&ctx.home) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return ReloadOutcome {
+                summary: "Reload failed while reading models.json".into(),
+                had_warnings: true,
+                details: vec![error.to_string()],
+                had_errors: true,
+                project_trusted: None,
+            }
+        }
+    };
+    let models_json_changed = *ctx
+        .models_json_snapshot
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        != current_models_json;
+    let refreshed = if packaged || models_json_changed {
         let mut args = effective_args.clone();
-        if let Ok(current) = harness.lane("main").get_model().await {
+        let current = harness.lane("main").get_model().await.ok();
+        if let Some(current) = &current {
             let was_package = ctx
                 .extension_session
                 .lock()
                 .unwrap()
                 .snapshot()
-                .is_some_and(|snapshot| snapshot.provider_manifest(&current.provider).is_some());
+                .is_some_and(|snapshot| {
+                    snapshot
+                        .effective_provider_manifest(&current.provider)
+                        .is_some()
+                });
             let has_replacement = extension_session.snapshot().is_some_and(|snapshot| {
                 snapshot
                     .providers()
@@ -2712,7 +2983,7 @@ where
             });
             if was_package && !has_replacement {
                 return ReloadOutcome {
-                    summary: "Reload failed while resolving provider packages".into(),
+                    summary: "Reload failed while resolving providers".into(),
                     had_warnings: true,
                     details: vec![format!(
                         "active provider package '{}' is no longer loaded",
@@ -2722,24 +2993,36 @@ where
                     project_trusted: None,
                 };
             }
-            args.provider = Some(current.provider.clone());
-            args.model = Some(current.id);
-            if current.provider != ctx.resolved_model.provider {
-                args.api_key = None;
-                args.base_url = None;
-            }
+            target_current_model(&mut args, &ctx.resolved_model, current);
         }
-        match crate::provider::resolve_with_extensions(
+        match crate::provider::resolve_with_extensions_for_api(
             &ctx.home,
             &args,
             &ctx.cwd,
-            ctx.project_trusted,
+            project_trusted,
             &extension_session,
+            current.as_ref().map(|m| &m.api),
+            models,
         ) {
+            // The startup resolver accepts aliases and thinking suffixes. A
+            // refresh must never silently switch to a different active model.
+            Ok(resolved)
+                if current.as_ref().is_some_and(|m| {
+                    m.provider != resolved.model.provider || m.id != resolved.model.id
+                }) =>
+            {
+                return ReloadOutcome {
+                    summary: "Reload failed while resolving providers".into(),
+                    had_warnings: true,
+                    details: vec!["The active model no longer resolves exactly".into()],
+                    had_errors: true,
+                    project_trusted: None,
+                }
+            }
             Ok(resolved) => Some(resolved),
             Err(error) => {
                 return ReloadOutcome {
-                    summary: "Reload failed while resolving provider packages".into(),
+                    summary: "Reload failed while resolving providers".into(),
                     had_warnings: true,
                     details: vec![error.to_string()],
                     had_errors: true,
@@ -2882,19 +3165,10 @@ where
     let mut skill_diags: Vec<rpi_harness::skills::SkillDiagnostic> = Vec::new();
     let mut resource_diags: Vec<rpi_harness::diagnostics::ResourceDiagnostic> = Vec::new();
     if !effective_args.no_skills {
-        // JS discovery is backed by the session-long lazy Node host. Until
-        // that host is swapped as part of a future full JS reload, preserve
-        // the paths it contributed at startup across `/reload`.
-        let js_paths: &[PathBuf] = &[];
-        let package_paths: &[PathBuf] = &[];
-        let dirs = append_reload_resource_paths(
-            skill_base_dirs,
-            &effective_args.skill,
-            &discovered.skill_paths,
-            js_paths,
-            package_paths,
-        );
-        let result = load_skills_with_precedence(&env_dyn, &dirs).await;
+        // The prepared roots already include --skill before the shared fallback.
+        let mut dirs = skill_base_dirs;
+        dirs.extend(discovered.skill_paths.iter().map(PathBuf::from));
+        let result = load_session_skills(&env_dyn, &dirs, &effective_args.exclude_skills).await;
         skills = result.skills;
         skill_diags = result.diagnostics;
         resource_diags.extend(result.resource_diagnostics);
@@ -2983,7 +3257,15 @@ where
     };
     let prompt_tools = declared_prompt_names(&tools, &prompt_tools);
     let prompt_metadata = extension_tool_prompt_metadata(&extension_session);
-    let prior_reasoning_replayed = rpi_ai::model::prior_reasoning_is_replayed(&ctx.resolved_model);
+    let current_model = match &refreshed {
+        Some(resolved) => resolved.model.clone(),
+        None => harness
+            .lane("main")
+            .get_model()
+            .await
+            .unwrap_or_else(|_| ctx.resolved_model.clone()),
+    };
+    let prior_reasoning_replayed = rpi_ai::model::prior_reasoning_is_replayed(&current_model);
     let mut prompt_sources = PromptSources::resolve(
         &ctx.home,
         &effective_args,
@@ -3060,13 +3342,23 @@ where
             .write()
             .unwrap_or_else(|error| error.into_inner()) = resolved.providers.clone();
         let catalog = crate::provider::authenticated_catalog(resolved);
-        ctx.action_host.set_catalog(catalog.clone());
-        *ctx.catalog
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = catalog;
+        ctx.action_host.set_catalog(catalog);
         // Refresh the public descriptor. Credentials remain in the newly bound
         // provider instances installed above and never enter the lane model.
-        let _ = harness.lane("main").set_model(resolved.model.clone()).await;
+        if let Err(error) = harness.lane("main").set_model(resolved.model.clone()).await {
+            return ReloadOutcome {
+                summary: format!("Could not update the active model: {error}"),
+                had_warnings: warnings,
+                details,
+                had_errors: true,
+                project_trusted: Some(project_trusted),
+            };
+        }
+        // Record the fingerprint only after publishing the provider, catalog
+        // and model so rejected candidates are retried on the next reload.
+        *ctx.models_json_snapshot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = current_models_json;
     }
 
     if let Err(error) = harness
@@ -3402,6 +3694,17 @@ where
     })
 }
 
+fn target_current_model(args: &mut Args, startup: &rpi_ai::Model, current: &rpi_ai::Model) {
+    args.provider = Some(current.provider.clone());
+    // Qualify once so a provider prefix in the wire ID survives resolution.
+    args.model = Some(format!("{}/{}", current.provider, current.id));
+    // The startup resolver binds CLI overrides to one provider/API pair.
+    if current.provider != startup.provider || current.api != startup.api {
+        args.api_key = None;
+        args.base_url = None;
+    }
+}
+
 /// `build_models_with_extensions` for the reload path: the resolved provider
 /// runtimes (NOT `resolved` — the reload context carries the `Arc<dyn Provider>`
 /// list directly, since provider/auth did not change) first, then one
@@ -3417,10 +3720,11 @@ fn build_models_with_extensions_for_reload(
         // Declared packages must enter through credential-bound factories.
         // Falling back to a raw adapter would reintroduce packages rejected by
         // auth filtering and would discard their configured model snapshot.
-        if extension_session
-            .snapshot()
-            .is_some_and(|snapshot| snapshot.provider_manifest(provider.id()).is_some())
-        {
+        if extension_session.snapshot().is_some_and(|snapshot| {
+            snapshot
+                .effective_provider_manifest(provider.id())
+                .is_some()
+        }) {
             continue;
         }
         if !models.iter().any(|known| known.id() == provider.id()) {
@@ -3745,6 +4049,12 @@ fn activate_plugin_routes(
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     if !session.is_empty() {
+        if let Err(error) = home
+            .provider_catalog_grants()
+            .and_then(|grants| session.activate_provider_catalogs(&grants))
+        {
+            warnings.push(format!("warning: liveProviderCatalogs: {error}"));
+        }
         if let Err(e) = load_plugin_routes(home, "plugin-usage.json")
             .and_then(|grants| session.activate_plugin_usage(&grants, context.clone()))
         {
@@ -3754,8 +4064,17 @@ fn activate_plugin_routes(
             warnings.push(format!("warning: plugin-context-drafts.json: {e}"));
             Vec::new()
         });
+        let continuations = load_plugin_routes::<rpi_extensions::ContinuationGrant>(
+            home,
+            "plugin-continuations.json",
+        )
+        .and_then(rpi_extensions::ContinuationPolicy::try_from)
+        .unwrap_or_else(|error| {
+            warnings.push(format!("warning: plugin-continuations.json: {error}"));
+            Default::default()
+        });
         if let Err(e) = load_plugin_routes(home, "plugin-before-settle.json").and_then(|grants| {
-            session.activate_before_settle_drafts(grants, drafts, context.clone())
+            session.activate_before_settle_policy(grants, drafts, continuations, context.clone())
         }) {
             warnings.push(format!("warning: plugin-before-settle.json: {e}"));
         }
@@ -3768,6 +4087,16 @@ fn activate_plugin_routes(
             .and_then(|grants| session.activate_input_edits(&grants, context.clone()))
         {
             warnings.push(format!("warning: plugin-input-edits.json: {e}"));
+        }
+        if let Err(e) = load_plugin_routes(home, "plugin-loadout.json")
+            .and_then(|grants| session.activate_tool_loadout(&grants, context.clone()))
+        {
+            warnings.push(format!("warning: plugin-loadout.json: {e}"));
+        }
+        if let Err(e) = load_plugin_routes(home, "plugin-discovery.json")
+            .and_then(|grants| session.activate_tool_discovery(&grants, context.clone()))
+        {
+            warnings.push(format!("warning: plugin-discovery.json: {e}"));
         }
         if let Err(e) = load_plugin_routes(home, "plugin-tool-outcomes.json")
             .and_then(|grants| session.activate_tool_outcomes(&grants, context.clone()))
@@ -6213,6 +6542,364 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn reload_models_refreshes_catalog_without_reloading_extensions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join("agent");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let home = crate::config::AgentHome::from_option(Some(agent.clone())).unwrap();
+        let write_models = |base: &str, ids: &[&str]| {
+            let models: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
+            std::fs::write(
+                agent.join("models.json"),
+                serde_json::json!({"providers":{"local":{
+                    "baseUrl":base,"apiKey":"reload-key","models":models
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_models("http://127.0.0.1:9/v1", &["first"]);
+        let resolved =
+            crate::provider::resolve(&home, Some("local"), Some("first"), None, None, None)
+                .unwrap();
+        let args = Args {
+            no_session: true,
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_context_files: true,
+            ..Args::default()
+        };
+        let (harness, _events, context) =
+            build(&home, &resolved, &args, &cwd, false).await.unwrap();
+        assert!(!context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.id == "second"));
+
+        write_models("http://127.0.0.1:10/v1", &["first", "second"]);
+        let result = rpi_extensions::RuntimeActionHost::reload_models(
+            &*context.action_host,
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["models"], 2);
+        assert!(context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.provider == "local"
+                && model.id == "second"
+                && model.base_url == "http://127.0.0.1:10/v1"));
+        let current = harness.lane("main").get_model().await.unwrap();
+        assert_eq!(current.id, "first");
+        assert_eq!(current.base_url, "http://127.0.0.1:10/v1");
+        let selected = rpi_extensions::RuntimeActionHost::set_model(
+            &*context.action_host,
+            serde_json::json!({"model": "second"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected["model"], "second");
+        assert_eq!(harness.lane("main").get_model().await.unwrap().id, "second");
+
+        std::fs::write(agent.join("models.json"), "{ malformed").unwrap();
+        assert!(rpi_extensions::RuntimeActionHost::reload_models(
+            &*context.action_host,
+            serde_json::json!({}),
+        )
+        .await
+        .is_err());
+        assert_eq!(harness.lane("main").get_model().await.unwrap().id, "second");
+        assert!(context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.id == "second"));
+    }
+
+    struct RefreshGate {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        used: std::sync::atomic::AtomicBool,
+    }
+
+    impl RefreshGate {
+        fn install(refresher: &ProviderCatalogRefresher) -> Arc<Self> {
+            let gate = Arc::new(Self {
+                entered: Arc::new(tokio::sync::Notify::new()),
+                release: Arc::new(tokio::sync::Notify::new()),
+                used: std::sync::atomic::AtomicBool::new(false),
+            });
+            let hook_gate = Arc::clone(&gate);
+            *refresher
+                .before_publish
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(move || {
+                let gate = Arc::clone(&hook_gate);
+                Box::pin(async move {
+                    if gate.used.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                })
+            }));
+            gate
+        }
+
+        async fn entered(&self) {
+            self.entered.notified().await;
+        }
+
+        fn release(&self) {
+            self.release.notify_one();
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reload_models_preserves_a_model_switch_made_during_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join("agent");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let home = crate::config::AgentHome::from_option(Some(agent.clone())).unwrap();
+        let write_models = |base: &str, ids: &[&str]| {
+            let models: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
+            std::fs::write(
+                agent.join("models.json"),
+                serde_json::json!({"providers":{"local":{
+                    "baseUrl":base,"apiKey":"reload-key","models":models
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_models("http://127.0.0.1:9/v1", &["first", "other"]);
+        let resolved =
+            crate::provider::resolve(&home, Some("local"), Some("first"), None, None, None)
+                .unwrap();
+        let args = Args {
+            no_session: true,
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_context_files: true,
+            ..Args::default()
+        };
+        let (harness, _events, context) =
+            build(&home, &resolved, &args, &cwd, false).await.unwrap();
+        write_models("http://127.0.0.1:10/v1", &["first", "other", "second"]);
+
+        let gate = RefreshGate::install(&context._provider_refresher);
+        let host = Arc::clone(&context.action_host);
+        let refresh = tokio::spawn(async move {
+            rpi_extensions::RuntimeActionHost::reload_models(&*host, serde_json::json!({})).await
+        });
+        gate.entered().await;
+        let selected = rpi_extensions::RuntimeActionHost::set_model(
+            &*context.action_host,
+            serde_json::json!({"model": "other"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected["model"], "other");
+        gate.release();
+
+        let result = refresh.await.unwrap().unwrap();
+        assert_eq!(result["models"], 3);
+        let current = harness.lane("main").get_model().await.unwrap();
+        assert_eq!(current.id, "other");
+        assert_eq!(current.base_url, "http://127.0.0.1:10/v1");
+        assert!(context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.provider == "local"
+                && model.id == "second"
+                && model.base_url == "http://127.0.0.1:10/v1"));
+    }
+
+    async fn accept_openai_request(
+        listener: tokio::net::TcpListener,
+        generation: &'static str,
+        recorded: Arc<std::sync::Mutex<Vec<(&'static str, String, serde_json::Value)>>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let header_end = loop {
+                let mut chunk = [0u8; 4096];
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(count, 0);
+                bytes.extend_from_slice(&chunk[..count]);
+                if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break index + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&bytes[..header_end]).to_string();
+            let mut lines = headers.lines();
+            let path = lines
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap()
+                .to_string();
+            let authorization = lines
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim().to_string())
+                })
+                .unwrap_or_default();
+            let length: usize = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().unwrap())
+                })
+                .unwrap_or(0);
+            while bytes.len() < header_end + length {
+                let mut chunk = [0u8; 4096];
+                let count = socket.read(&mut chunk).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..count]);
+            }
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
+            assert_eq!(path, "/v1/chat/completions");
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            // The client can finish as soon as it receives the response.
+            // Publish the observation before waking it on another worker.
+            recorded
+                .lock()
+                .unwrap()
+                .push((generation, authorization, body));
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admitted_prompt_during_refresh_never_sees_a_mixed_generation() {
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let old_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_addr = old_listener.local_addr().unwrap();
+        let new_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new_addr = new_listener.local_addr().unwrap();
+        let old_server = tokio::spawn(accept_openai_request(
+            old_listener,
+            "old",
+            Arc::clone(&recorded),
+        ));
+        let new_server = tokio::spawn(accept_openai_request(
+            new_listener,
+            "new",
+            Arc::clone(&recorded),
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join("agent");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let home = crate::config::AgentHome::from_option(Some(agent.clone())).unwrap();
+        let write_models = |base: &str, key: &str| {
+            std::fs::write(
+                agent.join("models.json"),
+                serde_json::json!({"providers":{"local":{
+                    "baseUrl":base,"apiKey":key,"api":"openai-completions",
+                    "models":[{"id":"first","contextWindow":32768,"maxTokens":1024}]
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_models(&format!("http://{old_addr}/v1"), "old-key");
+        let resolved =
+            crate::provider::resolve(&home, Some("local"), Some("first"), None, None, None)
+                .unwrap();
+        let args = Args {
+            no_session: true,
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_context_files: true,
+            ..Args::default()
+        };
+        let (harness, _events, context) =
+            build(&home, &resolved, &args, &cwd, false).await.unwrap();
+        write_models(&format!("http://{new_addr}/v1"), "new-key");
+
+        let gate = RefreshGate::install(&context._provider_refresher);
+        let host = Arc::clone(&context.action_host);
+        let refresh = tokio::spawn(async move {
+            rpi_extensions::RuntimeActionHost::reload_models(&*host, serde_json::json!({})).await
+        });
+        gate.entered().await;
+        let message = || {
+            rpi_agent::AgentMessage::User(rpi_ai::UserMessage::new(
+                rpi_ai::UserContent::Text("hello".into()),
+                0,
+            ))
+        };
+        let (_run_id, admitted) = harness.admit_idle_prompt(message()).await.unwrap();
+        gate.release();
+
+        let (run, refreshed) = tokio::join!(admitted, refresh);
+        assert!(
+            matches!(
+                run.unwrap().outcome,
+                rpi_harness::agent_harness::HarnessRunOutcome::Completed { .. }
+            ),
+            "the admitted run must finish against one consistent generation"
+        );
+        assert_eq!(refreshed.unwrap().unwrap()["models"], 1);
+        {
+            let recorded = recorded.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            let (generation, authorization, body) = &recorded[0];
+            assert_eq!(*generation == "old", authorization == "Bearer old-key");
+            assert_eq!(*generation == "new", authorization == "Bearer new-key");
+            assert_eq!(body["model"], "first");
+        }
+
+        let lane = harness.lane("main");
+        let run = lane.prompt_text("after refresh", vec![]).await.unwrap();
+        assert!(matches!(
+            run.outcome,
+            rpi_harness::agent_harness::HarnessRunOutcome::Completed { .. }
+        ));
+        {
+            let recorded = recorded.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            let (generation, authorization, _) = &recorded[1];
+            assert_eq!(*generation, "new");
+            assert_eq!(authorization, "Bearer new-key");
+        }
+        old_server.abort();
+        new_server.abort();
+    }
+
     #[test]
     fn reload_settings_preflight_respects_trust() {
         struct RestoreConfigDir(Option<std::ffi::OsString>);
@@ -6293,6 +6980,230 @@ mod tests {
                 .any(|line| line.contains("skipped plugin") && line.contains(&filename)),
             "{:?}",
             outcome.details
+        );
+    }
+
+    #[test]
+    fn reload_scopes_cli_overrides_to_the_startup_provider_and_api() {
+        let startup = rpi_ai::Model::new(
+            "first",
+            "First",
+            rpi_ai::Api::AnthropicMessages,
+            "demo",
+            "https://first.example",
+        );
+        let mut current = startup.clone();
+        current.id = "demo/second".into();
+        let mut args = Args {
+            api_key: Some("startup-key".into()),
+            base_url: Some("https://override.example".into()),
+            ..Default::default()
+        };
+        target_current_model(&mut args, &startup, &current);
+        assert_eq!(args.model.as_deref(), Some("demo/demo/second"));
+        assert!(args.api_key.is_some() && args.base_url.is_some());
+        current.api = rpi_ai::Api::OpenaiCompletions;
+        target_current_model(&mut args, &startup, &current);
+        assert!(args.api_key.is_none() && args.base_url.is_none());
+    }
+
+    fn write_local_models(home: &crate::config::AgentHome, port: u16, ids: &[&str]) {
+        let models: Vec<_> = ids.iter().map(|id| serde_json::json!({"id":id})).collect();
+        let config = serde_json::json!({"providers":{"local":{
+            "baseUrl":format!("http://127.0.0.1:{port}/v1"),"apiKey":"reload-key","models":models
+        }}});
+        std::fs::write(home.models_path().unwrap(), config.to_string()).unwrap();
+    }
+
+    async fn local_model_session(
+        tmp: &tempfile::TempDir,
+        save_during_startup: bool,
+    ) -> (AgentHarness, ReloadContext) {
+        let agent = tmp.path().join("agent");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let home = crate::config::AgentHome::from_option(Some(agent)).unwrap();
+        let ids = ["first", "local/first"];
+        write_local_models(&home, 9, &ids);
+        let id = if save_during_startup {
+            "local/local/first"
+        } else {
+            "first"
+        };
+        let resolved =
+            crate::provider::resolve(&home, Some("local"), Some(id), None, None, None).unwrap();
+        if save_during_startup {
+            assert_eq!(resolved.model.id, "local/first");
+            write_local_models(&home, 10, &ids);
+        }
+        let args = Args {
+            no_session: true,
+            no_extensions: true,
+            no_context_files: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            ..Default::default()
+        };
+        let (h, _, ctx) = build(&home, &resolved, &args, &cwd, false).await.unwrap();
+        (h, ctx)
+    }
+
+    #[tokio::test]
+    async fn reload_models_keeps_wire_identity_and_shares_the_full_reload_snapshot() {
+        use rpi_extensions::RuntimeActionHost;
+        let tmp = tempfile::tempdir().unwrap();
+        let (harness, ctx) = local_model_session(&tmp, true).await;
+        let refresh = || ctx.action_host.reload_models(serde_json::json!({}));
+        let lane = harness.lane("main");
+        assert!(!reload_extension_resources(&harness, &ctx).await.had_errors);
+        let permit = ctx.plugin_resources.begin_reload().await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), refresh())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        drop(permit);
+        write_local_models(&ctx.home, 11, &["first", "local/first", "third"]);
+        assert_eq!(refresh().await.unwrap()["models"], 3);
+        let current = lane.get_model().await.unwrap();
+        assert_eq!(current.id, "local/first");
+        assert_eq!(current.base_url, "http://127.0.0.1:11/v1");
+        let published = ctx.providers.read().unwrap()[0].clone();
+        assert!(!reload_extension_resources(&harness, &ctx).await.had_errors);
+        assert!(Arc::ptr_eq(&published, &ctx.providers.read().unwrap()[0]));
+        write_local_models(&ctx.home, 12, &["first", "LOCAL/FIRST"]);
+        assert!(refresh().await.is_err());
+        assert_eq!(lane.get_model().await.unwrap(), current);
+        assert!(Arc::ptr_eq(&published, &ctx.providers.read().unwrap()[0]));
+        // Restore exactly the earlier file. The intervening catalog-only
+        // publication must invalidate the earlier full reload fingerprint.
+        write_local_models(&ctx.home, 10, &["first", "local/first"]);
+        assert!(!reload_extension_resources(&harness, &ctx).await.had_errors);
+        assert_eq!(
+            lane.get_model().await.unwrap().base_url,
+            "http://127.0.0.1:10/v1"
+        );
+        assert_eq!(ctx.catalog.read().unwrap().len(), 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reload_refreshes_models_json_without_extension_packages() {
+        use rpi_extensions::RuntimeActionHost;
+        let tmp = tempfile::tempdir().unwrap();
+        let (h, ctx) = local_model_session(&tmp, false).await;
+        let lane = h.lane("main");
+        assert!(!ctx.catalog.read().unwrap().iter().any(|m| m.id == "second"));
+        write_local_models(&ctx.home, 10, &["first", "second"]);
+        let outcome = reload_extension_resources(&h, &ctx).await;
+        assert!(
+            !outcome.had_errors,
+            "{} {:?}",
+            outcome.summary, outcome.details
+        );
+        let current = lane.get_model().await.unwrap();
+        assert_eq!(current.provider, "local");
+        assert_eq!(current.id, "first");
+        assert_eq!(current.base_url, "http://127.0.0.1:10/v1");
+        assert!(ctx
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|m| m.id == "second" && m.base_url == current.base_url));
+        ctx.action_host
+            .set_model(serde_json::json!({"model":"local/second"}))
+            .await
+            .unwrap();
+        assert_eq!(lane.get_model().await.unwrap().id, "second");
+        let published = ctx.providers.read().unwrap()[0].clone();
+        assert!(!reload_extension_resources(&h, &ctx).await.had_errors);
+        assert!(Arc::ptr_eq(&published, &ctx.providers.read().unwrap()[0]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reload_preserves_active_wire_id_and_retries_invalid_model_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (h, ctx) = local_model_session(&tmp, true).await;
+        let path = ctx.home.models_path().unwrap();
+        let lane = h.lane("main");
+        let reload = || reload_extension_resources(&h, &ctx);
+        assert!(!reload().await.had_errors);
+        let current = lane.get_model().await.unwrap();
+        assert_eq!(current.base_url, "http://127.0.0.1:10/v1");
+        assert_eq!(current.id, "local/first");
+        std::fs::write(&path, "{invalid").unwrap();
+        assert!(reload().await.had_errors);
+        assert!(reload().await.had_errors);
+        assert_eq!(lane.get_model().await.unwrap(), current);
+        std::fs::remove_file(&path).unwrap();
+        assert!(reload().await.had_errors);
+        write_local_models(&ctx.home, 11, &["first", "local/local/first"]);
+        assert!(reload().await.had_errors);
+        assert_eq!(lane.get_model().await.unwrap(), current);
+        write_local_models(&ctx.home, 11, &["first", "local/first"]);
+        assert!(!reload().await.had_errors);
+        let changed = lane.get_model().await.unwrap();
+        assert_eq!(changed.id, "local/first");
+        assert_eq!(changed.base_url, "http://127.0.0.1:11/v1");
+        assert!(changed.headers.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rejected_reload_retries_the_models_json_refresh_on_the_next_attempt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (harness, context) = local_model_session(&tmp, false).await;
+        assert!(
+            !reload_extension_resources(&harness, &context)
+                .await
+                .had_errors
+        );
+        write_local_models(&context.home, 10, &["first", "second"]);
+        let controller: Vec<String> = harness
+            .tool_registry_snapshot()
+            .unwrap()
+            .tools
+            .iter()
+            .map(|tool| tool.tool.schema().name.clone())
+            .take(1)
+            .collect();
+        assert!(!controller.is_empty());
+        let rejected = reload_extension_resources_preserving(&harness, &context, &controller).await;
+        assert!(rejected.had_errors);
+        assert!(
+            rejected.summary.contains("already used by the controller"),
+            "{}",
+            rejected.summary
+        );
+        assert!(!context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.id == "second"));
+        assert_eq!(
+            harness.lane("main").get_model().await.unwrap().base_url,
+            "http://127.0.0.1:9/v1"
+        );
+
+        let outcome = reload_extension_resources(&harness, &context).await;
+        assert!(
+            !outcome.had_errors,
+            "{} {:?}",
+            outcome.summary, outcome.details
+        );
+        assert!(context
+            .catalog
+            .read()
+            .unwrap()
+            .iter()
+            .any(|model| model.provider == "local"
+                && model.id == "second"
+                && model.base_url == "http://127.0.0.1:10/v1"));
+        assert_eq!(
+            harness.lane("main").get_model().await.unwrap().base_url,
+            "http://127.0.0.1:10/v1"
         );
     }
 
@@ -6904,6 +7815,29 @@ mod tests {
         assert!(apply(&initial["toolRevision"]).await.is_err());
         apply(&fresh["toolRevision"]).await.unwrap();
         assert!(!harness.tool_registry_snapshot().unwrap().follows_registry);
+    }
+
+    #[test]
+    fn project_only_respects_trust_for_all_automatic_resource_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let home = crate::config::AgentHome::from_option(Some(root.path().join("agent"))).unwrap();
+        let args = Args {
+            project_only: true,
+            extensions_dir: vec![root.path().join("explicit-extensions")],
+            skill: vec![root.path().join("explicit-skills")],
+            prompt_template: vec![root.path().join("explicit-prompts")],
+            ..Default::default()
+        };
+        for (kind, explicit) in [
+            (ResourceRootKind::Extensions, &args.extensions_dir),
+            (ResourceRootKind::Skills, &args.skill),
+            (ResourceRootKind::PromptTemplates, &args.prompt_template),
+        ] {
+            assert_eq!(
+                &resource_root_dirs(&home, &args, root.path(), false, kind),
+                explicit
+            );
+        }
     }
 
     #[tokio::test]

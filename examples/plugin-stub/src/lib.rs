@@ -96,6 +96,31 @@ rpi_plugin_sdk::execute_handler! {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        if std::env::var_os("RPI_PLUGIN_STUB_HINTS").is_some() {
+            use rpi_plugin_sdk::{call_action,RuntimeActionId};
+            use serde_json::{json,Value};
+            let Some((api,_))=*LIVE_FIXTURE.lock().unwrap() else{return std::ptr::null_mut()};
+            let action=|args:Value| call_action!(&api,RuntimeActionId::ToolProgram,&args.to_string());
+            let (rc,body)=action(json!({"op":"list"}));
+            let page:Value=serde_json::from_str(&body).unwrap_or_default();
+            let names=page["tools"].as_array().into_iter().flatten().map(|t|t["name"].clone()).collect::<Vec<_>>();
+            let denied=action(json!({"op":"start","name":"mcp__demo__outside","arguments":{}})).0 != 0;
+            if value == "call" {
+                let (rc,reply)=action(json!({"op":"start","name":"mcp__demo__echo","arguments":{}}));
+                if rc!=0 {return std::ptr::null_mut()}
+                let request:Value=serde_json::from_str(&reply).unwrap_or_default();
+                let mut completed=false;
+                for _ in 0..500 {
+                    let (_,reply)=action(json!({"op":"poll","requestId":request["requestId"]}));
+                    let frame:Value=serde_json::from_str(&reply).unwrap_or_default();
+                    if frame["status"]!="running" {completed=frame["isError"]==false;break;}
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if !completed {return std::ptr::null_mut()}
+            }
+            let text=json!({"rc":rc,"names":names,"pending":page.get("pendingNamespaces").is_some(),"outsideDenied":denied}).to_string();
+            return ECHO_DRIVES.insert(EchoDrive {text,context:None,polls:0});
+        }
         let mut identity = None;
         if let Some(op) = parsed.get("liveFixture").and_then(|v| v.as_str()) {
             if let Some((api, tokens)) = LIVE_FIXTURE.lock().unwrap().as_mut() {
@@ -765,12 +790,29 @@ rpi_plugin_sdk::string_handler! {
                 let Some(index)=sources.iter().rposition(|s|s["role"]=="user") else{return 1;};
                 json!({"action":"replace","value":{"systemPrompt":"temporary system prompt","userText":[{"index":index,"block":0,"text":"temporary user text"}]}})
             }
+            "reaches_tools"=>{
+                if event.as_object().map(|obj|obj.len())!=Some(3) || event["toolName"]!="echo" { return 1; }
+                let words=match event["input"]["text"].as_str(){Some("all")=>json!("all"),Some("call")=>json!(["demo"]),Some("none")=>json!([]),Some(word)=>json!([word]),_=>return 1};
+                if let Some(file)=std::env::var_os("RPI_PLUGIN_STUB_HINTS") { let _=std::fs::write(file, b"called"); }
+                json!({"action":"replace","value":words})
+            }
+            "prepare_loadout"=>{
+                use std::io::Write;
+                let Some(path) = std::env::var_os("RPI_PLUGIN_STUB_LOADOUT") else {return 1;};
+                if std::fs::OpenOptions::new().create(true).append(true).open(path)
+                    .and_then(|mut file| writeln!(file,"{event}")).is_err() {return 1;}
+                if event.get("owner").is_some() || event["toolName"]!="echo"{return 1;}
+                let Some(tools)=event["declared"].as_array() else{return 1;};
+                if !tools.iter().any(|t|t["name"]=="echo"){return 1;}
+                let hidden=if std::env::var_os("RPI_PLUGIN_STUB_BAD_LOADOUT").is_some(){"unregistered"}else{"read"};
+                json!({"action":"replace","value":{"descriptions":{"echo":"runtime echo declaration"},"hiddenDeclarations":[hidden]}})
+            }
             "agent_before_settle"=>{
                 use std::io::Write;
                 let path=std::env::var_os("RPI_PLUGIN_STUB_BOUNDARY_LOG").unwrap();
                 let mut file=std::fs::OpenOptions::new().append(true).create(true).open(path).unwrap();
                 let last=event["context"]["llmMessages"].as_array().unwrap().last().unwrap();
-                writeln!(file,"{}",json!({"runId":event["runId"],"outcome":event["outcome"],"last":last["role"],"contextDrafts":event["contextDrafts"]})).unwrap();
+                writeln!(file,"{}",json!({"runId":event["runId"],"outcome":event["outcome"],"last":last["role"],"contextDrafts":event["contextDrafts"],"limit":event["maxContinuations"],"used":event["continuationsUsed"]})).unwrap();
                 if let Ok(mode)=std::env::var("RPI_PLUGIN_STUB_CONTEXT_DRAFT"){
                     let sources=event["context"]["contextEntries"].as_array().unwrap();
                     let target=&sources[0]["sourceEntry"]["id"];
@@ -853,6 +895,41 @@ rpi_plugin_sdk::string_handler! {
 }
 
 rpi_plugin_sdk::export_plugin!(|api| {
+    if let Some(path) = std::env::var_os("RPI_PLUGIN_STUB_PENDING_LOG") {
+        use rpi_plugin_sdk::{
+            get_pending_namespaces, register_pending_namespace, settle_pending_namespace,
+        };
+        use std::io::Write;
+        let ns =
+            serde_json::json!({"name":"fixture", "aliases":["alias"], "instructions":"private"});
+        let Ok(start) = register_pending_namespace(api, &ns) else {
+            return 1;
+        };
+        let Some(generation) = start["generation"].as_u64() else {
+            return 1;
+        };
+        let Ok(list) = get_pending_namespaces(api) else {
+            return 1;
+        };
+        let Ok(end) =
+            settle_pending_namespace(api, "fixture", generation, "failed", Some("private"))
+        else {
+            return 1;
+        };
+        let Ok(after) = get_pending_namespaces(api) else {
+            return 1;
+        };
+        let trace = serde_json::json!([start, list, end, after]);
+        if std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| writeln!(file, "{trace}"))
+            .is_err()
+        {
+            return 1;
+        }
+    }
     let contract = std::env::var_os("RPI_PLUGIN_STUB_TOOL_CONTRACT").is_some();
     if contract
         && (rpi_plugin_sdk::register_prepare_arguments(api, prepare_echo, std::ptr::null_mut())
@@ -870,6 +947,11 @@ rpi_plugin_sdk::export_plugin!(|api| {
         {
             return 1;
         }
+    }
+    if std::env::var_os("RPI_PLUGIN_STUB_LOADOUT").is_some()
+        && rpi_plugin_sdk::register_prepare_loadout(api, fixture_policy, std::ptr::null_mut()) != 0
+    {
+        return 1;
     }
     if std::env::var_os("RPI_PLUGIN_STUB_BOUNDARY_LOG").is_some()
         && rpi_plugin_sdk::register_agent_before_settle(api, fixture_policy, std::ptr::null_mut())
@@ -910,6 +992,12 @@ rpi_plugin_sdk::export_plugin!(|api| {
             }
         }
     }
+    if std::env::var_os("RPI_PLUGIN_STUB_HINTS").is_some() {
+        *LIVE_FIXTURE.lock().unwrap() = Some((*api, [0; 2]));
+        if rpi_plugin_sdk::register_reaches_tools(api, fixture_policy, std::ptr::null_mut()) != 0 {
+            return 1;
+        }
+    }
     if std::env::var_os("RPI_PLUGIN_STUB_LIVE_FIXTURE").is_some() {
         *LIVE_FIXTURE.lock().unwrap() = Some((*api, [0; 2]));
     }
@@ -947,6 +1035,8 @@ rpi_plugin_sdk::export_plugin!(|api| {
         parameters: StbString::from_string(
             if !contract && std::env::var_os("RPI_PLUGIN_STUB_DORMANT").is_some() {
                 serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-default-active":false}).to_string()
+            } else if std::env::var_os("RPI_PLUGIN_STUB_HINTS").is_some() {
+                serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-execution-mode":"sequential","x-rpi-reaches-tools":["mcp__demo__echo"]}).to_string()
             } else if let Ok(exposure) = std::env::var("RPI_PLUGIN_STUB_STATIC_EXPOSURE") {
                 serde_json::json!({"type":"object","properties":{"text":{"type":"string"}},"x-rpi-execution-mode":"sequential","x-rpi-exposure":exposure,"x-rpi-reaches-tools":["read"],"x-rpi-namespace":{"name":"demo","aliases":["sample"],"description":"Example tools","instructions":"Fixture usage notes"}}).to_string()
             } else if contract {

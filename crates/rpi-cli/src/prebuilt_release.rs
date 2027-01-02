@@ -100,11 +100,7 @@ pub(crate) async fn download_to(
 ) -> Result<(), String> {
     semver::Version::parse(version).map_err(|_| "invalid CLI release version")?;
     let target = host_target()?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(180))
-        .user_agent(format!("rpi/{}", crate::VERSION))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::install_http::client(std::time::Duration::from_secs(180))?;
     let url = format!("{REPOSITORY}/releases/download/v{version}/rpi-release.json");
     println!("downloading prebuilt rpi {version} for {target}");
     let response = client
@@ -112,7 +108,12 @@ pub(crate) async fn download_to(
         .timeout(std::time::Duration::from_secs(15))
         .send()
         .await
-        .map_err(|e| format!("CLI manifest request failed: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "CLI manifest request to github.com failed: {}",
+                crate::install_http::TransferError::Request(e.without_url())
+            )
+        })?;
     let manifest = read_manifest(response, version).await?;
     let path = download_manifest_to(&client, &manifest, version, target, staging, cdn_base).await?;
     crate::updates::validate_downloaded_rpi(&path, staging, version)
@@ -125,7 +126,7 @@ async fn read_manifest(response: reqwest::Response, version: &str) -> Result<Man
     if !response.status().is_success() {
         return Err(format!(
             "CLI manifest request returned {}",
-            response.status()
+            crate::install_http::status_error(&response)
         ));
     }
     serde_json::from_slice(&body_limited(response, MAX_MANIFEST).await?)
@@ -283,6 +284,98 @@ mod tests {
         let archive = writer.finish().unwrap().into_inner();
         let manifest = serde_json::json!({"schema_version":1,"name":"rpi-cli","version":"1.2.3","repository":REPOSITORY,"tag":"v1.2.3","source_commit":"a".repeat(40),"targets":{"x86_64-pc-windows-msvc":{"url":format!("{REPOSITORY}/releases/download/v1.2.3/rpi.zip"),"format":"zip","size":archive.len(),"sha256":hash(&archive),"binary":{"path":"rpi.exe","sha256":hash(&executable)}}}});
         (manifest, archive)
+    }
+
+    #[tokio::test]
+    async fn cli_archive_tries_isolated_mirror_before_verified_cdn() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        // Keep proxy and mirror variables private to this one test process.
+        const CHILD: &str = "RPI_TEST_CLI_MIRROR";
+        if std::env::var_os(CHILD).is_none() {
+            let profile = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "prebuilt_release::tests::cli_archive_tries_isolated_mirror_before_verified_cdn"])
+                .env(CHILD, "1")
+                .env(crate::config::CONFIG_DIR_ENV, profile.path())
+                .env("RPI_GITHUB_DOWNLOAD_PREFIX", "https://mirror.invalid")
+                .env("NO_PROXY", "cdn.invalid")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        std::env::set_var("HTTPS_PROXY", format!("http://{address}"));
+        let staging = tempfile::tempdir().unwrap();
+        let (value, archive) = fixture();
+        let manifest = serde_json::from_value(value).unwrap();
+        std::env::set_var("HTTP_PROXY", format!("http://{address}"));
+        let cdn = reqwest::Url::parse(&format!("http://cdn.invalid:{}", address.port())).unwrap();
+        let client = crate::install_http::client_builder(std::time::Duration::from_secs(5))
+            .unwrap()
+            .resolve("cdn.invalid", address)
+            .build()
+            .unwrap();
+        let serve = async {
+            let mut tried_mirror = false;
+            loop {
+                let (stream, _) = server.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                // A refused CONNECT is a transport failure, so the client may
+                // retry it before advancing to the next archive candidate.
+                let tunnel = line.starts_with("CONNECT mirror.invalid:443 ");
+                if !tunnel {
+                    assert!(tried_mirror);
+                    assert!(
+                        line.starts_with("GET /rpi/releases/v1.2.3/rpi.zip "),
+                        "{line}"
+                    );
+                }
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                if tunnel {
+                    tried_mirror = true;
+                    stream
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                        archive.len()
+                    );
+                    stream
+                        .get_mut()
+                        .write_all(headers.as_bytes())
+                        .await
+                        .unwrap();
+                    stream.get_mut().write_all(&archive).await.unwrap();
+                    break;
+                }
+            }
+        };
+        let download = download_manifest_to(
+            &client,
+            &manifest,
+            "1.2.3",
+            "x86_64-pc-windows-msvc",
+            staging.path(),
+            Some(&cdn),
+        );
+        let ((), result) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            tokio::join!(serve, download)
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(result.unwrap()).unwrap()[86], 2);
     }
 
     #[test]

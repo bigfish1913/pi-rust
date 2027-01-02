@@ -16,7 +16,7 @@ plugin loading.
 cargo install rpi-cli
 ```
 
-Requires Rust 1.88 or newer. Then point it at a provider and start it:
+Requires Rust 1.101 or newer. Then point it at a provider and start it:
 
 ```bash
 export ANTHROPIC_API_KEY=...     # or OPENAI_API_KEY, or ~/.rpi/agent/models.json
@@ -35,12 +35,21 @@ rpi --mode json -p "list the crates"
 Credentials are resolved in priority order:
 
 1. `--api-key` on the command line
-2. `~/.rpi/auth.json`, written by `rpi auth login` (mode `0o600` on Unix)
+2. `~/.rpi/agent/auth.json`, written by `rpi auth login` (mode `0o600` on Unix)
 3. the `apiKey` field of a provider in `~/.rpi/agent/models.json`
-4. provider environment variables: `OPENAI_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
-   `ANTHROPIC_API_KEY`
+4. the provider's designated environment variables
 
-`~/.rpi/` can be relocated with `RPI_CODING_AGENT_DIR`.
+Built-in Anthropic checks `ANTHROPIC_AUTH_TOKEN` before `ANTHROPIC_API_KEY`. Built-in OpenAI uses `OPENAI_API_KEY`. Provider packages declare their own `apiKeyEnv`. Custom providers can reference a variable explicitly in `models.json`. Selecting an OpenAI-compatible protocol alone does not grant access to `OPENAI_API_KEY`. Credential checks do not make a network request.
+
+`RPI_CODING_AGENT_DIR` overrides `~/.rpi/agent/` directly. Use an absolute path.
+
+凭据按 `--api-key`、`~/.rpi/agent/auth.json`、`~/.rpi/agent/models.json` 的 `apiKey`、服务商指定的环境变量依次解析。`rpi auth login` 将凭据写入 `auth.json`，Unix 文件权限为 `0600`。`RPI_CODING_AGENT_DIR` 直接指定替代 `~/.rpi/agent/` 的绝对路径。
+
+内置 Anthropic 优先读取 `ANTHROPIC_AUTH_TOKEN`，其次读取 `ANTHROPIC_API_KEY`。内置 OpenAI 读取 `OPENAI_API_KEY`。扩展包通过 `apiKeyEnv` 声明环境变量。自定义服务可在 `models.json` 中显式引用变量，仅选择 OpenAI 兼容协议不会继承 `OPENAI_API_KEY`。检查凭据时不会发起网络请求。
+
+When `RPI_CODING_AGENT_DIR` is unset and `~/.rpi/agent/` does not exist, normal startup and `rpi auth` migrate legacy `auth.json` and `models.json` files from `~/.rpi/` together with any `.setup_done` marker. Sources must be regular files. On failure the command stops. Check both directories, preserve the originals and correct the problem before retrying. Once published, the new directory remains in place even if cleanup fails. Retries leave existing directories alone.
+
+未设置 `RPI_CODING_AGENT_DIR` 且 `~/.rpi/agent/` 尚不存在时，常规启动和 `rpi auth` 会将 `~/.rpi/` 下旧版的 `auth.json`、`models.json` 和可选的 `.setup_done` 一起迁移。源文件必须是普通文件。迁移失败时命令会停止，请检查两个目录并保留旧文件，修正问题后重试。如果新目录已经发布，清理失败时不会回滚或自动覆盖它。
 
 ## Custom providers and gateways
 
@@ -82,6 +91,9 @@ the first matching model ID for compatibility.
 - Project resources are discovered from `.rpi/` (skills, prompts, themes, and
   `SYSTEM.md`), with `~/.rpi/agent/` as the global layer. When both define the
   same skill or prompt name, the project copy wins.
+- Use `rpi --exclude-skills mail,goal` to remove exact skill names from the
+  session prompt and skill commands after discovery, including on reload. Repeat
+  the flag to add names. Other resources keep their usual discovery rules.
 - Plugins are loaded from project `.rpi/extensions`, global
   `~/.rpi/agent/extensions`, and `--extensions-dir`.
 
@@ -125,7 +137,7 @@ The crate also exposes its internals, so the CLI surface can be embedded:
 
 ```toml
 [dependencies]
-rpi-cli = "0.3"
+rpi-cli = "1.5"
 ```
 
 For building your own agent, depend on
@@ -217,5 +229,10 @@ This crate is part of a Rust port of the MIT-licensed TypeScript `pi` SDK
 (© Mario Zechner).
 
 ### CLI self-update
+
+Interactive frontends can run `rpi updates warnings --json` at startup to
+consume local self-update failures, including while offline. Each warning
+contains a `message` and a retry `command`. `rpi updates check --json` and
+`rpi updates refresh --json` leave these notices available for startup.
 
 `rpi update` downloads the matching GitHub prebuilt CLI using the versioned `rpi-release.json` distribution protocol. It verifies target, archive size, both SHA-256 hashes, and the executable version before using the existing atomic replacement and Windows staging helper. Version discovery uses crates.io. Only `rpi update --build` selects local Cargo compilation; missing manifests and failed checks preserve the installed executable. `--force` reinstalls and `--offline` reports cached information without downloads or builds.

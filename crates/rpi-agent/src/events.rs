@@ -142,9 +142,28 @@ impl AgentEvent {
 ///   Order is preserved because `try_emit` is only ever called from within a
 ///   single tool's `execute`, and `emit` is awaited between tool phases.
 pub trait AgentEmitter: Send + Sync {
+    /// Optional session-local size hint from an earlier gateway rejection.
+    fn request_size_hint(&self, _model: &rpi_ai::Model) -> Option<usize> {
+        None
+    }
+
+    /// Record a size rejection only after a smaller request succeeds.
+    fn remember_request_size(&self, _model: &rpi_ai::Model, _rejected_bytes: usize) {}
+
     /// Render host-generated instructions for this request's visible tools.
     /// Return `None` to keep the context's prompt unchanged.
     fn project_tool_prompt(&self, _tools: &[rpi_ai::types::Tool]) -> Option<String> {
+        None
+    }
+
+    /// Optional request-only projection after prompt generation. Implementations
+    /// receive a private copy of the outgoing declarations, never the transcript.
+    fn project_tool_declarations<'a>(
+        &'a self,
+        _tools: &'a [Arc<dyn crate::AgentTool>],
+        _declarations: &'a mut Vec<rpi_ai::types::Tool>,
+        _hooks: &'a Arc<dyn rpi_ai::ProviderHooks>,
+    ) -> Option<futures::future::BoxFuture<'a, ()>> {
         None
     }
 

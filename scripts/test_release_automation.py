@@ -120,6 +120,16 @@ class ReleaseGateTests(unittest.TestCase):
             automation.main()
             output.assert_called_once_with(release="false")
 
+    def test_release_plz_checks_core_apis_against_the_shared_stable_tag(self):
+        root = Path(__file__).resolve().parent.parent
+        config = tomllib.loads((root / "release-plz.toml").read_text(encoding="utf-8"))
+        for package in config["package"]:
+            with self.subTest(package=package["name"]):
+                effective = config["workspace"] | package
+                self.assertIs(effective.get("git_only"), True)
+                self.assertEqual(effective.get("git_tag_name"), "v{{ version }}")
+                self.assertIs(effective.get("semver_check", True), True)
+
     def test_all_core_crates_share_one_release_group(self):
         root = Path(__file__).resolve().parent.parent
         config = tomllib.loads((root / "release-plz.toml").read_text(encoding="utf-8"))
@@ -132,6 +142,12 @@ class ReleaseGateTests(unittest.TestCase):
                 package = tomllib.loads((root / member / "Cargo.toml").read_text(encoding="utf-8"))["package"]
                 if package.get("publish", True):
                     expected.add(package["name"])
+                    # release-helper validates these pins even when no crate imports them.
+                    if package["name"] != "rpi-cli":
+                        pin = workspace["dependencies"].get(package["name"])
+                        self.assertIsNotNone(pin, f"missing workspace dependency {package['name']}")
+                        self.assertEqual(pin["path"], member)
+                        self.assertEqual(pin["version"], workspace["package"]["version"])
         self.assertEqual({package["name"] for package in packages}, expected)
         self.assertEqual(len(packages), len(expected))
         self.assertTrue(all(p["release"] and p["version_group"] == "rpi" for p in packages))

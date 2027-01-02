@@ -2,8 +2,8 @@
 #[tokio::test(flavor = "current_thread")]
 async fn actual_binary_persists_frozen_instructions_before_provider_and_reopens_exact_inventory() {
     use rpi_cli::host::{
-        client::{ConnectionConfig, HostClient},
-        protocol::{AgentId as WireAgent, AuthToken, Command, HostId, RequestId},
+        client::{ClientError, ConnectionConfig, HostClient},
+        protocol::{AgentId as WireAgent, AuthToken, Command, ErrorCode, HostId, RequestId},
     };
     let mut fixture = Fixture::new();
     let workspace = fixture.root.path().join("workspace");
@@ -118,15 +118,18 @@ async fn actual_binary_persists_frozen_instructions_before_provider_and_reopens_
     );
     tokio::time::timeout(DEADLINE, async {
         loop {
-            let receipt = ipc
+            // A read during native recovery may return Busy. Only poll the
+            // same receipt again, never resubmit the prompt.
+            match ipc
                 .call(Command::Receipt {
                     agent_id,
                     request_id,
                 })
                 .await
-                .unwrap();
-            if receipt["execution"]["finished"] == true {
-                break;
+            {
+                Ok(receipt) if receipt["execution"]["finished"] == true => break,
+                Ok(_) | Err(ClientError::Rejected(ErrorCode::Busy)) => {}
+                Err(error) => panic!("receipt query failed: {error}"),
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

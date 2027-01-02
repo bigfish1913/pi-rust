@@ -11,6 +11,52 @@ from; the matching [GitHub Release](../../releases) carries the same notes.
 
 ## [Unreleased]
 
+## [1.6.1](https://github.com/bigfish1913/pi-rust/compare/v1.6.0...v1.6.1)
+
+### Added / 新增
+
+- The default CLI profile discovers shared skills in `~/.agents/skills` at startup and on `/reload`. Project-local `.agents/skills` directories remain opt-in. ([#893](https://github.com/bigfish1913/pi-rust/pull/893))
+- CLI 默认用户配置在启动和 `/reload` 时自动发现 `~/.agents/skills` 中的共享技能。项目内的 `.agents/skills` 仍需显式配置。
+
+### Fixed / 修复
+
+- `rpi install` and `rpi update` honor environment proxies and the global `httpProxy` setting. Download errors now identify the failing stage and host, with rate-limit hints when available. ([#892](https://github.com/bigfish1913/pi-rust/pull/892))
+- `rpi install` 和 `rpi update` 遵循环境代理及全局 `httpProxy` 设置。下载失败时显示出错阶段和主机，并在可用时提供限流提示。
+- The default system prompt recommends `read`, `edit` and `write` according to which built-in tools are active. Extensions that replace built-ins keep their own guidance. ([#897](https://github.com/bigfish1913/pi-rust/pull/897))
+- 默认系统提示词根据已启用的内置工具给出 `read`、`edit` 和 `write` 使用建议。替换内置工具的扩展保留自己的提示词。
+
+## [1.6.0](https://github.com/bigfish1913/pi-rust/compare/v1.5.0...v1.6.0)
+
+### Rust API migration / Rust API 迁移
+
+**Rust callers may need source changes when upgrading from 1.5.0.** Building from source requires Rust 1.101. The workspace uses Cargo resolver 3. Prebuilt CLI users do not need a Rust toolchain. Native plugins still use ABI 4.
+
+**从 1.5.0 升级时，Rust 调用方可能需要修改源码。** 源码构建需要 Rust 1.101，工作区使用 Cargo resolver 3。使用预编译 CLI 无需安装 Rust。原生插件继续使用 ABI 4。
+
+| Affected API / 涉及接口 | Migration | 迁移方式 |
+| --- | --- | --- |
+| `OpenaiCompletionsCompat`, `OpenaiResponsesCompat`, `AnthropicMessagesCompat`, `BedrockCompat` | Add `..Default::default()` to literals to inherit provider defaults. Use `..` in patterns where unused fields can be ignored. | 构造时用 `..Default::default()` 沿用供应商默认值，解构时用 `..` 忽略未使用的字段。 |
+| `Model`, `ModelDefinition` | Prefer `Model::new` for chat. For existing chat literals set `model_type` to `ModelType::Chat` and `input_limits`, `output`, `rank`, `label`, `prompt_cache` and `sampling_params_by_thinking_level` to `None` if unused. `ModelDefinition` also needs `sampling_params`. | 聊天模型优先使用 `Model::new`。保留字面量时将 `model_type` 设为 `ModelType::Chat`，未使用的新增可选字段填 `None`。`ModelDefinition` 还需填写 `sampling_params`。 |
+| `Args`, `Settings` | Use an empty `exclude_skills` set and `cache_retention: None` for the previous defaults. | `exclude_skills` 用空集合，`cache_retention` 用 `None`，保留原默认行为。 |
+| `ToolRegistrySnapshot`, `SessionContext` | Obtain `revision` from `tool_registry_snapshot()`. Preserve `usage_invalidated` on context edits. Set it to `false` for a fresh context. | 用 `tool_registry_snapshot()` 取得 `revision`。修改上下文时保留 `usage_invalidated` 标记，新建上下文可设为 `false`。 |
+| `ExecutionEvent`, `OpenaiThinkingFormat`, `StreamingProtocolCompat` | Handle `CompactionProgress`, new thinking formats and the `MistralConversations`, `Google` and `SystemOne` protocols. Reject unsupported formats explicitly. | 匹配时处理压缩进度、新思考格式和三种新增协议。对不支持的格式明确返回错误。 |
+| `RuntimeActionId`, SDK host table / SDK 宿主表 | IDs 0–35 are unchanged. Handle or reject new IDs 36–41. In host mocks initialize `update_provider_catalog` and `register_images_provider` to `None` if unavailable. Check `struct_size` and the optional callbacks before use. | 原编号 0–35 保持不变，新增 36–41 需处理或拒绝。模拟宿主中未实现的两个新回调填 `None`，调用前检查 `struct_size` 和回调是否存在。 |
+| `RegistrationInventory`, `RemoteEvent::MessageUpdate` | Set `image_providers` to `Vec::new()` if none are registered. Use `output_tokens: None` when the provider gives no running total. The optional JSON key is `outputTokens`. | 没有图像供应商时把 `image_providers` 设为空向量。未收到累计用量时填 `output_tokens: None`，对应可选 JSON 字段 `outputTokens`。 |
+| `SettleState` | The type no longer implements `UnwindSafe` or `RefUnwindSafe`. Keep mutable settlement state outside closures passed to `catch_unwind`. | 该类型不再实现 `UnwindSafe` 和 `RefUnwindSafe`。避免在传入 `catch_unwind` 的闭包中捕获结算状态。 |
+| `OpenaiThinkingFormat` | Rust numeric casts changed for `Openai` (0 → 4) and `Deepseek` (1 → 3). Use the serialized names `openai` and `deepseek`. Decode previously stored numbers using the original mapping. | `Openai` 和 `Deepseek` 的 Rust 数值分别由 0、1 变为 4、3。旧数据按原映射读取，新数据使用序列化名称 `openai`、`deepseek`。 |
+| `ExtensionPanel`, `PanelHighlight` | Both names remain available as theme-only aliases. Existing named-field literals still work. For RGB use `ComponentPanel` and `ComponentHighlight`. | 这两个名称保留为主题色类型别名，仍可用具名字段构造。需要 RGB 时使用 `ComponentPanel` 和 `ComponentHighlight`。 |
+
+### Added / 新增
+
+- Providers can refresh model catalogs at runtime and register image generation APIs. / 供应商可在运行时刷新模型目录、注册图片生成接口。
+- Extensions can select a model and thinking level together, register pending tool namespaces and report authorized usage. / 扩展可以同时切换模型与思考级别、登记待就绪工具命名空间并上报已授权的用量。
+- RPC clients can display compaction progress, streamed token samples and RGB panel highlights. Use `--exclude-skills` to omit selected skills. / RPC 客户端可显示压缩进度、流式用量采样和面板 RGB 高亮。可排除指定技能。
+
+### Fixed / 修复
+
+- Recover from oversized requests and malformed tool arguments. Replay reasoning only for the original provider, API and model. Keep Anthropic error tool results text-only. / 改进超大请求和工具参数异常时的恢复，仅向原供应商、接口和模型回放推理内容，保持 Anthropic 工具错误结果为纯文本。
+- Protect credentials during configuration migration and repair missing runtime assets on same-version installs. / 在配置迁移时保护凭据，同版本重装时补齐缺失的运行资源。
+
 ## [1.5.0](https://github.com/bigfish1913/pi-rust/compare/v1.4.0...v1.5.0)
 
 ### Rust API migration

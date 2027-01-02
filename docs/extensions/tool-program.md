@@ -70,6 +70,11 @@ descriptor and branch authority. Summaries/phases never hydrate archival bodies.
 Cursors bind destination session, lane, selected ancestor leaf, direction and
 child/body source. Readers validate real assistant tool-call-only slots, bounded
 parent ancestry, native Never checkpoints, phase shapes and descriptor commits.
+Every scanned phase needs a valid native entry ID because an unrelated child can
+supply the next scan cursor. When that cursor belongs to the selected child, its
+index also bounds the first matching phase on the next page in either direction.
+The encoded byte budget includes array separators and the current cursor, with
+a final check against the serialized page.
 Native forks do not copy operation records: copied entries therefore explicitly
 carry **`originVerification: forkCopy`**, preserving historical origin IDs without
 claiming a destination execution checkpoint. Normal origins use `nativeCheckpoint`.
@@ -232,7 +237,9 @@ or Web presentation is installed. The six Code Mode caps and SDK ABI stay unchan
 Borrowed canonical JSON is serialized into decoded **32 KiB chunks**, at most
 **32 MiB / 1,024 chunks**. The synchronous encoder stages bounded chunk buffers;
 it does not build an intermediate payload Value or contiguous full-body String.
-All quota/encoding preflight occurs before any append. Primary custom chunk
+Before the first append, the writer checks the quota, the commit and an upper
+bound for every chunk envelope. It combines the widest chunk index and longest
+base64 payload, including padding, so each payload is encoded once. Primary custom chunk
 entries ACK sequentially; the commit descriptor is appended **last**, with native
 IDs, byte counts and SHA-256. Entry envelopes are at most **64 KiB**. Conditional
 append conflicts/uncertain ACKs fail closed without retry or execution replay;
@@ -240,7 +247,9 @@ orphan chunks are not repaired or advertised as complete. Existing native
 append durability applies, not a new fsync/power-loss guarantee.
 
 Reads pin current native session/lane ownership and exact branch ancestry.
-Cursors bind session/lane/leaf/descriptor/index. Pages cap decoded data at
+Cursors bind session/lane/leaf/descriptor/index. The reader checks cursor ownership
+before loading a historical tip. Native stores filter descriptor and chunk types
+in the metadata index before reading the selected payload. Pages cap decoded data at
 **64 KiB**, count at **8**, and encoded responses at **128 KiB**, with no oversized
 first-entry exception. Per-chunk checksums are verified; consumers must stream
 all pages to verify the descriptor's aggregate hash. No blanket complete/available

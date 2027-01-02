@@ -11,19 +11,18 @@
 use std::collections::BTreeSet;
 
 use rpi_agent::message::AgentMessage;
-use rpi_ai::types::{Content, Context, Message, StopReason, Usage, UserContent, UserMessage};
+use rpi_ai::types::{Content, StopReason, Usage};
 use rpi_ai::ThinkingLevel;
 use serde::{Deserialize, Serialize};
 
 use crate::compaction::compaction::{
-    complete_simple_with_retries, now_ms, CompactionLlmOptions, SUMMARIZATION_SYSTEM_PROMPT,
+    complete_simple_with_retries, summary_context, CompactionLlmOptions,
 };
 use crate::compaction::tokens::{
     compute_file_lists, create_file_ops, estimate_tokens, extract_file_ops_from_message,
-    format_file_operations, serialize_conversation, FileOperations,
+    format_file_operations, FileOperations,
 };
 use crate::error::SessionResult;
-use crate::messages::convert_to_llm;
 use crate::messages::{create_branch_summary_message, create_compaction_summary_message};
 use crate::session::types::{BranchBounds, Entry, EntryOrder, EntryQuery, SessionTree};
 
@@ -310,29 +309,20 @@ pub async fn generate_branch_summary(
         });
     }
 
-    let llm_messages = convert_to_llm(prep.messages.clone());
-    let conversation_text = serialize_conversation(&llm_messages);
-
-    let instructions: String = match (
-        &options.llm.custom_instructions,
+    let (instructions, focus) = match (
+        options.llm.custom_instructions.as_deref(),
         options.replace_instructions,
     ) {
-        (Some(ci), true) => ci.clone(),
-        (Some(ci), false) => format!("{BRANCH_SUMMARY_PROMPT}\n\nAdditional focus: {ci}"),
-        (None, _) => BRANCH_SUMMARY_PROMPT.to_string(),
+        (Some(custom), true) => (custom, None),
+        (custom, _) => (BRANCH_SUMMARY_PROMPT, custom),
     };
-    let prompt_text =
-        format!("<conversation>\n{conversation_text}\n</conversation>\n\n{instructions}");
-
-    let summarization_messages = vec![Message::User(UserMessage::new(
-        UserContent::Blocks(vec![Content::text(prompt_text)]),
-        now_ms(),
-    ))];
-    let context = Context {
-        system_prompt: Some(SUMMARIZATION_SYSTEM_PROMPT.to_string()),
-        messages: summarization_messages,
-        tools: Vec::new(),
-    };
+    let context = summary_context(
+        &prep.messages,
+        None,
+        instructions,
+        focus,
+        options.llm.model.request_byte_limit(),
+    )?;
 
     let mut req_opts = rpi_ai::SimpleStreamOptions::default();
     req_opts.api_key = options.llm.api_key.clone();
@@ -404,6 +394,7 @@ impl GenerateBranchSummaryOptions {
 mod tests {
     use super::*;
     use crate::session::types::EntryBase;
+    use rpi_ai::types::{UserContent, UserMessage};
 
     fn user_msg(text: &str, seq: u64) -> Entry {
         Entry::Message(crate::session::types::MessageEntry {

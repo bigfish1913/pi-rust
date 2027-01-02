@@ -30,7 +30,8 @@ No callback can synthesize a successful tool search, select a different tool,
 or skip approval by returning `handled`. Recorded provider tool calls do not
 execute again. Direct RPC calls and nested tool programs use the same checks.
 
-The chain has a ten-second deadline, a 4 MiB serialized input limit per step,
+The ten-second chain deadline includes waiting for one of 32 process-wide worker slots.
+Queued callbacks can be cancelled. The chain has a 4 MiB serialized input limit per step,
 and a 256 KiB output limit. Failed, invalid, unsupported, stale and timed-out
 responses fail closed. Cancellation stops waiting and prevents further steps.
 In-process native code can keep running after cancellation. The host keeps its
@@ -267,8 +268,8 @@ Controller catalogs report the declared `reachesTools` separately from model
 parameters. The declaration does not restrict other top-level model calls or
 sandbox native code. Older hosts may ignore it.
 
-This static restriction is separate from Pi's input-dependent discovery hints.
-It does not wait for pending namespaces or trigger new registrations.
+Static restrictions alone do not wait for pending registrations. The host
+requires a separate grant for input-dependent discovery.
 
 ### Scheduling and prompt metadata
 
@@ -304,6 +305,129 @@ let the user review the updated list before trying again. Native `GetActiveTools
 with `includeMetadata` and `SetActiveTools` support the same revision. Older
 clients may omit it and keep the previous name-based behavior. The revision is
 not an authorization grant.
+
+### Waiting for a live namespace
+
+A plugin with live tool registration can announce an asynchronous discovery
+attempt. Call these optional SDK helpers from the owning registration handle.
+
+| Action | Helper | Result |
+| --- | --- | --- |
+| 36 | `register_pending_namespace(api, &namespace)` | A fresh `generation` and `connecting` status |
+| 37 | `settle_pending_namespace(api, name, generation, status, None)` | One `ready` or `failed` settlement for that attempt |
+| 38 | `get_pending_namespaces(api)` | Connecting entries owned by this registration |
+
+Keep the generation with the attempt. Publish the tools through the existing
+live registration API with matching namespace metadata and names of the form
+`<namespace>__<tool>`, then settle as `ready`. Settle as `failed` on an error.
+The host rejects duplicate, stale and foreign settlements and discards diagnostics.
+The C ABI layout is unchanged. Older hosts return status 2 for unknown actions.
+Rust callers matching `RuntimeActionId` exhaustively must handle the three new variants.
+
+A recognized top-level CodeMode tool following the live registry can see
+`pendingNamespaces` in its ToolProgram `list` response for namespaces missing
+when the invocation started. Listings omit instructions, owner IDs and tokens.
+Explicit selections, sealed or reviewed resources, child runs, nested programs
+and CodeMode registrations with a restricted tool list keep a fixed catalog.
+
+```json
+{"op":"wait_namespace","name":"mcp__demo","generation":1,"timeoutMs":2000}
+```
+
+Use the canonical name and generation from the listing. The timeout is 1–5000 ms
+and defaults to 2000 ms. All waits on the invocation share a five-second deadline
+starting at the first wait. The response status is `ready`, `failed`, `retired`
+or `timeout`. Cancellation stops the wait. A reconnect requires a new invocation.
+
+After `ready`, refresh `list` and use `describe_namespace` for an unambiguous
+name or alias. Waiting starts no tool. Only active, default-enabled direct or
+CodeMode tools with matching owner and publication tokens may join the current
+invocation. Existing names keep their original bindings. Normal validation,
+approval, execution checkpoints, image handling and cancellation still apply.
+
+### Input-dependent discovery for native tools
+
+A plugin can register one `register_reaches_tools` callback to identify
+connections needed by its own top-level tools. The user must grant each tool
+separately in `plugin-discovery.json` in the user agent directory. Use at most
+32 unique pairs of an absolute library path and an exact tool name.
+
+```json
+[{"plugin":"/absolute/path/to/runner.so","tool":"runner"}]
+```
+
+The tool must declare its static reachability and follow the live registry.
+Explicit selections and nested programs keep their initial catalogs. CodeMode
+continues to use `wait_namespace` separately. Removing a grant and reloading
+revokes the callback for subsequent invocations.
+
+After approval and the execution checkpoint, the callback receives `kind`
+(`reaches_tools`), `toolName` and the prepared `input`. It receives no pending
+list, registration IDs or wait handle. Return `{}` to skip waiting or return a
+replacement such as the following.
+
+```json
+{"action":"replace","value":["demo","mcp__docs__lookup"]}
+```
+
+Use exact namespace names, aliases or canonical names such as
+`mcp__demo__echo`. An array can contain up to 256 nonempty strings of at most
+200 UTF-8 bytes each. `[]` skips waiting. The string `"all"` selects every
+eligible connection. Invalid responses fail the tool call. The host captures
+connecting generations before calling the plugin. Matching connections share a
+five-second deadline. A failed, retired or timed-out connection adds nothing.
+
+Only active, default-enabled direct tools within the original reachability
+scope can join the current invocation. A hint starts no tool. Child execution
+still checks session binding, current registrations, selection and approval.
+
+### Projecting declarations for one model request
+
+`register_prepare_loadout` lets a declared tool propose a description or
+omit declarations from an outgoing model request. In the standalone CLI,
+grant the exact library and tool in the user agent directory's
+`plugin-loadout.json`.
+
+```json
+[{"plugin":"/opt/rpi/plugins/libreview.so","tool":"review"}]
+```
+
+Use up to 32 unique pairs of canonical absolute paths and tool names.
+The policy is independent of `plugin-discovery.json`. Remove a grant and
+reload resources to revoke it. Shared Host sessions, sealed resources and
+independent child runs do not activate these projections.
+
+Only grant trusted libraries. The callback can inspect schemas and metadata
+for the registered catalog, including inactive and hidden tools. It can also
+change the presentation of other declared tools. It receives `kind`, `toolName`
+and three ordered lists with the original descriptions.
+
+* `declared` contains the tools declared for this request before projection.
+* `callable` contains eligible children of the granted tool within the run's
+  current exposure and reachability restrictions. Normal approval still applies.
+* `registered` contains the session's current registrations. Entries include
+  exposure, namespace summaries and prompt guidelines. Namespace instructions,
+  registration handles and conversation messages are omitted.
+
+A recognized CodeMode entry following the registry without a restricted name
+list can also receive `pendingNamespaces` for connecting groups. Return `{}`
+for no changes or a replacement such as the following.
+
+```json
+{"action":"replace","value":{"descriptions":{"review":"Check the current changes."},"hiddenDeclarations":["read"]}}
+```
+
+Descriptions must be nonblank and at most 8192 UTF-8 bytes. Unknown targets,
+unknown fields and invalid descriptions discard the entire handler response.
+Later descriptions take precedence and hidden names accumulate. The host
+ignores stale responses after cancellation, session switch or registry change.
+
+The native hook runs per model request after system prompt generation. A hidden
+tool can still appear in the system prompt and remains callable under its
+existing permissions. To disable a tool, change the selection or access policy.
+The projection leaves schemas, history and the active registry unchanged.
+`scripts/native-loadout-smoke.py` checks the actual model request and calls an
+omitted tool through the Session Tools API.
 
 ## Declarative tool presentation
 
@@ -501,9 +625,9 @@ for a nested call through a local CodeMode library.
 `register_agent_before_settle` registers an optional `agent_before_settle`
 callback using the existing execution hook ABI. This grant exposes the
 projected conversation and pending messages to the library. It also permits
-appending custom data, adding text to model context and requesting one extra
-continuation per run. That continuation can incur model charges and run tools
-under the normal permission and budget checks.
+appending custom data, adding text to model context and requesting one
+continuation per run by default. Each continuation can incur model charges
+and run tools under the normal permission and budget checks.
 
 Only grant trusted libraries. In the standalone CLI, put up to 32 unique
 canonical absolute library paths in `plugin-before-settle.json` in the user
@@ -532,9 +656,35 @@ or plugin replacement during the callback invalidates pending drafts.
 
 Only a normally completed assistant turn with runnable new user context may
 continue. A stop request, cancellation, exhausted turn budget, suspended run
-or terminating tool batch prevents continuation. The extra turn can settle
-again, but cannot request a second continuation. The local CLI contract test is
-`scripts/native-before-settle-smoke.py`.
+or terminating tool batch prevents continuation. The local CLI contract test
+is `scripts/native-before-settle-smoke.py`.
+
+### Allowing more than one continuation
+
+To authorize a library for additional continuations, also list its canonical
+absolute path in `plugin-continuations.json` in the user agent directory.
+
+```json
+[{"plugin":"/opt/rpi/plugins/libreview.so","maxContinuations":3}]
+```
+
+This example allows up to three continuations after the original turn. The
+number is a positive 32-bit unsigned integer. The policy accepts up to 32
+unique paths. A malformed file or duplicate path discards the extra policy.
+Removing the file and reloading resources restores the one-continuation limit.
+This file alone cannot enable a callback or grant context editing.
+
+`continuationsUsed` counts accepted continuations across all handlers in the
+current run. `maxContinuations` is the current registration's ceiling. Limits
+do not add together. A new run starts at zero. `context.canContinue` reflects
+both the staged context and the current handler's remaining allowance.
+An exhausted handler can still submit drafts for storage. It cannot request
+another turn or replace a pending continuation's drafts while keeping that
+request active. It can cancel an unprotected request with `"continue":false`.
+
+Use a small limit for trusted libraries. A continuation can itself involve
+multiple model requests and tool calls. `RPI_MAX_TURNS_PER_RUN` applies to the
+whole run, including its continuations.
 
 ### Editing projected context and proposing summaries
 

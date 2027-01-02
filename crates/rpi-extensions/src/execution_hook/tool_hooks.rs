@@ -6,8 +6,12 @@ use serde_json::{json, Value};
 use std::{collections::HashSet, path::PathBuf};
 use tokio_util::sync::CancellationToken;
 
+mod discovery;
+pub(crate) use discovery::ToolRoutes;
+pub use discovery::{LoadoutGrant, ToolDiscoveryGrant};
 mod boundary;
 pub(crate) use boundary::BoundaryGrants;
+pub use boundary::{ContinuationGrant, ContinuationPolicy};
 
 #[derive(Clone)]
 pub(crate) struct ToolHook {
@@ -237,8 +241,19 @@ fn valid_usage(value: &Value) -> bool {
         .all(|c| c.is_finite() && c >= 0.0)
 }
 
+fn routes<'a>(snapshot: &'a RegistrySnapshot, kind: &str) -> Option<&'a ToolRoutes> {
+    match kind {
+        "reaches_tools" => snapshot.discovery_grants.get(),
+        "prepare_loadout" => snapshot.loadout_grants.get(),
+        _ => None,
+    }
+}
+
 pub(super) fn matches(snapshot: &RegistrySnapshot, kind: &str, event: &Value) -> bool {
     match kind {
+        "reaches_tools" | "prepare_loadout" => {
+            routes(snapshot, kind).is_some_and(|g| g.handler(event).is_some())
+        }
         "prepare_arguments" => snapshot
             .tool_hooks
             .iter()
@@ -263,6 +278,9 @@ pub(super) fn matches(snapshot: &RegistrySnapshot, kind: &str, event: &Value) ->
 }
 
 pub(super) fn binding(snapshot: &RegistrySnapshot, kind: &str) -> Option<(String, u64)> {
+    if let Some(routes) = routes(snapshot, kind) {
+        return routes.binding();
+    }
     if let Some(grants) = snapshot.message_edit_grants(kind) {
         return grants.context.event_session();
     }
@@ -280,6 +298,11 @@ pub(super) fn apply(
     mut event: Value,
     binding: Option<(String, u64)>,
 ) -> Result<Option<Value>, String> {
+    if matches!(kind, "reaches_tools" | "prepare_loadout") {
+        return routes(snapshot, kind)
+            .ok_or("tool route unavailable")?
+            .apply(snapshot, cancel, kind, event, binding);
+    }
     if matches!(kind, "message_end_input" | "message_end_edit") {
         let grants = snapshot
             .message_edit_grants(kind)

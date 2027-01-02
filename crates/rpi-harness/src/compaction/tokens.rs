@@ -190,7 +190,7 @@ pub fn serialize_conversation(messages: &[Message]) -> String {
                 if rpi_agent::is_transient_tool_result(t) {
                     continue;
                 }
-                let content = Content::text_only(&t.content, "");
+                let content = summary_block_text(&t.content);
                 if !content.is_empty() {
                     parts.push(format!(
                         "[Tool result]: {}",
@@ -203,10 +203,25 @@ pub fn serialize_conversation(messages: &[Message]) -> String {
     parts.join("\n\n")
 }
 
+// Image-only history can itself trigger byte compaction. Keep a textual
+// record of the attachment without putting its base64 in the summary prompt.
+fn summary_block_text(blocks: &[Content]) -> String {
+    let text = Content::text_only(blocks, "");
+    if text.is_empty()
+        && blocks
+            .iter()
+            .any(|block| matches!(block, Content::Image(_)))
+    {
+        "[Image omitted from summary input]".into()
+    } else {
+        text
+    }
+}
+
 fn user_content_text(content: &rpi_ai::types::UserContent) -> String {
     match content {
         rpi_ai::types::UserContent::Text(s) => s.clone(),
-        rpi_ai::types::UserContent::Blocks(blocks) => Content::text_only(blocks, ""),
+        rpi_ai::types::UserContent::Blocks(blocks) => summary_block_text(blocks),
     }
 }
 

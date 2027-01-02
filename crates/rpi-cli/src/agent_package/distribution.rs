@@ -148,9 +148,7 @@ fn parse_release_request<'a>(args: &[&'a str], usage: &str) -> Result<ReleaseReq
 }
 
 fn release_client() -> Result<Client, String> {
-    Client::builder()
-        .timeout(RELEASE_TIMEOUT)
-        .user_agent(concat!("rpi/", env!("CARGO_PKG_VERSION")))
+    install_http::client_builder(RELEASE_TIMEOUT)?
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 || check_url(attempt.url()).is_err() {
                 attempt.error("invalid package download redirect")
@@ -227,7 +225,8 @@ async fn stage(request: ReleaseRequest<'_>) -> Result<StagedRelease, String> {
                 Some(version) => version,
                 None => {
                     let refs = repository_tags(&client, "https://api.github.com", name, REPOSITORY)
-                        .await?;
+                        .await
+                        .map_err(|error| format!("{error}. If known, specify --version"))?;
                     best_tag_version(&refs, name)
                         .ok_or_else(|| format!("no stable release tag found for {name}"))?
                 }
@@ -250,9 +249,13 @@ async fn read_release(
     }
     let response = install_http::send(|| client.get(url.clone()))
         .await
-        .map_err(|error| format!("Agent package manifest at {url}: {error}"))?
-        .error_for_status()
-        .map_err(|error| format!("Agent package manifest at {url}: {}", error.without_url()))?;
+        .map_err(|error| format!("Agent package manifest at {url}: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Agent package manifest at {url}: {}",
+            install_http::status_error(&response)
+        ));
+    }
     let archive_base = archive_base(&url, response.url()).clone();
     let manifest = body_limited(response, 64 * 1024).await?;
     let release: Release = serde_json::from_slice(&manifest).map_err(|e| e.to_string())?;
@@ -366,9 +369,19 @@ async fn fetch_archive(
             RELEASE_TIMEOUT,
         )
     };
+    let archive_error = |error: TransferError| {
+        let hint = if release_asset.host_str() == Some("github.com") {
+            ". For GitHub archives, try RPI_GITHUB_DOWNLOAD_PREFIX"
+        } else {
+            ""
+        };
+        format!("Agent package archive: {error}{hint}")
+    };
     let first = match download(asset.clone()).await {
         Ok(bytes) => verify_archive(bytes, archive),
-        Err(error @ (TransferError::Body(_) | TransferError::SizeLimit)) => Err(error.to_string()),
+        Err(error @ (TransferError::Body(_) | TransferError::SizeLimit)) => {
+            Err(archive_error(error))
+        }
         Err(
             error @ TransferError::Status(
                 StatusCode::BAD_REQUEST
@@ -376,9 +389,10 @@ async fn fetch_archive(
                 | StatusCode::FORBIDDEN
                 | StatusCode::NOT_FOUND
                 | StatusCode::GONE,
+                _,
             ),
-        ) => Err(error.to_string()),
-        Err(error) => return Err(error.to_string()),
+        ) => Err(archive_error(error)),
+        Err(error) => return Err(archive_error(error)),
     };
     match first {
         Err(error) if asset != release_asset => {

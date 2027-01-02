@@ -15,19 +15,19 @@ deterministic in-process `faux` provider.
 ```toml
 [dependencies]
 # Types + the faux provider only. No HTTP stack, no network at build time.
-rpi-ai = "0.3"
+rpi-ai = "1.5"
 ```
 
 ```toml
 [dependencies]
 # Adds the real HTTP providers (Anthropic Messages, OpenAI-compatible Chat
 # Completions / Responses, and OpenAI-compatible gateways).
-rpi-ai = { version = "0.3", features = ["providers"] }
+rpi-ai = { version = "1.5", features = ["providers"] }
 ```
 
 | Feature | Default | What it enables |
 | ------- | ------- | --------------- |
-| `providers` | off | HTTP providers, `reqwest` + `eventsource-stream`, `images`, `http` |
+| `providers` | off | HTTP providers, `reqwest` + SSE decoding, `images`, `http` |
 | `smoke` | off | `providers` plus a live network smoke test, gated at runtime on `ANTHROPIC_API_KEY` |
 
 Core builds stay network-free on purpose: a test double is not a special case,
@@ -100,6 +100,10 @@ with `create_assistant_message_event_stream_with_limits(count, bytes, &signal)`.
 An enqueue cancelled while waiting does not commit its snapshot to the aborted
 result. Metadata-only frames can use `producer.commit_metadata(&message)`;
 this preserves the last queued content.
+
+Chat Completions combines adjacent tool argument fragments for the same wire index. A preview is emitted at 256 bytes, on the next fragment after 40 ms, or at a channel or terminal boundary. Consumers should concatenate deltas by content index. Final validation uses the original argument bytes.
+
+Chat Completions 合并同一工具索引的相邻参数片段。累积到 256 字节、距上次刷新 40 毫秒后收到新片段、切换通道或结束流时会发送预览。消费端按内容索引拼接增量，最终校验使用原始参数。
 
 ## Testing without a network
 

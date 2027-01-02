@@ -22,7 +22,7 @@ name = "my-rpi-extension"
 crate-type = ["cdylib"]
 
 [dependencies]
-rpi-plugin-sdk = "0.3"
+rpi-plugin-sdk = "1.5"
 serde_json = "1"
 ```
 
@@ -330,11 +330,21 @@ Register once, then send content updates without repeating the layout:
 ```
 
 Registration is idempotent and preserves existing content, visibility and layout.
-`update` accepts `text` and optional `title`; layout fields are rejected. `configure`
+`update` accepts `text`, `title` and `highlights`. Layout fields are rejected. `configure`
 changes layout while preserving text and visibility. Hidden components retain state.
 Updating an unregistered ID returns an error. Plugin unload removes its components.
 Use `RuntimeActionId::SetStatus` with `key` and `value` for legacy footer statuses;
 the old `panel` payload has been removed.
+
+A highlight matches literal text. Set `color` to `warning`, `error`, or a six-digit
+RGB value such as `#16A34A`. The host normalizes RGB to lowercase on the RPC
+wire. Theme-only readers keep the original text and skip RGB styling. Text
+updates without `highlights` clear earlier styles. The host rejects the entire
+update on an invalid color or a control character in a highlight pattern.
+
+```json
+{"op":"update","id":"monitor","text":"Quota 80%","highlights":[{"text":"80%","color":"#16a34a"}]}
+```
 
 `editor.above` and `editor.below` render immediately above and below the prompt
 editor in both regular and fullscreen modes. `footer.after` renders after the
