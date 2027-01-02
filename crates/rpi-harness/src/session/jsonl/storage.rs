@@ -2038,56 +2038,6 @@ impl JsonlSessionStorage {
             .map_err(|_| ())
     }
 
-    /// Append a frame-only batch without cloning the complete session state.
-    /// Frame records do not change lanes or open-operation state, so their
-    /// sequence and id validation can use a small local batch index.
-    async fn append_frame_record_batch(
-        &self,
-        records: Vec<LaneRecord>,
-    ) -> SessionResult<Vec<LaneRecord>> {
-        let state = self.state.lock().await;
-        let mut next_seq = state.next_sequence();
-        let mut ids = HashSet::with_capacity(records.len());
-        let mut mutations = Vec::with_capacity(records.len());
-        let mut encoded_lines = Vec::with_capacity(records.len() * 256);
-
-        for record in records {
-            let lane = record.lane().to_string();
-            state.require_lane(&lane)?;
-            if !ids.insert(record.id().to_string()) {
-                return Err(SessionError::storage(format!(
-                    "Record id already used in batch: {}",
-                    record.id()
-                )));
-            }
-            state.validate_unused_id(record.id())?;
-            let timestamp = self.clock.now_ms();
-            let stamped = stamp_record(record, next_seq, lane, timestamp);
-            next_seq += 1;
-            let mutation = SessionMutation::Record { record: stamped };
-            mutations.push(mutation);
-        }
-        drop(state);
-
-        for mutation in &mutations {
-            encode_mutation_into(mutation, &mut encoded_lines);
-        }
-        self.append_encoded_bytes(encoded_lines).await?;
-        let mut state = self.state.lock().await;
-        let mut stamped_records = Vec::with_capacity(mutations.len());
-        for mutation in mutations {
-            match state.apply_mutation(mutation)? {
-                ApplyOutcome::Record(stamped) => stamped_records.push(stamped),
-                _ => {
-                    return Err(SessionError::storage(
-                        "append_frame_record_batch did not persist a record",
-                    ));
-                }
-            }
-        }
-        Ok(stamped_records)
-    }
-
     /// Append one non-frame record without cloning the complete session state.
     ///
     /// Record validation is completed while the session tail is held. The
@@ -2123,9 +2073,9 @@ impl JsonlSessionStorage {
         }
     }
 
-    /// Append a batch of lane records atomically from the reducer's point of
-    /// view. The candidate state is advanced before the file write, but the
-    /// live state is replaced only after the whole encoded batch is visible.
+    /// Preflight under the writer tail. Records cannot create lanes, so the
+    /// only batch-local state needed is new IDs and open operations. Apply to
+    /// the live reducer once, after the complete write has succeeded.
     async fn append_record_batch_owned(
         &self,
         records: Vec<LaneRecord>,
@@ -2133,43 +2083,84 @@ impl JsonlSessionStorage {
         if records.is_empty() {
             return Ok(Vec::new());
         }
-        if records
-            .iter()
-            .all(|record| matches!(record, LaneRecord::AssistantFrame(_)))
-        {
-            return self.append_frame_record_batch(records).await;
-        }
-        if records.len() == 1 {
+        if records.len() == 1 && !matches!(records[0], LaneRecord::AssistantFrame(_)) {
             return Ok(vec![
                 self.append_single_record(records.into_iter().next().expect("non-empty records"))
                     .await?,
             ]);
         }
+        let frames_only = records
+            .iter()
+            .all(|r| matches!(r, LaneRecord::AssistantFrame(_)));
+        let mut open_by_lane = HashMap::<String, Vec<String>>::new();
         let state = self.state.lock().await;
-        let mut candidate = state.clone();
+        let mut next_seq = state.next_sequence();
+        let mut ids = HashSet::with_capacity(records.len());
         let mut mutations = Vec::with_capacity(records.len());
         let mut encoded_lines = Vec::with_capacity(records.len() * 256);
-        let mut stamped_records = Vec::with_capacity(records.len());
 
         for record in records {
             let lane = record.lane().to_string();
-            candidate.require_lane(&lane)?;
-            candidate.validate_unused_id(record.id())?;
-            if matches!(record, LaneRecord::OperationStarted(_)) {
-                if let Some(current) = candidate.find_open_operations(&lane, Some(1))?.first() {
-                    return Err(SessionError::storage(format!(
-                        "Lane {} already has an open operation {}",
-                        lane, current.base.id
-                    )));
+            state.require_lane(&lane)?;
+            if !ids.insert(record.id().to_string()) {
+                return Err(if frames_only {
+                    SessionError::storage(format!(
+                        "Record id already used in batch: {}",
+                        record.id()
+                    ))
+                } else {
+                    SessionError::already_exists(format!(
+                        "Session id already exists: {}",
+                        record.id()
+                    ))
+                });
+            }
+            state.validate_unused_id(record.id())?;
+            if matches!(
+                record,
+                LaneRecord::OperationStarted(_) | LaneRecord::OperationFinished(_)
+            ) {
+                // A finish can precede the first start for this lane. Seed it
+                // from the reducer on either event and preserve newest-first order.
+                let open = match open_by_lane.entry(lane.clone()) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+                        state
+                            .find_open_operations(&lane, None)?
+                            .into_iter()
+                            .map(|op| op.base.id)
+                            .collect(),
+                    ),
+                };
+                match &record {
+                    LaneRecord::OperationStarted(start) => {
+                        if let Some(current) = open.first() {
+                            return Err(SessionError::storage(format!(
+                                "Lane {lane} already has an open operation {current}"
+                            )));
+                        }
+                        open.push(start.base.id.clone());
+                    }
+                    LaneRecord::OperationFinished(finish) => open.retain(|id| id != &finish.run_id),
+                    _ => unreachable!(),
                 }
             }
-            let seq = candidate.next_sequence();
             let timestamp = self.clock.now_ms();
-            let stamped = stamp_record(record, seq, lane, timestamp);
+            let stamped = stamp_record(record, next_seq, lane, timestamp);
+            next_seq += 1;
             let mutation = SessionMutation::Record { record: stamped };
-            encode_mutation_into(&mutation, &mut encoded_lines);
-            mutations.push(mutation.clone());
-            match candidate.apply_mutation(mutation)? {
+            mutations.push(mutation);
+        }
+        drop(state);
+
+        for mutation in &mutations {
+            encode_mutation_into(mutation, &mut encoded_lines);
+        }
+        self.append_encoded_bytes(encoded_lines).await?;
+        let mut state = self.state.lock().await;
+        let mut stamped_records = Vec::with_capacity(mutations.len());
+        for mutation in mutations {
+            match state.apply_mutation(mutation)? {
                 ApplyOutcome::Record(stamped) => stamped_records.push(stamped),
                 _ => {
                     return Err(SessionError::storage(
@@ -2177,13 +2168,6 @@ impl JsonlSessionStorage {
                     ));
                 }
             }
-        }
-        drop(state);
-
-        self.append_encoded_bytes(encoded_lines).await?;
-        let mut state = self.state.lock().await;
-        for mutation in mutations {
-            state.apply_mutation(mutation)?;
         }
         Ok(stamped_records)
     }
@@ -5247,6 +5231,119 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err.code, SessionErrorCode::InvalidEntry);
+    }
+
+    #[tokio::test]
+    #[ignore = "synthetic performance comparison for record batch validation"]
+    async fn measure_small_batches_with_long_history() {
+        use crate::session::types::AbortRequestedRecord;
+        let fs: Arc<dyn FileSystem> =
+            Arc::new(rpi_tools::InMemoryExecutionEnv::with_cwd("/".into()));
+        let storage = JsonlSessionStorage::create(
+            fs,
+            "/probe.jsonl",
+            header(),
+            Arc::new(FakeClock::new()),
+            Arc::new(CounterIdGenerator::new()),
+        )
+        .await
+        .unwrap();
+        let rec = |i| {
+            LaneRecord::AbortRequested(AbortRequestedRecord {
+                base: RecordBase {
+                    id: format!("probe-{i}"),
+                    seq: 0,
+                    lane: "main".into(),
+                    timestamp: 0,
+                },
+                run_id: "probe-run".into(),
+            })
+        };
+        storage
+            .append_records((0..5000).map(rec).collect())
+            .await
+            .unwrap();
+        let start = std::time::Instant::now();
+        for n in (5000..5200).step_by(2) {
+            let batch = storage
+                .append_records(vec![rec(n), rec(n + 1)])
+                .await
+                .unwrap();
+            assert_eq!(batch[1].seq(), n + 2);
+        }
+        eprintln!(
+            "100 two-record appends after 5000 records: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_handoff_is_ordered_atomic_and_survives_reopen() {
+        use crate::session::types::{OperationFinishedRecord, OperationOutcome};
+        let fs: Arc<dyn FileSystem> =
+            Arc::new(rpi_tools::InMemoryExecutionEnv::with_cwd("/".into()));
+        let clock = Arc::new(FakeClock::new());
+        let ids = Arc::new(CounterIdGenerator::new());
+        let path = "/handoff.jsonl";
+        let storage =
+            JsonlSessionStorage::create(fs.clone(), path, header(), clock.clone(), ids.clone())
+                .await
+                .unwrap();
+        let base = |id: &str| RecordBase {
+            id: id.into(),
+            seq: 0,
+            lane: "main".into(),
+            timestamp: 0,
+        };
+        let start = |id: &str| {
+            LaneRecord::OperationStarted(OperationStartedRecord {
+                base: base(id),
+                source_leaf_id: None,
+                intent: OperationIntent::Run {
+                    original_prompt: vec![],
+                    initial_messages: vec![],
+                    system_prompt_override: None,
+                    resume_data: None,
+                },
+            })
+        };
+        let finish = |id: &str, run: &str| {
+            LaneRecord::OperationFinished(OperationFinishedRecord {
+                base: base(id),
+                run_id: run.into(),
+                outcome: OperationOutcome::Completed,
+                error: None,
+                result: None,
+            })
+        };
+        storage.append_record(start("A")).await.unwrap();
+        let before = fs.read_binary_file(path, None).await.unwrap();
+        for batch in [
+            vec![finish("end", "other"), start("B")],
+            vec![finish("end", "A"), start("B"), start("C")],
+            vec![finish("end", "A"), start("end")],
+        ] {
+            assert!(storage.append_records(batch).await.is_err());
+            assert_eq!(fs.read_binary_file(path, None).await.unwrap(), before);
+            assert_eq!(
+                storage.find_open_operations("main", None).await.unwrap()[0]
+                    .base
+                    .id,
+                "A"
+            );
+        }
+        let batch = storage
+            .append_records(vec![finish("end", "A"), start("B")])
+            .await
+            .unwrap();
+        assert_eq!((batch[0].seq(), batch[1].seq()), (2, 3));
+        drop(storage);
+        let reopened = JsonlSessionStorage::load(fs, path, clock, ids)
+            .await
+            .unwrap();
+        let open = reopened.find_open_operations("main", None).await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].base.id, "B");
     }
 
     #[tokio::test]

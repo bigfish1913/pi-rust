@@ -21,6 +21,10 @@ rpi-extensions = "1.5"
 Most users never depend on this directly — the `rpi` CLI uses it, and the
 harness consumes its adapters through injection.
 
+The first accepted argument refresh starts the session’s suggestion worker. If startup fails, a later refresh can retry. Dropping the session releases its queue after the last service handle is gone.
+
+会话首次接受补全请求时创建工作线程。启动失败后，下次刷新可以重试。最后一个服务句柄释放时，请求队列随之关闭。
+
 ## What it does
 
 - **Loading.** `load_one` loads a single library, `load_dir` scans a directory,
