@@ -2593,3 +2593,56 @@ fn user_catalog_keeps_non_chat_entries_out_of_chat_resolution() {
         "original chat"
     );
 }
+
+#[test]
+fn concurrent_first_resolutions_share_only_their_registry_and_policy() {
+    let pool = HttpClientPool::default();
+    let barrier = std::sync::Barrier::new(6);
+    let settings = RuntimeSettings::default();
+    let env = BTreeMap::new();
+    let get =
+        |pool: &HttpClientPool, settings: &RuntimeSettings, values: &BTreeMap<String, String>| {
+            provider_http_client(pool, &[], "https://example.invalid", settings, values).unwrap()
+        };
+    let clients: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    get(&pool, &settings, &env)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert!(clients
+        .iter()
+        .all(|client| Arc::ptr_eq(client, &clients[0])));
+    assert!(!Arc::ptr_eq(
+        &clients[0],
+        &get(&HttpClientPool::default(), &settings, &env)
+    ));
+    let bad = BTreeMap::from([("HTTPS_PROXY".into(), "socks5://invalid.test".into())]);
+    assert!(provider_http_client(&pool, &[], "https://example.invalid", &settings, &bad).is_err());
+    assert!(provider_http_client(&pool, &[], "bad url", &settings, &env).is_err());
+    assert!(Arc::ptr_eq(&clients[0], &get(&pool, &settings, &env)));
+    let mut proxy = BTreeMap::from([("HTTPS_PROXY".into(), "http://proxy.invalid".into())]);
+    let proxied = get(&pool, &settings, &proxy);
+    assert!(!Arc::ptr_eq(&clients[0], &proxied));
+    proxy.insert("NO_PROXY".into(), "example.invalid".into());
+    let bypass = get(&pool, &settings, &proxy);
+    assert!(!Arc::ptr_eq(&proxied, &bypass));
+    let changed = RuntimeSettings {
+        http_idle_timeout_ms: Some(5),
+        ..settings
+    };
+    let short = get(&pool, &changed, &proxy);
+    assert!(!Arc::ptr_eq(&bypass, &short));
+    assert_eq!(Arc::strong_count(&bypass), 1, "old policy evicted");
+    drop(pool);
+    assert_eq!(
+        Arc::strong_count(&short),
+        1,
+        "registry released the last cached policy"
+    );
+}

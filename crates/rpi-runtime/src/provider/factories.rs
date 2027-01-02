@@ -18,7 +18,10 @@ trait ProviderFactory: Send + Sync {
     ) -> Result<Arc<dyn Provider>, ResolveError>;
 }
 
-struct ProtocolFactory(rpi_ai::Api);
+struct ProtocolFactory {
+    api: rpi_ai::Api,
+    http: Arc<HttpClientPool>,
+}
 impl ProviderFactory for ProtocolFactory {
     fn create(
         &self,
@@ -28,13 +31,14 @@ impl ProviderFactory for ProtocolFactory {
         settings: &crate::RuntimeSettings,
         values: &dyn ValueSource,
     ) -> Result<Arc<dyn Provider>, ResolveError> {
-        let fallback = if self.0 == rpi_ai::Api::AnthropicMessages {
+        let fallback = if self.api == rpi_ai::Api::AnthropicMessages {
             "https://api.anthropic.com"
         } else {
             "https://api.openai.com/v1"
         };
-        let http = provider_http_client(&models, fallback, settings, values)?;
-        let provider: Arc<dyn Provider> = match self.0 {
+        let client = provider_http_client(&self.http, &models, fallback, settings, values)?;
+        let http = client.as_ref().clone();
+        let provider: Arc<dyn Provider> = match self.api {
             rpi_ai::Api::AnthropicMessages => Arc::new(
                 AnthropicProvider::with_models_without_env_api_key(None, http, models),
             ),
@@ -84,6 +88,7 @@ pub struct RuntimeFactories {
 
 impl Default for RuntimeFactories {
     fn default() -> Self {
+        let http = Arc::new(HttpClientPool::default());
         let protocols = [
             rpi_ai::Api::AnthropicMessages,
             rpi_ai::Api::OpenaiCompletions,
@@ -93,7 +98,10 @@ impl Default for RuntimeFactories {
         .map(|api| {
             (
                 api.as_str().to_string(),
-                Arc::new(ProtocolFactory(api)) as Arc<dyn ProviderFactory>,
+                Arc::new(ProtocolFactory {
+                    api,
+                    http: http.clone(),
+                }) as Arc<dyn ProviderFactory>,
             )
         })
         .collect();
