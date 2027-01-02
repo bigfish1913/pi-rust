@@ -380,6 +380,17 @@ rpi 使用自己的 `.rpi` 目录：
 
 全局资源默认位于 `~/.rpi/agent/`，包括 `settings.json`、`models.json`、`skills/`、`prompts/`、`themes/` 和 `extensions/`。同名资源发生冲突时，项目资源优先于全局资源。
 
+### 自动压缩设置（`settings.json` / RPC）
+
+全局 `~/.rpi/agent/settings.json`（或会话显式 agent home 的 `settings.json`）中的 `compaction` 块控制自动压缩：`enabled`、`reserveTokens`（模型上下文窗口中保留的 token 数，用量超过 `窗口 - reserveTokens` 时触发压缩，最小为 `2`）与 `keepRecentTokens`（压缩后保留的最近历史，非负整数）。`compaction.modelOverrides` 按 `"provider/modelId"` 为单个模型覆盖 `reserveTokens` / `keepRecentTokens`；覆盖项优先于基础值。
+
+RPC 客户端（例如 Web 设置界面）可以通过以下读写命令操作**基础** `compaction` 设置，变更同时生效于当前宿主并持久化：
+
+- `get_compaction_settings`：返回基础值 `enabled` / `reserveTokens` / `keepRecentTokens`，以及当前模型应用覆盖后的 `effectiveEnabled` / `effectiveReserveTokens` / `effectiveKeepRecentTokens`。
+- `set_compaction_settings`：必填 `enabled`（布尔），可选 `reserveTokens`（≥ 2）与 `keepRecentTokens`（≥ 0）；只更新基础字段，不修改 `modelOverrides`，响应与 `get_compaction_settings` 形状一致。运行中的 prompt/验证期间拒绝修改。
+
+`ready.compactionSettings` 提供 `command`、`getCommand`、`field`、`changes`、`scope`（正常会话为 `base`）及当前基础与有效值。使用 `--resource-config` / `--resource-transition` 的精确资源会话由资源所有者管理配置文件：`set_compaction_settings` 不在 `supportedCommands` 中，直接调用会被拒绝，`ready.compactionSettings.scope` 为 `owner-managed`；`get_compaction_settings` 仍可只读查询。
+
 ### 自定义主题
 
 主题文件是 pi 兼容的 JSON（`name` + `colors`，支持 `#rrggbb`、`oklch()`/`okhsl()`、

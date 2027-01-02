@@ -1730,6 +1730,13 @@ impl AgentHarness {
         self.inner.lock().unwrap().effective_compaction_settings()
     }
 
+    /// The base compaction budget from `settings.json` `compaction`, before
+    /// per-model overrides. Clients editing the base defaults need this even
+    /// when the currently active model has an override in force.
+    pub fn base_compaction_settings(&self) -> crate::types::CompactionSettings {
+        self.inner.lock().unwrap().compaction
+    }
+
     /// Configure per-model compaction overrides, keyed by exact
     /// `"provider/modelId"` strings.
     ///
@@ -1742,6 +1749,13 @@ impl AgentHarness {
         overrides: BTreeMap<String, CompactionModelOverride>,
     ) {
         self.inner.lock().unwrap().compaction_model_overrides = overrides;
+    }
+
+    /// Change the base compaction settings at runtime (`settings.json`
+    /// `compaction`). Only the base changes: per-model overrides still take
+    /// precedence when resolving the effective budget for the active model.
+    pub fn set_compaction_settings(&self, settings: crate::types::CompactionSettings) {
+        self.inner.lock().unwrap().compaction = settings;
     }
 
     /// The run recovery repaired and that is waiting to be continued, if any.

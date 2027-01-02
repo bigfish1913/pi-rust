@@ -390,6 +390,37 @@ Automatic compaction considers estimated request bytes at 80% of this budget and
 
 Built-in HTTP providers also check the final encoded JSON body. Plugin providers receive the bounded context and may add protocol fields. A gateway HTTP 413 before output can trigger one smaller request. After successful recovery the session uses the rejected size as a hint for the same lane, provider, model, API and endpoint. If the request still cannot fit, reduce attachments or tool output, run `/compact`, or start a new session.
 
+### Automatic compaction settings (`settings.json` / RPC)
+
+The `compaction` block in the global `~/.rpi/agent/settings.json` (or the
+session's explicit agent home `settings.json`) controls automatic compaction:
+`enabled`, `reserveTokens` (tokens left unused in the model context window;
+compaction triggers when usage exceeds `window - reserveTokens`, minimum `2`)
+and `keepRecentTokens` (recent tail retained after a summary, non-negative
+integer). `compaction.modelOverrides` overrides `reserveTokens` /
+`keepRecentTokens` per exact `"provider/modelId"`; overrides take precedence
+over the base values.
+
+RPC clients (such as the Web Settings UI) can read and update the **base**
+`compaction` settings with live and persisted effect:
+
+- `get_compaction_settings`: returns the base `enabled` / `reserveTokens` /
+  `keepRecentTokens`, plus `effectiveEnabled` / `effectiveReserveTokens` /
+  `effectiveKeepRecentTokens` after applying the active model's override.
+- `set_compaction_settings`: requires `enabled` (boolean); optional
+  `reserveTokens` (≥ 2) and `keepRecentTokens` (≥ 0). It updates only the base
+  fields and never changes `modelOverrides`; the response has the same shape as
+  `get_compaction_settings`. Calls during an active run or prompt validation
+  are rejected.
+
+`ready.compactionSettings` carries `command`, `getCommand`, `field`,
+`changes`, `scope` (`base` for normal sessions) and the current base and
+effective values. Exact-resource sessions launched with `--resource-config` /
+`--resource-transition` are owned by the resource profile owner:
+`set_compaction_settings` is omitted from `supportedCommands`, direct calls are
+rejected, and `ready.compactionSettings.scope` is `owner-managed`;
+`get_compaction_settings` remains read-only available.
+
 ### Install or update fails with 403, 429 or a connection error
 
 Check the stage and host in the error. A `403` can indicate permissions, proxy policy or rate limiting. If `retry-after` (seconds) is present or `x-ratelimit-remaining=0`, wait until requests are allowed again. `x-ratelimit-reset` is a Unix timestamp in seconds.

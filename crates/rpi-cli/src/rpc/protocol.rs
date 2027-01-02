@@ -364,6 +364,14 @@ pub enum Command {
         #[serde(default)]
         cancelled: bool,
     },
+    SetCompactionSettings {
+        enabled: bool,
+        #[serde(rename = "reserveTokens")]
+        reserve_tokens: Option<i64>,
+        #[serde(rename = "keepRecentTokens")]
+        keep_recent_tokens: Option<i64>,
+    },
+    GetCompactionSettings,
     Ping,
     Stop,
 }
@@ -484,6 +492,8 @@ pub const SUPPORTED_COMMANDS: &[&str] = &[
     "external_tool_response",
     "get_available_tools",
     "set_active_tools",
+    "set_compaction_settings",
+    "get_compaction_settings",
     "ui_dialog_response",
     "ping",
     "stop",
@@ -580,6 +590,13 @@ pub fn ready(mode: crate::args::RpcMessageUpdates) -> Value {
             "agentEndIsTerminal": false
         },
         "limits": {"frameBytes": MAX_FRAME_BYTES, "maxConcurrentPrompts": 1},
+        "compactionSettings": {
+            "command": "set_compaction_settings",
+            "getCommand": "get_compaction_settings",
+            "changes": "live-and-persisted",
+            "scope": "base",
+            "field": "compaction.reserveTokens"
+        },
         "parityComplete": false
     })
 }
@@ -813,6 +830,42 @@ mod tests {
             .unwrap()
             .iter()
             .any(|command| command == "compact"));
+    }
+
+    #[test]
+    fn compaction_settings_commands_have_expected_shapes() {
+        let request: Request = serde_json::from_value(json!({
+            "type": "set_compaction_settings", "id": 7,
+            "enabled": true, "reserveTokens": 24000, "keepRecentTokens": 12000
+        }))
+        .unwrap();
+        assert!(matches!(
+            request.command,
+            Command::SetCompactionSettings {
+                enabled: true,
+                reserve_tokens: Some(24000),
+                keep_recent_tokens: Some(12000)
+            }
+        ));
+        let request: Request =
+            serde_json::from_value(json!({"type": "get_compaction_settings", "id": 8})).unwrap();
+        assert!(matches!(request.command, Command::GetCompactionSettings));
+        assert!(SUPPORTED_COMMANDS.contains(&"get_compaction_settings"));
+        assert!(SUPPORTED_COMMANDS.contains(&"set_compaction_settings"));
+        let ready = ready(crate::args::RpcMessageUpdates::default());
+        assert_eq!(
+            ready["compactionSettings"]["command"],
+            "set_compaction_settings"
+        );
+        assert_eq!(
+            ready["compactionSettings"]["getCommand"],
+            "get_compaction_settings"
+        );
+        assert_eq!(ready["compactionSettings"]["scope"], "base");
+        assert_eq!(
+            ready["compactionSettings"]["field"],
+            "compaction.reserveTokens"
+        );
     }
 
     #[test]
