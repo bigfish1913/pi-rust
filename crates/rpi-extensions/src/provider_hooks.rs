@@ -131,6 +131,14 @@ impl ProviderHooks for ExtensionProviderHooks {
     fn has_execution_hook(&self, kind: &str) -> bool {
         self.snapshot.has_execution_hook(kind)
     }
+    fn prepares_loadout(&self, owner: u64, tool: &str) -> bool {
+        self.snapshot.is_active()
+            && self
+                .snapshot
+                .loadout_grants
+                .get()
+                .is_some_and(|g| g.permits(owner, tool))
+    }
     fn execution_hook<'a>(
         &'a self,
         kind: &'static str,
@@ -139,7 +147,7 @@ impl ProviderHooks for ExtensionProviderHooks {
     ) -> rpi_ai::provider::ProviderHookFuture<'a, Result<Option<serde_json::Value>, String>> {
         // Decorating an event must never turn a different run's generated
         // message into one owned by this hook's session.
-        if kind == "message_end_edit"
+        if matches!(kind, "message_end_edit" | "prepare_loadout")
             && self.context.as_ref().is_some_and(|context| {
                 context
                     .session_id
@@ -147,7 +155,7 @@ impl ProviderHooks for ExtensionProviderHooks {
                     .is_none_or(|id| event["sessionId"] != id)
             })
         {
-            return Box::pin(async { Err("generated editor session mismatch".into()) });
+            return Box::pin(async { Err("execution hook session mismatch".into()) });
         }
         self.decorate(&mut event);
         Box::pin(crate::execution_hook::apply(

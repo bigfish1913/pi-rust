@@ -6,6 +6,8 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 pub(crate) struct Host {
     pub(crate) tool_changes: AtomicUsize,
+    pub(crate) catalog_reloads: AtomicUsize,
+    pub(crate) reject_catalog: std::sync::atomic::AtomicBool,
     calls: AtomicUsize,
     query_pause: Option<Arc<tokio::sync::Notify>>,
     query_started: tokio::sync::Notify,
@@ -23,6 +25,19 @@ impl RuntimeActionHost for Host {
 
     async fn extension_tools_changed(&self) {
         self.tool_changes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn supports_live_provider_catalogs(&self) -> bool {
+        true
+    }
+
+    async fn reload_models(&self, args: Value) -> Result<Value, String> {
+        assert!(args.as_object().is_some_and(|object| object.is_empty()));
+        self.catalog_reloads.fetch_add(1, Ordering::SeqCst);
+        if self.reject_catalog.load(Ordering::SeqCst) {
+            return Err("rejected".into());
+        }
+        Ok(json!({"models": 1}))
     }
 
     fn stop_round(&self, args: Value) -> Result<Value, String> {
@@ -557,4 +572,52 @@ async fn retirement_during_settings_lookup_discards_the_old_result() {
     let (status, data) = read.await.unwrap();
     assert_eq!(status, 1);
     assert!(data.get("cacheRetention").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_namespace_actions_require_the_registration_handle() {
+    use RuntimeActionId::{
+        GetPendingNamespaces as List, RegisterPendingNamespace as Begin,
+        SettlePendingNamespace as End,
+    };
+    let root = ActionBridge::new(tokio::runtime::Handle::current(), Arc::new(Host::default()));
+    let first = root.for_plugin("same");
+    let second = root.for_plugin("same");
+    let request = json!({"namespace":{"name":"docs","instructions":"private"}});
+    let call = |bridge: &Arc<ActionBridge>, action, payload| {
+        call_action(action, bridge.user_data() as usize, payload)
+    };
+    assert_ne!(call(&root, Begin, request.clone()).0, 0);
+    let (rc, reply) = call(&first, Begin, request.clone());
+    assert_eq!(rc, 0);
+    let generation = reply["generation"].as_u64().unwrap();
+    let finish = json!({"name":"docs","generation":generation,"status":"failed","error":"private"});
+    assert_ne!(call(&second, End, finish.clone()).0, 0);
+    assert_eq!(call(&second, List, json!({})).1["namespaces"], json!([]));
+    assert_ne!(call(&first, List, json!({"owner":1})).0, 0);
+    for child in [false, true] {
+        let invocation = first.for_invocation(child, CancellationToken::new());
+        assert_ne!(call(&invocation, Begin, request.clone()).0, 0);
+        assert_ne!(call(&invocation, List, json!({})).0, 0);
+        assert_ne!(call(&invocation, End, finish.clone()).0, 0);
+        assert_ne!(
+            call(
+                &first,
+                List,
+                json!({"__rpiRuntimeKey":invocation.invocation_key()})
+            )
+            .0,
+            0
+        );
+    }
+    let (rc, pending) = call(&first, List, json!({}));
+    assert_eq!(rc, 0);
+    assert_eq!(pending["namespaces"][0]["generation"], generation);
+    assert!(!pending.to_string().contains("private"));
+    let (rc, settled) = call(&first, End, finish.clone());
+    assert_eq!(rc, 0);
+    assert!(!settled.to_string().contains("private"));
+    assert_ne!(call(&first, End, finish).0, 0);
+    root.seal_live_tools();
+    assert_ne!(call(&first, Begin, request).0, 0);
 }

@@ -29,11 +29,13 @@ pub fn explicit_overflow(message: &AssistantMessage) -> bool {
     {
         return false;
     }
+    if crate::request_budget::http_413(&lower) {
+        return true;
+    }
     static ERRORS: OnceLock<RegexSet> = OnceLock::new();
     ERRORS.get_or_init(|| RegexSet::new([
         r"prompt (?:is )?too long|prompt exceeds max length|input is too long for requested model",
         r"\brequest_too_large\b|decoded body exceeds [0-9]+ bytes",
-        r"^(?:[\w -]+ api error \(413\):|(?:http )?413(?:\s|:|$))",
         r"exceeds (?:the )?context window|context[_ ](?:length|window)[_ ]exceeded|context window exceeds limit",
         r"exceeds (?:the )?(?:model'?s )?maximum context length|maximum (?:context|prompt) length is [0-9,]+",
         r"input token count.*exceeds the maximum|reduce the length of the messages",
@@ -79,8 +81,12 @@ mod tests {
             "prompt is too long: 44 tokens",
             "context_length_exceeded",
             "413 status code (no body)",
+            "HTTP 413 Payload Too Large",
+            "http error 413: gateway rejection",
+            "413",
             "This model's maximum context length is 1000 tokens",
             "provider API error (413): oversized",
+            "Acme request failed: HTTP 413: oversized",
             "tool: request_too_large",
             "input token count (500) exceeds the maximum number of tokens allowed",
         ] {
@@ -93,6 +99,9 @@ mod tests {
             "rate limit: token limit exceeded",
             "my_request_too_large_v2",
             "response included 413 status",
+            "HTTP 4130: unrelated",
+            "http error 401: upstream API error (413): quoted example",
+            "http error 429: nested request failed: HTTP 413 too large",
             "429 too many requests",
             "service unavailable: too many tokens",
         ] {

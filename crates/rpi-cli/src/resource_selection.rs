@@ -304,6 +304,7 @@ impl ResolvedSelection {
             || args.no_tools
             || args.no_builtin_tools
             || args.no_skills
+            || !args.exclude_skills.is_empty()
             || args.no_prompt_templates
             || args.no_extensions
             || args.no_context_files

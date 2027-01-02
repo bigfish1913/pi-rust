@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 CASES = ('tool-contract', 'exposure', 'context', 'tool-presentation', 'cache-controls', 'overflow', 'before-settle',
-         'message-end')
+         'message-end', 'loadout')
 
 
 def main():

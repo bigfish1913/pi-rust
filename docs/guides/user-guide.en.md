@@ -70,11 +70,13 @@ rpi @README.md "Suggest improvements for this project"
 When several sources are present, rpi checks them in this order:
 
 1. `--api-key`
-2. `~/.rpi/auth.json`, written by `rpi auth login`
+2. `~/.rpi/agent/auth.json`, written by `rpi auth login`
 3. The provider's `apiKey` in `~/.rpi/agent/models.json`
 4. Environment variables
 
-The built-in Anthropic provider accepts `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`; built-in OpenAI uses `OPENAI_API_KEY`. DeepSeek is an optional package declaring `DEEPSEEK_API_KEY`. Provider packages declare their own `apiKeyEnv`; custom providers can explicitly reference a variable in `models.json`. Using an OpenAI-compatible protocol does not inherit `OPENAI_API_KEY`. See the [provider integration specification](../extensions/provider-integration.md). Credential checks do not make a network request:
+When `RPI_CODING_AGENT_DIR` is unset and `~/.rpi/agent/` does not exist, normal startup and `rpi auth` migrate legacy `auth.json` and `models.json` files from `~/.rpi/` together with any `.setup_done` marker. Sources must be regular files. On failure the command stops. Check both directories, preserve the originals and correct the problem before retrying. Once published, the new directory remains in place even if cleanup fails. Retries leave existing directories alone.
+
+Built-in Anthropic checks `ANTHROPIC_AUTH_TOKEN` before `ANTHROPIC_API_KEY`. Built-in OpenAI uses `OPENAI_API_KEY`. DeepSeek is an optional package declaring `DEEPSEEK_API_KEY`. Provider packages declare their own `apiKeyEnv`; custom providers can explicitly reference a variable in `models.json`. Using an OpenAI-compatible protocol does not inherit `OPENAI_API_KEY`. See the [provider integration specification](../extensions/provider-integration.md). Credential checks do not make a network request:
 
 ```bash
 rpi auth check
@@ -142,6 +144,7 @@ Frequently used global options:
 --exclude-tools <list> disable selected tools
 --no-tools             disable every tool
 --no-builtin-tools     disable read/bash/edit/write/docs
+--exclude-skills <list> exclude comma-separated skill names after discovery
 --no-skills            skip skill discovery
 --no-prompt-templates  skip prompt-template discovery
 --no-context-files     skip AGENTS.md/CLAUDE.md discovery
@@ -153,6 +156,10 @@ Frequently used global options:
 --server               start the headless JSONL server
 --connect <host:port>  connect a remote TUI client
 ```
+
+The session retry policy covers built-in HTTP model requests that time out or lose an established connection before response headers arrive. A refused connection alone does not trigger this retry.
+
+`rpi --exclude-skills mail,goal --exclude-skills=resume` removes those skills from the system prompt and skill commands for this launch. Names are exact and case-sensitive. The filter runs after normal discovery and deduplication, including paths added with `--skill`, and applies again on reload. Unknown names have no effect. Tools, extensions, templates and context files keep their normal discovery rules. `--no-skills` skips discovery entirely. Exact RPC resource selection (`--resource-config` or `--resource-transition`) conflicts with this flag.
 
 When looking up a saved session by name, an exact session ID takes precedence over file name matches. An ID prefix or file name fragment must identify a single session. If several sessions match, pass the exact JSONL file path. An explicit path is resolved relative to the launch directory. For `--session`, the file must be under the configured session directory. `--fork` also accepts a session file outside that directory.
 
@@ -178,6 +185,10 @@ The startup `Context` summary lists the effective `SYSTEM.md`, `APPEND_SYSTEM.md
 On macOS the TUI defaults to `regular`, which uses terminal scrollback. Other platforms default to `fullscreen`, which uses the alternate screen. In either mode, use `/history older`, `/history newer`, and `/history latest` to change pages. In fullscreen, `Ctrl+Shift+F` searches the current transcript page. Press Enter or Shift+Enter to jump to the next or previous match.
 
 ### Skill commands
+
+By default, rpi discovers `~/.agents/skills/<name>/SKILL.md` automatically. No copying or installation is needed. In ordinary sessions, the first matching name wins in this order — trusted project, global `skillDirs`, `~/.rpi/agent/skills`, explicit `--skill` paths, `~/.agents/skills`, then extension-discovered paths. Paths to the same directory are scanned once. Run `/reload` and check `/skills` to see changes. Project-local `.agents/skills` directories are not scanned automatically.
+
+`--project-only` (or `--package-only`) excludes global resources. `--no-skills` disables Skills. In project-only mode, `--no-approve` or a stored trust denial also prevents automatic loading of project Skills, extensions and prompt templates. Explicit `--skill` paths still work. `rpi run package` uses only the resources selected by the package. Setting `RPI_CODING_AGENT_DIR` or supplying an explicit agent home in an embedded host keeps profiles isolated. To share Skills in such a profile, add the absolute directory path to `skillDirs` in that profile's `settings.json`. Exact `--resource-config` selections load only the requested resources and skip automatic discovery of the shared directory.
 
 Use `/skill:name [instructions]`, as in pi, to explicitly invoke a discovered skill:
 
@@ -235,6 +246,8 @@ The server prints a token at startup and enables token authentication by default
 ## 4. Built-in tools and safety boundaries
 
 The default tool set contains Pi-compatible `read`, `bash`, `edit`, and `write`, plus rpi's read-only `docs` lookup tool. Windows also registers `powershell` by default: it prefers `pwsh` on `PATH`, then `%ProgramFiles%\PowerShell\7\pwsh.exe`, and finally Windows PowerShell 5.1. Set `RPI_POWERSHELL_PATH` to a program path when a host must pin the interpreter.
+
+The default system prompt recommends `read` for inspection, `edit` for targeted changes batched by file, and `write` for new files or complete rewrites. It includes guidance only for active tools. If none of `grep`, `find` or `ls` is active, it suggests an available built-in shell for listing and searching files. The model chooses the tool. An extension that replaces a built-in supplies its own guidance.
 
 Restrict the default tool set in `.rpi/settings.json`:
 
@@ -300,7 +313,7 @@ rpi install rpi-extension-example --version 0.1.0
 rpi install my-extension --path ../my-rpi-extension --force
 ```
 
-`rpi install <name>` upgrades newer versions directly and skips an already installed version. Use `--force` to reinstall the same version or allow a downgrade. This also applies to Cargo builds and local installs; local changes without a version bump require `--force`.
+`rpi install <name>` upgrades to newer versions directly. For an installed version, it skips a full reinstall and checks for missing recorded prebuilt assets. Use `--force` for a full reinstall or downgrade, including local Cargo changes without a version bump.
 
 Use `rpi extension update` to update all project-linked extensions and globally
 installed registry/prebuilt extensions, or `rpi extension update <name>` to select
@@ -312,7 +325,7 @@ original Cargo build backend or explicit GitHub source. Global development insta
 extension updates. Project linking commands remain `rpi package link`,
 `rpi package list`, and `rpi package unlink`.
 
-A prebuilt archive may also carry files that the extension needs beside its library, such as a Node worker. The archive's `runtime-assets.json` index, written by the package's release builder, lists each file's path, size and SHA-256. The installer verifies every file before it installs anything, installs them beside the library in one transaction, and removes them on uninstall. Archives without an index install only the library. An `rpi` build without this support also installs only the library and does not reject the archive, so upgrade `rpi` before publishing a package that declares assets.
+A prebuilt archive may also carry files that the extension needs beside its library, such as a Node worker. The archive's `runtime-assets.json` index, written by the package's release builder, lists each file's path, size and SHA-256. The installer verifies every file before it installs anything, installs them beside the library in one transaction, and removes them on uninstall. Web UI files under `web-assets/` are installed the same way. Repeating a same-version prebuilt install restores only missing sidecars from a verified archive matching the original installation record. Existing files, the library and the registry stay unchanged. Repair stops on directories, symlinks, paths that cannot be inspected or a change in installation records during download. Resolve path conflicts before retrying. Older installs without a sidecar ledger still require a full reinstall with `--force`. Archives without an index install only the library. An `rpi` build without this support also installs only the library and does not reject the archive, so upgrade `rpi` before publishing a package that declares assets.
 
 For iterative development:
 
@@ -371,6 +384,40 @@ Implement `rpi-agent::AgentTool` for a custom tool and `rpi-ai::Provider` for a 
 
 ## 8. Troubleshooting
 
+### Images and request size
+
+Set `RPI_MAX_REQUEST_BYTES` in the native host environment to a positive byte count. The default is 100 MiB (104857600 bytes), also used for zero or invalid values. Leave room for protocol overhead when configuring a smaller gateway limit.
+
+Automatic compaction considers estimated request bytes at 80% of this budget and targets half the budget for recent history, keeping tool calls and results together. Request preflight also runs with compaction disabled. It can replace old images, large tool output and oversized earlier inputs in the outgoing copy. The transcript and latest user input stay intact.
+
+Built-in HTTP providers also check the final encoded JSON body. Plugin providers receive the bounded context and may add protocol fields. A gateway HTTP 413 before output can trigger one smaller request. After successful recovery the session uses the rejected size as a hint for the same lane, provider, model, API and endpoint. If the request still cannot fit, reduce attachments or tool output, run `/compact`, or start a new session.
+
+### Install or update fails with 403, 429 or a connection error
+
+Check the stage and host in the error. A `403` can indicate permissions, proxy policy or rate limiting. If `retry-after` (seconds) is present or `x-ratelimit-remaining=0`, wait until requests are allowed again. `x-ratelimit-reset` is a Unix timestamp in seconds.
+
+**For version or manifest failures**, use an HTTP or HTTPS proxy that can reach the indicated host. Replace the example address with your own and merge this field into the global `~/.rpi/agent/settings.json`. Download clients ignore project `httpProxy` settings so a project cannot redirect download traffic.
+
+```json
+{
+  "httpProxy": "http://127.0.0.1:7890"
+}
+```
+
+For a temporary override, run `HTTPS_PROXY=http://127.0.0.1:7890 rpi update`. In PowerShell, set `$env:HTTPS_PROXY = "http://127.0.0.1:7890"` first. The protocol-specific `HTTPS_PROXY` or `HTTP_PROXY` takes priority over `ALL_PROXY`, then global `httpProxy`. Lowercase variables also work. Downloads connect directly to `localhost`, `127.0.0.0/8` and `::1`, including after redirects. Use `NO_PROXY` for additional hosts or `*` to bypass all proxies. An explicit HTTPS environment proxy takes precedence. Only `httpProxy` is decoded when falling back to global settings. Correct invalid proxy settings or malformed JSON before retrying. The global setting can also affect model requests.
+
+If you know the type, `rpi install rpi-todo --kind extension` skips the Agent package lookup. With an exact repository and version, `rpi install my-extension --github owner/repo --version 1.2.3` can reduce tag lookups. The release manifest is still required.
+
+**For archive failures**, choose a trusted HTTPS accelerator that accepts the full GitHub Release URL after the prefix, such as `https://mirror.example/https://github.com/owner/repo/releases/download/v1/file.zip`. Omit credentials, query strings and fragments from the prefix.
+
+```bash
+export RPI_GITHUB_DOWNLOAD_PREFIX=https://mirror.example
+rpi update
+rpi install rpi-todo --kind extension
+```
+
+The CLI and prebuilt extensions try the prefix first, then any configured CDN for supported official repositories (`--cdn`, `RPI_CDN_BASE_URL` or `cdnBaseUrl`), then the original URL. GitHub archives for Agent packages also support the prefix. Each candidate must match the manifest size and SHA-256. Versions, indexes and manifests still come from their original sources so a mirror cannot supply both the archive and its expected digest. `--offline` disables network access. If you already have a trusted compiled library for your platform, [import it locally](../local-resource-management.md) with `rpi import extension NAME --path PATH --scope global`.
+
 ### Model or endpoint errors
 
 Run `rpi auth check`, verify the provider name, model id, `models.json`, environment variables, and `baseUrl`. Use an explicit `provider/model` pattern to avoid ambiguity. Check authentication headers and endpoint compatibility before changing Agent code.
@@ -410,8 +457,8 @@ cargo test --workspace
 The normal dependency publication order is:
 
 ```text
-rpi-telemetry -> rpi-ai -> rpi-agent -> rpi-tools -> rpi-harness
-rpi-plugin-sdk -> rpi-extensions -> rpi-tui -> rpi-cli
+rpi-telemetry -> rpi-ai -> rpi-runtime -> rpi-agent -> rpi-plugin-sdk ->
+rpi-extensions -> rpi-tools -> rpi-durable -> rpi-harness -> rpi-tui -> rpi-cli
 ```
 
 When a release changes user-visible behavior, update the release notes, README, website `data/docs.json`, and both language versions of this guide. The website is a static site; updating the Markdown source does not publish it automatically—run the repository's deployment task after building.

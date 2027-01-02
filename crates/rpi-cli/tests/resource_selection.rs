@@ -98,10 +98,11 @@ impl Host {
             .contains(&json!("get_resource_state")));
         host
     }
-    async fn start_legacy(root: &Path) -> Self {
+    async fn start_legacy(root: &Path, flags: &[&str]) -> Self {
         let error = root.join("legacy.stderr");
         let mut child = command(root)
             .args(["--no-session", "--tools", "read,echo"])
+            .args(flags)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(std::fs::File::create(&error).unwrap())
@@ -514,7 +515,7 @@ async fn concurrent_native_hosts_exact_model_input_invocation_none_and_restart()
         .iter()
         .all(|s| s["modelVisible"] == false));
     extra.stop().await;
-    let mut legacy = Host::start_legacy(root).await;
+    let mut legacy = Host::start_legacy(root, &[]).await;
     assert_eq!(legacy.request("append_entry",json!({"customType":"rpi.value","data":{"key":"rpi.resource-selection.v1","value":{"forged":true}}})).await["success"],false);
     assert_eq!(
         legacy.request("get_resource_state", json!({})).await["success"],
@@ -573,6 +574,79 @@ async fn concurrent_native_hosts_exact_model_input_invocation_none_and_restart()
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("inventory changed"));
     fixture_build.assert_registrations(&root.join("registrations.log"));
+}
+
+#[tokio::test]
+async fn exclude_skills_filters_normal_discovery_and_reloads_only_for_this_session() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    put(root.join("agent/models.json"), json!({"providers":{"fixture":{"api":"openai-completions","apiKey":"fixture-only","baseUrl":"http://127.0.0.1:1","models":[{"id":"test"}]}}}).to_string());
+    skill(
+        root.join(".rpi/skills/mail/SKILL.md"),
+        "mail",
+        "Project mail",
+    );
+    skill(
+        root.join("agent/skills/mail/SKILL.md"),
+        "mail",
+        "Global mail",
+    );
+    skill(
+        root.join("agent/skills/mailer/SKILL.md"),
+        "mailer",
+        "Keep me",
+    );
+    skill(root.join("extra/SKILL.md"), "goal", "Explicit skill");
+    put(
+        root.join(".rpi/prompts/mail.md"),
+        "Template with the same name",
+    );
+    let mut host = Host::start_legacy(
+        root,
+        &[
+            "--skill",
+            "extra/SKILL.md",
+            "--exclude-skills",
+            "mail, goal",
+            "--exclude-skills=later,Mailer",
+        ],
+    )
+    .await;
+    for reload in [false, true] {
+        if reload {
+            skill(
+                root.join(".rpi/skills/later/SKILL.md"),
+                "later",
+                "Added later",
+            );
+            let reply = host.request("reload_resources", json!({})).await;
+            assert_eq!(reply["success"], true, "{reply}");
+        }
+        let names = host.request("get_available_skills", json!({})).await;
+        assert_eq!(names["data"]["skills"], json!(["mailer"]), "{names}");
+        for (group, name) in [("skills", "mailer"), ("templates", "mail")] {
+            let page = host
+                .request(
+                    "get_context_inventory",
+                    json!({"group":group,"forCompletion":true}),
+                )
+                .await;
+            assert_eq!(page["data"]["total"], 1, "{page}");
+            assert_eq!(page["data"]["items"][0]["name"], name, "{page}");
+        }
+    }
+    host.stop().await;
+    let mut fresh = Host::start_legacy(root, &["--skill", "extra/SKILL.md"]).await;
+    let names = fresh.request("get_available_skills", json!({})).await;
+    let mut names = names["data"]["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(names, ["goal", "later", "mail", "mailer"]);
+    fresh.stop().await;
 }
 
 #[tokio::test]
@@ -667,6 +741,7 @@ async fn malformed_missing_unknown_and_duplicate_selection_fail_closed() {
     assert!(String::from_utf8_lossy(&valid.stdout).contains("\"enabled\":true"));
     for flag in [
         "--no-skills",
+        "--exclude-skills=mail",
         "--no-extensions",
         "--no-context-files",
         "--no-tools",

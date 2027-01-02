@@ -78,6 +78,8 @@ jobs:
       - name: Build native host and fixture library
         run: cargo build --locked -p rpi-cli -p plugin-stub
       - name: Verify native prompt metadata with the built plugin
+        env:
+          RPI_PLUGIN_STUB_PATH: ${{ github.workspace }}/target/debug/${{ runner.os == 'Windows' && 'plugin_stub.dll' || runner.os == 'macOS' && 'libplugin_stub.dylib' || 'libplugin_stub.so' }}
         run: cargo test --locked -p rpi-cli --test tool_prompt_metadata
       - name: Verify native contracts through CLI and loopback providers
         run: python -B scripts/native-contract-matrix.py

@@ -11,23 +11,18 @@ impl fmt::Debug for RedactedHeaders<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_map()
             .entries(self.0.iter().map(|(name, value)| {
-                let value = if is_sensitive_header(name) {
-                    "<redacted>"
-                } else {
+                // Custom gateways can put credentials under arbitrary names.
+                // Only show values for known diagnostic headers.
+                let value = if ["accept", "content-type", "x-tenant"]
+                    .iter()
+                    .any(|public| name.eq_ignore_ascii_case(public))
+                {
                     value.as_str()
+                } else {
+                    "<redacted>"
                 };
                 (name, value)
             }))
             .finish()
     }
-}
-
-/// True for header names that usually carry credentials (case-insensitive).
-/// Substring matches also cover `proxy-authorization`, `x-api-key`,
-/// `cf-aig-authorization`, `set-cookie`, and `x-session-token`.
-pub(crate) fn is_sensitive_header(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    ["authorization", "api-key", "cookie", "token", "secret"]
-        .iter()
-        .any(|needle| name.contains(needle))
 }

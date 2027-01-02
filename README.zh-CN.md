@@ -10,11 +10,12 @@
 [![下载量](https://img.shields.io/crates/d/rpi-cli.svg)](https://crates.io/crates/rpi-cli)
 [![docs.rs](https://docs.rs/rpi-cli/badge.svg)](https://docs.rs/rpi-cli)
 [![许可证](https://img.shields.io/crates/l/rpi-cli.svg)](#许可证)
-[![MSRV](https://img.shields.io/badge/MSRV-1.88-blue.svg)](#安装)
+[![MSRV](https://img.shields.io/badge/MSRV-1.101-blue.svg)](#安装)
 [![CI](https://github.com/bigfish1913/pi-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/bigfish1913/pi-rust/actions/workflows/ci.yml)
 [![GitHub Stars](https://img.shields.io/github/stars/bigfish1913/pi-rust?style=flat)](https://github.com/bigfish1913/pi-rust/stargazers)
 [![最新版本](https://img.shields.io/github/v/release/bigfish1913/pi-rust)](https://github.com/bigfish1913/pi-rust/releases/latest)
 [![Best of Agent Harnesses](https://img.shields.io/badge/%F0%9F%8F%86_Best_of-Agent_Harnesses-5ac4bf)](https://github.com/RyanAlberts/best-of-Agent-Harnesses)
+[![pi-rust 在 Trendshift 上的趋势](https://img.shields.io/badge/Trendshift-pi--rust-2563eb)](https://trendshift.io/repositories/254956)
 
 `rpi` 是用 Rust 编写、以库为核心的编码智能体运行时，并在其上提供了一个终端智能体。
 工作区包含 11 个可组合的 crate，涵盖模型提供方适配、可从崩溃恢复的智能体循环、可复用的运行时、终端界面和稳定的插件 ABI。
@@ -112,7 +113,7 @@ rpi --version
 npm 安装器从 GitHub Releases 下载对应平台的二进制，并按包内固定的 SHA-256 校验值验证归档和可执行文件。
 支持 macOS（x64/ARM64）、Windows（x64）和 Linux（x64 glibc/musl、ARM64 glibc）。
 
-**通过 crates.io 安装**（需要 Rust 1.88 或更新版本）
+**通过 crates.io 安装**（需要 Rust 1.101 或更新版本）
 
 ```bash
 cargo install rpi-cli
@@ -243,6 +244,9 @@ RPI_AGENT_DIAGNOSTICS=1 RPI_FRAME_DIAGNOSTICS=1 \
 `--stream-idle-timeout 0` 可关闭空闲计时器。也可在 `~/.rpi/agent/settings.json` 中设置 `"streamIdleTimeout": 300`（单位为秒），命令行参数优先。
 `httpIdleTimeout` 用于回收连接池内未使用的连接。
 
+宿主内置三种 HTTP 协议，分别为 `anthropic-messages`、`openai-completions` 和 `openai-responses`。其他协议由扩展注册和实现。
+这三种协议只会向提供方、协议和模型 ID 均相同的模型回传历史思考。切换其中任一项后，请求仍保留可见回复和工具交互，省略其他模型的思考内容和签名。会话记录保持原样。
+
 对于使用 `"api": "openai-completions"` 的提供方，在 `~/.rpi/agent/models.json` 中为每个模型设置 `compat` 对象，例如：
 
 ```json
@@ -297,16 +301,16 @@ async fn main() {
 工作区的 11 个 crate 共用同一个版本号。依赖关系保持单向，并在代码审查中检查。
 
 ```text
-rpi-telemetry → rpi-ai → rpi-agent → rpi-tools → rpi-harness
-                    ↘ rpi-runtime
+rpi-ai → rpi-agent → rpi-tools → rpi-harness
 ```
 
-另外六个 crate 在主依赖链之外。
+主依赖链之外还有七个 crate。
 
+- `rpi-telemetry` 独立提供 span 和事件接口。
 - `rpi-durable` 为 `rpi-harness` 提供独立于后端的检查点校验与进度投影。这是一个不依赖其他 `rpi-*` crate 的原生库，同名工作流扩展由独立包提供。
 - `rpi-tui` 无其他 `rpi-*` 依赖。
 - `rpi-runtime` 依赖 `rpi-ai`，提供可嵌入的模型目录、凭据解析和执行绑定。详见[运行时指南](docs/architecture/reusable-runtime.md)。
-- `rpi-plugin-sdk` 提供宿主的插件接口，无其他 `rpi-*` 依赖。`rpi-tools` 复用其中的环境变量名称，确保宿主和插件通过 ABI 交换的名称一致。
+- `rpi-plugin-sdk` 提供宿主的插件接口，默认不依赖其他 `rpi-*` crate。可选的 `provider` 功能依赖 `rpi-ai`。`rpi-tools` 复用其中的环境变量名称，确保宿主和插件通过 ABI 交换的名称一致。
 - `rpi-extensions` 使用 `rpi-plugin-sdk`、`rpi-ai` 和 `rpi-agent` 托管可运行工具的插件。
 - `rpi-cli` 整合终端界面、会话框架和插件加载器，并通过 `rpi-harness` 引入 `rpi-durable`。
 
@@ -321,7 +325,7 @@ rpi-telemetry → rpi-ai → rpi-agent → rpi-tools → rpi-harness
 | [`rpi-harness`](https://crates.io/crates/rpi-harness) | 会话树、JSONL 持久化、上下文压缩、崩溃恢复及运行循环 |
 | [`rpi-tui`](https://crates.io/crates/rpi-tui) | 终端界面的组件、布局、编辑器和对话渲染 |
 | [`rpi-cli`](https://crates.io/crates/rpi-cli) | `rpi` 二进制，涵盖终端界面、单次运行、JSON 模式、配置和插件加载 |
-| [`rpi-plugin-sdk`](https://crates.io/crates/rpi-plugin-sdk) | 稳定的 `#[repr(C)]` 插件 ABI，无 `rpi-*` 依赖，`serde_json` 由默认启用的 `json` feature 控制 |
+| [`rpi-plugin-sdk`](https://crates.io/crates/rpi-plugin-sdk) | 稳定的 `#[repr(C)]` 插件 ABI，默认启用 `json`，可选用服务商开发辅助功能 |
 | [`rpi-extensions`](https://crates.io/crates/rpi-extensions) | 宿主侧插件加载器，以及跨 ABI 的异步工具桥接 |
 
 各 crate 都有自己的 README 和 docs.rs 页面。`crates/rpi-*` 目录与发布的 crate 名称共用 `rpi-` 前缀。
@@ -496,9 +500,9 @@ rpi --connect host:port --token T   # 通过终端界面连接远程服务
 
 | 项目 | 状态 |
 | --- | --- |
-| 当前版本 | **[1.5.0](https://github.com/bigfish1913/pi-rust/releases)**（11 个工作区 crate 共用版本号） |
+| 当前版本 | **[1.6.1](https://github.com/bigfish1913/pi-rust/releases)**（11 个工作区 crate 共用版本号） |
 | 稳定接口 | 计划保持 `rpi-ai`、`rpi-agent`、`rpi-tools`、`rpi-harness` 和 `rpi-plugin-sdk` 的接口稳定 |
-| 最低 Rust 版本（MSRV） | 1.88 |
+| 最低 Rust 版本（MSRV） | 1.101 |
 | 支持的平台 | Linux（GNU 和 musl）、macOS、Windows（CI 在 Linux 上运行测试套件） |
 | 二进制发布目标 | Linux（x86_64 GNU/musl、aarch64 GNU）、macOS（Intel/Apple 芯片）、Windows（x86_64） |
 
@@ -562,7 +566,7 @@ MIT，详见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。
 <table>
   <tr>
     <td align="center" width="50%">
-      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-26"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-26" width="230" alt="微信交流群二维码"></a><br>
+      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-30"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-30" width="230" alt="微信交流群二维码"></a><br>
       <sub><b>微信交流群</b> — 扫码加入</sub>
     </td>
     <td align="center" width="50%">
@@ -572,11 +576,13 @@ MIT，详见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。
   </tr>
 </table>
 
-<sub><a href=".github/workflows/readme-images.yml">README 图片刷新工作流</a>每天（UTC+8）更新微信群图片链接中的日期参数，以刷新图片缓存。如果入群邀请失效，请提交 issue。</sub>
+<sub><a href=".github/workflows/readme-images.yml">README 图片刷新工作流</a>每周一（UTC+8）刷新微信群图片链接。合并队列有待处理 PR 时跳过当次定时刷新。如果入群邀请失效，请提交 issue。</sub>
 
 ## Star 趋势
 
 [![Star 趋势图](https://api.star-history.com/svg?repos=bigfish1913/pi-rust,pi-rust/rpi-extension&type=Date)](https://www.star-history.com/#bigfish1913/pi-rust&pi-rust/rpi-extension&Date)
+
+在 [Trendshift](https://trendshift.io/repositories/254956) 查看 pi-rust 每日新增的 Star、Fork 和合并的 PR 数量。
 
 ## 贡献者
 

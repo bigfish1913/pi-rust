@@ -22,6 +22,9 @@ impl AgentTool for ProbeTool {
     fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
         self.metadata.as_ref()
     }
+    fn preparation_owner(&self) -> Option<u64> {
+        self.owner
+    }
     fn live_registration_owner(&self) -> Option<u64> {
         self.owner
     }
@@ -1218,4 +1221,100 @@ async fn only_one_edit_of_a_reviewed_tool_list_commits_and_rebinding_invalidates
         .apply_tool_selection(vec![], Some(&selected.revision))
         .is_err());
     assert_eq!(h.tool_registry_snapshot().unwrap().effective, [winner]);
+}
+
+#[tokio::test]
+async fn loadout_callbacks_see_originals_and_cannot_patch_a_replaced_selection() {
+    use serde_json::{json, Value};
+    struct Project {
+        pause: bool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    impl rpi_ai::ProviderHooks for Project {
+        fn has_execution_hook(&self, kind: &str) -> bool {
+            kind == "prepare_loadout"
+        }
+        fn prepares_loadout(&self, owner: u64, name: &str) -> bool {
+            matches!((owner, name), (7, "first") | (8, "second"))
+        }
+        fn execution_hook<'a>(
+            &'a self,
+            kind: &'static str,
+            event: Value,
+            _: CancellationToken,
+        ) -> rpi_ai::provider::ProviderHookFuture<'a, Result<Option<Value>, String>> {
+            Box::pin(async move {
+                assert_eq!(kind, "prepare_loadout");
+                assert_eq!(event["declared"][0]["description"], "probe");
+                if self.pause {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(Some(if event["toolName"] == "first" {
+                    json!({"descriptions":{"first":"early"},"hiddenDeclarations":["second"]})
+                } else {
+                    json!({"descriptions":{"first":"late"},"hiddenDeclarations":["third"]})
+                }))
+            })
+        }
+    }
+    for change in ["none", "replace", "rebind", "revoke", "cancel"] {
+        let h = harness().await;
+        let handlers = Arc::new(Project {
+            pause: change != "none",
+            entered: Default::default(),
+            release: Default::default(),
+        });
+        let hooks: Arc<dyn rpi_ai::ProviderHooks> = handlers.clone();
+        h.set_provider_hooks(Some(hooks.clone())).await.unwrap();
+        h.set_tools(
+            vec![
+                owned_probe("first", Some(7)),
+                owned_probe("second", Some(8)),
+                probe_tool("third"),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+        let tools = h.tool_registry_snapshot().unwrap().loadout.declared;
+        let original: Vec<_> = tools.iter().map(|t| t.schema().clone()).collect();
+        let mut request = original.clone();
+        let signal = CancellationToken::new();
+        let mutate = async {
+            if change == "none" {
+                return;
+            }
+            handlers.entered.notified().await;
+            match change {
+                "replace" => h
+                    .set_tools(vec![owned_probe("first", Some(9))], None)
+                    .await
+                    .unwrap(),
+                "rebind" => h
+                    .set_session(Session::new(h.session().storage(), None))
+                    .await
+                    .unwrap(),
+                "revoke" => h.set_provider_hooks(None).await.unwrap(),
+                _ => signal.cancel(),
+            }
+            handlers.release.notify_one();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                h.prepare_loadout(&tools, &mut request, &hooks, &signal),
+                mutate
+            );
+        })
+        .await
+        .unwrap();
+        if change == "none" {
+            assert_eq!(request.len(), 1);
+            assert_eq!(request[0].description, "late");
+            assert_eq!(tools[0].schema().description, "probe");
+        } else {
+            assert_eq!(request, original, "{change}");
+        }
+    }
 }

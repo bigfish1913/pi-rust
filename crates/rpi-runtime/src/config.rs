@@ -1,6 +1,8 @@
 //! Host-supplied configuration and provider-scoped credentials. No file access.
 use rpi_ai::{
-    Api, InputModality, Model, ModelCost, StreamingProtocolCompat, ThinkingLevel, ThinkingLevelMap,
+    model::{ModelInputLimits, ModelPromptCache, ModelType, SamplingParamsByThinkingLevel},
+    Api, ImageOutputModality, InputModality, Model, ModelCost, StreamingProtocolCompat,
+    ThinkingLevel, ThinkingLevelMap,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
@@ -39,7 +41,7 @@ pub enum ConfigError {
 /// A stored credential. Mirrors the TS `Credential` union
 /// (`packages/ai/src/auth/types.ts`). OAuth credentials are provider-scoped
 /// and must never be logged or exposed to the agent transcript.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum Credential {
     /// An API key, optionally sourced from an env var map. v1 stores only the
@@ -60,6 +62,18 @@ pub enum Credential {
     },
 }
 
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ApiKey { .. } => f.debug_struct("ApiKey").finish_non_exhaustive(),
+            Self::Oauth { expires, .. } => f
+                .debug_struct("Oauth")
+                .field("expires", expires)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 /// The auth store: `providerId -> Credential`. Mirrors upstream
 /// `Record<providerId, Credential>`.
 pub type AuthStore = BTreeMap<String, Credential>;
@@ -77,7 +91,7 @@ pub struct ModelsConfig {
 
 /// A provider entry in `models.json`. The fields mirror the TS `ProviderConfig`
 /// for protocol, endpoint, headers, credentials and model metadata.
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,8 +112,18 @@ pub struct ProviderConfig {
     pub models: Vec<ModelDefinition>,
 }
 
+impl std::fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("api", &self.api)
+            .field("auth_header", &self.auth_header)
+            .field("models", &self.models)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One model under a provider. `id` is required (mirrors TS `ModelDefinition`).
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelDefinition {
     pub id: String,
@@ -124,10 +148,37 @@ pub struct ModelDefinition {
     /// to text-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Vec<String>>,
+    #[serde(default, rename = "type", skip_serializing_if = "is_chat")]
+    pub model_type: ModelType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Vec<ImageOutputModality>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_limits: Option<ModelInputLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<ModelPromptCache>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_params: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_params_by_thinking_level: Option<SamplingParamsByThinkingLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat: Option<serde_json::Value>,
+}
+
+impl std::fmt::Debug for ModelDefinition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelDefinition")
+            .field("id", &self.id)
+            .field("reasoning", &self.reasoning)
+            .field("context_window", &self.context_window)
+            .field("max_tokens", &self.max_tokens)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Default, serde::Deserialize, serde::Serialize)]
@@ -266,6 +317,10 @@ pub fn provider_to_models(
     });
     let mut merged: Vec<Model> = Vec::with_capacity(cfg.models.len());
     for def in &cfg.models {
+        // Filter before resolving headers or overriding another model's chat route.
+        if def.model_type != ModelType::Chat {
+            continue;
+        }
         let base_url = def
             .base_url
             .clone()
@@ -291,7 +346,15 @@ pub fn provider_to_models(
             m.cost = cost.clone();
             m.cost_configured = true;
         }
+        m.model_type = def.model_type;
         m.input = parse_input_modalities(def.input.as_deref());
+        m.output = def.output.clone();
+        m.input_limits = def.input_limits.clone();
+        m.rank = def.rank;
+        m.label = def.label.clone();
+        m.prompt_cache = def.prompt_cache.clone();
+        m.sampling_params = def.sampling_params.clone();
+        m.sampling_params_by_thinking_level = def.sampling_params_by_thinking_level.clone();
         // Merge: model-level headers, then provider-level headers (provider wins
         // on conflict — it's the more specific-to-this-endpoint declaration).
         // Values are resolved via `resolve_headers` (`$ENV`/`!command` expansion,
@@ -345,8 +408,11 @@ pub fn provider_to_models(
     Some(merged)
 }
 
-/// Parse `["text","image"]`-style modality strings into [`InputModality`]s;
-/// unknown values drop to text-only. `None` ⇒ text (the [`Model::new`] default).
+fn is_chat(model_type: &ModelType) -> bool {
+    *model_type == ModelType::Chat
+}
+
+/// Parse input modalities. Unknown values fall back to text.
 fn parse_input_modalities(input: Option<&[String]>) -> Vec<InputModality> {
     match input {
         None => vec![InputModality::Text],

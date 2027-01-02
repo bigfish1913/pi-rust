@@ -189,6 +189,67 @@ pub fn find_cut_point(
     }
 }
 
+/// Tighten the token-selected tail only when its projected payload is too
+/// large. An indivisible final tool batch can be summarized as a whole, never
+/// retained starting at a result (including results after interleaved input).
+pub(super) fn limit_tail_bytes(
+    entries: &[Entry],
+    token_cut: CutPointResult,
+    budget: usize,
+) -> CutPointResult {
+    let mut remaining = budget;
+    let mut retention = rpi_agent::ToolResultContextRetention::default();
+    let mut awaiting_assistant = false;
+    let mut first = entries.len();
+    for i in (token_cut.first_kept_entry_index..entries.len()).rev() {
+        let entry = &entries[i];
+        let bytes = match entry {
+            Entry::Message(m) => {
+                match m.message.role() {
+                    AgentMessageRole::ToolResult => awaiting_assistant = true,
+                    AgentMessageRole::Assistant => awaiting_assistant = false,
+                    _ => {}
+                }
+                super::bytes::message_bytes(&m.message, &mut retention)
+            }
+            Entry::BranchSummary(b) => super::bytes::json_bytes(&b.summary).saturating_add(
+                crate::messages::BRANCH_SUMMARY_PREFIX.len()
+                    + crate::messages::BRANCH_SUMMARY_SUFFIX.len()
+                    + 64,
+            ),
+            _ => continue,
+        };
+        if bytes > remaining {
+            // Keep the current user input available verbatim. The provider
+            // request guard handles a single input larger than the budget.
+            if first == entries.len()
+                && !awaiting_assistant
+                && entry
+                    .as_message()
+                    .is_some_and(|m| m.role() == AgentMessageRole::User)
+            {
+                first = i;
+            }
+            let turn_start_index = match entries.get(first) {
+                Some(Entry::Message(m)) if m.message.role() != AgentMessageRole::User => {
+                    find_turn_start_index(entries, first, 0)
+                }
+                _ => None,
+            };
+            return CutPointResult {
+                first_kept_entry_index: first,
+                turn_start_index,
+                is_split_turn: turn_start_index.is_some(),
+            };
+        }
+        remaining -= bytes;
+        if !awaiting_assistant && is_valid_cut_point(entry) {
+            first = i;
+        }
+    }
+    token_cut
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +284,54 @@ mod tests {
         let r = find_cut_point(&[], 0, 0, 100);
         assert_eq!(r.first_kept_entry_index, 0);
         assert!(!r.is_split_turn);
+    }
+
+    #[test]
+    fn byte_cut_never_separates_results_from_their_call() {
+        use rpi_ai::types::{Api, AssistantMessage, Content, ToolResultMessage, ToolResultRole};
+        let mut assistant = AssistantMessage::empty(Api::Faux, "p", "m", 2);
+        assistant
+            .content
+            .push(Content::tool_call("c", "read", serde_json::json!({})));
+        let entries = [
+            user_msg(&"x".repeat(4096), 1),
+            Entry::Message(MessageEntry {
+                base: base(2),
+                message: AgentMessage::Assistant(Box::new(assistant)),
+                terminate: None,
+            }),
+            user_msg("interleaved", 3),
+            Entry::Message(MessageEntry {
+                base: base(4),
+                message: AgentMessage::ToolResult(Box::new(ToolResultMessage {
+                    role: ToolResultRole,
+                    tool_call_id: "c".into(),
+                    tool_name: "read".into(),
+                    content: vec![Content::text("data".repeat(256))],
+                    details: None,
+                    usage: None,
+                    added_tool_names: vec![],
+                    is_error: false,
+                    timestamp: 4,
+                })),
+                terminate: None,
+            }),
+            user_msg("next", 5),
+        ];
+        let cut = |end, budget| {
+            limit_tail_bytes(
+                &entries[..end],
+                find_cut_point(&entries, 0, end, 20000),
+                budget,
+            )
+        };
+        assert_eq!(cut(5, 2048).first_kept_entry_index, 1);
+        assert_eq!(cut(5, 2048).turn_start_index, Some(0));
+        // The result fits on its own, but the assistant would cross the limit.
+        assert_eq!(cut(5, 1240).first_kept_entry_index, 4);
+        assert_eq!(cut(5, 512).first_kept_entry_index, 4);
+        assert_eq!(cut(4, 512).first_kept_entry_index, 4);
+        assert_eq!(cut(1, 512).first_kept_entry_index, 0);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Each area runs independent TUI, RPC, and Mini sessions in one local Host.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -168,6 +168,8 @@ struct MiniRequest {
     no_builtin_tools: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     no_skills: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    exclude_skills: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     no_prompt_templates: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -194,6 +196,7 @@ impl MiniRequest {
             no_tools: args.no_tools,
             no_builtin_tools: args.no_builtin_tools,
             no_skills: args.no_skills,
+            exclude_skills: args.exclude_skills,
             no_prompt_templates: args.no_prompt_templates,
             no_context_files: args.no_context_files,
             system_prompt: args.system_prompt,
@@ -220,6 +223,7 @@ impl MiniRequest {
             no_tools: self.no_tools,
             no_builtin_tools: self.no_builtin_tools,
             no_skills: self.no_skills,
+            exclude_skills: self.exclude_skills,
             no_prompt_templates: self.no_prompt_templates,
             no_context_files: self.no_context_files,
             system_prompt: self.system_prompt,

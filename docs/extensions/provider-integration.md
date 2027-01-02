@@ -86,13 +86,43 @@ serde_json::json!({
 - `id` 必须非空，并与实际注册的 provider ID 一致；每个模型的 `provider` 必须等于此 ID。
 - `models` 必须提供，允许空目录但不能发现预置模型；模型 ID 必须非空。填写真实的
   API、端点、上下文与输出上限、输入类型、reasoning 和兼容选项，不夸大能力。
-- `apiKeyEnv` 可省略，表示没有 package 专属环境变量回退；`requiresAuth` 默认 `true`。
-  只有明确允许无凭据请求的服务才设为 `false`，它仍可接受用户配置的凭据。
+- `apiKeyEnv` 可省略，表示没有 package 专属环境变量回退；也可为字符串数组，宿主按顺序
+  查找第一个非空环境变量。`requiresAuth` 默认 `true`。只有明确允许无凭据请求的服务才设为
+  `false`，它仍可接受用户配置的凭据。
 - 声明不能代替实现注册，只有同一插件成功注册的 provider 才能提供对应目录。
-  同名 provider 跨插件冲突时按加载顺序保留第一份实现及其目录，不拼接两家的声明。
+  provider ID 归首个实现它的插件所有：该插件可按不同 `api_style` 注册多条路由（同一组合保留
+  第一份），一个 provider ID 可声明多种 wire API 的模型；其他插件不能向该 ID 追加路由，目录与
+  认证策略也只来自拥有该 ID 的插件。
 - 目录声明不得包含 key、Bearer token 或已解析的私密请求头。注册与目录发现应能离线完成，
   不要求先登录；用户 `models.json` 可以覆盖 package 的默认端点、请求头与模型定义。
 - 没有声明的旧插件仍可搭配 `models.json` 工作；新 package 应提供声明，保证安装后可发现。
+- 模型声明与 `models.json` 模型条目接受上游 pi-ai 的元数据字段：`inputLimits`（含
+  `maxRequestBytes` 与图片限制）、`rank`、`label`、`promptCache`、`samplingParams` 和
+  `samplingParamsByThinkingLevel`；`maxRequestBytes` 会与 `RPI_MAX_REQUEST_BYTES` 取较小值
+  用于请求预算。模型可声明 `type: "chat" | "image" | "classifier"`（省略时为 chat），
+  image 模型可带 `output: ["text", "image"]`；非 chat 模型保留在声明快照中，但不会进入
+  chat 模型目录或聊天选择器。
+- `compat` 覆盖 pi-ai 的 OpenAI Completions / Responses、Anthropic、Bedrock、Mistral
+  与 Google 字段；OpenAI Completions 支持全部 `thinkingFormat` 值（`openai`、`deepseek`、
+  `ant-ling`、`zai`、`qwen`、`qwen-chat-template`、`chat-template`、`baseten`、
+  `openrouter`、`together`、`string-thinking`）及对应的请求改写和 `chatTemplateKwargs` /
+  `chatTemplateArgs` 变量。`compat` 中的 mid-conversation 能力标志会保留并参与 schema
+  校验，但不会让宿主支持尚未实现的会话中途工具/系统消息更新。
+- provider 声明与内置目录按 `(provider, api, model id)` 去重：声明项替换内置项，用户
+  `models.json` 最后覆盖声明项。
+- `apiKeyEnv` 数组允许 1–32 个环境变量名。注册快照仅保存名称，`provider_env_names` 按声明顺序返回候选项。原有 `ProviderManifest` 和 `ProviderDeclaration` 的 `api_key_env` 仍为 `Option<String>`。CLI 构建目录时选用第一个非空值对应的名称，已存储凭据和用户配置仍优先。
+- 采样配置只接受数值型的 `temperature`、`top_p`、`min_p`、`frequency_penalty`、`presence_penalty`、`top_k`、`seed` 和 `repetition_penalty`。无效的覆盖项会被忽略，不能改变模型、消息、工具、流式或存储设置。字节上限同时适用于摘要、原生插件请求封装和最终 HTTP 请求体。
+- `register_images_provider` 只在当前会话注册一次性回调。旧宿主缺少该槽位时返回 `-1`。宿主通过当前 `ExtensionSession::generate_plugin_images` 显式调用，传入该插件专用的 `model`、`context`、`options`。进程级 `generate_images` 仍使用原有注册表。会话内同名首次注册有效，内置 `openrouter-images` 保留给宿主。旧会话、超时或身份不匹配的返回值均产生错误。进程内的原生回调超时后仍可能执行，库与并发许可会保留到回调退出。
+
+### Model metadata and session-scoped image calls
+
+Declarations and `models.json` preserve `inputLimits`, `rank`, `label`, `promptCache`, `samplingParams` and `samplingParamsByThinkingLevel`. The default type is `chat`. Image and classifier entries stay out of the chat catalog. A declaration replaces the matching built-in `(provider, api, model id)` and user chat configuration wins last. Explicit `thinkingFormat` metadata selects an OpenAI-compatible JSON shape. Catalogs, login and provider-specific policy remain in the provider package. Mid-conversation flags describe capabilities only.
+
+`apiKeyEnv` accepts a single name or 1–32 ordered names. The registry keeps names only. `provider_env_names` exposes the list and the existing Rust fields remain `Option<String>`. The CLI selects the first nonblank environment value by name when building its catalog. Stored credentials and configured keys retain precedence.
+
+Only validated numeric `temperature`, `top_p`, `min_p`, `frequency_penalty`, `presence_penalty`, `top_k`, `seed` and `repetition_penalty` values reach the built-in OpenAI transports. Invalid overrides are ignored. Sampling cannot replace the model, conversation, tools, streaming or storage policy. The smaller of `inputLimits.maxRequestBytes` and the global budget applies to summaries, native chat envelopes and final HTTP bodies.
+
+`register_images_provider` registers a one-shot callback for the current session. Older hosts without the slot return `-1`. The host explicitly calls `ExtensionSession::generate_plugin_images` with `model`, `context` and `options` intended for that plugin. The global `generate_images` registry stays independent. The first registration wins within a session. The host reserves `openrouter-images`. Retired sessions, timeouts and mismatched results return errors. Native work can outlive a timeout, so the worker retains the library and its permit until it returns.
 
 `--list-models` 展示完整目录，不要求凭据；`--no-extensions` 同时禁用扩展实现和声明。
 `/provider` 展示完整目录与认证状态，选择或 `/provider <id>` 会即时切换当前会话并保存默认值。
@@ -251,6 +281,11 @@ factory 优先于内置 API factory，两者使用同一 `ConfiguredProvider` �
 只有内置 provider 的会话仍按现有资源重载逻辑执行，不承诺重新解析所有 provider 配置。
 当前 package 消失或无法重新解析时，重载失败并保留旧会话；不能静默转交给另一个协议。
 移除前先切换到其他模型。完整重载涉及多个对象，尚不保证全会话的原子代次切换。
+
+用户在个人 `settings.json` 的 `liveProviderCatalogs` 中按动态库绝对路径和 provider ID 授权后，
+插件可通过 `update_provider_catalog` 异步更新自己的模型目录。更新须保留当前模型，
+失败时沿用原目录。授权允许插件指定使用该供应商凭据的新端点，仅适用于可信插件。
+配置与返回码见 [Live provider catalog](../live-provider-catalog.md)。
 
 迁移旧插件时，保留已有 provider ID 与 wire model ID，补齐目录和认证声明；将供应商
 环境变量读取移交宿主，运行时改用请求参数。不要依赖公开模型的 `headers` 携带 token。

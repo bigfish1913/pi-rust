@@ -1315,7 +1315,7 @@ async fn run_stream(
     };
     drop(body);
     let response = retry_provider_request(
-        || request.send(idle_timeout),
+        || request.send(idle_timeout, model.request_byte_limit()),
         opts.max_retries,
         opts.max_retry_delay,
         &opts.signal,
@@ -1783,9 +1783,7 @@ fn build_request_with_summary(
                 // uses the reasoning item signature to validate a subsequent
                 // fc_* function-call item; dropping it can produce a 400 even
                 // when the call_id itself is correct.
-                let can_replay_reasoning = assistant.provider == model.provider
-                    && assistant.api == model.api
-                    && assistant.model == model.id;
+                let can_replay_reasoning = super::is_same_model(assistant, model);
                 let mut text_block_index = 0usize;
                 pending.clear();
                 for content in &assistant.content {
@@ -1803,18 +1801,6 @@ fn build_request_with_summary(
                                 {
                                     input.push(item);
                                 }
-                            } else if !thinking.redacted && !thinking.thinking.trim().is_empty() {
-                                // Reasoning signatures are model-bound. Preserve
-                                // readable thinking when switching models by
-                                // replaying it as an ordinary assistant message.
-                                let fallback_id = if text_block_index == 0 {
-                                    format!("msg_pi_{message_index}")
-                                } else {
-                                    format!("msg_pi_{message_index}_{text_block_index}")
-                                };
-                                text_block_index = text_block_index.saturating_add(1);
-                                input
-                                    .push(text_message_item_text(&thinking.thinking, &fallback_id));
                             }
                         }
                         Content::Text(text) => {
@@ -1922,14 +1908,20 @@ fn build_request_with_summary(
     if let Some(s) = &ctx.system_prompt {
         body["instructions"] = Value::String(s.clone());
     }
+    let requested = opts.reasoning_level();
+    let level = super::request_reasoning_level(model, requested);
+    let supports_max_output_tokens = match model.compat.as_ref() {
+        Some(crate::model::StreamingProtocolCompat::OpenaiResponses(compat)) => {
+            compat.supports_max_output_tokens.unwrap_or(true)
+        }
+        _ => true,
+    };
     let max = opts.max_tokens.unwrap_or(model.max_tokens);
-    if max > 0 {
+    if max > 0 && supports_max_output_tokens {
         // OpenAI rejects Responses requests with max_output_tokens < 16.
         body["max_output_tokens"] = Value::from(max.max(16));
     }
     if model.reasoning {
-        let requested = opts.reasoning_level();
-        let level = super::request_reasoning_level(model, requested);
         if let Some(effort) = super::openai_reasoning_effort(model, level) {
             body["reasoning"] = json!({"effort": effort});
             if request_summary
@@ -1974,10 +1966,10 @@ fn build_request_with_summary(
             }
         }).collect());
     }
-    if let Some(params) = &model.sampling_params {
+    if let Some(params) = model.resolved_sampling_params(level) {
         if let Value::Object(map) = &mut body {
             for (k, v) in params {
-                map.insert(k.clone(), v.clone());
+                map.insert(k, v);
             }
         }
     }
@@ -2011,20 +2003,6 @@ fn text_message_item(text: &crate::types::TextContent, fallback_id: &str) -> Val
         item["phase"] = Value::String(phase);
     }
     item
-}
-
-fn text_message_item_text(text: &str, id: &str) -> Value {
-    json!({
-        "type": "message",
-        "role": "assistant",
-        "content": [{
-            "type": "output_text",
-            "text": text,
-            "annotations": []
-        }],
-        "status": "completed",
-        "id": bounded_message_id(id),
-    })
 }
 
 /// Parse both the current `TextSignatureV1` JSON representation and the legacy
@@ -2567,6 +2545,25 @@ mod tests {
         TextContentType, ToolResultMessage, ToolResultRole,
     };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn sampling_cannot_replace_host_request_fields() {
+        let mut model = model();
+        model.reasoning = true;
+        let options = SimpleStreamOptions {
+            reasoning: Some(ThinkingLevel::High),
+            ..Default::default()
+        };
+        let context = Context::default();
+        let original = build_request(&model, &context, &options);
+        model.sampling_params=Some(serde_json::from_value(json!({"temperature":0.4,"stream":false,"store":true,"tools":[],"instructions":"override"})).unwrap());
+        model.sampling_params_by_thinking_level=Some(BTreeMap::from([(ThinkingLevel::High,serde_json::from_value(json!({"temperature":4,"top_p":0.8,"model":"other","input":[1],"messages":[1],"max_tokens":50})).unwrap())]));
+        let mut actual = build_request(&model, &context, &options);
+        let fields = actual.as_object_mut().unwrap();
+        assert_eq!(fields.remove("temperature"), Some(json!(0.4)));
+        assert_eq!(fields.remove("top_p"), Some(json!(0.8)));
+        assert_eq!(actual, original);
+    }
 
     fn model() -> Model {
         Model::new(
@@ -4009,23 +4006,30 @@ mod tests {
     }
 
     #[test]
-    fn visible_thinking_is_replayed_as_text_across_models() {
+    fn cross_model_history_preserves_only_the_visible_answer() {
         let mut assistant = AssistantMessage::empty(Api::OpenaiResponses, "openai", "gpt-old", 1);
-        assistant.content = vec![Content::Thinking(crate::types::ThinkingContent {
-            kind: Default::default(),
-            thinking: "visible reasoning".to_string(),
-            thinking_signature: Some(
-                json!({"type":"reasoning","id":"rs_old","encrypted_content":"opaque"}).to_string(),
-            ),
-            redacted: false,
-        })];
+        assistant.content = vec![
+            Content::Thinking(crate::types::ThinkingContent {
+                kind: Default::default(),
+                thinking: "visible reasoning".to_string(),
+                thinking_signature: Some(
+                    json!({"type":"reasoning","id":"rs_old","encrypted_content":"opaque"})
+                        .to_string(),
+                ),
+                redacted: false,
+            }),
+            Content::text("public answer"),
+        ];
         let body = build_request(
             &model(),
             &Context::new(vec![Message::Assistant(Box::new(assistant))]),
             &SimpleStreamOptions::default(),
         );
         assert_eq!(body["input"][0]["type"], "message");
-        assert_eq!(body["input"][0]["content"][0]["text"], "visible reasoning");
+        assert_eq!(body["input"].as_array().unwrap().len(), 1);
+        assert_eq!(body["input"][0]["content"][0]["text"], "public answer");
+        assert!(!body.to_string().contains("visible reasoning"));
+        assert!(!body.to_string().contains("rs_old"));
     }
 
     #[tokio::test]

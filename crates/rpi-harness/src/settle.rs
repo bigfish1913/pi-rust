@@ -1239,6 +1239,14 @@ impl SettlingEmitter {
 }
 
 impl AgentEmitter for SettlingEmitter {
+    fn request_size_hint(&self, model: &rpi_ai::Model) -> Option<usize> {
+        self.harness.request_size_hint(model)
+    }
+
+    fn remember_request_size(&self, model: &rpi_ai::Model, rejected: usize) {
+        self.harness.remember_request_size(model, rejected);
+    }
+
     fn project_tool_prompt(&self, tools: &[rpi_ai::types::Tool]) -> Option<String> {
         let generate = self.state.tool_prompt.as_ref()?;
         let names = tools
@@ -1246,6 +1254,20 @@ impl AgentEmitter for SettlingEmitter {
             .map(|tool| tool.name.clone())
             .collect::<Vec<_>>();
         Some(generate(&names))
+    }
+
+    fn project_tool_declarations<'a>(
+        &'a self,
+        tools: &'a [Arc<dyn rpi_agent::AgentTool>],
+        declarations: &'a mut Vec<rpi_ai::types::Tool>,
+        hooks: &'a Arc<dyn rpi_ai::ProviderHooks>,
+    ) -> Option<BoxFuture<'a, ()>> {
+        Some(Box::pin(self.harness.prepare_loadout(
+            tools,
+            declarations,
+            hooks,
+            &self.signal,
+        )))
     }
 
     fn tool_program_observer(

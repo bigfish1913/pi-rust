@@ -1,5 +1,7 @@
 # Contributing to rpi
 
+[简体中文](CONTRIBUTING.zh-CN.md)
+
 Thanks for taking the time to contribute. This document covers the practical
 details: how to build, what CI requires, and how to get a change merged.
 
@@ -22,8 +24,8 @@ By participating you agree to the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Prerequisites
 
-- Rust **1.88 or newer**. CI checks workspace targets and all extension features
-  on 1.88.0 on Linux and Windows, in addition to the stable-toolchain checks.
+- Rust **1.101 or newer**. CI checks workspace targets and all extension features
+  on 1.101.0 on Linux and Windows, in addition to the stable-toolchain checks.
   The default development toolchain is not pinned.
 - A C toolchain for `rusqlite` (`bundled`) and, on Windows, the MSVC linker.
 - Optional: [`task`](https://taskfile.dev/) for the release/deploy targets in
@@ -49,13 +51,19 @@ or credentials.
 For changes that may affect the minimum supported Rust version:
 
 ```bash
-rustup toolchain install 1.88.0 --profile minimal
-cargo +1.88.0 check --workspace --all-targets --locked
-cargo +1.88.0 check -p rpi-extensions --all-features --tests --locked
+rustup toolchain install 1.101.0 --profile minimal
+cargo +1.101.0 check --workspace --all-targets --locked
+cargo +1.101.0 check -p rpi-extensions --all-features --tests --locked
 ```
 
-The minimum version matches the current locked dependencies, including
-`image`, `time`, and ICU. Using a newer stable toolchain is supported.
+Rust 1.101 lets release builds use `trim-paths = "object"` to limit disclosure
+of local build paths. Resolver 3 prefers dependencies compatible with the
+workspace MSRV. All crates and examples use Edition 2021, including the plugin
+SDK. Prebuilt binaries do not require a local Rust installation.
+
+工作区最低支持 Rust 1.101，发布构建使用 `trim-paths = "object"` 减少本地构建路径泄露。
+Resolver 3 优先选择兼容最低 Rust 版本的依赖。所有 crate 和示例（包括插件 SDK）
+沿用 Edition 2021。使用预编译二进制无需安装 Rust。
 
 Before opening a PR, run what CI enforces:
 
@@ -99,6 +107,7 @@ crate name; the directory name is not part of the public API.
 | `crates/rpi-runtime`                | `rpi-runtime`    |
 | `crates/rpi-agent`                  | `rpi-agent`      |
 | `crates/rpi-tools`                  | `rpi-tools`      |
+| `crates/rpi-durable`                | `rpi-durable`    |
 | `crates/rpi-harness`                | `rpi-harness`    |
 | `crates/rpi-cli`                    | `rpi-cli`        |
 | `crates/rpi-tui`                    | `rpi-tui`        |
@@ -108,11 +117,12 @@ crate name; the directory name is not part of the public API.
 Dependency direction is one-way and must stay that way:
 
 ```
-rpi-telemetry → rpi-ai → rpi-agent → rpi-tools → rpi-harness → rpi-cli
+rpi-ai → rpi-agent → rpi-tools → rpi-harness → rpi-cli
 ```
 
-`rpi-plugin-sdk` is a zero-dependency leaf so that plugins do not pull the
-whole runtime; `rpi-extensions` sits on top of it. Adding a dependency that
+`rpi-telemetry` is independent. The default `rpi-plugin-sdk` has no other
+`rpi-*` dependencies. Its optional `provider` feature uses `rpi-ai`.
+`rpi-extensions` hosts plugins using the SDK. Adding a dependency that
 points backwards (for example `rpi-agent` depending on `rpi-cli`) will be
 rejected.
 
@@ -153,16 +163,21 @@ keep the type prefix and scope in the conventional form.
 
 ## Pull requests
 
+Before requesting review, follow the [PR submission and review rules](docs/maintaining/pull-requests/README.md).
+Review the final diff, run the full workspace checks above and verify actual usage.
+Record findings, resolutions and test evidence in the [PR template](.github/PULL_REQUEST_TEMPLATE.md).
+Keep the PR in Draft until you finish the author checks.
+
 1. **Open or find the issue first.** Every PR must reference an existing issue
    in this repository, for example `Closes #123`. The **Require linked issue**
    check (`.github/workflows/pr-issue-link.yml`) fails without one and re-runs
    when you edit the description. Maintainer-owned PRs, the repository owner and
    repository automation (release PRs, dependency bots) are exempt.
 2. Fork, branch from `main`, and keep the branch focused on one change.
-3. Fill in the PR template — including which crates are affected and how you
-   verified the change.
+3. Fill in the PR template with affected crates, applicable [charter](AGENTS.en.md)
+   IDs, verification results and any gaps. You can link an existing task record.
 4. Make sure CI is green. `Cargo test` and both `Cargo check` jobs (Linux and
-   Windows) must pass without warnings.
+   Windows) must pass without warnings. `Release PR validation` must also pass.
 5. Expect review comments on API additions; the public surface of these crates
    is intended to be small and stable.
 

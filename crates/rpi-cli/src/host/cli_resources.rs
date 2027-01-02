@@ -60,7 +60,16 @@ impl CliPluginResources {
         if self.closing.load(Ordering::SeqCst) {
             return None;
         }
-        let admission = self.gate.clone().lock_owned().await;
+        self.reload_permit(self.gate.clone().lock_owned().await)
+    }
+
+    /// A plugin may call ReloadModels from a full reload callback. Waiting for
+    /// the reload that is awaiting that very callback would deadlock.
+    pub(crate) fn try_begin_model_refresh(&self) -> Option<CliReloadPermit> {
+        self.reload_permit(self.gate.clone().try_lock_owned().ok()?)
+    }
+
+    fn reload_permit(&self, admission: OwnedMutexGuard<()>) -> Option<CliReloadPermit> {
         if self.closing.load(Ordering::SeqCst) {
             return None;
         }

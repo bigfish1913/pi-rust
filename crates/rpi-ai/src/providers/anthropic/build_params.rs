@@ -12,6 +12,7 @@
 
 use crate::model::{AnthropicMessagesCompat, Model, StreamingProtocolCompat};
 use crate::provider::SimpleStreamOptions;
+use crate::providers::is_same_model;
 use crate::strict_schema::make_strict_json_schema;
 use crate::types::{
     AssistantMessage, Content, ImageContent, InputModality, Message, ThinkingLevel, Tool,
@@ -547,12 +548,6 @@ pub fn normalize_tool_call_id(id: &str) -> String {
 // transformMessages — transform-messages.ts
 // ----------------------------------------------------------------------------
 
-/// Same-model predicate: an assistant message is "same model" when provider +
-/// api + id all match the request model. Mirrors the TS `isSameModel` check.
-fn is_same_model(msg: &AssistantMessage, model: &Model) -> bool {
-    msg.provider == model.provider && msg.api == model.api && msg.model == model.id
-}
-
 /// Common histories already satisfy the transform contract. Inspect them by
 /// reference and retain the full normalizer for migrations and interrupted runs.
 fn request_messages<'a>(messages: &'a [Message], model: &Model) -> std::borrow::Cow<'a, [Message]> {
@@ -740,31 +735,14 @@ pub fn transform_messages(messages: &[Message], model: &Model) -> Vec<Message> {
                 for block in &a.content {
                     match block {
                         Content::Thinking(t) => {
-                            if t.redacted {
-                                if same {
-                                    new_content.push(block.clone());
-                                }
-                                // cross-model: drop redacted thinking.
-                                continue;
-                            }
-                            let has_sig = t
-                                .thinking_signature
-                                .as_deref()
-                                .map(|s| !s.trim().is_empty())
-                                .unwrap_or(false);
-                            if t.thinking.trim().is_empty() && !has_sig {
-                                // empty thinking → drop.
-                                continue;
-                            }
-                            if same && has_sig {
+                            if same
+                                && (t.redacted
+                                    || !t.thinking.trim().is_empty()
+                                    || t.thinking_signature
+                                        .as_deref()
+                                        .is_some_and(|sig| !sig.trim().is_empty()))
+                            {
                                 new_content.push(block.clone());
-                            } else if same {
-                                // same model, no signature but non-empty thinking: keep as-is
-                                // (TS keeps the thinking block when isSameModel alone).
-                                new_content.push(block.clone());
-                            } else {
-                                // cross-model: convert to plain text (signature dropped).
-                                new_content.push(Content::text(t.thinking.clone()));
                             }
                         }
                         Content::Text(t) => {
@@ -989,7 +967,8 @@ pub fn split_deferred_tools(
                     }
                 }
             }
-            Message::ToolResult(tr) => {
+            // Failed results cannot carry the reference that would load a deferred tool.
+            Message::ToolResult(tr) if !tr.is_error => {
                 for name in &tr.added_tool_names {
                     let n = normalize_name(name);
                     if !used_names.contains(&n) {
@@ -1394,18 +1373,37 @@ fn convert_messages_impl<'message>(
     params
 }
 
-/// Build the `tool_result` + sibling `tool_reference` blocks for one
-/// `ToolResultMessage`. Mirrors `convertToolResult`. When the result carries
-/// `added_tool_names` that are deferred AND not yet loaded, the tool_result's
-/// content is replaced with `tool_reference` blocks and the actual text/images are
-/// emitted as sibling content (Anthropic rejects mixing references with
-/// ordinary content in a single tool_result).
+/// Return a tool result and siblings for the caller to place after all results.
+/// Errors accept only text. Successful loads keep references in the result
+/// and move ordinary content to siblings.
 fn convert_tool_result(
     msg: &ToolResultMessage,
     deferred_tool_names: &BTreeSet<String>,
     loaded: &mut BTreeSet<String>,
     normalize_name: &dyn Fn(&str) -> String,
 ) -> (AnthropicContentBlock, Vec<AnthropicContentBlock>) {
+    let result = |content| AnthropicContentBlock::ToolResult {
+        tool_use_id: msg.tool_call_id.clone(),
+        content: Some(content),
+        is_error: msg.is_error,
+    };
+    // Return before recording any deferred names as loaded.
+    if msg.is_error {
+        let images: Vec<_> = msg
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                Content::Image(img) => Some(image_block(img)),
+                _ => None,
+            })
+            .collect();
+        let mut text = tool_result_text(&msg.content);
+        if !images.is_empty() && text.trim().is_empty() {
+            text = "Tool failed with image output.".into();
+        }
+        return (result(ToolResultContent::Text(text)), images);
+    }
+
     // Collect tool_reference entries for deferred tools not yet loaded. Mirrors
     // the TS `references` loop.
     let mut references: Vec<AnthropicToolResultBlock> = Vec::new();
@@ -1420,24 +1418,13 @@ fn convert_tool_result(
         });
     }
     let converted_content = convert_content_blocks(&msg.content);
-    if !references.is_empty() {
-        // Anthropic rejects tool references mixed with ordinary tool-result
-        // content, so the references displace the real content into sibling
-        // user text/image blocks that follow the tool_result.
-        let siblings = sibling_content_from(converted_content);
-        let tool_result = AnthropicContentBlock::ToolResult {
-            tool_use_id: msg.tool_call_id.clone(),
-            content: Some(ToolResultContent::Blocks(references)),
-            is_error: msg.is_error,
-        };
-        (tool_result, siblings)
+    if references.is_empty() {
+        (result(converted_content), Vec::new())
     } else {
-        let tool_result = AnthropicContentBlock::ToolResult {
-            tool_use_id: msg.tool_call_id.clone(),
-            content: Some(converted_content),
-            is_error: msg.is_error,
-        };
-        (tool_result, Vec::new())
+        (
+            result(ToolResultContent::Blocks(references)),
+            sibling_content_from(converted_content),
+        )
     }
 }
 
@@ -1468,21 +1455,25 @@ fn sibling_content_from(converted: ToolResultContent) -> Vec<AnthropicContentBlo
     }
 }
 
+fn tool_result_text(content: &[Content]) -> String {
+    let text: String = content
+        .iter()
+        .filter_map(|c| match c {
+            Content::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    sanitize_surrogates(&text)
+}
+
 /// Convert tool-result content blocks to Anthropic wire form. Mirrors
 /// `convertContentBlocks`. Text-only results collapse to a single string;
 /// image-bearing results emit explicit text+image blocks.
 fn convert_content_blocks(content: &[Content]) -> ToolResultContent {
     let has_images = content.iter().any(|c| matches!(c, Content::Image(_)));
     if !has_images {
-        let text: String = content
-            .iter()
-            .filter_map(|c| match c {
-                Content::Text(t) => Some(t.text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        return ToolResultContent::Text(sanitize_surrogates(&text));
+        return ToolResultContent::Text(tool_result_text(content));
     }
     let mut blocks: Vec<AnthropicToolResultBlock> = Vec::new();
     for block in content {
@@ -2144,6 +2135,43 @@ mod tests {
     }
 
     #[test]
+    fn thinking_is_scoped_to_the_original_provider_api_and_model() {
+        let model = model_with_compat(AnthropicMessagesCompat {
+            allow_empty_signature: Some(true),
+            ..Default::default()
+        });
+        let mut assistant =
+            AssistantMessage::empty(model.api.clone(), &model.provider, &model.id, 0);
+        assistant.content = vec![Content::thinking("private"), Content::text("answer")];
+        let ctx = crate::types::Context::new(vec![assistant.into()]);
+        for mismatch in ["none", "provider", "api", "model"] {
+            let mut ctx = ctx.clone();
+            let Message::Assistant(msg) = &mut ctx.messages[0] else {
+                unreachable!()
+            };
+            match mismatch {
+                "provider" => msg.provider = "other".into(),
+                "api" => msg.api = Api::OpenaiCompletions,
+                "model" => msg.model = "other".into(),
+                _ => {}
+            }
+            let built = build_params(&model, &ctx, false, &SimpleStreamOptions::default());
+            let messages = serde_json::to_value(built.request.messages).unwrap();
+            let blocks = messages[0]["content"].as_array().unwrap();
+            assert_eq!(blocks.last().unwrap()["text"], "answer");
+            if mismatch == "none" {
+                assert_eq!(
+                    blocks[0],
+                    json!({"type":"thinking","thinking":"private","signature":""})
+                );
+            } else {
+                assert_eq!(blocks.len(), 1);
+                assert!(!messages.to_string().contains("private"));
+            }
+        }
+    }
+
+    #[test]
     fn canonical_tool_history_is_borrowed_without_changing_the_normalized_messages() {
         let model = model_with_compat(Default::default());
         let mut assistant =
@@ -2663,6 +2691,62 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn failed_load_preserves_later_references_and_caches_only_the_final_sibling() {
+        let result = |id: &str, is_error, content| {
+            Message::ToolResult(Box::new(ToolResultMessage {
+                role: crate::types::ToolResultRole,
+                tool_call_id: id.into(),
+                tool_name: "loader".into(),
+                content,
+                details: None,
+                usage: None,
+                added_tool_names: vec!["inspect".into()],
+                is_error,
+                timestamp: 0,
+            }))
+        };
+        let image = Content::Image(ImageContent {
+            kind: Default::default(),
+            data: "aW1hZ2U=".into(),
+            mime_type: "image/png".into(),
+        });
+        let mut messages = vec![
+            result("failed", true, vec![Content::text("denied"), image.clone()]),
+            result("retry", false, vec![Content::text("loaded")]),
+            result("last", true, vec![Content::text("timeout"), image]),
+        ];
+        let cc = CacheControlEphemeral {
+            kind: crate::providers::anthropic::cache_control::EphemeralType,
+            ttl: None,
+        };
+        let deferred = BTreeSet::from(["inspect".to_string()]);
+        let wire = convert_messages(&messages, Some(&cc), false, &deferred, &str::to_string);
+        let source = json!({"type": "base64", "media_type": "image/png", "data": "aW1hZ2U="});
+        assert_eq!(
+            serde_json::to_value(wire).unwrap(),
+            json!([{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "failed", "is_error": true, "content": "denied"},
+                {"type": "tool_result", "tool_use_id": "retry", "is_error": false,
+                 "content": [{"type": "tool_reference", "tool_name": "inspect"}]},
+                {"type": "tool_result", "tool_use_id": "last", "is_error": true, "content": "timeout"},
+                {"type": "image", "source": source},
+                {"type": "text", "text": "loaded"},
+                {"type": "image", "source": source, "cache_control": cc}
+            ]}])
+        );
+
+        messages.push(UserMessage::new("continue", 1).into());
+        let replay = convert_messages(&messages, Some(&cc), false, &deferred, &str::to_string);
+        let replay = serde_json::to_value(replay).unwrap();
+        assert_eq!(replay[0]["content"][0]["content"], "denied");
+        assert_eq!(
+            replay[0]["content"][5],
+            json!({"type": "image", "source": source})
+        );
+        assert_eq!(replay[1]["content"][0]["cache_control"], json!(cc));
     }
 
     #[test]

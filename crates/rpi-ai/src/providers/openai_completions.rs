@@ -15,7 +15,10 @@ use crate::event_stream::{
     AssistantMessageEventStreamProducer,
 };
 use crate::json_parse::{parse_final_tool_arguments, parse_streaming_json_preview};
-use crate::model::{MaxTokensField, Model, StreamingProtocolCompat};
+use crate::model::{
+    ChatTemplateValue, ChatTemplateVariableKind, MaxTokensField, Model, OpenaiThinkingFormat,
+    StreamingProtocolCompat, ThinkingTokenBudgetField,
+};
 use crate::provider::{Provider, SimpleStreamOptions};
 use crate::providers::anthropic::cost::calculate_cost;
 use crate::providers::anthropic::retry::retry_provider_request;
@@ -217,7 +220,7 @@ async fn run_stream(
     };
     drop(body);
     let response = retry_provider_request(
-        || request.send(idle_timeout),
+        || request.send(idle_timeout, model.request_byte_limit()),
         opts.max_retries,
         opts.max_retry_delay,
         &opts.signal,
@@ -314,12 +317,15 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
                 last_was_tool_result = false;
             }
             Message::Assistant(message) => {
+                let same = super::is_same_model(message, model);
                 let assistant_content = if requires_thinking_as_text(model) {
                     let parts: Vec<Value> = message
                         .content
                         .iter()
                         .filter_map(|content| match content {
-                            Content::Thinking(thinking) if !thinking.thinking.is_empty() => {
+                            Content::Thinking(thinking)
+                                if same && !thinking.thinking.is_empty() =>
+                            {
                                 Some(json!({ "type": "text", "text": thinking.thinking }))
                             }
                             Content::Text(text) if !text.text.is_empty() => {
@@ -364,6 +370,12 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
                     last_was_tool_result = false;
                     continue;
                 }
+                let assistant_content =
+                    if assistant_content.is_null() && requires_non_null_assistant_content(model) {
+                        Value::String(String::new())
+                    } else {
+                        assistant_content
+                    };
                 let mut value = json!({
                     "role": "assistant",
                     "content": assistant_content,
@@ -377,7 +389,7 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
                         .content
                         .iter()
                         .filter_map(|content| match content {
-                            Content::Thinking(thinking) => Some(thinking.thinking.as_str()),
+                            Content::Thinking(thinking) if same => Some(thinking.thinking.as_str()),
                             _ => None,
                         })
                         .collect();
@@ -442,32 +454,7 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
     if let Some(temperature) = opts.temperature {
         body.insert("temperature".into(), Value::from(temperature));
     }
-    if compat(model).and_then(|c| c.thinking_format)
-        == Some(crate::model::OpenaiThinkingFormat::Deepseek)
-    {
-        // An explicitly configured DeepSeek format must also disable the
-        // endpoint's default thinking when the catalog marks a model non-reasoning.
-        let enabled = model.reasoning && level != ThinkingLevel::Off;
-        let can_disable = model.supported_thinking_levels.is_some()
-            || !matches!(
-                model
-                    .thinking_level_map
-                    .as_ref()
-                    .and_then(|map| map.get(&ThinkingLevel::Off)),
-                Some(None)
-            );
-        if enabled || can_disable {
-            body.insert(
-                "thinking".into(),
-                json!({ "type": if enabled { "enabled" } else { "disabled" } }),
-            );
-        }
-    }
-    if model.reasoning && supports_reasoning_effort(model) {
-        if let Some(effort) = super::openai_reasoning_effort(model, level) {
-            body.insert("reasoning_effort".into(), Value::String(effort.into()));
-        }
-    }
+    apply_thinking_format(model, opts, level, max_tokens, &mut body);
     if !ctx.tools.is_empty() {
         body.insert(
             "tools".into(),
@@ -487,13 +474,49 @@ fn build_request(model: &Model, ctx: &Context, opts: &SimpleStreamOptions) -> Va
                     .collect(),
             ),
         );
+        if compat(model).and_then(|c| c.zai_tool_stream) == Some(true) {
+            body.insert("tool_stream".into(), Value::Bool(true));
+        }
+    } else if compat(model).and_then(|c| c.requires_tools_with_tool_history) == Some(true)
+        && ctx.messages.iter().any(|message| {
+            matches!(
+                message,
+                Message::Assistant(assistant)
+                    if assistant.content.iter().any(|content| matches!(content, Content::ToolCall(_)))
+            ) || matches!(message, Message::ToolResult(_))
+        })
+    {
+        body.insert("tools".into(), Value::Array(Vec::new()));
     }
     if supports_store(model) {
         body.insert("store".into(), Value::Bool(false));
     }
-    if let Some(params) = &model.sampling_params {
+    if let Some(compat) = compat(model) {
+        if let Some(priority) = compat.vllm_priority {
+            body.insert("priority".into(), Value::from(priority));
+        }
+        if let Some(routing) = &compat.open_router_routing {
+            body.insert("provider".into(), routing.clone());
+        }
+        if let Some(routing) = &compat.vercel_gateway_routing {
+            if routing.only.is_some() || routing.order.is_some() {
+                let mut gateway = Map::new();
+                if let Some(only) = &routing.only {
+                    gateway.insert("only".into(), json!(only));
+                }
+                if let Some(order) = &routing.order {
+                    gateway.insert("order".into(), json!(order));
+                }
+                body.insert(
+                    "providerOptions".into(),
+                    json!({ "gateway": Value::Object(gateway) }),
+                );
+            }
+        }
+    }
+    if let Some(params) = model.resolved_sampling_params(level) {
         for (name, value) in params {
-            body.insert(name.clone(), value.clone());
+            body.insert(name, value);
         }
     }
     crate::cache::apply(model, opts, &mut body);
@@ -592,6 +615,199 @@ fn supports_reasoning_effort(model: &Model) -> bool {
         .unwrap_or(model.reasoning)
 }
 
+fn openai_effort(model: &Model, level: ThinkingLevel) -> Option<String> {
+    if level == ThinkingLevel::Off {
+        return None;
+    }
+    super::openai_reasoning_effort(model, level).map(str::to_owned)
+}
+
+fn off_mapping(model: &Model) -> Option<&Option<String>> {
+    model
+        .thinking_level_map
+        .as_ref()
+        .and_then(|map| map.get(&ThinkingLevel::Off))
+}
+
+fn off_string(model: &Model) -> Option<&str> {
+    match off_mapping(model) {
+        Some(None) => None,
+        Some(Some(value)) => Some(value.as_str()),
+        None => Some("none"),
+    }
+}
+
+fn thinking_budget_for_request(
+    model: &Model,
+    opts: &SimpleStreamOptions,
+    level: ThinkingLevel,
+    max_tokens: u64,
+) -> Option<u64> {
+    use crate::providers::anthropic::build_params::{thinking_budget_for_level, MIN_ANSWER_TOKENS};
+    if !model.reasoning || level == ThinkingLevel::Off {
+        return None;
+    }
+    let budget = thinking_budget_for_level(model, level, opts.thinking_budgets.as_ref());
+    let ceiling = if max_tokens > 0 {
+        max_tokens
+    } else {
+        model.max_tokens
+    };
+    let clamped = budget.min(ceiling.saturating_sub(MIN_ANSWER_TOKENS));
+    (clamped > 0).then_some(clamped)
+}
+
+fn resolve_chat_template_value(
+    model: &Model,
+    level: ThinkingLevel,
+    effort: Option<&str>,
+    thinking_budget: Option<u64>,
+    value: &ChatTemplateValue,
+) -> Option<Value> {
+    let ChatTemplateValue::Variable(variable) = value else {
+        return Some(match value {
+            ChatTemplateValue::Null => Value::Null,
+            ChatTemplateValue::Bool(value) => Value::Bool(*value),
+            ChatTemplateValue::Number(value) => Value::Number(value.clone()),
+            ChatTemplateValue::String(value) => Value::String(value.clone()),
+            ChatTemplateValue::Variable(_) => unreachable!(),
+        });
+    };
+    if level == ThinkingLevel::Off && variable.omit_when_off {
+        return None;
+    }
+    match variable.variable {
+        ChatTemplateVariableKind::ThinkingEnabled => Some(Value::Bool(level != ThinkingLevel::Off)),
+        ChatTemplateVariableKind::ThinkingBudget => thinking_budget.map(Value::from),
+        ChatTemplateVariableKind::ThinkingEffort => {
+            if level != ThinkingLevel::Off {
+                return effort.map(|value| Value::String(value.to_owned()));
+            }
+            match off_mapping(model) {
+                Some(Some(value)) => Some(Value::String(value.clone())),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn resolve_chat_template_values(
+    model: &Model,
+    level: ThinkingLevel,
+    effort: Option<&str>,
+    thinking_budget: Option<u64>,
+    values: &BTreeMap<String, ChatTemplateValue>,
+) -> Option<Value> {
+    let mut resolved = Map::new();
+    for (key, value) in values {
+        if let Some(value) =
+            resolve_chat_template_value(model, level, effort, thinking_budget, value)
+        {
+            resolved.insert(key.clone(), value);
+        }
+    }
+    (!resolved.is_empty()).then_some(Value::Object(resolved))
+}
+
+fn apply_thinking_format(
+    model: &Model,
+    opts: &SimpleStreamOptions,
+    level: ThinkingLevel,
+    max_tokens: u64,
+    body: &mut Map<String, Value>,
+) {
+    let compat = compat(model);
+    let format = compat
+        .and_then(|compat| compat.thinking_format)
+        .unwrap_or(OpenaiThinkingFormat::Openai);
+    let effort = openai_effort(model, level);
+    let enabled = model.reasoning && level != ThinkingLevel::Off;
+    let budget = thinking_budget_for_request(model, opts, level, max_tokens);
+    use OpenaiThinkingFormat::*;
+    // Only the declared protocol shape controls the outgoing fields. No
+    // provider ID, credential or endpoint selects hidden defaults here.
+    if !model.reasoning && !matches!(format, Deepseek | TypedSwitch) {
+        return;
+    }
+    match format {
+        Deepseek | TypedSwitch | PreserveTypedSwitch => {
+            let can_disable = model.supported_thinking_levels.is_some()
+                || !matches!(off_mapping(model), Some(None));
+            if enabled && format == PreserveTypedSwitch {
+                body.insert(
+                    "thinking".into(),
+                    json!({"type":"enabled", "clear_thinking":false}),
+                );
+            } else if enabled || can_disable || format == PreserveTypedSwitch {
+                body.insert(
+                    "thinking".into(),
+                    json!({"type":if enabled {"enabled"} else {"disabled"}}),
+                );
+            }
+        }
+        EnableThinking => {
+            body.insert("enable_thinking".into(), Value::Bool(enabled));
+        }
+        PreserveTemplate => {
+            body.insert(
+                "chat_template_kwargs".into(),
+                json!({"enable_thinking":enabled,"preserve_thinking":true}),
+            );
+        }
+        ChatTemplate | TemplateArgs => {
+            let (key, values) = if format == ChatTemplate {
+                (
+                    "chat_template_kwargs",
+                    compat.and_then(|c| c.chat_template_kwargs.as_ref()),
+                )
+            } else {
+                (
+                    "chat_template_args",
+                    compat.and_then(|c| c.chat_template_args.as_ref()),
+                )
+            };
+            if let Some(fields) = values.and_then(|v| {
+                resolve_chat_template_values(model, level, effort.as_deref(), budget, v)
+            }) {
+                body.insert(key.into(), fields);
+            }
+        }
+        NestedSwitch => {
+            body.insert("reasoning".into(), json!({"enabled":enabled}));
+        }
+        NestedEffort | StringThinking => {
+            if let Some(value) = effort.as_deref().or_else(|| off_string(model)) {
+                if format == NestedEffort {
+                    body.insert("reasoning".into(), json!({"effort":value}));
+                } else {
+                    body.insert("thinking".into(), json!(value));
+                }
+            }
+        }
+        Openai => {}
+    }
+    if supports_reasoning_effort(model) {
+        let separate = match format {
+            Openai | TemplateArgs if !enabled => off_mapping(model).and_then(Option::as_deref),
+            ChatTemplate | PreserveTemplate | NestedEffort | StringThinking => None,
+            _ if enabled => effort.as_deref(),
+            _ => None,
+        };
+        if let Some(value) = separate {
+            body.insert("reasoning_effort".into(), json!(value));
+        }
+    }
+    if let Some(compat) = compat {
+        let field = compat.thinking_token_budget_field.or_else(|| {
+            (compat.supports_thinking_token_budget == Some(true))
+                .then_some(ThinkingTokenBudgetField::ThinkingTokenBudget)
+        });
+        if let (Some(field), Some(budget)) = (field, budget) {
+            body.insert(field.as_str().into(), Value::from(budget));
+        }
+    }
+}
+
 fn supports_store(model: &Model) -> bool {
     compat(model)
         .and_then(|compat| compat.supports_store)
@@ -620,6 +836,13 @@ fn requires_assistant_after_tool_result(model: &Model) -> bool {
     compat(model)
         .and_then(|compat| compat.requires_assistant_after_tool_result)
         .unwrap_or(false)
+}
+
+fn requires_non_null_assistant_content(model: &Model) -> bool {
+    requires_assistant_after_tool_result(model)
+        || compat(model)
+            .and_then(|compat| compat.requires_non_null_assistant_content)
+            .unwrap_or(false)
 }
 
 fn requires_thinking_as_text(model: &Model) -> bool {
@@ -1437,6 +1660,25 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn sampling_cannot_replace_host_request_fields() {
+        let mut model = model();
+        model.reasoning = true;
+        let options = SimpleStreamOptions {
+            reasoning: Some(ThinkingLevel::High),
+            ..Default::default()
+        };
+        let context = Context::default();
+        let original = build_request(&model, &context, &options);
+        model.sampling_params=Some(serde_json::from_value(json!({"temperature":0.4,"stream":false,"store":true,"tools":[],"instructions":"override"})).unwrap());
+        model.sampling_params_by_thinking_level=Some(BTreeMap::from([(ThinkingLevel::High,serde_json::from_value(json!({"temperature":4,"top_p":0.8,"model":"other","input":[1],"messages":[1],"max_tokens":50})).unwrap())]));
+        let mut actual = build_request(&model, &context, &options);
+        let fields = actual.as_object_mut().unwrap();
+        assert_eq!(fields.remove("temperature"), Some(json!(0.4)));
+        assert_eq!(fields.remove("top_p"), Some(json!(0.8)));
+        assert_eq!(actual, original);
+    }
+
     fn model() -> Model {
         let mut model = Model::new(
             "gpt-test",
@@ -1712,6 +1954,37 @@ mod tests {
     }
 
     #[test]
+    fn foreign_thinking_never_becomes_assistant_text_or_reasoning_content() {
+        let mut model = model();
+        let mut msg = AssistantMessage::empty(model.api.clone(), "another", &model.id, 1);
+        msg.content = vec![
+            Content::thinking("private"),
+            Content::text("answer"),
+            Content::tool_call("call", "read", json!({})),
+        ];
+        let context = Context::new(vec![msg.into()]);
+        for as_text in [false, true] {
+            model.compat = Some(StreamingProtocolCompat::OpenaiCompletions(
+                OpenaiCompletionsCompat {
+                    requires_thinking_as_text: Some(as_text),
+                    requires_reasoning_content: Some(true),
+                    ..Default::default()
+                },
+            ));
+            let body = build_request(&model, &context, &SimpleStreamOptions::default());
+            let reply = &body["messages"][0];
+            assert_eq!(reply["reasoning_content"], "");
+            assert_eq!(reply["tool_calls"][0]["id"], "call");
+            assert!(!body.to_string().contains("private"));
+            if as_text {
+                assert_eq!(reply["content"], json!([{"type":"text","text":"answer"}]));
+            } else {
+                assert_eq!(reply["content"], "answer");
+            }
+        }
+    }
+
+    #[test]
     fn reasoning_content_replay_is_explicit_and_preserves_all_assistant_turns() {
         let mut model = model();
         let mut assistant =
@@ -1794,6 +2067,197 @@ mod tests {
         assert!(build_request(&model, &context, &options)
             .get("thinking")
             .is_none());
+    }
+
+    #[test]
+    fn declared_thinking_formats_shape_openai_compatible_requests() {
+        let options = SimpleStreamOptions {
+            reasoning: Some(ThinkingLevel::High),
+            ..Default::default()
+        };
+        let context = Context::default();
+        for (format, key, expected) in [
+            (
+                "zai",
+                "thinking",
+                json!({"type":"enabled","clear_thinking":false}),
+            ),
+            ("qwen", "enable_thinking", json!(true)),
+            (
+                "qwen-chat-template",
+                "chat_template_kwargs",
+                json!({"enable_thinking":true,"preserve_thinking":true}),
+            ),
+            ("openrouter", "reasoning", json!({"effort":"high"})),
+            ("together", "reasoning", json!({"enabled":true})),
+            ("string-thinking", "thinking", json!("high")),
+        ] {
+            let mut model = model();
+            model.compat = Some(StreamingProtocolCompat::OpenaiCompletions(
+                serde_json::from_value(json!({ "thinkingFormat": format })).unwrap(),
+            ));
+            let request = build_request(&model, &context, &options);
+            assert_eq!(request[key], expected, "{format}");
+        }
+        let mut zai = model();
+        zai.compat = Some(StreamingProtocolCompat::OpenaiCompletions(
+            serde_json::from_value(json!({"thinkingFormat":"zai"})).unwrap(),
+        ));
+        assert_eq!(
+            build_request(&zai, &context, &options)["reasoning_effort"],
+            "high"
+        );
+        let mut ant_ling = model();
+        ant_ling.compat = Some(StreamingProtocolCompat::OpenaiCompletions(
+            serde_json::from_value(
+                json!({"thinkingFormat":"ant-ling","supportsReasoningEffort":false}),
+            )
+            .unwrap(),
+        ));
+        let request = build_request(&ant_ling, &context, &options);
+        assert_eq!(request["thinking"]["type"], "enabled");
+        assert!(request.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn chat_template_formats_resolve_variables_and_omit_unset_values() {
+        let mut model = model();
+        model.max_tokens = 20_000;
+        model.compat = Some(StreamingProtocolCompat::OpenaiCompletions(
+            serde_json::from_value(json!({
+                "thinkingFormat": "chat-template",
+                "chatTemplateKwargs": {
+                    "enable_thinking": { "$var": "thinking.enabled" },
+                    "budget": { "$var": "thinking.budget" },
+                    "effort": { "$var": "thinking.effort" },
+                    "off_only": { "$var": "thinking.enabled", "omitWhenOff": true },
+                    "fixed": "kept"
+                }
+            }))
+            .unwrap(),
+        ));
+        let high = build_request(
+            &model,
+            &Context::default(),
+            &SimpleStreamOptions {
+                reasoning: Some(ThinkingLevel::High),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            high["chat_template_kwargs"],
+            json!({
+                "enable_thinking": true,
+                "budget": 16384,
+                "effort": "high",
+                "off_only": true,
+                "fixed": "kept"
+            })
+        );
+        let off = build_request(&model, &Context::default(), &SimpleStreamOptions::default());
+        assert_eq!(
+            off["chat_template_kwargs"],
+            json!({"enable_thinking": false, "fixed": "kept"})
+        );
+        let mut baseten = model.clone();
+        baseten.compat = Some(StreamingProtocolCompat::OpenaiCompletions(
+            serde_json::from_value(json!({
+                "thinkingFormat": "baseten",
+                "chatTemplateArgs": {"effort": {"$var": "thinking.effort"}}
+            }))
+            .unwrap(),
+        ));
+        let request = build_request(
+            &baseten,
+            &Context::default(),
+            &SimpleStreamOptions {
+                reasoning: Some(ThinkingLevel::High),
+                ..Default::default()
+            },
+        );
+        assert_eq!(request["chat_template_args"], json!({"effort": "high"}));
+        assert_eq!(request["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn thinking_token_budget_and_routing_compat_fields_reach_the_body() {
+        let mut model = model();
+        model.max_tokens = 20_000;
+        model.compat = Some(StreamingProtocolCompat::OpenaiCompletions(
+            serde_json::from_value(json!({
+                "thinkingFormat": "openai",
+                "thinkingTokenBudgetField": "thinking_budget_tokens",
+                "vllmPriority": 4,
+                "zaiToolStream": true,
+                "openRouterRouting": {"allow_fallbacks": false},
+                "vercelGatewayRouting": {"only": ["provider-a"]}
+            }))
+            .unwrap(),
+        ));
+        let context = Context::new(vec![Message::User(UserMessage::new(
+            UserContent::Text("hello".into()),
+            0,
+        ))]);
+        let context = Context {
+            tools: vec![Tool {
+                name: "read".into(),
+                description: "read".into(),
+                parameters: crate::types::Schema::empty_object(),
+                constrained_sampling: None,
+            }],
+            ..context
+        };
+        let request = build_request(
+            &model,
+            &context,
+            &SimpleStreamOptions {
+                reasoning: Some(ThinkingLevel::High),
+                ..Default::default()
+            },
+        );
+        assert_eq!(request["thinking_budget_tokens"], 16384);
+        assert_eq!(request["priority"], 4);
+        assert_eq!(request["tool_stream"], true);
+        assert_eq!(request["provider"]["allow_fallbacks"], false);
+        assert_eq!(
+            request["providerOptions"]["gateway"]["only"][0],
+            "provider-a"
+        );
+    }
+
+    #[test]
+    fn sampling_params_by_thinking_level_override_base_params() {
+        let mut model = model();
+        model.max_tokens = 20_000;
+        model.sampling_params = Some(
+            serde_json::from_value(json!({
+                "temperature": 0.5, "top_p": 0.8
+            }))
+            .unwrap(),
+        );
+        model.sampling_params_by_thinking_level = Some(BTreeMap::from([(
+            ThinkingLevel::High,
+            serde_json::from_value(json!({"temperature": 0.7})).unwrap(),
+        )]));
+        let high = build_request(
+            &model,
+            &Context::default(),
+            &SimpleStreamOptions {
+                reasoning: Some(ThinkingLevel::High),
+                ..Default::default()
+            },
+        );
+        assert_eq!(high["temperature"], 0.7);
+        assert_eq!(high["top_p"], 0.8);
+        let low = build_request(
+            &model,
+            &Context::default(),
+            &SimpleStreamOptions {
+                reasoning: Some(ThinkingLevel::Low),
+                ..Default::default()
+            },
+        );
+        assert_eq!(low["temperature"], 0.5);
     }
 
     #[test]
