@@ -5,10 +5,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
+use tokio::time::Instant;
 
 use crate::event_stream::{
     create_assistant_message_event_stream_with_cancellation, AssistantMessageEventStream,
@@ -937,6 +937,9 @@ fn apply_api_key(headers: &mut BTreeMap<String, String>, api_key: Option<String>
     }
 }
 
+// Tool JSON needs reparsing the entire prefix, so use larger batches than text.
+const TOOL_FLUSH_BYTES: usize = 256;
+
 struct ToolState {
     content_index: usize,
     id: String,
@@ -955,6 +958,9 @@ struct StreamState {
     /// Text/thinking deltas accumulated but not yet emitted as one event.
     pending_text: String,
     pending_thinking: String,
+    /// Only adjacent fragments of one tool can coalesce. Track the wire index
+    /// and first unreported byte in the authoritative argument buffer.
+    pending_tool: Option<(usize, usize)>,
     /// When a batched delta was last emitted, for [`DELTA_FLUSH_INTERVAL`].
     last_flush: Instant,
 }
@@ -976,6 +982,7 @@ impl StreamState {
             started: false,
             pending_text: String::new(),
             pending_thinking: String::new(),
+            pending_tool: None,
             last_flush: Instant::now(),
         }
     }
@@ -986,11 +993,30 @@ impl StreamState {
         pending.len() >= DELTA_FLUSH_BYTES || self.last_flush.elapsed() >= DELTA_FLUSH_INTERVAL
     }
 
-    /// Emit whatever text/thinking is batched. Called at every channel boundary
+    /// Emit the current channel’s pending batch. Called at every channel boundary
     /// so no delta is ever dropped or reordered.
     async fn flush_pending(&mut self, producer: &mut AssistantMessageEventStreamProducer) {
         self.flush_text(producer).await;
         self.flush_thinking(producer).await;
+        self.flush_tool(producer).await;
+    }
+
+    async fn flush_tool(&mut self, producer: &mut AssistantMessageEventStreamProducer) {
+        let Some((wire_index, start)) = self.pending_tool.take() else {
+            return;
+        };
+        let tool = &self.tools[&wire_index];
+        if let Content::ToolCall(call) = &mut self.output.content[tool.content_index] {
+            call.arguments = parse_streaming_json_preview(Some(&tool.arguments));
+        }
+        self.last_flush = Instant::now();
+        producer
+            .push(AssistantMessageEvent::ToolCallDelta {
+                content_index: tool.content_index,
+                delta: tool.arguments[start..].to_owned(),
+                partial: Arc::new(self.output.clone()),
+            })
+            .await;
     }
 
     async fn flush_text(&mut self, producer: &mut AssistantMessageEventStreamProducer) {
@@ -1093,6 +1119,7 @@ impl StreamState {
             }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.flush_tool(producer).await;
             self.output.raw_stop_reason = Some(reason.to_string());
             match reason {
                 "stop" | "end" => self.finish_reason = Some(DoneReason::Stop),
@@ -1109,6 +1136,7 @@ impl StreamState {
     async fn push_text(&mut self, producer: &mut AssistantMessageEventStreamProducer, delta: &str) {
         // Flush before even the start snapshot can expose buffered thinking.
         self.flush_thinking(producer).await;
+        self.flush_tool(producer).await;
         let index = match self.text_index {
             Some(index) => index,
             None => {
@@ -1143,6 +1171,7 @@ impl StreamState {
         // Keep channel order strict: text already streamed must be emitted before
         // the first thinking delta of a new block.
         self.flush_text(producer).await;
+        self.flush_tool(producer).await;
         let index = match self.thinking_index {
             Some(index) => index,
             None => {
@@ -1177,10 +1206,10 @@ impl StreamState {
         producer: &mut AssistantMessageEventStreamProducer,
         value: &Value,
     ) {
-        // A tool-call block starts a new channel; flush what is batched so the
-        // consumer never sees tool events before the text that preceded them.
-        self.flush_pending(producer).await;
         let wire_index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+        if !matches!(self.pending_tool, Some((index, _)) if index == wire_index) {
+            self.flush_pending(producer).await;
+        }
         if !self.tools.contains_key(&wire_index) {
             let content_index = self.output.content.len();
             self.output
@@ -1230,20 +1259,20 @@ impl StreamState {
             .and_then(|v| v.get("arguments"))
             .and_then(Value::as_str)
             .unwrap_or_default();
-        tool.arguments.push_str(arguments);
         if let Some(Content::ToolCall(call)) = self.output.content.get_mut(tool.content_index) {
-            call.id = tool.id.clone();
-            call.name = tool.name.clone();
-            call.arguments = parse_streaming_json_preview(Some(&tool.arguments));
+            call.id.clone_from(&tool.id);
+            call.name.clone_from(&tool.name);
         }
         if !arguments.is_empty() {
-            producer
-                .push(AssistantMessageEvent::ToolCallDelta {
-                    content_index: tool.content_index,
-                    delta: arguments.to_string(),
-                    partial: Arc::new(self.output.clone()),
-                })
-                .await;
+            let (_, start) = *self
+                .pending_tool
+                .get_or_insert((wire_index, tool.arguments.len()));
+            tool.arguments.push_str(arguments);
+            if tool.arguments.len() - start >= TOOL_FLUSH_BYTES
+                || self.last_flush.elapsed() >= DELTA_FLUSH_INTERVAL
+            {
+                self.flush_tool(producer).await;
+            }
         }
     }
 
@@ -2523,6 +2552,156 @@ mod tests {
         assert_eq!(result.response_id.as_deref(), Some("accepted-id"));
         assert_eq!(result.usage.input, 42);
         assert_eq!(result.stop_reason, StopReason::Aborted);
+    }
+
+    #[tokio::test]
+    async fn tool_batches_follow_wire_order_across_tools_text_and_thinking() {
+        let model = model();
+        let (mut producer, mut stream) = create_assistant_message_event_stream();
+        let mut state = StreamState::new(&model);
+        state.start(&mut producer).await;
+        for (index, fragment) in [(7, "{\"a\":"), (2, "{\"b\":1}"), (7, "\"鱼")] {
+            state
+                .push_tool_delta(
+                    &mut producer,
+                    &json!({"index":index,"function":{"arguments":fragment}}),
+                )
+                .await;
+        }
+        state.push_text(&mut producer, "ok").await;
+        state
+            .push_tool_delta(
+                &mut producer,
+                &json!({"index":7,"function":{"arguments":"🐠"}}),
+            )
+            .await;
+        state.push_thinking(&mut producer, "thinking").await;
+        state
+            .push_tool_delta(
+                &mut producer,
+                &json!({"index":7,"function":{"arguments":"\"}"}}),
+            )
+            .await;
+        state.apply_chunk(&mut producer, &stop_chunk()).await;
+        state.finish(&mut producer, &model).await;
+        let events = drain(&mut stream).await;
+        let deltas: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AssistantMessageEvent::ToolCallDelta {
+                    content_index,
+                    delta,
+                    ..
+                } => Some((*content_index, delta.as_str())),
+                AssistantMessageEvent::TextDelta {
+                    content_index,
+                    delta,
+                    ..
+                }
+                | AssistantMessageEvent::ThinkingDelta {
+                    content_index,
+                    delta,
+                    ..
+                } => Some((*content_index, delta.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            deltas,
+            [
+                (0, "{\"a\":"),
+                (1, "{\"b\":1}"),
+                (0, "\"鱼"),
+                (2, "ok"),
+                (0, "🐠"),
+                (3, "thinking"),
+                (0, "\"}")
+            ]
+        );
+        assert!(
+            matches!(&state.output.content[0],Content::ToolCall(c) if c.arguments==json!({"a":"鱼🐠"}))
+        );
+        assert!(
+            matches!(&state.output.content[1],Content::ToolCall(c) if c.arguments==json!({"b":1}))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tool_batch_flushes_at_interval_and_before_stream_error() {
+        let model = model();
+        let (mut producer, mut stream) = create_assistant_message_event_stream();
+        let mut state = StreamState::new(&model);
+        state.start(&mut producer).await;
+        state
+            .push_tool_delta(&mut producer, &json!({"function":{"arguments":"{"}}))
+            .await;
+        tokio::time::advance(DELTA_FLUSH_INTERVAL - Duration::from_millis(1)).await;
+        state
+            .push_tool_delta(&mut producer, &json!({"function":{"arguments":" "}}))
+            .await;
+        assert!(state.pending_tool.is_some());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        state
+            .push_tool_delta(&mut producer, &json!({"function":{"arguments":" "}}))
+            .await;
+        assert!(state.pending_tool.is_none());
+        state
+            .push_tool_delta(&mut producer, &json!({"function":{"arguments":"}"}}))
+            .await;
+        state
+            .error(&mut producer, "interrupted".to_owned(), false)
+            .await;
+        let events = drain(&mut stream).await;
+        assert!(
+            matches!(&events[events.len()-3],AssistantMessageEvent::ToolCallDelta {delta,..} if delta=="{  ")
+        );
+        assert!(
+            matches!(&events[events.len()-2],AssistantMessageEvent::ToolCallDelta {delta,..} if delta=="}")
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AssistantMessageEvent::Error { .. })
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn large_tool_arguments_preserve_every_byte() {
+        let model = model();
+        let (mut producer, mut stream) = create_assistant_message_event_stream();
+        let mut state = StreamState::new(&model);
+        let text = "x".repeat(32768);
+        let input = json!({"text": text}).to_string();
+        let produce = async {
+            state.start(&mut producer).await;
+            for bytes in input.as_bytes().chunks(8) {
+                let part = std::str::from_utf8(bytes).unwrap();
+                state
+                    .push_tool_delta(
+                        &mut producer,
+                        &json!({"index":0,"function":{"arguments":part}}),
+                    )
+                    .await;
+            }
+            state.apply_chunk(&mut producer, &stop_chunk()).await;
+            state.finish(&mut producer, &model).await;
+        };
+        let consume = async {
+            let mut deltas = String::new();
+            let mut count = 0;
+            while let Some(event) = stream.next().await {
+                if let AssistantMessageEvent::ToolCallDelta { delta, .. } = event {
+                    deltas.push_str(&delta);
+                    count += 1;
+                }
+            }
+            (count, deltas)
+        };
+        let (_, (count, deltas)) = tokio::join!(produce, consume);
+        assert_eq!(deltas, input);
+        assert_eq!(count, input.len().div_ceil(TOOL_FLUSH_BYTES));
+        assert!(
+            matches!(&state.output.content[0], Content::ToolCall(call) if call.arguments["text"]==text)
+        );
     }
 
     #[tokio::test]

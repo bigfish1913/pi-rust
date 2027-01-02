@@ -223,10 +223,60 @@ struct KeyboardProtocolState {
     active: Option<KeyboardProtocol>,
 }
 
+fn valid_dimensions(columns: u16, rows: u16) -> bool {
+    columns != 0 && rows != 0
+}
+
+fn first_valid_size(
+    sizes: impl IntoIterator<Item = cterm::WindowSize>,
+) -> Option<cterm::WindowSize> {
+    sizes
+        .into_iter()
+        .find(|size| valid_dimensions(size.columns, size.rows))
+}
+
+// Crossterm 0.27 opens /dev/tty on each query. Try the existing streams
+// first. A redirected stream or a partial size must not mask a usable tty.
+fn stream_size() -> Option<cterm::WindowSize> {
+    #[cfg(all(
+        unix,
+        not(any(target_os = "horizon", target_os = "vita", target_os = "espidf"))
+    ))]
+    {
+        use std::os::fd::AsFd;
+        let (stdout, stderr, stdin) = (io::stdout(), io::stderr(), io::stdin());
+        let sizes = [stdout.as_fd(), stderr.as_fd(), stdin.as_fd()]
+            .into_iter()
+            .filter_map(|fd| {
+                let size = rustix::termios::tcgetwinsize(fd).ok()?;
+                Some(cterm::WindowSize {
+                    columns: size.ws_col,
+                    rows: size.ws_row,
+                    width: size.ws_xpixel,
+                    height: size.ws_ypixel,
+                })
+            });
+        if let Some(size) = first_valid_size(sizes) {
+            return Some(size);
+        }
+    }
+    None
+}
+
+fn terminal_size() -> Option<(u16, u16)> {
+    stream_size()
+        .map(|size| (size.columns, size.rows))
+        .or_else(|| {
+            cterm::size()
+                .ok()
+                .filter(|&(cols, rows)| valid_dimensions(cols, rows))
+        })
+}
+
 impl ProcessTerminal {
     /// Create a new process terminal.
     pub fn new() -> Self {
-        let (cols, rows) = cterm::size().unwrap_or((80, 24));
+        let (cols, rows) = terminal_size().unwrap_or((80, 24));
         let info = TerminalInfo {
             columns: cols as usize,
             rows: rows as usize,
@@ -248,7 +298,7 @@ impl ProcessTerminal {
 
     /// Update terminal size.
     fn update_size(&self) {
-        if let Ok(size) = cterm::size() {
+        if let Some(size) = terminal_size() {
             if let Ok(mut info) = self.info.lock() {
                 info.columns = size.0 as usize;
                 info.rows = size.1 as usize;
@@ -458,7 +508,7 @@ impl Terminal for ProcessTerminal {
     }
 
     fn window_size(&self) -> Option<crossterm::terminal::WindowSize> {
-        cterm::window_size().ok()
+        stream_size().or_else(|| first_valid_size(cterm::window_size().ok()))
     }
 
     fn start(
@@ -718,6 +768,28 @@ fn normalize_native_shift_enter(mut key: KeyEvent, shift_pressed: bool) -> KeyEv
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skip_partial_sizes_and_preserve_the_next_terminal_pixels() {
+        let window = |columns, rows| cterm::WindowSize {
+            columns,
+            rows,
+            width: 800,
+            height: 600,
+        };
+        assert!(first_valid_size([]).is_none());
+        assert!(first_valid_size([window(0, 0), window(0, 12), window(70, 0)]).is_none());
+        let selected = first_valid_size([window(0, 12), window(80, 24), window(99, 33)]).unwrap();
+        assert_eq!(
+            (
+                selected.columns,
+                selected.rows,
+                selected.width,
+                selected.height
+            ),
+            (80, 24, 800, 600)
+        );
+    }
 
     #[test]
     fn legacy_iterm_option_up_matches_dequeue_without_changing_kitty_super() {
