@@ -1,40 +1,41 @@
 #![cfg(feature = "providers")]
 
+use rpi_ai::model::OpenaiCompletionsCompat;
 use rpi_ai::providers::openai_completions::OpenAiCompletionsProvider;
 use rpi_ai::providers::openai_responses::OpenAiResponsesProvider;
+use rpi_ai::StreamingProtocolCompat;
 use rpi_ai::{Api, Context, Model, Provider, SimpleStreamOptions, ThinkingLevel};
 use serde_json::Value;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-async fn capture_effort(mut model: Model, reasoning: Option<ThinkingLevel>) -> Option<String> {
+async fn capture_request(
+    mut model: Model,
+    reasoning: Option<ThinkingLevel>,
+    max_tokens: Option<u64>,
+) -> Value {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     model.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let key = Some("fixture".into());
-    let (provider, field): (Box<dyn Provider>, &str) = match model.api {
-        Api::OpenaiResponses => (
-            Box::new(OpenAiResponsesProvider::with_models(
-                "fixture",
-                key,
-                http,
-                vec![],
-            )),
-            "/reasoning/effort",
-        ),
-        Api::OpenaiCompletions => (
-            Box::new(OpenAiCompletionsProvider::with_models(
-                "fixture",
-                key,
-                http,
-                vec![],
-            )),
-            "/reasoning_effort",
-        ),
+    let provider: Box<dyn Provider> = match model.api {
+        Api::OpenaiResponses => Box::new(OpenAiResponsesProvider::with_models(
+            "fixture",
+            key,
+            http,
+            vec![],
+        )),
+        Api::OpenaiCompletions => Box::new(OpenAiCompletionsProvider::with_models(
+            "fixture",
+            key,
+            http,
+            vec![],
+        )),
         _ => unreachable!(),
     };
     let options = SimpleStreamOptions {
         reasoning,
+        max_tokens,
         max_retries: Some(0),
         ..Default::default()
     };
@@ -64,13 +65,47 @@ async fn capture_effort(mut model: Model, reasoning: Option<ThinkingLevel>) -> O
             .await
             .unwrap();
         stream.result().await.unwrap();
-        serde_json::from_slice::<Value>(&body)
-            .unwrap()
-            .pointer(field)
-            .map(|value| value.as_str().unwrap().to_owned())
+        serde_json::from_slice(&body).unwrap()
     })
     .await
     .expect("timed out capturing the local OpenAI request")
+}
+
+async fn capture_effort(model: Model, reasoning: Option<ThinkingLevel>) -> Option<String> {
+    let field = match model.api {
+        Api::OpenaiResponses => "/reasoning/effort",
+        Api::OpenaiCompletions => "/reasoning_effort",
+        _ => unreachable!(),
+    };
+    capture_request(model, reasoning, None)
+        .await
+        .pointer(field)
+        .map(|value| value.as_str().unwrap().to_owned())
+}
+
+#[tokio::test]
+async fn shared_reasoning_fits_the_context_without_changing_a_pinned_request() {
+    let mut model = Model::new("test", "Test", Api::OpenaiCompletions, "fixture", "");
+    model.reasoning = true;
+    model.compat = Some(StreamingProtocolCompat::OpenaiCompletions(
+        OpenaiCompletionsCompat {
+            reasoning_counts_toward_max_tokens: Some(true),
+            ..Default::default()
+        },
+    ));
+    // Mirror the answer allowances resolved for custom chat models.
+    for (window, answer, level, pinned, expected) in [
+        (20_000, 4096, ThinkingLevel::High, None, 20_000),
+        (2048, 2048, ThinkingLevel::High, None, 2048),
+        (20_000, 4096, ThinkingLevel::Off, None, 4096),
+        (20_000, 4096, ThinkingLevel::High, Some(1024), 1024),
+        (32_768, 4096, ThinkingLevel::High, None, 20_480),
+    ] {
+        model.context_window = window;
+        model.max_tokens = answer;
+        let body = capture_request(model.clone(), Some(level), pinned).await;
+        assert_eq!(body["max_completion_tokens"], expected, "{body}");
+    }
 }
 
 #[tokio::test]

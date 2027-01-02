@@ -297,6 +297,10 @@ pub fn provider_is_openai_responses(cfg: &ProviderConfig) -> bool {
     matches!(cfg.api.as_deref(), Some("openai-responses"))
 }
 
+// Omitted chat limits should still enable token-based compaction and bound generation.
+const DEFAULT_CHAT_CONTEXT_WINDOW: u64 = 128_000;
+const DEFAULT_CHAT_MAX_TOKENS: u64 = 4096;
+
 pub fn provider_to_models(
     provider_id: &str,
     cfg: &ProviderConfig,
@@ -340,8 +344,10 @@ pub fn provider_to_models(
         });
         m.thinking_level_map = def.thinking_level_map.clone();
         m.supported_thinking_levels = def.supported_thinking_levels.clone();
-        m.context_window = def.context_window.unwrap_or(0);
-        m.max_tokens = def.max_tokens.unwrap_or(0);
+        m.context_window = def.context_window.unwrap_or(DEFAULT_CHAT_CONTEXT_WINDOW);
+        m.max_tokens = def
+            .max_tokens
+            .unwrap_or(DEFAULT_CHAT_MAX_TOKENS.min(m.context_window));
         if let Some(cost) = &def.cost {
             m.cost = cost.clone();
             m.cost_configured = true;

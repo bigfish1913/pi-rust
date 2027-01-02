@@ -868,27 +868,32 @@ fn reasoning_counts_toward_max_tokens(model: &Model) -> bool {
 /// clipped answer, indistinguishable from an interrupted message. For models
 /// that declare [`reasoning_counts_toward_max_tokens`](crate::model::OpenaiCompletionsCompat::reasoning_counts_toward_max_tokens)
 /// the request reserves the level's reasoning budget on top of the answer
-/// allowance, which is the same shape Anthropic gets from
-/// `adjust_max_tokens_for_thinking`.
+/// allowance, up to the model's known context window.
 ///
 /// A caller-pinned `opts.max_tokens` is sent verbatim: whoever computed it owns
 /// the reasoning headroom, so this rule never stacks a second time.
 fn resolve_max_tokens(model: &Model, opts: &SimpleStreamOptions, level: ThinkingLevel) -> u64 {
-    let Some(pinned) = opts.max_tokens else {
-        let base = model.max_tokens;
-        return if reasoning_counts_toward_max_tokens(model) {
-            base.saturating_add(
-                crate::providers::anthropic::build_params::thinking_budget_for_level(
-                    model,
-                    level,
-                    opts.thinking_budgets.as_ref(),
-                ),
-            )
-        } else {
-            base
-        };
+    if let Some(pinned) = opts.max_tokens {
+        return pinned;
+    }
+    let base = model.max_tokens;
+    if !reasoning_counts_toward_max_tokens(model) {
+        return base;
+    }
+
+    let budget = crate::providers::anthropic::build_params::thinking_budget_for_level(
+        model,
+        level,
+        opts.thinking_budgets.as_ref(),
+    );
+    // Zero means unknown. Limit only the extra reasoning tokens so that an
+    // explicit answer allowance is never silently reduced.
+    let extra = if model.context_window == 0 {
+        budget
+    } else {
+        budget.min(model.context_window.saturating_sub(base))
     };
-    pinned
+    base.saturating_add(extra)
 }
 
 fn max_tokens_field(model: &Model) -> &'static str {
