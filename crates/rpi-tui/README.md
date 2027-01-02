@@ -16,7 +16,7 @@ how to draw them.
 
 ```toml
 [dependencies]
-rpi-tui = "0.3"
+rpi-tui = "1.5"
 ```
 
 Built on `crossterm`; no async runtime required.

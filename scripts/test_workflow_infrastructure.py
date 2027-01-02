@@ -266,8 +266,163 @@ class ValidationGateTests(unittest.TestCase):
                 with self.subTest(failing=failing, status=status):
                     rendered = re.sub(r"\$\{\{ (needs[^}]+) \}\}",
                                       lambda match: status if match[1] == failing else "success", code)
-                    result = subprocess.run(["bash"], input=rendered, text=True, capture_output=True)
+                    result = subprocess.run(["bash"], input=rendered, text=True, capture_output=True,
+                                            env=os.environ | {"CI_SCOPE": "full", "SCOPE_RESULT": "success",
+                                                              "GITHUB_EVENT_NAME": "pull_request"})
                     self.assertEqual(result.returncode == 0, failing is None)
+
+    def test_docs_gate_requires_classification_and_every_retained_check(self):
+        heavy = {"platform-startup", "extension-compatibility", "resources"}
+        for name in heavy:
+            block = job(self.ci, name)
+            self.assertIn("needs: [scope, check, msrv]", block)
+            self.assertIn("needs.scope.outputs.preflight != 'true'", block)
+            self.assertIn("needs.scope.outputs.mode != 'docs'", block)
+        for name in ("check", "test", "msrv", "windows-installer", "windows-plugin-lifecycle"):
+            self.assertNotIn("needs.scope", job(self.ci, name))
+        gate = job(self.ci, "release-validation")
+        self.assertIn("needs: [scope,", gate)
+        self.assertIn("CI_SCOPE: ${{ needs.scope.outputs.preflight == 'true' && 'preflight' || needs.scope.outputs.mode }}", gate)
+        self.assertIn("name: Release PR validation${{ needs.scope.outputs.preflight == 'true' && ' (preflight)' || '' }}", gate)
+        self.assertIn("SCOPE_RESULT: ${{ needs.scope.result }}", gate)
+        code = script(self.ci, "Require every validation job to pass")
+        fields = re.findall(r"\$\{\{ (needs[^}]+) \}\}", code)
+        results = {field: "skipped" if any(name in field for name in heavy) else "success"
+                   for field in fields}
+        self.assertEqual(list(results.values()).count("skipped"), 3)
+
+        def passes(outcomes, scope="docs", classification="success", event="pull_request"):
+            shell = re.sub(r"\$\{\{ (needs[^}]+) \}\}", lambda m: outcomes[m[1]], code)
+            env = os.environ | {"CI_SCOPE": scope, "SCOPE_RESULT": classification,
+                                "GITHUB_EVENT_NAME": event}
+            return subprocess.run(["bash"], input=shell, text=True, env=env).returncode == 0
+
+        self.assertTrue(passes(results))
+        self.assertTrue(passes(results, scope="preflight"))
+        self.assertFalse(passes(results, scope="preflight", event="push"))
+        self.assertFalse(passes(results | {"needs.test.result": "failure"}, scope="preflight"))
+        for field in fields:
+            for status in ("failure", "cancelled", "skipped", "success"):
+                with self.subTest(field=field, status=status):
+                    self.assertEqual(passes(results | {field: status}), results[field] == status)
+        for invalid in ("failure", "cancelled", "skipped", ""):
+            self.assertFalse(passes(results, classification=invalid))
+        self.assertFalse(passes(results, scope=""))
+        self.assertFalse(passes(results, scope="full"))
+        for event in ("push", "workflow_dispatch", "schedule"):
+            self.assertFalse(passes(results, event=event))
+
+    def test_only_drafts_and_confirmed_behind_code_use_preflight(self):
+        code = script(self.ci, "Select PR validation stage")
+        self.assertIn("github.base_ref == 'main' && steps.files.outputs.mode == 'full'", self.ci)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", self.ci)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "outputs"
+            for draft, status, expected in (("false", "ahead", False), ("true", "ahead", True),
+                                            ("false", "diverged", True), ("false", "error", False)):
+                output.write_bytes(b"")
+                env = os.environ | {"DRAFT": draft, "RELATION": status, "GITHUB_OUTPUT": str(output),
+                                    "BASE_SHA": "a" * 40, "HEAD_SHA": "b" * 40, "GITHUB_REPOSITORY": "o/r"}
+                mock = 'gh() { [[ "$RELATION" != error ]] || return 1; echo "$RELATION"; }\n'
+                subprocess.run(["bash"], input=mock + code, env=env, text=True, check=True)
+                self.assertEqual(output.read_text().strip(), "preflight=true" if expected else "")
+
+    def test_scope_uses_the_complete_merge_diff_and_both_names_of_renames(self):
+        import sys
+        code = script(self.ci, "Classify the PR merge tree")
+        scope = job(self.ci, "scope")
+        self.assertIn("fetch-depth: 2", scope)
+        self.assertIn("persist-credentials: false", scope)
+        self.assertIn("github.event.pull_request.base.sha", scope)
+        self.assertIn("github.event.pull_request.head.sha", scope)
+        self.assertIn("steps.files.outputs.mode || 'full'", scope)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = os.environ | {"GIT_AUTHOR_NAME": "fixture", "GIT_COMMITTER_NAME": "fixture",
+                                "GIT_AUTHOR_EMAIL": "ci@example.test", "GIT_COMMITTER_EMAIL": "ci@example.test"}
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, env=env, text=True).strip()
+
+            git("init", "-q")
+            (root / "seed").write_bytes(b"fixture\n")
+            blob = git("hash-object", "-w", "seed")
+            git("update-index", "--add", "--cacheinfo", "100644", blob, "source.rs")
+            protocol = "crates/rpi-ai/src/providers/anthropic/build_params.rs"
+            compaction = "crates/rpi-harness/src/compaction/compaction.rs"
+            guarded = "crates/rpi-ai/src/providers/openai_responses.rs"
+            for path in (protocol, compaction):
+                git("update-index", "--add", "--cacheinfo", "100644", blob, path)
+            (root / "seed").write_bytes(b'#[cfg(target_os = "macos")] fn old() {}')
+            git("update-index", "--add", "--cacheinfo", "100644", git("hash-object", "-w", "seed"), guarded)
+            base = git("commit-tree", git("write-tree"), "-m", "base")
+            output = root / "outputs"
+
+            def classify(paths, *, remove=False, mode="100644", stale=False, content=b"changed\n",
+                         event="pull_request", target="main", branch="topic"):
+                (root / "seed").write_bytes(content)
+                blob = git("hash-object", "-w", "seed")
+                git("read-tree", base)
+                if remove:
+                    git("update-index", "--force-remove", "source.rs")
+                for path in paths:
+                    git("update-index", "--add", "--cacheinfo", mode, blob, path)
+                tree = git("write-tree")
+                head = git("commit-tree", tree, "-p", base, "-m", "topic")
+                merge = git("commit-tree", tree, "-p", base, "-p", head, "-m", "merge")
+                git("update-ref", "HEAD", merge)
+                output.write_bytes(b"")
+                subprocess.run([sys.executable, "-c", code], cwd=root, check=True, capture_output=True,
+                               env=env | {"BASE_SHA": base, "HEAD_SHA": base if stale else head,
+                                          "GITHUB_EVENT_NAME": event, "GITHUB_BASE_REF": target,
+                                          "GITHUB_HEAD_REF": branch,
+                                          "GITHUB_OUTPUT": str(output)})
+                return output.read_text().strip()
+
+            self.assertEqual(classify(["AGENTS.md", "AGENTS.en.md", "docs/guides/intro.en.md"]), "mode=docs")
+            self.assertEqual(classify(["CONTRIBUTING.zh-CN.md", "SECURITY.zh-CN.md"]), "mode=docs")
+            self.assertEqual(classify(["README.md"], remove=True), "mode=full")
+            self.assertEqual(classify(["README.md"], stale=True), "mode=full")
+            self.assertEqual(classify([]), "mode=full")
+            for mode in ("100755", "120000"):
+                self.assertEqual(classify(["docs/a.md"], mode=mode), "mode=full")
+            for path in ("src/lib.rs", "Cargo.lock", ".github/workflows/ci.yml", "docs/tool.sh",
+                         "CHANGELOG.md", "docs/rpi-tool/user-guide.md", "docs/extensions/tool-program.md",
+                         "crates/rpi-cli/embedded-docs/user-guide.md", "docs/a\nb.md"):
+                with self.subTest(path=path):
+                    self.assertEqual(classify(["README.md", path]), "mode=full")
+
+            portable = 'mode=full\nextension_os=["ubuntu-latest","windows-latest"]'
+            for paths in ([protocol], [compaction, "README.md"], [protocol, compaction],
+                          ["scripts/pr_merge_queue.py", ".github/workflows/readme-images.yml"]):
+                self.assertEqual(classify(paths), portable)
+            for path in (guarded, "crates/rpi-ai/src/providers/anthropic/cost.rs", "Cargo.toml", "Cargo.lock",
+                         "crates/rpi-plugin-sdk/src/lib.rs", "crates/rpi-extensions/src/loader.rs",
+                         "crates/rpi-cli/src/install.rs", "scripts/extension-compatibility.py",
+                         "docs/rpi-tool/README.md", ".github/workflows/ci.yml", "unknown"):
+                with self.subTest(path=path):
+                    self.assertEqual(classify([protocol, path]), "mode=full")
+            for content in (b'#[cfg(target_os="macos")]', b'#[repr(C)]', b'extern "C" fn run()',
+                            b'libloading::Library', b'unsafe { call() }', b'include!("native.rs")', b'\0'):
+                with self.subTest(content=content):
+                    self.assertEqual(classify([protocol], content=content), "mode=full")
+            for change in (dict(remove=True), dict(stale=True), dict(mode="100755"), dict(mode="120000"),
+                           dict(branch="release-plz-123"), dict(branch=""), dict(target="preview"),
+                           dict(event="push"), dict(event="schedule"), dict(event="workflow_dispatch")):
+                with self.subTest(change=change):
+                    self.assertEqual(classify([protocol], **change), "mode=full")
+
+    def test_extension_matrix_defaults_to_all_platforms_and_keeps_startup(self):
+        self.assertIn("extension_os: ${{ steps.files.outputs.extension_os }}", job(self.ci, "scope"))
+        compat = job(self.ci, "extension-compatibility")
+        self.assertIn("os: ${{ fromJSON(needs.scope.outputs.extension_os || "
+                      "'[\"ubuntu-latest\",\"macos-15\",\"windows-latest\"]') }}", compat)
+        self.assertNotIn("continue-on-error", compat)
+        self.assertIn("runs-on: ${{ matrix.os }}", compat)
+        startup = job(self.ci, "platform-startup")
+        self.assertNotIn("extension_os", startup)
+        for target in ("aarch64-apple-darwin", "x86_64-apple-darwin"):
+            self.assertIn(f"target: {target}", startup)
 
     def test_performance_and_release_platform_baselines_do_not_drift(self):
         resources = job(self.ci, "resources")

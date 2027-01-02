@@ -14,7 +14,6 @@ keywords = ["agent", "llm", "ai", "claude", "sdk"]
 categories = ["api-bindings", "asynchronous", "artificial-intelligence"]
 
 [dependencies]
-rpi-telemetry = { workspace = true }
 rpi-ai = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -22,7 +21,6 @@ async-trait = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-schemars = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

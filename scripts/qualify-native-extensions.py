@@ -14,6 +14,7 @@ def main():
     parser.add_argument('--native-artifacts', type=Path, default=Path('target/debug'))
     parser.add_argument('--extension-artifacts', type=Path, help='default is EXTENSIONS/target/debug')
     parser.add_argument('--mcp-preview', required=True, type=Path, help='adapter built by build-live.py')
+    parser.add_argument('--codemode-preview', type=Path, help='also test CodeMode built by build-loadout.py')
     parser.add_argument('--installer-tests', type=Path, help='also run both POSIX PTY launch paths')
     args = parser.parse_args()
     if args.installer_tests and os.name != 'posix':
@@ -43,12 +44,21 @@ def main():
         (scripts / 'native-contract-matrix.py', '--artifacts', native),
         (scripts / 'native-cache-controls-smoke.py', host, stub, '--provider', library(packages, 'rpi_provider')),
         (scripts / 'native-exposure-smoke.py', host, stub, '--codemode', code),
+        (scripts / 'native-discovery-hints-smoke.py', host, stub, mcp),
         (scripts / 'native-usage-smoke.py', host, stub, '--codemode', code),
     ]
     for mode in ('--deferred', '--exact', '--automatic'):
         cases.append((tests / 'live_native_smoke.py', host, mcp, mode))
+    cases.append((tests / 'live_native_smoke.py', host, mcp, '--pending-codemode', code))
     for options in [('--automatic',), ('--restricted',), ('--mixed',), ('--automatic', '--exact'), ('--structured',)]:
         cases.append((tests / 'codemode_smoke.py', host, mcp, code, *options))
+    if args.codemode_preview:
+        preview = required(args.codemode_preview)
+        cases.append((tests / 'live_native_smoke.py', host, mcp, '--pending-codemode', preview, '--loadout'))
+        for mode in ('--automatic', '--restricted', '--mixed'):
+            cases.append((tests / 'codemode_smoke.py', host, mcp, preview, mode, '--loadout'))
+        for options in [('--automatic', '--exact'), ('--structured',)]:
+            cases.append((tests / 'codemode_smoke.py', host, mcp, preview, *options))
     cases.append((extensions / 'rpi-workflow/tests/native_workflow_smoke.py', '--rpi', host,
                   '--workflow', library(packages, 'rpi_workflow'), '--todo', library(packages, 'rpi_todo'),
                   '--contract-stub', stub))

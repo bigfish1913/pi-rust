@@ -230,6 +230,9 @@ impl AgentTool for TransformedTool {
     fn live_metadata(&self) -> Option<&rpi_agent::agent_tool::LiveToolMetadata> {
         self.tool.live_metadata()
     }
+    fn live_registration_token(&self) -> Option<i32> {
+        self.tool.live_registration_token()
+    }
     fn live_registration_owner(&self) -> Option<u64> {
         self.tool.live_registration_owner()
     }

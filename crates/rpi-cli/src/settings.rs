@@ -440,58 +440,31 @@ pub fn load_settings() -> Result<Settings, ConfigError> {
 }
 
 /// [`load_settings`] against an explicit agent home.
-#[cfg(unix)]
-fn settings_file_sig(path: &Path) -> Option<(u64, u64, i128, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path).ok()?;
-    let mtime = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-    Some((meta.dev(), meta.ino(), mtime, meta.size()))
+pub(crate) fn load_settings_at(agent_dir: Option<&Path>) -> Result<Settings, ConfigError> {
+    read_settings_at(agent_dir)
 }
 
-pub(crate) fn load_settings_at(agent_dir: Option<&Path>) -> Result<Settings, ConfigError> {
-    let path = config::settings_path_at(agent_dir)?;
-    // In a shared Host daemon, settings.json is read on every session open.
-    // Cache parsed settings by exact file signature so hot opens avoid disk
-    // reads and JSON parsing; external writes (and our own save_settings)
-    // change mtime/size/inode and invalidate immediately.
-    #[cfg(unix)]
-    {
-        static CACHE: std::sync::OnceLock<
-            std::sync::RwLock<std::collections::HashMap<PathBuf, ((u64, u64, i128, u64), Settings)>>,
-        > = std::sync::OnceLock::new();
-        let cache = CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
-        let sig = settings_file_sig(&path);
-        if let Some(sig) = &sig {
-            if let Some((cached_sig, settings)) = cache.read().unwrap_or_else(|e| e.into_inner()).get(&path) {
-                if cached_sig == sig {
-                    return Ok(settings.clone());
-                }
-            }
-        }
-        let loaded = match std::fs::read_to_string(&path) {
-            Ok(text) => parse_settings(&text).map_err(|e| ConfigError::Json {
-                path: path.clone(),
-                source: e,
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
-            Err(e) => Err(ConfigError::Read { path: path.clone(), source: e }),
-        }?;
-        if let Some(sig) = settings_file_sig(&path) {
-            let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
-            if guard.len() > 256 {
-                guard.clear();
-            }
-            guard.insert(path.clone(), (sig, loaded.clone()));
-        }
-        return Ok(loaded);
+/// Read just the global proxy field. Unrelated UI and model settings must not
+/// prevent recovery via `rpi update` or `rpi install`.
+pub(crate) fn download_proxy() -> Result<Option<String>, ConfigError> {
+    #[derive(Default, serde::Deserialize)]
+    struct ProxySettings {
+        #[serde(rename = "httpProxy")]
+        http_proxy: Option<String>,
     }
-    #[cfg(not(unix))]
+    Ok(read_settings_at::<ProxySettings>(None)?.http_proxy)
+}
+
+fn read_settings_at<T: serde::de::DeserializeOwned + Default>(
+    agent_dir: Option<&Path>,
+) -> Result<T, ConfigError> {
+    let path = config::settings_path_at(agent_dir)?;
     match std::fs::read_to_string(&path) {
         Ok(text) => parse_settings(&text).map_err(|e| ConfigError::Json {
             path: path.clone(),
             source: e,
         }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(ConfigError::Read { path, source: e }),
     }
 }
@@ -601,7 +574,7 @@ pub fn resolve_configured_paths(base: &Path, values: &[String]) -> Vec<PathBuf> 
         .collect()
 }
 
-fn parse_settings(text: &str) -> Result<Settings, serde_json::Error> {
+fn parse_settings<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, serde_json::Error> {
     match serde_json::from_str(text) {
         Ok(s) => Ok(s),
         Err(first) => {
@@ -650,6 +623,19 @@ impl config::AgentHome {
     /// Load this home's `settings.json` (missing file = defaults).
     pub fn settings(&self) -> Result<Settings, ConfigError> {
         load_settings_at(self.explicit_path())
+    }
+
+    /// Only the user's own file may grant live provider catalog updates.
+    pub(crate) fn provider_catalog_grants(
+        &self,
+    ) -> Result<Vec<rpi_extensions::ProviderCatalogGrant>, String> {
+        let path = self.settings_path().map_err(|error| error.to_string())?;
+        let mut settings = read_settings_for_save(&path, None)?;
+        let Some(grants) = settings.get_mut("liveProviderCatalogs") else {
+            return Ok(Vec::new());
+        };
+        serde_json::from_value(grants.take())
+            .map_err(|_| "invalid liveProviderCatalogs policy".into())
     }
 
     /// Global -> trusted-project model-selection settings for this home.

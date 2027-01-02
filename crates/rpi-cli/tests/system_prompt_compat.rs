@@ -201,3 +201,71 @@ fn extension_metadata_replaces_builtin_metadata_even_when_empty() {
         }
     }
 }
+
+#[test]
+fn builtin_file_guidance_follows_the_active_tools_in_pi_order() {
+    let rules = [
+        "Use bash for file operations like ls, rg, find",
+        "Use read to examine files instead of cat or sed.",
+        "Use edit for targeted changes. Batch changes to one file in a single call.",
+        "Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
+        "Use write only for new files or complete rewrites.",
+    ];
+    for replayed in [false, true] {
+        let full = default_system_prompt("/project", replayed);
+        assert!(full.contains(&format!("Guidelines:\n- {}\n", rules.join("\n- "))));
+        for tool in ["read", "edit", "write", "bash", "docs"] {
+            let text = default_system_prompt_with_tools("/project", replayed, &[tool.to_owned()]);
+            for (rule, owner) in rules.iter().zip(["bash", "read", "edit", "edit", "write"]) {
+                assert_eq!(
+                    text.matches(rule).count(),
+                    usize::from(owner == tool),
+                    "{text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn shell_search_guidance_respects_dedicated_tools_and_available_shells() {
+    for (shells, expected) in [
+        (vec!["powershell"], "Use PowerShell for file operations"),
+        (
+            vec!["bash", "powershell"],
+            "Use bash or PowerShell for file operations",
+        ),
+        (vec!["bash"], "Use bash for file operations"),
+    ] {
+        let tools: Vec<_> = shells.into_iter().map(str::to_owned).collect();
+        let text = default_system_prompt_with_tools("/project", false, &tools);
+        assert!(text.contains(expected));
+        for search in ["ls", "find", "grep"] {
+            let mut active = tools.clone();
+            active.push(search.into());
+            let text = default_system_prompt_with_tools("/project", false, &active);
+            assert!(!text.contains("for file operations"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn replacing_builtin_tools_drops_their_default_guidance() {
+    let tools = ["bash", "powershell", "read", "edit", "write"].map(str::to_owned);
+    let mut overrides: BTreeMap<_, _> = tools
+        .iter()
+        .cloned()
+        .map(|name| (name, ToolPromptMetadata::default()))
+        .collect();
+    overrides
+        .get_mut("edit")
+        .unwrap()
+        .prompt_guidelines
+        .push("Custom edit rule".into());
+    let text = default_system_prompt_with_tool_prompts("/project", false, &tools, &overrides);
+    assert!(text.contains("Guidelines:\n- Custom edit rule\n- Reply"));
+    overrides.remove("bash");
+    let text = default_system_prompt_with_tool_prompts("/project", false, &tools, &overrides);
+    assert!(text.contains("Use bash for file operations"));
+    assert!(!text.contains("PowerShell"));
+}

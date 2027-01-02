@@ -93,6 +93,14 @@ class ReadinessWorkflowTests(unittest.TestCase):
                 self.assertIsNotNone(name)
                 self.assertEqual(" ".join(name[1].split()), required_name + suffix)
 
+    def test_release_plz_can_read_stable_trim_paths_manifests(self):
+        # The 1.6.0 tag uses stable trim-paths. Older bundled Cargo rejects it
+        # even when the runner itself has Rust 1.101 installed.
+        action = self.release.split("uses: release-plz/action@", 1)[1].split("\n        env:", 1)[0]
+        version = re.search(r"(?m)^          version: '(\d+\.\d+\.\d+)'$", action)
+        self.assertIsNotNone(version)
+        self.assertGreaterEqual(tuple(map(int, version[1].split("."))), (0, 5, 1))
+
     def test_prepare_orders_draft_before_updates_and_ready_after_sync(self):
         draft = self.release.index("python3 scripts/release-automation.py draft-release-prs")
         update = self.release.index("uses: release-plz/action@")

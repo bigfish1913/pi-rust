@@ -69,7 +69,7 @@ repository = &quot;https://github.com/example/my-rpi-extension&quot;
 crate-type = [&quot;cdylib&quot;, &quot;rlib&quot;]
 
 [dependencies]
-rpi-plugin-sdk = &quot;0.1&quot;
+rpi-plugin-sdk = &quot;1.5&quot;
 serde_json = &quot;1&quot;
 </code></pre>
 <p><code>cdylib</code> 是宿主加载的产物；同时保留 <code>rlib</code> 便于 Rust 集成测试。扩展边界只依赖

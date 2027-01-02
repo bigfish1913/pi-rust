@@ -887,6 +887,11 @@ pub trait RuntimeActionHost: Send + Sync {
         false
     }
 
+    /// Opt in when this host can refresh provider bindings after a live catalog.
+    fn supports_live_provider_catalogs(&self) -> bool {
+        false
+    }
+
     /// Registration workers use this synchronous snapshot so shutdown never
     /// waits on a task queued on the very runtime joining the worker.
     fn live_discovery_context(&self, _anchor: &str) -> Option<serde_json::Value> {
@@ -1064,6 +1069,8 @@ pub struct ActionBridge {
     active: Arc<AtomicBool>,
     /// Runtime-added tools shared by every scoped bridge of one session.
     live_tools: Arc<crate::live_tools::LiveToolTable>,
+    /// Runtime-updated provider catalogs shared by every bridge of one session.
+    live_provider_catalogs: Arc<crate::live_provider_catalog::LiveProviderCatalogTable>,
     /// User-granted usage identity for this plugin registration.
     usage_grant: Arc<usage::Grant>,
 }
@@ -1168,6 +1175,7 @@ impl ActionBridge {
             editor_text: self.editor_text.clone(),
             active: self.active.clone(),
             live_tools: self.live_tools.clone(),
+            live_provider_catalogs: self.live_provider_catalogs.clone(),
             usage_grant: self.usage_grant.clone(),
         })
     }
@@ -1228,6 +1236,7 @@ impl ActionBridge {
     /// target runtime (pi-cli builds the bridge on the async main thread).
     pub fn new(runtime: Handle, host: Arc<dyn RuntimeActionHost>) -> Arc<Self> {
         let live_tools = Self::live_tools_for(&runtime, &host);
+        let live_provider_catalogs = Self::live_provider_catalogs_for(&runtime, &host);
         Arc::new(Self {
             invocation: None,
             tool_program: None,
@@ -1247,6 +1256,7 @@ impl ActionBridge {
             editor_text: crate::editor_text::EditorTextMailbox::new(),
             active: Arc::new(AtomicBool::new(true)),
             live_tools,
+            live_provider_catalogs,
             usage_grant: Default::default(),
         })
     }
@@ -1275,6 +1285,7 @@ impl ActionBridge {
         ui_dialog: UiDialogMailbox,
     ) -> Arc<Self> {
         let live_tools = Self::live_tools_for(&runtime, &host);
+        let live_provider_catalogs = Self::live_provider_catalogs_for(&runtime, &host);
         Arc::new(Self {
             invocation: None,
             tool_program: None,
@@ -1294,6 +1305,7 @@ impl ActionBridge {
             editor_text: crate::editor_text::EditorTextMailbox::new(),
             active: Arc::new(AtomicBool::new(true)),
             live_tools,
+            live_provider_catalogs,
             usage_grant: Default::default(),
         })
     }
@@ -1308,6 +1320,7 @@ impl ActionBridge {
         editor_text: crate::editor_text::EditorTextMailbox,
     ) -> Arc<Self> {
         let live_tools = Self::live_tools_for(&runtime, &host);
+        let live_provider_catalogs = Self::live_provider_catalogs_for(&runtime, &host);
         Arc::new(Self {
             invocation: None,
             tool_program: None,
@@ -1327,6 +1340,7 @@ impl ActionBridge {
             editor_text,
             active: Arc::new(AtomicBool::new(true)),
             live_tools,
+            live_provider_catalogs,
             usage_grant: Default::default(),
         })
     }
@@ -1362,6 +1376,7 @@ impl ActionBridge {
             editor_text: self.editor_text.clone(),
             active: self.active.clone(),
             live_tools: self.live_tools.clone(),
+            live_provider_catalogs: self.live_provider_catalogs.clone(),
             usage_grant: Default::default(),
         })
     }
@@ -1410,6 +1425,13 @@ impl ActionBridge {
         &self.live_tools
     }
 
+    /// Shared runtime-updated provider catalog table for this bridge's session.
+    pub(crate) fn live_provider_catalogs(
+        &self,
+    ) -> &Arc<crate::live_provider_catalog::LiveProviderCatalogTable> {
+        &self.live_provider_catalogs
+    }
+
     /// Require explicit per-registration grants before loading exact-default resources.
     pub fn require_live_review(&self) {
         self.live_tools.require_review();
@@ -1421,9 +1443,11 @@ impl ActionBridge {
         self.live_tools.set_controller_names(names)
     }
 
-    /// Disable live tools for this session, including plugins loaded later.
+    /// Disable live tools and provider-catalog updates for this session,
+    /// including plugins loaded later.
     pub fn seal_live_tools(&self) {
         self.live_tools.seal();
+        self.live_provider_catalogs.seal();
     }
 
     /// Only a persistent plugin registration can own live callbacks. Invocation
@@ -1468,6 +1492,7 @@ impl ActionBridge {
         self.usage_grant.retire();
         if let Some((owner, _)) = &self.plugin_identity {
             self.live_tools.retire_owner(*owner);
+            self.live_provider_catalogs.retire_owner(*owner);
         }
     }
 
@@ -1497,6 +1522,32 @@ impl ActionBridge {
                     break;
                 }
                 host.extension_tools_changed().await;
+            }
+        });
+        table
+    }
+
+    fn live_provider_catalogs_for(
+        runtime: &Handle,
+        host: &Arc<dyn RuntimeActionHost>,
+    ) -> Arc<crate::live_provider_catalog::LiveProviderCatalogTable> {
+        let table = Arc::new(crate::live_provider_catalog::LiveProviderCatalogTable::new());
+        if !host.supports_live_provider_catalogs() {
+            table.disable();
+            return table;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        table.set_on_change(Arc::new(move || {
+            let _ = tx.try_send(());
+        }));
+        let host = Arc::downgrade(host);
+        let catalogs = Arc::downgrade(&table);
+        runtime.spawn(async move {
+            while rx.recv().await.is_some() {
+                let (Some(host), Some(catalogs)) = (host.upgrade(), catalogs.upgrade()) else {
+                    break;
+                };
+                catalogs.refresh(host.as_ref()).await;
             }
         });
         table
@@ -1784,6 +1835,11 @@ async fn dispatch(
         RuntimeActionId::SendMessage => host.send_message(args).await,
         RuntimeActionId::SendUserMessage => host.send_user_message(args).await,
         RuntimeActionId::AppendEntry => host.append_entry(args).await,
+        RuntimeActionId::RegisterPendingNamespace
+        | RuntimeActionId::SettlePendingNamespace
+        | RuntimeActionId::GetPendingNamespaces => {
+            Err("namespace action requires a plugin registration".into())
+        }
         RuntimeActionId::AppendUsage => Err("usage requires a scoped plugin bridge".into()),
         RuntimeActionId::SetSessionName => host.set_session_name(args).await,
         RuntimeActionId::GetActiveTools => host.get_active_tools(args).await,
@@ -1962,6 +2018,12 @@ fn run_action(
     }
 
     // Strictly parse scoped actions before authenticating the invocation.
+    let namespace_action = matches!(
+        action,
+        RuntimeActionId::RegisterPendingNamespace
+            | RuntimeActionId::SettlePendingNamespace
+            | RuntimeActionId::GetPendingNamespaces
+    );
     let scoped_action = matches!(
         action,
         RuntimeActionId::GetSettings
@@ -1969,7 +2031,7 @@ fn run_action(
             | RuntimeActionId::AppendUsage
     );
     let args_str = unsafe { args_json.as_str() };
-    let mut args: serde_json::Value = if scoped_action {
+    let mut args: serde_json::Value = if scoped_action || namespace_action {
         serde_json::from_str(args_str).unwrap_or(serde_json::Value::Null)
     } else if args_str.is_empty() {
         serde_json::Value::Object(serde_json::Map::new())
@@ -1996,7 +2058,15 @@ fn run_action(
     let editor_text = bridge.editor_text.clone();
     let reload_cb = bridge.reload.clone();
     let execution_context = bridge.execution_context.clone();
-    if scoped_action {
+    if namespace_action {
+        // Only a retained registration can publish. An invocation credential
+        // cannot be reused as a registration operation, even on a worker thread.
+        let owner = bridge.live_tool_owner().filter(|_| runtime_key.is_none());
+        let result = owner
+            .ok_or_else(|| "namespace action requires a plugin registration".to_owned())
+            .and_then(|owner| bridge.live_tools.pending_action(owner, action, args));
+        let _ = tx.send(result);
+    } else if scoped_action {
         let authenticated = bridge.invocation.as_ref().is_none_or(|invocation| {
             !invocation.child
                 && (invocation_thread
@@ -2385,7 +2455,10 @@ mod tests {
             Ok(RuntimeActionId::GetCapabilities)
         );
         assert!(
-            (36..=38).all(|id| RuntimeActionId::try_from(id).is_err())
+            // Namespace lifecycle actions have no child roster or stop capability.
+            RuntimeActionId::try_from(36) == Ok(RuntimeActionId::RegisterPendingNamespace)
+                && RuntimeActionId::try_from(37) == Ok(RuntimeActionId::SettlePendingNamespace)
+                && RuntimeActionId::try_from(38) == Ok(RuntimeActionId::GetPendingNamespaces)
                 && RuntimeActionId::try_from(42).is_err(),
             "a new RuntimeActionId was added: re-verify that host-only child-agent control \
              (un-owner-scoped roster/stop) is still unreachable from the plugin ABI"

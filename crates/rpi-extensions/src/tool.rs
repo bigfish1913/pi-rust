@@ -744,6 +744,7 @@ pub struct PluginToolAdapter {
     requested: bool,
     schema: Tool,
     deferred_schema: Option<Tool>,
+    allows_pending: bool,
     output_schema: Option<rpi_ai::schema::ToolOutputSchema>,
     annotations: Option<rpi_agent::agent_tool::ToolAnnotations>,
     namespace: Option<rpi_agent::agent_tool::ToolNamespace>,
@@ -783,6 +784,13 @@ impl PluginToolAdapter {
         keepalive: Arc<PluginKeepalive>,
         validated_reach: Option<&rpi_agent::ToolReachability>,
     ) -> Self {
+        // Capture before private schema keywords are stripped. Restricted
+        // orchestrators must keep their initial catalog even on an older host.
+        let allows_pending = schema
+            .parameters
+            .as_value()
+            .get("x-rpi-reaches-tools")
+            .is_none_or(|v| v == "all");
         // Lazy lookup must still compare the full registration, including host keywords.
         let deferred_schema = matches!(handle.0, ToolSource::Deferred(_)).then(|| schema.clone());
         // Only a validated registration can supply a presentation. Strip the
@@ -818,6 +826,7 @@ impl PluginToolAdapter {
         Self {
             schema,
             deferred_schema,
+            allows_pending,
             renderer: None,
             execution_mode,
             prompt: Default::default(),
@@ -1031,6 +1040,9 @@ impl AgentTool for PluginToolAdapter {
             "extension"
         }
     }
+    fn live_registration_token(&self) -> Option<i32> {
+        self.live_registration.as_ref().map(|(_, token)| *token)
+    }
     fn live_registration_owner(&self) -> Option<u64> {
         self.live_owner
     }
@@ -1111,6 +1123,20 @@ impl AgentTool for PluginToolAdapter {
                 }
             }
         };
+        if self.is_codemode_entry()
+            && self.allows_pending
+            && !rpi_agent::tool_execution_scope::is_child_execution()
+        {
+            if let (Some(program), Some(bridge)) = (
+                rpi_agent::tool_program::current(),
+                functions
+                    .runtime_handle
+                    .and_then(crate::ActionBridge::resolve_handle),
+            ) {
+                let table = bridge.live_tools().clone();
+                program.set_pending_namespace_provider(Arc::new(move || table.pending_snapshot()));
+            }
+        }
         if functions.set_waker_fn.is_some() {
             return self
                 .execute_wake(functions, tool_call_id, params, signal, on_update)

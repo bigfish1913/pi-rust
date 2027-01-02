@@ -132,7 +132,7 @@ Theme/UI installation or selection is not part of this RPC contract.
 
 Conflicting CLI resource controls are rejected: `--system-prompt`,
 `--append-system-prompt`, `--tools`, `--exclude-tools`, `--no-tools`,
-`--no-builtin-tools`, `--skill`, `--prompt-template`, `--extension`,
+`--no-builtin-tools`, `--skill`, `--exclude-skills`, `--prompt-template`, `--extension`,
 `--extensions-dir`, `--no-skills`, `--no-prompt-templates`, `--no-context-files`,
 `--no-extensions`, `--project-only` / `--package-only`, dev-local loading,
 unknown extension flags, and explicit/unresolved negative project trust.

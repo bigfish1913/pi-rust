@@ -11,8 +11,8 @@ want to build your own agent rather than use the `rpi` CLI.
 
 ```toml
 [dependencies]
-rpi-agent = "0.3"
-rpi-ai = "0.3"
+rpi-agent = "1.5"
+rpi-ai = "1.5"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 

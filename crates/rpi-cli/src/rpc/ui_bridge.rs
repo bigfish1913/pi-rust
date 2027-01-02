@@ -252,7 +252,7 @@ impl ExtensionUi {
         if self.status.revision() != revision {
             return Err("panel snapshot changed".into());
         }
-        let specs = self.status.panels();
+        let specs = self.status.rpc_panels();
         if offset > specs.len() || self.status.revision() != revision {
             return Err("panel snapshot changed".into());
         }
@@ -359,6 +359,29 @@ impl Drop for ExtensionUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_snapshot_forwards_normalized_rgb_and_theme_colors() {
+        let status = ExtensionStatusMailbox::new();
+        status
+            .component(1, json!({"op":"register","id":"meter"}))
+            .unwrap();
+        status
+            .component(
+                1,
+                json!({"op":"update","id":"meter","text":"50% low",
+            "highlights":[{"text":"50%","color":"#Aa00FF"},{"text":"low","color":"warning"}]}),
+            )
+            .unwrap();
+        let bridge = ExtensionUi::new(status.clone(), EditorTextMailbox::new());
+        let page = bridge.panels_page(status.revision(), 0).unwrap();
+        assert_eq!(
+            page["panels"][0]["highlights"],
+            json!([
+                {"text":"50%","color":"#aa00ff"},{"text":"low","color":"warning"}
+            ])
+        );
+    }
 
     #[test]
     fn large_panel_snapshot_is_complete_and_cursors_are_revision_bound() {

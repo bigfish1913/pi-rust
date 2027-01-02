@@ -16,9 +16,9 @@ use rpi_agent::error::AgentError;
 use rpi_ai::types::Tool;
 use rpi_plugin_sdk::{
     ArgumentSuggesterFn, AutocompleteProviderFn, BeforeAgentStartFn, CommandArgumentCompletionFn,
-    CommandHandlerFn, EventHandlerFn, EventTag, FreeStringFn, OAuthRequestControlFn,
-    OAuthRequestFn, ProviderRequestFn, ProviderStreamRequestFn, RenderFn, ResourcesDiscoverFn,
-    ToolResultFn, EVENT_TAG_COUNT,
+    CommandHandlerFn, EventHandlerFn, EventTag, FreeStringFn, ImagesRequestFn,
+    OAuthRequestControlFn, OAuthRequestFn, ProviderRequestFn, ProviderStreamRequestFn, RenderFn,
+    ResourcesDiscoverFn, ToolResultFn, EVENT_TAG_COUNT,
 };
 
 use crate::tool::PluginToolHandle;
@@ -471,6 +471,21 @@ unsafe impl Sync for RegisteredOAuthProvider {}
 unsafe impl Send for RegisteredProvider {}
 unsafe impl Sync for RegisteredProvider {}
 
+/// A one-shot image-generation provider registered through
+/// `register_images_provider`. Keyed by API id (`api_style`); first registration
+/// wins.
+#[derive(Clone)]
+pub struct RegisteredImagesProvider {
+    pub api_style: String,
+    pub request_fn: ImagesRequestFn,
+    pub plugin_free_string: FreeStringFn,
+    pub user_data: *mut std::ffi::c_void,
+}
+// SAFETY: same as RegisteredProvider; the plugin keeps `user_data` live and its
+// callback thread-safe across the mapping lifetime.
+unsafe impl Send for RegisteredImagesProvider {}
+unsafe impl Sync for RegisteredImagesProvider {}
+
 /// A registered message/markdown/entry renderer (B5c). The interactive TUI
 /// consumes all three kinds through the JSON component adapter. `render_fn` produces a
 /// **plugin-owned** `out` [`StbString`] the host reclaims via
@@ -603,7 +618,9 @@ pub struct ExtensionRegistry {
     /// [`PluggableProvider`](crate::PluggableProvider). First-registration-wins on
     /// `provider_id`.
     providers: Vec<RegisteredProvider>,
+    images_providers: Vec<RegisteredImagesProvider>,
     provider_manifests: std::collections::BTreeMap<String, ProviderManifest>,
+    provider_env_names: std::collections::BTreeMap<String, Vec<String>>,
     /// Provider-owned OAuth implementations. First-registration-wins on the
     /// manifest `id` field.
     oauth_providers: Vec<RegisteredOAuthProvider>,
@@ -659,7 +676,9 @@ impl ExtensionRegistry {
             autocomplete: Vec::new(),
             argument_suggesters: Vec::new(),
             providers: Vec::new(),
+            images_providers: Vec::new(),
             provider_manifests: std::collections::BTreeMap::new(),
+            provider_env_names: Default::default(),
             oauth_providers: Vec::new(),
             renderers: Vec::new(),
             priority: DEFAULT_PRIORITY,
@@ -871,11 +890,38 @@ impl ExtensionRegistry {
             return false;
         };
         if let Some(providers) = value.get("providers") {
-            let Ok(manifests) = serde_json::from_value::<Vec<ProviderManifest>>(providers.clone())
-            else {
+            // Keep the public manifest field source-compatible. The registration
+            // owns the full ordered list, including across live catalog updates.
+            let Some(entries) = providers.as_array() else {
                 return false;
             };
-            if manifests.iter().any(|manifest| {
+            let mut manifests = Vec::new();
+            for mut entry in entries.iter().cloned() {
+                let mut names = Vec::new();
+                if let Some(value) = entry.get_mut("apiKeyEnv").filter(|v| v.is_array()) {
+                    let Ok(list) = serde_json::from_value::<Vec<String>>(value.take()) else {
+                        return false;
+                    };
+                    if list.is_empty()
+                        || list.len() > 32
+                        || list.iter().any(|n| {
+                            n.is_empty()
+                                || n.len() > 256
+                                || n.contains('=')
+                                || n.contains(char::is_control)
+                        })
+                    {
+                        return false;
+                    }
+                    *value = serde_json::Value::String(list[0].clone());
+                    names = list;
+                }
+                let Ok(manifest) = serde_json::from_value::<ProviderManifest>(entry) else {
+                    return false;
+                };
+                manifests.push((manifest, names));
+            }
+            if manifests.iter().any(|(manifest, _)| {
                 manifest.id.trim().is_empty()
                     || manifest
                         .models
@@ -884,7 +930,8 @@ impl ExtensionRegistry {
             }) {
                 return false;
             }
-            for manifest in manifests {
+            for (manifest, names) in manifests {
+                self.provider_env_names.insert(manifest.id.clone(), names);
                 self.provider_manifests
                     .insert(manifest.id.clone(), manifest);
             }
@@ -1024,14 +1071,23 @@ impl ExtensionRegistry {
             .find(|s| s.command == command)
     }
 
-    /// Register a custom provider (B5c). First-registration-wins on `provider_id`
-    /// (a later registration for an existing id is dropped, mirroring tool/command
-    /// first-wins). Returns `true` if a prior provider of the same id was kept.
+    pub(crate) fn provider_ids(&self) -> Vec<String> {
+        self.providers
+            .iter()
+            .map(|provider| provider.provider_id.clone())
+            .collect()
+    }
+
+    /// Register a custom provider (B5c). First-registration-wins per
+    /// `(provider_id, api_style)` pair (a later duplicate is dropped, mirroring
+    /// tool/command first-wins). One provider id may register distinct wire APIs
+    /// as separate routes. Returns `true` if a prior provider for the same pair
+    /// was kept.
     pub fn register_provider(&mut self, provider: RegisteredProvider) -> bool {
         if self
             .providers
             .iter()
-            .any(|p| p.provider_id == provider.provider_id)
+            .any(|p| p.provider_id == provider.provider_id && p.api_style == provider.api_style)
         {
             return true;
         }
@@ -1039,17 +1095,32 @@ impl ExtensionRegistry {
         false
     }
 
+    /// Register an image-generation API provider keyed by API id. First
+    /// registration for one id wins; returns `true` when a prior record stayed.
+    pub fn register_images_provider(&mut self, provider: RegisteredImagesProvider) -> bool {
+        if self
+            .images_providers
+            .iter()
+            .any(|existing| existing.api_style == provider.api_style)
+        {
+            return true;
+        }
+        self.images_providers.push(provider);
+        false
+    }
+
     /// Register the **streaming** form of a custom provider (see
     /// [`RegisteredProvider::stream_fn`]).
     ///
     /// Differs from [`register_provider`](Self::register_provider) in one way:
-    /// upgrading an id that already has a **one-shot** registration replaces it
-    /// instead of being dropped, because streaming is a strict superset of the
-    /// one-shot contract — losing the upgrade to first-wins would silently keep
-    /// the plugin on the non-streaming path. A registration that arrives when the
-    /// id already has a **streaming** fn is still dropped (first streaming
-    /// registration wins). Returns `true` when an existing streaming provider
-    /// was kept.
+    /// upgrading a `(provider_id, api_style)` pair that already has a **one-shot**
+    /// registration replaces it instead of being dropped, because streaming is a
+    /// strict superset of the one-shot contract — losing the upgrade to
+    /// first-wins would silently keep the plugin on the non-streaming path. A
+    /// registration that arrives when the same pair already has a **streaming**
+    /// fn is still dropped (first streaming registration wins). Other API styles
+    /// for the same provider id coexist as separate routes. Returns `true` when
+    /// an existing streaming provider was kept.
     pub fn register_streaming_provider(&mut self, provider: RegisteredProvider) -> bool {
         debug_assert!(
             provider.stream_fn.is_some(),
@@ -1058,11 +1129,11 @@ impl ExtensionRegistry {
         if let Some(existing) = self
             .providers
             .iter_mut()
-            .find(|p| p.provider_id == provider.provider_id)
+            .find(|p| p.provider_id == provider.provider_id && p.api_style == provider.api_style)
         {
             if existing.stream_fn.is_some() {
-                // Two streaming registrations for one id: first wins, like every
-                // other registrar in this registry.
+                // Two streaming registrations for one pair: first wins, like
+                // every other registrar in this registry.
                 return true;
             }
             // One-shot → streaming upgrade. Keep the record's slot (and its
@@ -1071,7 +1142,6 @@ impl ExtensionRegistry {
             existing.stream_fn = provider.stream_fn;
             existing.request_fn = provider.request_fn;
             existing.base_url = provider.base_url;
-            existing.api_style = provider.api_style;
             existing.plugin_free_string = provider.plugin_free_string;
             existing.user_data = provider.user_data;
             return false;
@@ -1139,6 +1209,7 @@ impl ExtensionRegistry {
         }
         RegistrySnapshot {
             live_commands: Default::default(),
+            live_provider_catalogs: std::sync::RwLock::new(Vec::new()),
             tools: self.tools.clone(),
             commands: self.commands.clone(),
             flags: self.flags.clone(),
@@ -1149,6 +1220,8 @@ impl ExtensionRegistry {
             before_provider_headers: self.before_provider_headers.clone(),
             execution_hooks: self.execution_hooks.clone(),
             tool_hooks: self.tool_hooks.clone(),
+            discovery_grants: Default::default(),
+            loadout_grants: Default::default(),
             outcome_grants: Default::default(),
             boundary_grants: Default::default(),
             input_edit_grants: Default::default(),
@@ -1157,7 +1230,9 @@ impl ExtensionRegistry {
             autocomplete: self.autocomplete.clone(),
             argument_suggesters: self.argument_suggesters.clone(),
             providers: self.providers.clone(),
+            images_providers: self.images_providers.clone(),
             provider_manifests: self.provider_manifests.clone(),
+            provider_env_names: self.provider_env_names.clone(),
             oauth_providers: self.oauth_providers.clone(),
             renderers: self.renderers.clone(),
             owns_stdio: self.owns_stdio,
@@ -1261,19 +1336,47 @@ impl ExtensionRegistry {
                 self.argument_suggesters.push(suggester);
             }
         }
+        // The first library to register a provider id owns it: that library
+        // may contribute several wire-API routes, but later libraries cannot
+        // add routes to the id or bind their own policy to its callback.
+        let owned: std::collections::BTreeSet<String> = self
+            .providers
+            .iter()
+            .map(|provider| provider.provider_id.clone())
+            .collect();
+        let mut adopted = std::collections::BTreeSet::new();
         for p in other.providers.drain(..) {
+            if owned.contains(&p.provider_id) {
+                continue;
+            }
+            if adopted.insert(p.provider_id.clone()) {
+                // Only the owning library's declaration describes this id; an
+                // earlier library's unbound declaration must not bind to it.
+                self.provider_env_names.remove(&p.provider_id);
+                if let Some(names) = other.provider_env_names.remove(&p.provider_id) {
+                    self.provider_env_names.insert(p.provider_id.clone(), names);
+                }
+                match other.provider_manifests.remove(&p.provider_id) {
+                    Some(manifest) => {
+                        self.provider_manifests
+                            .insert(p.provider_id.clone(), manifest);
+                    }
+                    None => {
+                        self.provider_manifests.remove(&p.provider_id);
+                    }
+                }
+            }
+            self.providers.push(p);
+        }
+        for image_provider in other.images_providers.drain(..) {
             if self
-                .providers
+                .images_providers
                 .iter()
-                .any(|x| x.provider_id == p.provider_id)
+                .any(|existing| existing.api_style == image_provider.api_style)
             {
                 continue;
             }
-            if let Some(manifest) = other.provider_manifests.remove(&p.provider_id) {
-                self.provider_manifests
-                    .insert(p.provider_id.clone(), manifest);
-            }
-            self.providers.push(p);
+            self.images_providers.push(image_provider);
         }
         for oauth in other.oauth_providers.drain(..) {
             if self.oauth_providers.iter().any(|existing| {
@@ -1331,7 +1434,11 @@ impl ExtensionRegistry {
 /// registry (on session swap) invalidates this snapshot too.
 pub struct RegistrySnapshot {
     pub(crate) live_commands: Arc<crate::live_commands::Table>,
+    pub(crate) loadout_grants: std::sync::OnceLock<crate::execution_hook::ToolRoutes>,
+    pub(crate) discovery_grants: std::sync::OnceLock<crate::execution_hook::ToolRoutes>,
     pub(crate) outcome_grants: std::sync::OnceLock<crate::execution_hook::OutcomeGrants>,
+    live_provider_catalogs:
+        std::sync::RwLock<Vec<Arc<crate::live_provider_catalog::LiveProviderCatalogTable>>>,
     pub(crate) boundary_grants: std::sync::OnceLock<crate::execution_hook::BoundaryGrants>,
     pub(crate) input_edit_grants: std::sync::OnceLock<crate::execution_hook::MessageEditGrants>,
     pub(crate) generated_edit_grants: std::sync::OnceLock<crate::execution_hook::MessageEditGrants>,
@@ -1349,7 +1456,9 @@ pub struct RegistrySnapshot {
     autocomplete: Vec<RegisteredAutocompleteProvider>,
     argument_suggesters: Vec<ArgumentSuggester>,
     providers: Vec<RegisteredProvider>,
+    images_providers: Vec<RegisteredImagesProvider>,
     provider_manifests: std::collections::BTreeMap<String, ProviderManifest>,
+    provider_env_names: std::collections::BTreeMap<String, Vec<String>>,
     oauth_providers: Vec<RegisteredOAuthProvider>,
     renderers: Vec<RegisteredRenderer>,
     /// A plugin's `{"ownsStdio":true}` claim (merged OR across plugins). The
@@ -1481,6 +1590,11 @@ impl RegistrySnapshot {
         &self.providers
     }
 
+    /// The registered image-generation API providers, insertion order.
+    pub fn images_providers(&self) -> &[RegisteredImagesProvider] {
+        &self.images_providers
+    }
+
     /// Only declarations backed by a successfully registered provider are used.
     pub fn provider_manifest(&self, id: &str) -> Option<&ProviderManifest> {
         self.providers
@@ -1488,6 +1602,49 @@ impl RegistrySnapshot {
             .any(|provider| provider.provider_id == id)
             .then(|| self.provider_manifests.get(id))
             .flatten()
+    }
+
+    /// Ordered fallback names for a registered provider. The legacy manifest
+    /// retains the first name. No environment values enter the snapshot.
+    pub fn provider_env_names(&self, id: &str) -> &[String] {
+        let Some(manifest) = self.provider_manifest(id) else {
+            return &[];
+        };
+        self.provider_env_names
+            .get(id)
+            .filter(|list| !list.is_empty())
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| manifest.api_key_env.as_slice())
+    }
+
+    pub(crate) fn provider_manifests_map(
+        &self,
+    ) -> &std::collections::BTreeMap<String, ProviderManifest> {
+        &self.provider_manifests
+    }
+
+    pub(crate) fn attach_live_provider_catalogs(
+        &self,
+        table: Arc<crate::live_provider_catalog::LiveProviderCatalogTable>,
+    ) {
+        self.live_provider_catalogs
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(table);
+    }
+
+    /// Effective manifest after applying any owner-published live catalog.
+    pub fn effective_provider_manifest(&self, id: &str) -> Option<ProviderManifest> {
+        let tables = self
+            .live_provider_catalogs
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        for table in tables.iter() {
+            if let Some(manifest) = table.manifest(id) {
+                return Some(manifest);
+            }
+        }
+        self.provider_manifest(id).cloned()
     }
 
     /// All registered renderers (B5c), registration order, across all three
@@ -1891,10 +2048,205 @@ mod provider_manifest_tests {
         );
     }
     #[test]
+    fn declaration_preserves_extended_model_metadata_and_thinking_formats() {
+        let mut registry = ExtensionRegistry::new();
+        registry.register_provider(record());
+        let payload = serde_json::json!({"providers":[{"id":"package","apiKeyEnv":["FIRST_KEY","SECOND_KEY"],"models":[{
+            "id":"m",
+            "name":"M",
+            "api":"openai-completions",
+            "provider":"package",
+            "baseUrl":"http://localhost",
+            "reasoning":true,
+            "input":["text","image"],
+            "inputLimits":{"maxRequestBytes":4096,"images":{"maxPerRequest":4}},
+            "cost":{"input":1.0,"output":2.0,"cacheRead":0.5,"cacheWrite":0.25},
+            "contextWindow":1000,
+            "maxTokens":100,
+            "label":"preset",
+            "promptCache":{"short":300},
+            "samplingParamsByThinkingLevel":{"high":{"temperature":0.7}},
+            "compat":{"openaiCompletions":{
+                "thinkingFormat":"qwen-chat-template",
+                "supportsOpenAIGrammarTools":true,
+                "zaiToolStream":true
+            }}
+        }]}]});
+        assert!(registry.apply_declaration_json(&payload.to_string()));
+        let manifest = registry
+            .snapshot()
+            .provider_manifest("package")
+            .cloned()
+            .expect("declared catalog");
+        assert_eq!(manifest.api_key_env.as_deref(), Some("FIRST_KEY"));
+        assert_eq!(
+            registry.snapshot().provider_env_names("package"),
+            ["FIRST_KEY", "SECOND_KEY"]
+        );
+        assert!(registry.snapshot().provider_env_names("missing").is_empty());
+        let model = &manifest.models[0];
+        assert_eq!(
+            model.input_limits.as_ref().unwrap().max_request_bytes,
+            Some(4096)
+        );
+        assert_eq!(model.label.as_deref(), Some("preset"));
+        assert_eq!(model.prompt_cache.as_ref().unwrap().short, Some(300));
+        assert_eq!(
+            model
+                .resolved_sampling_params(rpi_ai::ThinkingLevel::High)
+                .unwrap()["temperature"],
+            serde_json::json!(0.7)
+        );
+        let Some(rpi_ai::StreamingProtocolCompat::OpenaiCompletions(compat)) = &model.compat else {
+            panic!("missing completions compat");
+        };
+        assert_eq!(
+            compat.thinking_format,
+            Some(rpi_ai::model::OpenaiThinkingFormat::PreserveTemplate)
+        );
+        assert_eq!(compat.supports_openai_grammar_tools, Some(true));
+        assert_eq!(compat.zai_tool_stream, Some(true));
+    }
+    #[test]
     fn a_package_cannot_attach_a_catalog_to_another_providers_identity() {
         let mut registry = ExtensionRegistry::new();
         registry.register_provider(record());
         assert!(!registry.apply_declaration_json(&declaration("other", "wrong")));
         assert!(registry.snapshot().provider_manifest("package").is_none());
+    }
+
+    fn record_for(api_style: &str) -> RegisteredProvider {
+        let mut record = record();
+        record.api_style = api_style.into();
+        record
+    }
+
+    #[test]
+    fn provider_registrations_are_keyed_by_id_and_api_style() {
+        let mut registry = ExtensionRegistry::new();
+        assert!(!registry.register_provider(record_for("openai-completions")));
+        assert!(!registry.register_provider(record_for("anthropic-messages")));
+        assert!(
+            registry.register_provider(record_for("openai-completions")),
+            "same id and api style must stay first-wins"
+        );
+        let snapshot = registry.snapshot();
+        assert_eq!(snapshot.providers().len(), 2);
+        assert_eq!(snapshot.providers()[0].api_style, "openai-completions");
+        assert_eq!(snapshot.providers()[1].api_style, "anthropic-messages");
+    }
+
+    #[test]
+    fn streaming_upgrade_is_scoped_to_one_api_style() {
+        extern "C" fn stream(
+            _: StbStringRef,
+            _: Option<rpi_plugin_sdk::ProviderStreamEmitFn>,
+            _: *mut std::ffi::c_void,
+            _: *const rpi_plugin_sdk::ProviderStreamControl,
+            _: Option<rpi_plugin_sdk::ProviderStreamCompletionFn>,
+            _: *mut std::ffi::c_void,
+            _: *mut StbString,
+            _: *mut std::ffi::c_void,
+        ) -> i32 {
+            1
+        }
+        let mut registry = ExtensionRegistry::new();
+        assert!(!registry.register_provider(record_for("openai-completions")));
+        assert!(!registry.register_provider(record_for("anthropic-messages")));
+        let mut streaming = record_for("openai-completions");
+        streaming.stream_fn = Some(stream);
+        assert!(!registry.register_streaming_provider(streaming.clone()));
+        assert!(
+            registry.register_streaming_provider(streaming),
+            "second streaming registration for the same pair is dropped"
+        );
+        let mut other_streaming = record_for("anthropic-messages");
+        other_streaming.stream_fn = Some(stream);
+        assert!(!registry.register_streaming_provider(other_streaming));
+        let snapshot = registry.snapshot();
+        assert_eq!(snapshot.providers().len(), 2);
+        assert!(snapshot.providers().iter().all(|p| p.stream_fn.is_some()));
+    }
+
+    #[test]
+    fn absorb_drops_another_librarys_route_for_an_owned_provider_id() {
+        let mut first = ExtensionRegistry::new();
+        assert!(first.apply_declaration_json(&declaration("package", "first")));
+        first.register_provider(record_for("openai-completions"));
+        let mut second = ExtensionRegistry::new();
+        assert!(second.apply_declaration_json(&declaration("package", "second")));
+        assert!(!second.register_provider(record_for("anthropic-messages")));
+        first.absorb(second);
+        let snapshot = first.snapshot();
+        assert_eq!(snapshot.providers().len(), 1);
+        assert_eq!(snapshot.providers()[0].api_style, "openai-completions");
+        assert_eq!(
+            snapshot.provider_manifest("package").unwrap().models[0].id,
+            "first"
+        );
+    }
+
+    #[test]
+    fn absorb_does_not_bind_an_unbound_declaration_to_a_later_implementer() {
+        let mut first = ExtensionRegistry::new();
+        first.register_provider(record_for("openai-completions"));
+        let mut second = ExtensionRegistry::new();
+        assert!(second.apply_declaration_json(&declaration("package", "second")));
+        second.register_provider(record_for("anthropic-messages"));
+        first.absorb(second);
+        let snapshot = first.snapshot();
+        assert_eq!(snapshot.providers().len(), 1);
+        assert!(snapshot.provider_manifest("package").is_none());
+    }
+
+    #[test]
+    fn absorb_drops_an_unbound_declaration_when_a_later_library_implements_the_id() {
+        let mut first = ExtensionRegistry::new();
+        assert!(first.apply_declaration_json(&declaration("package", "unbound")));
+        let mut second = ExtensionRegistry::new();
+        assert!(!second.register_provider(record_for("anthropic-messages")));
+        first.absorb(second);
+        let snapshot = first.snapshot();
+        assert_eq!(snapshot.providers().len(), 1);
+        assert!(snapshot.provider_manifest("package").is_none());
+    }
+
+    #[test]
+    fn absorb_keeps_multiple_apis_from_the_owning_library() {
+        let mut owner = ExtensionRegistry::new();
+        let models = [
+            rpi_ai::Model::new(
+                "openai-model",
+                "OpenAI",
+                rpi_ai::Api::OpenaiCompletions,
+                "package",
+                "http://localhost",
+            ),
+            rpi_ai::Model::new(
+                "anthropic-model",
+                "Anthropic",
+                rpi_ai::Api::AnthropicMessages,
+                "package",
+                "http://localhost",
+            ),
+        ];
+        assert!(owner.apply_declaration_json(
+            &serde_json::json!({"providers":[{"id":"package","models":models}]}).to_string()
+        ));
+        assert!(!owner.register_provider(record_for("openai-completions")));
+        assert!(!owner.register_provider(record_for("anthropic-messages")));
+        let mut session = ExtensionRegistry::new();
+        session.absorb(owner);
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.providers().len(), 2);
+        let manifest = snapshot.provider_manifest("package").unwrap();
+        assert_eq!(
+            manifest
+                .models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            ["openai-model", "anthropic-model"]
+        );
     }
 }

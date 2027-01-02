@@ -51,15 +51,70 @@ pub enum PanelHighlightColor {
     Error,
 }
 
+/// Wire colors include literal RGB as well as the legacy theme tokens.
+/// Keep the two-variant theme enum exhaustive for existing terminal clients.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum ComponentColor {
+    Theme(PanelHighlightColor),
+    Rgb(u8, u8, u8),
+}
+
+impl TryFrom<String> for ComponentColor {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "warning" => Ok(Self::Theme(PanelHighlightColor::Warning)),
+            "error" => Ok(Self::Theme(PanelHighlightColor::Error)),
+            _ => {
+                let invalid = "expected warning, error or #rrggbb";
+                let hex = value.strip_prefix('#').ok_or(invalid)?;
+                if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(invalid);
+                }
+                let rgb = u32::from_str_radix(hex, 16).map_err(|_| invalid)?;
+                let [_, red, green, blue] = rgb.to_be_bytes();
+                Ok(Self::Rgb(red, green, blue))
+            }
+        }
+    }
+}
+
+impl From<ComponentColor> for String {
+    fn from(color: ComponentColor) -> Self {
+        match color {
+            ComponentColor::Theme(PanelHighlightColor::Warning) => "warning".into(),
+            ComponentColor::Theme(PanelHighlightColor::Error) => "error".into(),
+            ComponentColor::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+        }
+    }
+}
+
+// Concrete aliases preserve type inference for legacy literals with empty highlights.
+/// A literal highlight using a theme color.
+pub type PanelHighlight = Highlight<PanelHighlightColor>;
+/// A panel for theme-only renderers.
+pub type ExtensionPanel = Panel<PanelHighlightColor>;
+/// A literal highlight with the full set of component wire colors.
+pub type ComponentHighlight = Highlight<ComponentColor>;
+/// A validated component snapshot for RPC renderers, including RGB highlights.
+pub type ComponentPanel = Panel<ComponentColor>;
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct PanelHighlight {
+#[serde(rename = "PanelHighlight")]
+pub struct Highlight<C> {
     pub text: String,
-    pub color: PanelHighlightColor,
+    pub color: C,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExtensionPanel {
+#[serde(
+    rename = "ExtensionPanel",
+    rename_all = "camelCase",
+    bound(deserialize = "C: Deserialize<'de>")
+)]
+pub struct Panel<C> {
     pub version: u32,
     #[serde(default)]
     pub order: i32,
@@ -85,7 +140,7 @@ pub struct ExtensionPanel {
     pub title: String,
     pub lines: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub highlights: Vec<PanelHighlight>,
+    pub highlights: Vec<Highlight<C>>,
 }
 fn default_width() -> usize {
     44
@@ -96,7 +151,7 @@ fn default_height() -> usize {
 fn default_border() -> bool {
     true
 }
-impl ExtensionPanel {
+impl<C> Panel<C> {
     pub fn validate(&self) -> Result<(), String> {
         if self.version != 1 {
             return Err("unsupported panel version (expected 1)".into());
@@ -132,5 +187,37 @@ impl ExtensionPanel {
             && self.offset_y == other.offset_y
             && self.width == other.width
             && self.max_height == other.max_height
+    }
+}
+
+impl ComponentPanel {
+    /// Theme-only readers retain the text of RGB spans without extra styling.
+    pub(crate) fn theme_only(&self) -> ExtensionPanel {
+        ExtensionPanel {
+            version: self.version,
+            order: self.order,
+            layout: self.layout,
+            footer_visibility: self.footer_visibility,
+            anchor: self.anchor,
+            offset_x: self.offset_x,
+            offset_y: self.offset_y,
+            width: self.width,
+            max_height: self.max_height,
+            min_screen_width: self.min_screen_width,
+            border: self.border,
+            title: self.title.clone(),
+            lines: self.lines.clone(),
+            highlights: self
+                .highlights
+                .iter()
+                .filter_map(|h| match h.color {
+                    ComponentColor::Theme(color) => Some(PanelHighlight {
+                        text: h.text.clone(),
+                        color,
+                    }),
+                    ComponentColor::Rgb(..) => None,
+                })
+                .collect(),
+        }
     }
 }

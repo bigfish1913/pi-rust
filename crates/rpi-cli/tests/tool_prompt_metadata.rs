@@ -7,22 +7,29 @@ fn explicit_tool_prompts_follow_startup_reload_and_tool_filtering() {
     const CHILD: &str = "RPI_TOOL_PROMPT_METADATA_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let executable = std::env::current_exe().unwrap();
-        let profile = executable.parent().unwrap().parent().unwrap();
-        let library = std::env::var_os("RPI_PLUGIN_STUB_PATH")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                profile.join(if cfg!(windows) {
-                    "plugin_stub.dll"
-                } else if cfg!(target_os = "macos") {
-                    "libplugin_stub.dylib"
-                } else {
-                    "libplugin_stub.so"
-                })
+        let library = if let Some(path) = std::env::var_os("RPI_PLUGIN_STUB_PATH") {
+            let path =
+                std::fs::canonicalize(path).expect("explicit plugin-stub artifact must exist");
+            assert!(
+                path.is_file(),
+                "explicit plugin-stub artifact must be a file"
+            );
+            path
+        } else {
+            let profile = executable.parent().unwrap().parent().unwrap();
+            let path = profile.join(if cfg!(windows) {
+                "plugin_stub.dll"
+            } else if cfg!(target_os = "macos") {
+                "libplugin_stub.dylib"
+            } else {
+                "libplugin_stub.so"
             });
-        if !library.is_file() {
-            eprintln!("SKIP: build plugin-stub before running tool_prompt_metadata");
-            return;
-        }
+            if !path.is_file() {
+                eprintln!("SKIP: build plugin-stub before running tool_prompt_metadata");
+                return;
+            }
+            path
+        };
         // Lazy discovery is an opt-in contract for static tools. Keep the
         // live registration fixture in its own eagerly loaded process.
         for (lazy, live, policy) in [

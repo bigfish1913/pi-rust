@@ -93,11 +93,13 @@ rpi @README.md "给出这个项目的改进建议"
 当多个来源同时存在时，优先级为：
 
 1. `--api-key`
-2. `~/.rpi/auth.json`（由 `rpi auth login` 写入）
+2. `~/.rpi/agent/auth.json`（由 `rpi auth login` 写入）
 3. `~/.rpi/agent/models.json` 中对应 provider 的 `apiKey`
 4. 环境变量
 
-Anthropic 使用 `ANTHROPIC_API_KEY` 或 `ANTHROPIC_AUTH_TOKEN`；OpenAI-compatible provider 使用 `OPENAI_API_KEY`。检查凭据时不会发起网络请求：
+未设置 `RPI_CODING_AGENT_DIR` 且 `~/.rpi/agent/` 尚不存在时，常规启动和 `rpi auth` 会将 `~/.rpi/` 下旧版的 `auth.json`、`models.json` 和可选的 `.setup_done` 一起迁移。源文件必须是普通文件。迁移失败时命令会停止，请检查两个目录并保留旧文件，修正问题后重试。如果新目录已经发布，清理失败时不会回滚或自动覆盖它。
+
+内置 Anthropic 优先读取 `ANTHROPIC_AUTH_TOKEN`，其次读取 `ANTHROPIC_API_KEY`。内置 OpenAI 读取 `OPENAI_API_KEY`。扩展包通过 `apiKeyEnv` 声明环境变量。自定义服务可在 `models.json` 中显式引用变量，仅选择 OpenAI 兼容协议不会继承 `OPENAI_API_KEY`。检查凭据时不会发起网络请求：
 
 ```bash
 rpi auth check
@@ -197,6 +199,7 @@ ANTHROPIC_AUTH_TOKEN=token
 --exclude-tools <list>  禁用指定工具
 --no-tools              禁用所有工具
 --no-builtin-tools      禁用内置工具（read/bash/edit/write/docs）
+--exclude-skills <list> 按名称排除技能，多个名称用逗号分隔
 --no-skills             跳过技能发现
 --no-prompt-templates   跳过 prompt-template 发现
 --no-context-files      跳过 AGENTS.md/CLAUDE.md 发现
@@ -217,6 +220,10 @@ ANTHROPIC_AUTH_TOKEN=token
 --connect <host:port>   远程客户端 TUI（零本地资源）
 --token <token>         远程认证 token（也支持环境变量 RPI_SERVER_TOKEN）
 ```
+
+内置 HTTP 模型请求在收到响应头前超时或已建立的连接中断时，按会话重试策略处理。单纯的连接被拒绝不会触发这类重试。
+
+`rpi --exclude-skills mail,goal --exclude-skills=resume` 会从本次会话的系统提示词和技能命令中移除指定技能。名称区分大小写，须完整匹配，未找到的名称会被忽略。正常发现并去重后才执行过滤，包括通过 `--skill` 添加的技能。重载时会再次过滤。工具、扩展、提示模板和上下文文件仍按原规则加载。`--no-skills` 会跳过全部技能发现。`--exclude-skills` 与 RPC 精确资源选择参数 `--resource-config`、`--resource-transition` 互斥。
 
 按名称查找已保存的会话时，优先匹配完整会话 ID。会话 ID 前缀或文件名片段必须只匹配一场会话。若匹配到多场，请传入准确的 JSONL 文件路径。相对路径以启动目录为基准。`--session` 的文件须位于配置的会话目录下，`--fork` 也可以读取该目录之外的会话文件。
 
@@ -260,6 +267,10 @@ Windows 会暂存更新，等待当前进程退出后完成替换。
 设置 `quietStartup: true` 可隐藏启动资源清单。
 
 ### 技能命令
+
+默认启动时，rpi 会自动发现 `~/.agents/skills/<名称>/SKILL.md`。已有的共享 Skill 无需复制或安装。普通会话中，同名 Skill 按可信项目、全局 `skillDirs`、`~/.rpi/agent/skills`、显式 `--skill`、`~/.agents/skills`、扩展发现路径的顺序取首个。多个路径指向同一目录时只扫描一次。运行 `/reload` 后可用 `/skills` 查看列表。项目内的 `.agents/skills` 不会自动扫描。
+
+`--project-only`（或 `--package-only`）排除全局资源，`--no-skills` 禁用 Skill。仅项目模式下，若使用 `--no-approve` 或已拒绝信任该项目，则不会自动加载项目或全局 Skill、扩展和提示模板。显式 `--skill` 仍可用。`rpi run package` 仅加载包选择的资源。设置 `RPI_CODING_AGENT_DIR` 或由嵌入宿主指定独立配置目录时，rpi 保持用户目录隔离。如需共享，可在该配置目录的 `settings.json` 中通过 `skillDirs` 添加共享目录的绝对路径。`--resource-config` 精确资源模式只加载所选资源，不自动扫描共享目录。
 
 与 pi 一样，使用 `/skill:名称 [附加要求]` 显式调用已发现的技能，例如：
 
@@ -335,6 +346,8 @@ rpi --connect 127.0.0.1:9899
 ## 4. 内置工具
 
 默认工具包含 Pi 的 `read`、`bash`、`edit`、`write`，以及 rpi 自带的只读 `docs` 文档查询工具。Windows 上还会默认注册 `powershell`，它优先使用 `PATH` 里的 `pwsh`，其次是 `%ProgramFiles%\PowerShell\7\pwsh.exe`，最后回退到 Windows PowerShell 5.1；需要固定解释器时把 `RPI_POWERSHELL_PATH` 设为可执行文件路径。`docs` 可以查询使用手册、扩展开发、Agent 项目结构、Rust 调试和架构说明。
+
+默认系统提示词按启用的工具给出建议。用 `read` 查看文件，用 `edit` 在一次调用中完成同一文件的局部修改，用 `write` 新建或完整重写文件。若未启用 `grep`、`find` 或 `ls` 专用工具，提示词会建议用可用的内置 Shell 列目录和搜索文件。模型自行选择工具。同名扩展替换内置工具时，使用扩展自己的指引。
 
 可以通过 `.rpi/settings.json` 的 `defaultTools` 字段（或简写 `default_tools`）在未指定
 `--tools` 时限定启动工具集：
@@ -436,7 +449,7 @@ rpi install rpi-todo --version 0.2.0
 rpi install rpi-todo --force # 同版本重装
 ```
 
-对 Rust 扩展，`rpi install <扩展名>` 可直接安装或升级。目标版本已安装时会提示并跳过。同版本重装或降级需要 `--force`。源码构建也遵循这一规则，本地开发修改代码但未更改版本时，使用 `--force` 重装。
+对 Rust 扩展，`rpi install <扩展名>` 可直接安装或升级。目标版本已安装时会跳过完整重装，但会检查并补齐预编译包记录的缺失附属文件。同版本完整重装或降级需要 `--force`。源码构建也遵循这一规则，本地开发修改代码但未更改版本时，使用 `--force` 重装。
 
 安装器从 crates.io 选择最新未撤回的稳定版本，并用包的 `repository` 元数据找到 GitHub 仓库，再读取 `<包名>-v<版本>` Release 中的 `rpi-extension.json`。它按精确目标三元组匹配预编译文件，校验压缩包大小和 SHA-256、解压后的库文件 SHA-256、平台架构及声明的 SDK ABI。库文件名以 manifest 的 `library.path` 为准。同一仓库里的扩展可以独立版本发布。
 
@@ -460,7 +473,7 @@ rpi install rpi-todo --build --version 0.2.0 --force
 
 预编译安装记录包括版本、仓库、目标平台、源码提交、SDK ABI 和校验值；安装与卸载使用同一事务机制。加载时仍会验证实际插件入口与 API 结构大小。系统原生运行库依赖仍由操作系统提供。
 
-包可以在库文件旁附带运行所需的文件，例如 Node 工作进程 `runtime/main.mjs`。压缩包根目录的 `runtime-assets.json` 索引由包的发布构建工具生成，列出每个文件的路径、大小和 SHA-256。安装器先在内存中校验全部内容，再与库文件一起以事务方式写入扩展目录，并记录在安装注册表中。升级会替换这些文件；卸载会连同因此变空的目录一并删除。路径须为相对的 ASCII 普通路径，不得包含 `..`、隐藏组件、`node_modules`、原生库后缀、Windows 设备名（如 `CON`、`NUL`、`COM1`）、以点结尾的组件、符号链接或索引未声明的文件；单文件不超过 128 MiB，展开后的总量不超过 256 MiB，压缩包条目总数不超过 128。没有索引的压缩包只安装库文件。旧版 rpi 不支持此功能：它读取这类压缩包时只安装库文件而不会拒绝，因此发布声明了附属文件的包之前，应先升级 rpi。
+包可以在库文件旁附带运行所需的文件，例如 Node 工作进程 `runtime/main.mjs`。压缩包根目录的 `runtime-assets.json` 索引由包的发布构建工具生成，列出每个文件的路径、大小和 SHA-256。安装器先在内存中校验全部内容，再与库文件一起以事务方式写入扩展目录，并记录在安装注册表中。升级会替换这些文件；卸载会连同因此变空的目录一并删除。扩展前端使用的 `web-assets/` 文件走同一条路径。再次安装同一预编译版本时，安装器只从与原安装记录一致的已验证压缩包中补齐缺失的附属文件，保留已有文件、动态库和注册表。遇到目录、符号链接、无法检查的路径或下载期间安装记录变化时，修复会停止。请先排除路径冲突，再重试。没有附属文件记录的旧安装仍需用 `--force` 完整重装。路径须为相对的 ASCII 普通路径，不得包含 `..`、隐藏组件、`node_modules`、原生库后缀、Windows 设备名（如 `CON`、`NUL`、`COM1`）、以点结尾的组件、符号链接或索引未声明的文件；单文件不超过 128 MiB，展开后的总量不超过 256 MiB，压缩包条目总数不超过 128。没有索引的压缩包只安装库文件。旧版 rpi 不支持此功能：它读取这类压缩包时只安装库文件而不会拒绝，因此发布声明了附属文件的包之前，应先升级 rpi。
 
 本地开发：
 
@@ -563,6 +576,40 @@ while let Some(event) = events.recv().await {
 
 ## 8. 故障排查
 
+### 多轮图片和请求体积限制
+
+在启动宿主前设置环境变量 `RPI_MAX_REQUEST_BYTES`，以正整数字节数指定单次模型请求预算。默认值为 100 MiB（104857600 字节）。未设置、无效或为零时使用默认值。网关限制较小时请相应调低，给协议封装预留空间。
+
+启用自动压缩时，预计请求达到预算的 80% 也会触发压缩，保留的近期历史以一半预算为目标，并保持工具请求和结果配对。关闭自动压缩时仍会检查发送内容。超限时宿主在发送副本中依次省略旧图片、大型工具结果和过长的早期输入，原始记录不变。最新用户输入不截断。
+
+内置 HTTP 提供商会在发送前检查最终 JSON 字节数。插件提供商使用宿主传入的上下文预算，插件自行生成的报文可能包含额外字段。网关在输出前返回 HTTP 413 时，只有能缩小请求才会重试一次。恢复成功后，同一会话通道内针对该供应商、模型、协议和端点的请求会参考这次拒绝的大小。仍超限时，请减小附件或工具输出，执行 `/compact`，或新建会话。
+
+### 安装和更新时出现 403、429 或连接失败
+
+先看错误中的阶段和域名。`403` 可能与权限、代理策略或限流有关。若响应包含 `retry-after`（秒）或 `x-ratelimit-remaining=0`，请等到允许重试时再操作。`x-ratelimit-reset` 是 Unix 时间戳（秒）。
+
+**版本查询或清单失败**时，配置能访问对应站点的 HTTP 或 HTTPS 代理。将示例地址替换为自己的代理，并把字段合并到全局 `~/.rpi/agent/settings.json`。下载客户端忽略项目中的 `httpProxy`，防止项目改变下载流量的去向。
+
+```json
+{
+  "httpProxy": "http://127.0.0.1:7890"
+}
+```
+
+临时覆盖可用 `HTTPS_PROXY=http://127.0.0.1:7890 rpi update`。PowerShell 可先运行 `$env:HTTPS_PROXY = "http://127.0.0.1:7890"`。按协议优先读取 `HTTPS_PROXY` 或 `HTTP_PROXY`，之后是 `ALL_PROXY`、全局 `httpProxy`，也支持小写变量。下载客户端默认直连 `localhost`、`127.0.0.0/8` 和 `::1`，包括重定向后的目标。`NO_PROXY` 可添加其他直连主机，`*` 表示全部直连。显式 HTTPS 环境代理优先，回退到全局配置时仅解析 `httpProxy`。若代理配置无效或 JSON 损坏，请修正配置。全局设置还可能影响模型请求。
+
+已知类型时，`rpi install rpi-todo --kind extension` 可省去 Agent 包查询。知道仓库和精确版本时，可用 `rpi install my-extension --github owner/repo --version 1.2.3` 减少标签查询。仍需获取发布清单。
+
+**归档下载失败**时，可指定可信的 HTTPS 加速服务。它需要支持在前缀后拼接完整 GitHub Release URL，例如 `https://mirror.example/https://github.com/owner/repo/releases/download/v1/file.zip`。前缀不能带凭据、查询参数或片段。
+
+```bash
+export RPI_GITHUB_DOWNLOAD_PREFIX=https://mirror.example
+rpi update
+rpi install rpi-todo --kind extension
+```
+
+CLI 和预编译扩展先尝试该前缀，再尝试已配置的官方仓库 CDN（`--cdn`、`RPI_CDN_BASE_URL` 或 `cdnBaseUrl`），最后回到原始地址。Agent 包的 GitHub 归档也支持此前缀。候选文件必须匹配清单中的大小和 SHA-256。版本、索引和清单仍从原始来源获取，避免镜像同时控制归档和校验值。`--offline` 禁止联网。已有可信且匹配平台的编译产物时，可用 `rpi import extension NAME --path PATH --scope global` [从本地导入](../local-resource-management.md)。
+
 ### 找不到模型或接口报错
 
 运行 `rpi auth check`，确认 provider、`models.json`、环境变量和 `baseUrl`。使用 `--provider` 和完整的 `provider/model` 避免同名模型歧义。接口错误会保留 provider 返回的诊断文本；先检查 endpoint、认证头和模型 ID。
@@ -606,8 +653,8 @@ cargo test --workspace
 发布 crate 时按依赖顺序：
 
 ```text
-rpi-telemetry → rpi-ai → rpi-agent → rpi-tools → rpi-harness →
-rpi-plugin-sdk → rpi-extensions → rpi-tui → rpi-cli
+rpi-telemetry → rpi-ai → rpi-runtime → rpi-agent → rpi-plugin-sdk →
+rpi-extensions → rpi-tools → rpi-durable → rpi-harness → rpi-tui → rpi-cli
 ```
 
 日常贡献无需手动修改版本号。普通改动合并 `main` 并通过 CI 后，由自动化准备

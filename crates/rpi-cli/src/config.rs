@@ -15,7 +15,7 @@
 //!
 //! Flat-installed `~/.rpi/{auth.json,models.json}` from older rpi releases are
 //! migrated under `agent/` on the next launch by [`migrate_legacy_layout`]
-//! (best-effort, idempotent; only when the env override is unset).
+//! (only when the env override is unset and the agent directory is absent).
 //!
 //! # Concurrency
 //!
@@ -354,13 +354,13 @@ fn read_text_with_fallback(
     }
 }
 
-/// One-time best-effort migration of a pre-nesting flat layout
+/// One-time migration of a pre-nesting flat layout
 /// (`~/.rpi/{auth.json,models.json,.setup_done}`) into the
 /// nested `~/.rpi/agent/` layout. **No-op when `RPI_CODING_AGENT_DIR` is set**
 /// (never touch an explicit override), when the agent dir already exists, or
-/// when no flat files are present. Idempotent: a partial move resumes. Errors
-/// are swallowed (logged via the returned `Result` only so tests can observe);
-/// `app::run` ignores them so a migration hiccup never blocks startup.
+/// when no flat files are present. Before publication a failure leaves the
+/// originals in place. A cleanup failure after publication is reported without
+/// undoing the new layout. The CLI reports failures before acquiring resource leases.
 pub fn migrate_legacy_layout() -> Result<usize, ConfigError> {
     // Only migrate the default home-backed layout — never an env override.
     if std::env::var_os(CONFIG_DIR_ENV).is_some() {
@@ -381,36 +381,118 @@ pub fn migrate_legacy_layout() -> Result<usize, ConfigError> {
 /// [`migrate_legacy_layout`] short-circuits on an env override, which tests
 /// can't unset portably while other tests run).
 fn migrate_legacy_layout_in(root: &Path, agent: &Path) -> Result<usize, ConfigError> {
-    // If the agent dir already exists with any content, assume already migrated.
     if agent.exists() {
         return Ok(0);
     }
-    // Probe for a flat file. If none, nothing to migrate.
-    let flat_auth = root.join("auth.json");
-    let flat_models = root.join("models.json");
-    if !flat_auth.exists() && !flat_models.exists() {
-        return Ok(0);
-    }
-    std::fs::create_dir_all(agent).map_err(|e| ConfigError::Write {
-        path: agent.to_path_buf(),
-        source: e,
-    })?;
-    let mut moved = 0usize;
+    let mut files = Vec::new();
     for leaf in ["auth.json", "models.json", ".setup_done"] {
-        let from = root.join(leaf);
-        let to = agent.join(leaf);
-        if from.exists() && !to.exists() {
-            // `rename` across the same filesystem is atomic; fall back to copy
-            // + remove on cross-device (rare for a home dir).
-            if let Err(_e) = std::fs::rename(&from, &to) {
-                if std::fs::copy(&from, &to).is_ok() {
-                    let _ = std::fs::remove_file(&from);
-                }
+        // A setup marker alone does not trigger migration.
+        if leaf == ".setup_done" && files.is_empty() {
+            return Ok(0);
+        }
+        let path = root.join(leaf);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => return Err(ConfigError::Read { path, source }),
+            Ok(meta) if !meta.is_file() => {
+                return Err(ConfigError::Read {
+                    path,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "expected a regular legacy config file",
+                    ),
+                })
             }
-            moved += 1;
+            Ok(_) => files.push((leaf, path)),
         }
     }
-    Ok(moved)
+
+    // Publishing individual files would make an incomplete agent/ suppress
+    // all subsequent retries. Stage the whole layout on the same filesystem.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".agent-migration-");
+    #[cfg(unix)]
+    builder.permissions(std::fs::Permissions::from_mode(0o700));
+    let write_error = |source| ConfigError::Write {
+        path: agent.to_owned(),
+        source,
+    };
+    let staging = builder.tempdir_in(root).map_err(write_error)?;
+    let read = |path: &Path| {
+        std::fs::read(path).map_err(|source| ConfigError::Read {
+            path: path.to_owned(),
+            source,
+        })
+    };
+    for (leaf, path) in &files {
+        atomic_write(&staging.path().join(leaf), &read(path)?)?;
+    }
+    std::fs::rename(staging.path(), agent).map_err(write_error)?;
+    let _ = staging.keep();
+
+    // Claim each old pathname before comparing. A writer that publishes a
+    // replacement after the rename owns the original name and keeps its data.
+    for (leaf, path) in &files {
+        retire_legacy_file(root, path, &agent.join(leaf), || {})?;
+    }
+    Ok(files.len())
+}
+
+fn retire_legacy_file(
+    root: &Path,
+    source: &Path,
+    published: &Path,
+    after_claim: impl FnOnce(),
+) -> Result<(), ConfigError> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".legacy-config-");
+    #[cfg(unix)]
+    builder.permissions(std::fs::Permissions::from_mode(0o700));
+    let dir = builder.tempdir_in(root).map_err(|e| ConfigError::Write {
+        path: root.to_owned(),
+        source: e,
+    })?;
+    let claimed = dir
+        .path()
+        .join(source.file_name().expect("legacy filename"));
+    std::fs::rename(source, &claimed).map_err(|e| ConfigError::Write {
+        path: source.to_owned(),
+        source: e,
+    })?;
+    // Never let TempDir cleanup erase a changed or unreadable original.
+    let saved = dir.keep();
+    after_claim();
+    let compare = || -> std::io::Result<bool> {
+        Ok(std::fs::symlink_metadata(&claimed)?.is_file()
+            && std::fs::read(&claimed)? == std::fs::read(published)?)
+    };
+    if !matches!(compare(), Ok(true)) {
+        // Restore the old name only if no writer has reclaimed it. Otherwise
+        // leave the original in the private recovery directory.
+        let retained = if std::fs::symlink_metadata(&claimed).is_ok_and(|m| m.is_file())
+            && std::fs::hard_link(&claimed, source).is_ok()
+        {
+            let _ = std::fs::remove_file(&claimed);
+            let _ = std::fs::remove_dir(&saved);
+            source.to_owned()
+        } else {
+            claimed
+        };
+        return Err(ConfigError::Write {
+            path: retained,
+            source: std::io::Error::other(
+                "legacy config changed or became unreadable during migration, original retained",
+            ),
+        });
+    }
+    std::fs::remove_file(&claimed).map_err(|source| ConfigError::Write {
+        path: claimed,
+        source,
+    })?;
+    std::fs::remove_dir(&saved).map_err(|source| ConfigError::Write {
+        path: saved,
+        source,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -619,62 +701,30 @@ pub(crate) fn delete_credential_at(
 // models.json — provider/model catalog
 // ---------------------------------------------------------------------------
 
-/// Load `~/.rpi/models.json`. Missing file ⇒ empty config (no error).
+/// Load `~/.rpi/agent/models.json`. Missing file ⇒ empty config (no error).
 pub fn load_models_config() -> Result<ModelsConfig, ConfigError> {
     load_models_config_at(None)
 }
 
 /// [`load_models_config`] against an explicit agent home.
 pub(crate) fn load_models_config_at(agent_dir: Option<&Path>) -> Result<ModelsConfig, ConfigError> {
-    let path = models_path_at(agent_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        static CACHE: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashMap<PathBuf, ((u64, u64, i128, u64), ModelsConfig)>>,
-        > = std::sync::OnceLock::new();
-        let sig_of = |p: &Path| -> Option<(u64, u64, i128, u64)> {
-            let m = std::fs::metadata(p).ok()?;
-            Some((m.dev(), m.ino(), i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()), m.size()))
-        };
-        let sig = sig_of(&path);
-        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-        if let Some(sig) = &sig {
-            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((csig, cfg)) = guard.get(&path) {
-                if csig == sig {
-                    return Ok(cfg.clone());
-                }
-            }
-        }
-        let read_result = read_text_with_fallback(path.clone(), None)?;
-        let loaded = match read_result {
-            Some((source_path, text)) => {
-                parse_models_json(&text).map_err(|source| ConfigError::Json { path: source_path, source })?
-            }
-            None => ModelsConfig::default(),
-        };
-        if let Some(sig) = sig_of(&path) {
-            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.len() > 64 {
-                guard.clear();
-            }
-            guard.insert(path.clone(), (sig, loaded.clone()));
-        }
-        return Ok(loaded);
-    }
-    #[cfg(not(unix))]
-    match read_text_with_fallback(path, None)? {
-        Some((path, text)) => {
-            parse_models_json(&text).map_err(|source| ConfigError::Json { path, source })
-        }
-        None => Ok(ModelsConfig::default()),
-    }
+    read_models_config(agent_dir).map(|(models, _)| models)
 }
 
-/// Diagnose unsupported compat keys and malformed values without rejecting
-/// unrelated providers.
-/// Atomically write the whole `~/.rpi/models.json` (used by the interactive
+/// Return the source alongside the parsed config so reload can fingerprint the
+/// exact bytes used for resolution, even if the file changes again meanwhile.
+pub(crate) fn read_models_config(
+    agent_dir: Option<&Path>,
+) -> Result<(ModelsConfig, Option<String>), ConfigError> {
+    let path = models_path_at(agent_dir)?;
+    let Some((path, text)) = read_text_with_fallback(path, None)? else {
+        return Ok((ModelsConfig::default(), None));
+    };
+    let models = parse_models_json(&text).map_err(|source| ConfigError::Json { path, source })?;
+    Ok((models, Some(text)))
+}
+
+/// Atomically write the whole `~/.rpi/agent/models.json` (used by the interactive
 /// provider form). Note: unlike [`crate::settings::save_settings`], this
 /// serializes the modeled config directly, so hand-written comments and unknown
 /// fields in `models.json` are not preserved on rewrite. A timestamped
@@ -691,15 +741,22 @@ pub(crate) fn save_models_config_at(
     let path = models_path_at(agent_dir)?;
     let dir = agent_dir_at(agent_dir)?;
     ensure_dir(&dir)?;
-    // Back up the existing file before rewriting it (best-effort; a missing
-    // file is normal on first save).
-    if let Ok(existing) = std::fs::read(&path) {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let backup = dir.join(format!("models.json.bak-{stamp}"));
-        let _ = std::fs::write(&backup, existing);
+    // A failed snapshot must leave the current configuration untouched. Use
+    // the private atomic writer and keep distinct snapshots for rapid edits.
+    match std::fs::read(&path) {
+        Ok(existing) => {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let id = uuid::Uuid::new_v4().simple();
+            atomic_write(
+                &dir.join(format!("models.json.bak-{stamp}-{id}")),
+                &existing,
+            )?;
+        }
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => return Err(ConfigError::Read { path, source }),
     }
     let text = serde_json::to_string_pretty(cfg).map_err(|source| ConfigError::Json {
         path: path.clone(),
@@ -708,7 +765,7 @@ pub(crate) fn save_models_config_at(
     atomic_write(&path, text.as_bytes())
 }
 
-/// Metadata for the first model in a user-configured provider.
+/// Metadata for the first chat model in a user-configured provider.
 pub struct ProviderModelConfig<'a> {
     pub id: &'a str,
     pub name: Option<&'a str>,
@@ -753,6 +810,14 @@ impl ProviderModelConfig<'_> {
                 }
                 input
             }),
+            model_type: Default::default(),
+            output: None,
+            input_limits: None,
+            rank: None,
+            label: None,
+            prompt_cache: None,
+            sampling_params: None,
+            sampling_params_by_thinking_level: None,
             headers: None,
             compat: None,
         }
@@ -908,7 +973,7 @@ pub(crate) fn add_provider_at(
     save_models_config_at(agent_dir, &config).map_err(|error| error.to_string())
 }
 
-/// Update an existing models.json provider and its first model. An omitted API
+/// Update an existing models.json provider and its first chat model. An omitted API
 /// key preserves the existing key, so editing metadata does not require
 /// exposing or re-entering a secret.
 pub fn update_provider(
@@ -968,10 +1033,12 @@ pub(crate) fn update_provider_at(
     if let Some(api_key) = api_key {
         provider.api_key = Some(api_key.to_owned());
     }
+    // Match the chat catalog even when image or classifier entries come first.
     let saved_model = provider
         .models
-        .first_mut()
-        .ok_or_else(|| format!("provider {provider_id:?} has no model to update"))?;
+        .iter_mut()
+        .find(|model| model.model_type == rpi_ai::model::ModelType::Chat)
+        .ok_or_else(|| format!("provider {provider_id:?} has no chat model to update"))?;
     let incoming = model.into_definition(capabilities.into());
     let replaced = saved_model.id != incoming.id;
     saved_model.id = incoming.id;
@@ -1661,6 +1728,48 @@ mod tests {
     }
 
     #[test]
+    fn rapid_model_edits_keep_distinct_private_snapshots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let path = dir.join("models.json");
+        let mut expected = Vec::new();
+        for version in 0..3 {
+            let original = format!(r#"{{"revision":{version}}}"#);
+            std::fs::write(&path, &original).unwrap();
+            expected.push(original);
+            save_models_config_at(Some(dir), &ModelsConfig::default()).unwrap();
+        }
+        let mut snapshots = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path() == path {
+                continue;
+            }
+            assert!(entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("models.json.bak-"));
+            #[cfg(unix)]
+            assert_eq!(entry.metadata().unwrap().permissions().mode() & 0o077, 0);
+            snapshots.push(std::fs::read_to_string(entry.path()).unwrap());
+        }
+        snapshots.sort();
+        assert_eq!(snapshots, expected);
+    }
+
+    #[test]
+    fn unreadable_model_source_aborts_before_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let path = dir.join("models.json");
+        std::fs::create_dir(&path).unwrap();
+        let result = save_models_config_at(Some(dir), &ModelsConfig::default());
+        assert!(matches!(result, Err(ConfigError::Read { .. })));
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[test]
     fn oversized_provider_updates_leave_models_file_unchanged() {
         let temp = tempfile::tempdir().unwrap();
         let home = Some(temp.path());
@@ -1883,6 +1992,14 @@ mod tests {
                 max_tokens: None,
                 cost: None,
                 input: None,
+                model_type: Default::default(),
+                output: None,
+                input_limits: None,
+                rank: None,
+                label: None,
+                prompt_cache: None,
+                sampling_params: None,
+                sampling_params_by_thinking_level: None,
                 headers: None,
                 compat: None,
             }],
@@ -2111,6 +2228,105 @@ mod tests {
     }
 
     #[test]
+    fn models_json_preserves_model_metadata_and_extended_compat() {
+        let config: ModelsConfig = serde_json::from_value(serde_json::json!({
+            "providers": { "qwen": {
+                "api": "openai-completions",
+                "baseUrl": "https://example.test/v1",
+                "models": [{
+                    "id": "qwen3",
+                    "reasoning": true,
+                    "input": ["text", "image"],
+                    "inputLimits": {
+                        "maxRequestBytes": 12345,
+                        "images": { "maxPerMessage": 2, "maxPerRequest": 4 }
+                    },
+                    "rank": 2,
+                    "label": "preset",
+                    "promptCache": { "short": 300, "long": 3600 },
+                    "samplingParams": { "temperature": 0.4 },
+                    "samplingParamsByThinkingLevel": { "high": { "temperature": 0.6 } },
+                    "compat": {
+                        "thinkingFormat": "qwen-chat-template",
+                        "supportsOpenAIGrammarTools": true,
+                        "supportsMidConvoSystemMessages": true,
+                        "chatTemplateKwargs": {
+                            "enable_thinking": { "$var": "thinking.enabled" }
+                        },
+                        "zaiToolStream": true,
+                        "thinkingTokenBudgetField": "thinking_budget",
+                        "vllmPriority": 1
+                    }
+                }]
+            }}}
+        ))
+        .unwrap();
+        assert!(model_compat_warnings(&config).is_empty());
+        let models = provider_to_models("qwen", &config.providers["qwen"]).unwrap();
+        let model = &models[0];
+        assert_eq!(
+            model.input_limits.as_ref().unwrap().max_request_bytes,
+            Some(12345)
+        );
+        assert_eq!(model.rank, Some(2));
+        assert_eq!(model.label.as_deref(), Some("preset"));
+        assert_eq!(model.prompt_cache.as_ref().unwrap().long, Some(3600));
+        assert_eq!(
+            model.sampling_params.as_ref().unwrap()["temperature"],
+            serde_json::json!(0.4)
+        );
+        assert_eq!(
+            model.sampling_params_by_thinking_level.as_ref().unwrap()[&rpi_ai::ThinkingLevel::High]
+                ["temperature"],
+            serde_json::json!(0.6)
+        );
+        let Some(StreamingProtocolCompat::OpenaiCompletions(compat)) = model.compat.as_ref() else {
+            panic!("missing completions compat");
+        };
+        assert_eq!(
+            compat.thinking_format,
+            Some(rpi_ai::model::OpenaiThinkingFormat::PreserveTemplate)
+        );
+        assert_eq!(compat.vllm_priority, Some(1));
+    }
+
+    #[test]
+    fn all_api_compat_schemas_accept_upstream_metadata_fields() {
+        let config: ModelsConfig = serde_json::from_value(serde_json::json!({
+            "providers": {
+                "complete": { "api": "openai-completions", "models": [{ "id": "m", "compat": {
+                    "requiresNonNullAssistantContent": true,
+                    "requiresToolsWithToolHistory": true,
+                    "chatTemplateArgs": {},
+                    "openRouterRouting": {},
+                    "vercelGatewayRouting": {},
+                    "supportsThinkingTokenBudget": true,
+                    "cacheControlFormat": "anthropic",
+                    "sessionAffinityFormat": "openai-nosession"
+                }}]},
+                "responses": { "api": "openai-responses", "models": [{ "id": "m", "compat": {
+                    "supportsMidConvoSystemMessages": true,
+                    "sessionAffinityFormat": "openrouter",
+                    "supportsAdditionalTools": true,
+                    "supportsToolSearch": true,
+                    "supportsMidConvoEffort": true,
+                    "supportsMaxOutputTokens": false
+                }}]},
+                "anthropic": { "models": [{ "id": "m", "compat": {
+                    "sessionAffinityFormat": "openrouter",
+                    "supportsMidConvoEffort": true,
+                    "supportsMidConvoSystemMessages": true,
+                    "supportsMidConvoToolChanges": true,
+                    "supportsMessageThreads": true,
+                    "allowedFallbackModels": []
+                }}]}
+            }
+        }))
+        .unwrap();
+        assert_eq!(model_compat_warnings(&config), Vec::<String>::new());
+    }
+
+    #[test]
     fn responses_compat_diagnostics_use_the_responses_schema() {
         let config: ModelsConfig = serde_json::from_value(serde_json::json!({
             "providers": { "relay": {
@@ -2169,6 +2385,14 @@ mod tests {
                 max_tokens: None,
                 cost: None,
                 input: None,
+                model_type: Default::default(),
+                output: None,
+                input_limits: None,
+                rank: None,
+                label: None,
+                prompt_cache: None,
+                sampling_params: None,
+                sampling_params_by_thinking_level: None,
                 headers: None,
                 compat: None,
             }],
@@ -2282,6 +2506,75 @@ mod tests {
         assert!(agent.join("models.json").exists());
         assert!(agent.join(".setup_done").exists());
         assert!(!root.join("auth.json").exists());
+    }
+
+    #[test]
+    fn legacy_cleanup_never_deletes_a_concurrent_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let source = root.join("models.json");
+        let published = root.join("published");
+        std::fs::write(&published, "original").unwrap();
+        std::fs::write(&source, "original").unwrap();
+        retire_legacy_file(root, &source, &published, || {
+            std::fs::write(&source, "newer").unwrap();
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "newer");
+        assert!(retire_legacy_file(root, &source, &published, || {}).is_err());
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "newer");
+        let error = retire_legacy_file(root, &source, &published, || {
+            std::fs::write(&source, "newest").unwrap();
+        })
+        .unwrap_err();
+        let ConfigError::Write { path, .. } = error else {
+            panic!("missing recovery path")
+        };
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "newer");
+        assert_eq!(std::fs::read_to_string(source).unwrap(), "newest");
+        assert_eq!(std::fs::read_to_string(published).unwrap(), "original");
+    }
+
+    #[test]
+    fn charter_migration_failure_preserves_sources_and_allows_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let agent = root.join("agent");
+        let auth = root.join("auth.json");
+        let models = root.join("models.json");
+        std::fs::write(&auth, "{}").unwrap();
+        std::fs::create_dir(&models).unwrap();
+        assert!(migrate_legacy_layout_in(root, &agent).is_err());
+        assert_eq!(std::fs::read_to_string(&auth).unwrap(), "{}");
+        assert!(models.is_dir());
+        assert!(!agent.exists());
+        std::fs::remove_dir(&models).unwrap();
+        assert_eq!(migrate_legacy_layout_in(root, &agent).unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(agent.join("auth.json")).unwrap(),
+            "{}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn charter_migration_restricts_permissions_and_rejects_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let agent = root.join("agent");
+        let auth = root.join("auth.json");
+        let other = root.join("other");
+        std::fs::write(&other, "{}").unwrap();
+        std::os::unix::fs::symlink(&other, &auth).unwrap();
+        assert!(migrate_legacy_layout_in(root, &agent).is_err());
+        assert!(auth.is_symlink());
+        std::fs::remove_file(&auth).unwrap();
+        std::fs::rename(other, &auth).unwrap();
+        std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(migrate_legacy_layout_in(root, &agent).unwrap(), 1);
+        for path in [agent.clone(), agent.join("auth.json")] {
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
     }
 
     #[test]

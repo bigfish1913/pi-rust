@@ -280,7 +280,7 @@ pub(crate) fn resolve_with_factories(
         .env(ANTHROPIC_BASE_URL_ENV)
         .filter(|value| !value.is_empty());
 
-    // ---- Catalog: built-in + ~/.rpi/models.json (merged, reusing the
+    // ---- Catalog: built-in + ~/.rpi/agent/models.json (merged, reusing the
     // already-loaded config) ----
     let mut catalog = build_catalog(&models_cfg, &factories.manifests, values);
 
@@ -478,7 +478,7 @@ pub(crate) fn resolve_with_factories(
             // (3) Saved default from settings, when the provider is anthropic
             // (or absent — v1 is anthropic-only) OR names a configured
             // models.json gateway (config-namespacing: the saved
-            // `defaultProvider` id matches a `~/.rpi/models.json` provider
+            // `defaultProvider` id matches a `~/.rpi/agent/models.json` provider
             // key), and the saved model is authed. Without the gateway arm a
             // copied pi settings.json (`defaultProvider:
             // "cc-switch-deep-seek-copy-2"`) is ignored and the default falls
@@ -815,17 +815,15 @@ fn build_runtime(
 /// Credential-free descriptors for the selected provider. Authentication was
 /// already checked before the common factory created its execution binding.
 pub fn available_catalog(resolved: &ResolvedModel) -> Vec<Model> {
-    let selected_api = &resolved.model.api;
     let selected_provider = &resolved.model.provider;
     let mut seen = std::collections::HashSet::new();
     resolved
         .provider
         .models()
         .iter()
-        // A provider snapshot is expected to be homogeneous, but extension
-        // and gateway providers can expose a broader catalog. The selector
-        // must only offer models the current lane can actually route to.
-        .filter(|m| m.api == *selected_api && m.provider == *selected_provider)
+        // One provider id may route models across multiple wire APIs; the
+        // selected runtime already holds only authenticated routes.
+        .filter(|m| m.provider == *selected_provider)
         .filter(|m| seen.insert((m.api.clone(), m.provider.clone(), m.id.clone())))
         .cloned()
         .collect()
@@ -878,25 +876,39 @@ fn apply_manifest_defaults(
     for manifest in manifests {
         // Give package ids their own configuration namespace. User configuration
         // overrides package defaults; no credentials are stored by declarations.
+        let first_chat = manifest
+            .models
+            .iter()
+            .find(|model| model.model_type == rpi_ai::model::ModelType::Chat);
         if !models_cfg.providers.contains_key(&manifest.id) {
-            let first = manifest.models.first();
             let config = serde_json::from_value(serde_json::json!({
-                "api": first.map(|model| model.api.as_str()),
-                "baseUrl": first.map(|model| model.base_url.as_str()), "models":[]
+                "api": first_chat.map(|model| model.api.as_str()),
+                "models":[]
             }))
             .expect("provider config defaults");
             models_cfg.providers.insert(manifest.id.clone(), config);
         }
-        if let (Some(default), Some(config)) = (
-            manifest.models.first(),
-            models_cfg.providers.get_mut(&manifest.id),
-        ) {
-            config
+        if let (Some(default), Some(config)) =
+            (first_chat, models_cfg.providers.get_mut(&manifest.id))
+        {
+            let api = config
                 .api
                 .get_or_insert_with(|| default.api.as_str().to_string());
-            config
-                .base_url
-                .get_or_insert_with(|| default.base_url.clone());
+            // A package endpoint is a default for user-defined models only.
+            // Storing it on the provider would redirect every declared route.
+            if config.base_url.is_none() {
+                let route = manifest
+                    .models
+                    .iter()
+                    .find(|model| {
+                        model.model_type == rpi_ai::model::ModelType::Chat
+                            && model.api.as_str() == api
+                    })
+                    .unwrap_or(default);
+                for model in &mut config.models {
+                    model.base_url.get_or_insert_with(|| route.base_url.clone());
+                }
+            }
         }
     }
 }
@@ -937,6 +949,9 @@ fn build_catalog(
     for manifest in manifests {
         let config = cfg.providers.get(&manifest.id);
         for mut model in manifest.models.clone() {
+            if model.model_type != rpi_ai::model::ModelType::Chat {
+                continue;
+            }
             if let Some(base) = config.and_then(|config| config.base_url.as_ref()) {
                 model.base_url = base.clone();
             }
@@ -946,14 +961,22 @@ fn build_catalog(
                     &crate::values::resolve_headers(headers, None, values),
                 );
             }
-            catalog.push(model);
+            if let Some(existing) = catalog.iter_mut().find(|candidate| {
+                candidate.api == model.api
+                    && candidate.provider == model.provider
+                    && candidate.id == model.id
+            }) {
+                *existing = model;
+            } else {
+                catalog.push(model);
+            }
         }
     }
     merge_user_catalog(&mut catalog, cfg, values);
     catalog
 }
 
-/// Merge `~/.rpi/models.json` providers into the built-in catalog. Models from
+/// Merge `~/.rpi/agent/models.json` providers into the built-in catalog. Models from
 /// the same runtime provider and API replace entries with the same id; models
 /// with the same id under different OpenAI-compatible providers remain
 /// distinct so `provider/id` can select the intended endpoint.
@@ -1016,7 +1039,14 @@ fn resolve_anthropic_credentials_with(
 ) -> AnthropicCredentials {
     let mut provider_ids = vec![DEFAULT_PROVIDER_ID.to_string()];
     for (provider_id, provider_cfg) in &cfg.providers {
-        if config::provider_is_anthropic_compatible(provider_cfg)
+        let has_anthropic_route = manifests.iter().any(|manifest| {
+            manifest.id == *provider_id
+                && manifest
+                    .models
+                    .iter()
+                    .any(|model| model.api == rpi_ai::Api::AnthropicMessages)
+        });
+        if (config::provider_is_anthropic_compatible(provider_cfg) || has_anthropic_route)
             && !provider_ids.iter().any(|known| known == provider_id)
         {
             provider_ids.push(provider_id.clone());
@@ -1108,7 +1138,13 @@ fn resolve_openai_credentials_with(
         );
         // Anthropic keys are represented by their own map, preserving bearer vs
         // x-api-key semantics. Anonymous declarations apply to every protocol.
-        if provider_cfg.is_some_and(config::provider_is_anthropic_compatible) {
+        let has_other_route = manifest.is_some_and(|manifest| {
+            manifest
+                .models
+                .iter()
+                .any(|model| model.api != rpi_ai::Api::AnthropicMessages)
+        });
+        if provider_cfg.is_some_and(config::provider_is_anthropic_compatible) && !has_other_route {
             if matches!(
                 resolved.source,
                 crate::credentials::CredentialSource::Anonymous

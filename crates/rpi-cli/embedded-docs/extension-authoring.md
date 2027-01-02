@@ -39,7 +39,7 @@ GitHub。该选项不影响项目链接扩展或 Cargo 构建扩展。更新保�
 
 ```toml
 [dependencies]
-rpi-plugin-sdk = "0.29.0"
+rpi-plugin-sdk = "1.5"
 rpi-extcore = "0.1" # 需要 native RPC / session / workspace 服务时再添加
 ```
 
@@ -95,7 +95,7 @@ repository = "https://github.com/example/my-rpi-extension"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-rpi-plugin-sdk = "0.29.0"
+rpi-plugin-sdk = "1.5"
 serde_json = "1"
 ```
 

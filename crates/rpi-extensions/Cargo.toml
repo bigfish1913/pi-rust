@@ -15,7 +15,7 @@ categories = ["api-bindings", "development-tools::ffi"]
 
 [dependencies]
 rpi-plugin-sdk = { workspace = true }
-rpi-ai = { workspace = true }
+rpi-ai = { workspace = true, features = ["providers"] }
 rpi-agent = { workspace = true }
 libloading = "0.8"
 http = "1"

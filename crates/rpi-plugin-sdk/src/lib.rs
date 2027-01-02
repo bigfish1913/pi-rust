@@ -1212,6 +1212,8 @@ pub enum RuntimeActionId {
     /// processes from project configuration. Missing context disables startup.
     GetActiveTools = 4,
     SetActiveTools = 5,
+    /// Args: `{"model": id}`, or `{"modelAndThinking": {"model": id, "level": label}}`
+    /// to change both settings or neither. Older hosts reject the combined form.
     SetModel = 6,
     GetThinkingLevel = 7,
     SetThinkingLevel = 8,
@@ -1377,6 +1379,12 @@ pub enum RuntimeActionId {
     /// Read the current main session context estimate, window and compaction
     /// settings. Accepts `{}`. No messages, credentials or control handles.
     GetContextUsage = 35,
+    /// Declare a connecting namespace for this plugin registration.
+    RegisterPendingNamespace = 36,
+    /// Settle a namespace with its name, generation and ready or failed status.
+    SettlePendingNamespace = 37,
+    /// List connecting namespaces owned by this registration.
+    GetPendingNamespaces = 38,
     /// Append a user-granted plugin usage adjustment. Host supplies identity.
     AppendUsage = 39,
     /// Read the effective non-secret session settings. Takes an empty object.
@@ -1438,6 +1446,9 @@ impl TryFrom<u32> for RuntimeActionId {
             33 => Ok(Self::IndependentRun),
             34 => Ok(Self::UiNotify),
             35 => Ok(Self::GetContextUsage),
+            36 => Ok(Self::RegisterPendingNamespace),
+            37 => Ok(Self::SettlePendingNamespace),
+            38 => Ok(Self::GetPendingNamespaces),
             39 => Ok(Self::AppendUsage),
             40 => Ok(Self::GetSettings),
             41 => Ok(Self::GetCapabilities),
@@ -1489,6 +1500,9 @@ impl RuntimeActionId {
         Self::IndependentRun,
         Self::UiNotify,
         Self::GetContextUsage,
+        Self::RegisterPendingNamespace,
+        Self::SettlePendingNamespace,
+        Self::GetPendingNamespaces,
         Self::AppendUsage,
         Self::GetSettings,
         Self::GetCapabilities,
@@ -1863,6 +1877,13 @@ pub type ProviderStreamRequestFn = extern "C" fn(
     out: *mut StbString,
     user_data: *mut c_void,
 ) -> i32;
+
+/// One-shot image-generation API callback. The host sends JSON
+/// `{"model": ImagesModel, "context": ImagesContext, "options": ImagesOptions}`
+/// and the plugin writes a plugin-owned `AssistantImages` JSON object into
+/// `out`. Nonzero rc or malformed JSON surfaces as an error image result.
+pub type ImagesRequestFn =
+    extern "C" fn(req_json: StbStringRef, out: *mut StbString, user_data: *mut c_void) -> i32;
 
 /// OAuth provider callback. The host sends a JSON action envelope and the
 /// plugin returns a JSON response. Actions are `begin`, `exchange`,
@@ -2394,9 +2415,53 @@ pub struct PluginApi {
     /// Optional registration-time callback and post-registration catalog edits.
     pub register_live_command_handler: Option<extern "C" fn(CommandHandlerFn, FreeStringFn) -> i64>,
     pub edit_live_commands: Option<extern "C" fn(*mut c_void, i64, StbStringRef) -> i64>,
+    /// Replace the declared model catalog for an existing provider id at
+    /// runtime. `provider_id` and `models_json` (a JSON array of model objects
+    /// in the same shape as `declare.providers[].models`) are borrowed for this
+    /// call only. `host_handle` is the plugin's captured `PluginApi::user_data`.
+    /// The host validates the provider identity, schema and size bounds, stores
+    /// the live manifest, and refreshes provider bindings without reloading
+    /// extensions. Returns `0` on success or a negative
+    /// `UPDATE_PROVIDER_CATALOG_*` code. Appended last to preserve all earlier
+    /// ABI offsets; older hosts expose `None`.
+    pub update_provider_catalog:
+        Option<extern "C" fn(StbStringRef, StbStringRef, *mut c_void) -> i32>,
+    /// Register a one-shot image-generation API provider keyed by API id (for
+    /// example `package-images`). `api_style` is borrowed for this call and
+    /// copied by the host; `request_fn` follows [`ImagesRequestFn`]. The first
+    /// registration for an API id wins. Appended last to preserve all earlier
+    /// ABI offsets; older hosts expose `None`.
+    pub register_images_provider: Option<
+        extern "C" fn(
+            api_style: StbStringRef,
+            request_fn: ImagesRequestFn,
+            plugin_free_string: FreeStringFn,
+            user_data: *mut c_void,
+        ) -> i32,
+    >,
 }
 unsafe impl Send for PluginApi {}
 unsafe impl Sync for PluginApi {}
+
+/// Register an image-generation API provider through the appended vtable slot.
+/// Returns 0 on success, -1 when the host predates the slot or rejects it.
+pub fn register_images_provider(api: &PluginApi, api_style: &str, request: ImagesRequestFn) -> i32 {
+    if (api.struct_size as usize)
+        < core::mem::offset_of!(PluginApi, register_images_provider)
+            + core::mem::size_of_val(&api.register_images_provider)
+    {
+        return -1;
+    }
+    let Some(register) = api.register_images_provider else {
+        return -1;
+    };
+    register(
+        StbStringRef::from_str(api_style),
+        request,
+        callbacks::free_string,
+        std::ptr::null_mut(),
+    )
+}
 
 /// Register during plugin initialization. `before_input`, `message_end_input`,
 /// `before_tool_call`, `before_user_bash`, `before_session_switch`,
@@ -2444,6 +2509,27 @@ pub fn register_prepare_arguments(
     register_execution_hook(api, "prepare_arguments", handler, data)
 }
 
+/// Select pending namespaces to await from this registration's prepared input.
+/// Return a replacement of `"all"` or namespace names, aliases or qualified names. This callback
+/// never grants access to a tool. Requires a separate discovery policy.
+pub fn register_reaches_tools(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "reaches_tools", handler, data)
+}
+
+/// Register a provider declaration callback. The host binds this callback to
+/// the granted tool and ignores changes outside the original declarations.
+pub fn register_prepare_loadout(
+    api: &PluginApi,
+    handler: BeforeAgentStartFn,
+    data: *mut c_void,
+) -> i32 {
+    register_execution_hook(api, "prepare_loadout", handler, data)
+}
+
 /// Register an editor for unsigned generated assistant and tool-result text.
 /// Requires plugin-generated-edits.json on hosts supporting scoped edits.
 pub fn register_message_end(
@@ -2484,6 +2570,59 @@ pub fn register_tool_outcome(
     data: *mut c_void,
 ) -> i32 {
     register_execution_hook(api, "tool_outcome", handler, data)
+}
+
+/// Declare a namespace whose tools are still connecting. The declaration is
+/// owned by this plugin registration and disappears on reload.
+#[cfg(feature = "json")]
+pub fn register_pending_namespace(
+    api: &PluginApi,
+    namespace: &serde_json::Value,
+) -> Result<serde_json::Value, i32> {
+    let payload = serde_json::json!({"namespace":namespace});
+    let (rc, text) = call_action!(
+        api,
+        RuntimeActionId::RegisterPendingNamespace,
+        &payload.to_string()
+    );
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+
+/// Mark a pending namespace ready or failed.
+#[cfg(feature = "json")]
+pub fn settle_pending_namespace(
+    api: &PluginApi,
+    name: &str,
+    generation: u64,
+    status: &str,
+    error: Option<&str>,
+) -> Result<serde_json::Value, i32> {
+    let mut payload = serde_json::json!({"name":name,"generation":generation,"status":status});
+    if let Some(error) = error {
+        payload["error"] = serde_json::Value::String(error.into());
+    }
+    let (rc, text) = call_action!(
+        api,
+        RuntimeActionId::SettlePendingNamespace,
+        &payload.to_string()
+    );
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
+}
+
+/// Read pending namespaces for this plugin registration.
+#[cfg(feature = "json")]
+pub fn get_pending_namespaces(api: &PluginApi) -> Result<serde_json::Value, i32> {
+    let (rc, text) = call_action!(api, RuntimeActionId::GetPendingNamespaces, "{}");
+    if rc != 0 {
+        return Err(rc);
+    }
+    serde_json::from_str(&text).map_err(|_| -2)
 }
 
 /// Supply request-local system text from a named context source. The callback
@@ -2781,6 +2920,45 @@ pub fn unregister_tool_live(api: &PluginApi, token: i32) -> i32 {
     match api.unregister_tool_live {
         Some(unregister) => unregister(token, api.user_data),
         None => REGISTER_TOOL_LIVE_UNSUPPORTED,
+    }
+}
+
+/// Returned when the host predates `update_provider_catalog` or its
+/// `struct_size` does not reach the slot.
+pub const UPDATE_PROVIDER_CATALOG_UNSUPPORTED: i32 = -1;
+/// Returned when the provider id or models JSON is invalid or exceeds bounds.
+pub const UPDATE_PROVIDER_CATALOG_INVALID: i32 = -2;
+/// Returned when no provider with this id is registered in the session.
+pub const UPDATE_PROVIDER_CATALOG_UNKNOWN_PROVIDER: i32 = -3;
+/// Returned when the catalog exceeds the host model-count or byte budget.
+pub const UPDATE_PROVIDER_CATALOG_CAPACITY: i32 = -4;
+/// Returned when the plugin binding was disabled, retired, sealed, or another
+/// plugin owns the provider id.
+pub const UPDATE_PROVIDER_CATALOG_UNAVAILABLE: i32 = -5;
+
+/// Replace the model catalog for an existing provider id at runtime.
+///
+/// The models JSON is an array in the same shape as `declare.providers[].models`.
+/// The host validates every model's `provider` equals `provider_id` and its
+/// `api` matches one of the provider's registered wire API styles, keeps the
+/// registration's auth policy, and triggers a catalog-only refresh. Returns `0`
+/// on success or a negative [`UPDATE_PROVIDER_CATALOG_UNSUPPORTED`],
+/// [`UPDATE_PROVIDER_CATALOG_INVALID`], [`UPDATE_PROVIDER_CATALOG_UNKNOWN_PROVIDER`],
+/// [`UPDATE_PROVIDER_CATALOG_CAPACITY`] or [`UPDATE_PROVIDER_CATALOG_UNAVAILABLE`]
+/// code.
+pub fn update_provider_catalog(api: &PluginApi, provider_id: &str, models_json: &str) -> i32 {
+    let end =
+        core::mem::offset_of!(PluginApi, update_provider_catalog) + core::mem::size_of::<usize>();
+    if (api.struct_size as usize) < end {
+        return UPDATE_PROVIDER_CATALOG_UNSUPPORTED;
+    }
+    match api.update_provider_catalog {
+        Some(update) => update(
+            StbStringRef::from_str(provider_id),
+            StbStringRef::from_str(models_json),
+            api.user_data,
+        ),
+        None => UPDATE_PROVIDER_CATALOG_UNSUPPORTED,
     }
 }
 
@@ -3213,6 +3391,8 @@ mod tests {
             unregister_plugin_service: None,
             register_live_command_handler: None,
             edit_live_commands: None,
+            update_provider_catalog: None,
+            register_images_provider: None,
         };
         // All optional slots are null → plugin must degrade.
         assert!(api.register_tool.is_none());
@@ -3397,7 +3577,15 @@ mod tests {
             core::mem::offset_of!(PluginApi, edit_live_commands),
             hook + 8 * slot
         );
-        assert_eq!(size_of::<PluginApi>(), hook + 9 * slot);
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, update_provider_catalog),
+            hook + 9 * slot
+        );
+        assert_eq!(
+            core::mem::offset_of!(PluginApi, register_images_provider),
+            hook + 10 * slot
+        );
+        assert_eq!(size_of::<PluginApi>(), hook + 11 * slot);
         assert_eq!(align_of::<PluginApi>(), align_of::<*const ()>());
     }
 
@@ -3439,6 +3627,9 @@ mod tests {
             RuntimeActionId::IndependentRun,
             RuntimeActionId::UiNotify,
             RuntimeActionId::GetContextUsage,
+            RuntimeActionId::RegisterPendingNamespace,
+            RuntimeActionId::SettlePendingNamespace,
+            RuntimeActionId::GetPendingNamespaces,
             RuntimeActionId::AppendUsage,
             RuntimeActionId::GetSettings,
             RuntimeActionId::GetCapabilities,
@@ -3471,12 +3662,9 @@ mod tests {
         assert_eq!(u32::from(RuntimeActionId::IndependentRun), 33);
         assert_eq!(u32::from(RuntimeActionId::UiNotify), 34);
         assert_eq!(u32::from(RuntimeActionId::GetContextUsage), 35);
-        for reserved in 36..=38 {
-            assert_eq!(
-                RuntimeActionId::try_from(reserved),
-                Err(UnknownRuntimeActionId(reserved))
-            );
-        }
+        assert_eq!(u32::from(RuntimeActionId::RegisterPendingNamespace), 36);
+        assert_eq!(u32::from(RuntimeActionId::SettlePendingNamespace), 37);
+        assert_eq!(u32::from(RuntimeActionId::GetPendingNamespaces), 38);
         assert_eq!(
             RuntimeActionId::try_from(42),
             Err(UnknownRuntimeActionId(42))
@@ -3506,6 +3694,15 @@ mod tests {
         }
         let mut api = entrypoint_test_api();
         api.runtime_action = old_host;
+        assert_eq!(
+            register_pending_namespace(&api, &serde_json::json!({"name":"docs"})),
+            Err(2)
+        );
+        assert_eq!(
+            settle_pending_namespace(&api, "docs", 1, "ready", None),
+            Err(2)
+        );
+        assert_eq!(get_pending_namespaces(&api), Err(2));
         assert_eq!(get_settings(&api), Err(2));
         assert_eq!(get_capabilities(&api), Err(2));
         assert_eq!(
@@ -3558,7 +3755,51 @@ mod tests {
             unregister_plugin_service: None,
             register_live_command_handler: None,
             edit_live_commands: None,
+            update_provider_catalog: None,
+            register_images_provider: None,
         }
+    }
+
+    #[test]
+    fn provider_catalog_update_checks_tail_and_forwards_borrowed_refs() {
+        #[derive(Default)]
+        struct Host {
+            status: i32,
+            seen: [String; 2],
+        }
+        extern "C" fn update(
+            provider_id: StbStringRef,
+            models_json: StbStringRef,
+            user_data: *mut c_void,
+        ) -> i32 {
+            let host = unsafe { &mut *(user_data as *mut Host) };
+            host.seen = [
+                unsafe { provider_id.as_str() }.to_owned(),
+                unsafe { models_json.as_str() }.to_owned(),
+            ];
+            host.status
+        }
+        let mut api = entrypoint_test_api();
+        let mut host = Host {
+            status: 5,
+            ..Default::default()
+        };
+        api.user_data = &mut host as *mut Host as *mut c_void;
+        let update_end = core::mem::offset_of!(PluginApi, update_provider_catalog)
+            + core::mem::size_of::<usize>();
+        api.struct_size = (update_end - 1) as u32;
+        assert_eq!(
+            update_provider_catalog(&api, "acme", "[]"),
+            UPDATE_PROVIDER_CATALOG_UNSUPPORTED
+        );
+        api.struct_size = update_end as u32;
+        assert_eq!(
+            update_provider_catalog(&api, "acme", "[]"),
+            UPDATE_PROVIDER_CATALOG_UNSUPPORTED
+        );
+        api.update_provider_catalog = Some(update);
+        assert_eq!(update_provider_catalog(&api, "acme", "[]"), 5);
+        assert_eq!(host.seen, ["acme", "[]"]);
     }
 
     mod live_tools {

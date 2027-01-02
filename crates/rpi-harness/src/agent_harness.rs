@@ -33,6 +33,7 @@
 
 mod before_settle;
 mod discovery;
+mod loadout;
 mod overflow;
 pub use discovery::{search_tool, SEARCH_NAME};
 use std::collections::{BTreeMap, VecDeque};
@@ -55,9 +56,10 @@ use rpi_ai::types::{
 };
 use rpi_ai::{Model, Provider as AiProvider};
 
+use crate::compaction::bytes::should_compact_request;
 use crate::compaction::tokens::estimate_default_context_tokens;
 use crate::compaction::{
-    compact, estimate_context_tokens, prepare_compaction, should_compact, CompactionLlmOptions,
+    compact, compaction::prepare_with_budget, estimate_context_tokens, CompactionLlmOptions,
 };
 use crate::error::{SessionError, SessionErrorCode};
 use crate::events::{HarnessEvent, HarnessEventBus, RunEndEvent, RunEndOutcome, RunStartEvent};
@@ -95,6 +97,10 @@ use crate::watcher::{watch_listener, HarnessWatcher};
 #[cfg(test)]
 #[path = "recovery_tail_tests.rs"]
 mod recovery_tail_tests;
+
+#[cfg(test)]
+#[path = "agent_harness/provider_refresh_tests.rs"]
+mod provider_refresh_tests;
 
 // ===========================================================================
 // Outcomes — mirror the TS RunOutcome / CompactionOutcome / NavigationOutcome
@@ -805,10 +811,22 @@ pub struct ToolRegistrySnapshot {
 /// Render a host-generated base prompt from the current model-visible tool names.
 pub type ToolPromptGenerator = Arc<dyn Fn(&[String]) -> String + Send + Sync>;
 
+// A soft ceiling only. A large current input still gets its first attempt.
+struct RequestSizeHint {
+    binding: String,
+    lane: String,
+    provider: String,
+    model: String,
+    api: rpi_ai::Api,
+    base_url: String,
+    bytes: usize,
+}
+
 /// Shared mutable state. Cloned out (field-by-field) at the start of each
 /// operation so the loop sees a consistent snapshot; setters replace fields
 /// in place.
 struct HarnessInner {
+    request_size_hint: Option<RequestSizeHint>,
     tool_prompt_generator: Option<ToolPromptGenerator>,
     // The final harness owner cancels children even if weak runtime bindings
     // still retain the public session/event facades.
@@ -993,13 +1011,18 @@ impl HarnessInner {
         self.follow_tool_registry = follow || self.active_tool_names.is_empty();
     }
 
-    fn set_thinking_level(&mut self, level: ThinkingLevel) -> HarnessResult<()> {
-        if !self.model.supported_thinking_levels().contains(&level) {
+    fn validate_thinking_level(model: &Model, level: ThinkingLevel) -> HarnessResult<()> {
+        if !model.supported_thinking_levels().contains(&level) {
             return Err(HarnessError::agent(format!(
                 "thinking level {level:?} is unsupported for {}/{}",
-                self.model.provider, self.model.id
+                model.provider, model.id
             )));
         }
+        Ok(())
+    }
+
+    fn set_thinking_level(&mut self, level: ThinkingLevel) -> HarnessResult<()> {
+        Self::validate_thinking_level(&self.model, level)?;
         self.thinking_level = level;
         Ok(())
     }
@@ -1022,6 +1045,16 @@ impl HarnessInner {
 // AgentHarness - a lane-bound runner. Drives run_agent_loop over its session
 // branch path, persists entries/records, emits RunStart/RunEnd.
 // ===========================================================================
+
+/// Outcome of [`AgentHarness::refresh_models_and_model`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModelsRefreshOutcome {
+    /// The refreshed provider list and the model resolved from it became active
+    /// together.
+    Published,
+    /// Another model change won first; nothing was replaced.
+    ModelChanged,
+}
 
 /// The harness created by [`AgentHarness::create`] is bound to `"main"`.
 /// [`AgentHarness::lane`] creates another lane-bound runner. Cheap to clone;
@@ -1505,6 +1538,7 @@ impl AgentHarness {
 
         let child_scope = Arc::new(Mutex::new(CancellationToken::new()));
         let inner = HarnessInner {
+            request_size_hint: None,
             tool_prompt_generator: None,
             child_scope: child_scope.clone(),
             execution_observer: None,
@@ -2110,6 +2144,32 @@ impl AgentHarness {
             .experimental_durable
             .as_ref()
             .map(|policy| policy.epoch_id().to_owned())
+    }
+
+    pub(crate) fn request_size_hint(&self, model: &Model) -> Option<usize> {
+        let binding = self.session.binding_id();
+        let guard = self.inner.lock().unwrap();
+        let hint = guard.request_size_hint.as_ref()?;
+        (hint.binding == binding
+            && hint.lane == self.lane
+            && hint.provider == model.provider
+            && hint.model == model.id
+            && hint.api == model.api
+            && hint.base_url == model.base_url)
+            .then_some(hint.bytes)
+    }
+
+    pub(crate) fn remember_request_size(&self, model: &Model, rejected: usize) {
+        let binding = self.session.binding_id();
+        self.inner.lock().unwrap().request_size_hint = Some(RequestSizeHint {
+            binding,
+            lane: self.lane.clone(),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            api: model.api.clone(),
+            base_url: model.base_url.clone(),
+            bytes: rejected - rejected / 5,
+        });
     }
 
     /// The harness's bound lane name ("main" for a top-level harness).
@@ -3920,6 +3980,19 @@ impl AgentHarness {
         Ok(())
     }
 
+    /// Switch the model and thinking level together. The level is checked against
+    /// the new model first, so an unsupported pair changes neither setting.
+    pub fn set_model_and_thinking(&self, model: Model, level: ThinkingLevel) -> HarnessResult<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        HarnessInner::validate_thinking_level(&model, level)?;
+        inner.model = model;
+        inner.thinking_level = level;
+        Ok(())
+    }
+
     /// `setModels(models)`. Replace the provider registry. B5d `/reload`
     /// rebuilds `vec![gateway] + PluggableProvider::from_session(&new_session)`
     /// and installs it here so the next run resolves provider plugins from the
@@ -3933,6 +4006,40 @@ impl AgentHarness {
         }
         inner.models = models;
         Ok(())
+    }
+
+    /// Publish a provider-registry refresh together with the model resolved
+    /// from it. Both fields swap under one configuration lock while run
+    /// admission is held off, so an admitted run snapshots either the previous
+    /// pair or the refreshed pair. The swap is skipped when the active model is
+    /// no longer `expected`, preserving a concurrent model choice for the
+    /// caller to re-resolve. Rejects a descriptor missing from the new catalog.
+    pub async fn refresh_models_and_model(
+        &self,
+        expected: &Model,
+        models: Vec<Arc<dyn AiProvider>>,
+        model: Model,
+    ) -> HarnessResult<ModelsRefreshOutcome> {
+        if !models
+            .iter()
+            .any(|provider| provider.id() == model.provider && provider.models().contains(&model))
+        {
+            return Err(HarnessError::agent(format!(
+                "No matching model registered for provider '{}'",
+                model.provider
+            )));
+        }
+        let _admission = self.message_writes.lock().await;
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(HarnessError::closed());
+        }
+        if inner.model != *expected {
+            return Ok(ModelsRefreshOutcome::ModelChanged);
+        }
+        inner.models = models;
+        inner.model = model;
+        Ok(ModelsRefreshOutcome::Published)
     }
 
     /// `setProviderHooks(hooks)`. Replace the per-call provider hooks (B4's
@@ -3981,6 +4088,36 @@ impl AgentHarness {
         {
             execution.durable_intent = true;
         }
+    }
+
+    /// Report summary generation to event listeners and the execution observer
+    /// until the returned guards are dropped.
+    async fn compaction_progress(
+        &self,
+        run_id: &str,
+        manual: bool,
+    ) -> (
+        crate::events::CompactionProgressGuard,
+        Option<crate::execution::CompactionSpan>,
+    ) {
+        let guard = crate::events::CompactionProgressGuard::new(&self.bus, &self.lane, manual);
+        let execution = self
+            .inner
+            .lock()
+            .unwrap()
+            .active_run
+            .as_ref()
+            .and_then(|run| run.execution.as_ref())
+            .map(|execution| (execution.observer.clone(), execution.identity.clone()));
+        let span = match execution {
+            Some((observer, identity)) => {
+                observer
+                    .compaction_started(identity, run_id.to_owned(), manual)
+                    .await
+            }
+            None => None,
+        };
+        (guard, span)
     }
 
     fn stage_execution(&self, outcome: crate::execution::ExecutionOutcome) {
@@ -6177,13 +6314,36 @@ impl AgentHarness {
             return Ok(RunResult { run_id, outcome });
         }
 
+        let mut system_prompt = Self::compose_prompt(
+            snap.system_prompt.as_deref(),
+            snap.client_prompt_append.as_deref(),
+            &snap.resources,
+            &snap.active_tool_names,
+        );
+        if snap.live_prompts {
+            discovery::append_prompt(
+                &mut system_prompt,
+                snap.tools.iter().filter(|t| {
+                    !discovery::deferred(t)
+                        && snap.active_tool_names.contains(&t.tool.schema().name)
+                }),
+            );
+        }
+        let mut tools = Self::active_tools(&snap.tools, &snap.active_tool_names);
+        let discovery = discovery::prepare(
+            &mut tools,
+            &snap.tools,
+            &snap.active_tool_names,
+            snap.live_prompts,
+        );
+
         let compacted_this_run = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Pre-run compaction evaluation. Build the same context that the run
         // will use, but retain it when no compaction is needed. The old path
         // loaded and projected the complete branch here and then rebuilt it
         // again immediately below.
         let mut prebuilt_context: Option<crate::session::context::SessionContext> = None;
-        if snap.compaction.enabled && snap.model.context_window > 0 {
+        if snap.compaction.enabled {
             let ctx = if build_opts.entry_transforms.is_empty()
                 && build_opts.entry_projectors.is_empty()
             {
@@ -6199,7 +6359,15 @@ impl AgentHarness {
             }
             .tokens;
             let window = snap.model.context_window as i64;
-            if !should_compact(ctx_tokens, window, &snap.compaction) {
+            if !should_compact_request(
+                &ctx.messages,
+                &system_prompt,
+                &tools,
+                ctx_tokens,
+                window,
+                &snap.compaction,
+                snap.model.request_byte_limit(),
+            ) {
                 if build_opts.entry_transforms.is_empty() && build_opts.entry_projectors.is_empty()
                 {
                     prebuilt_context = Some(ctx);
@@ -6211,7 +6379,9 @@ impl AgentHarness {
                 self.validate_native_durable_current().await?;
                 let path = self.branch_path_oldest_first(Some("compaction")).await?;
                 let mut compaction_applied = false;
-                if let Ok(Some(prep)) = prepare_compaction(&path, snap.compaction) {
+                if let Ok(Some(prep)) =
+                    prepare_with_budget(&path, snap.compaction, snap.model.request_byte_limit())
+                {
                     let compaction_provider = Self::resolve_provider(&snap.models, &snap.model)
                         .or_else(|_| {
                             // Fall back to first provider if the model's
@@ -6237,9 +6407,7 @@ impl AgentHarness {
                             stream_options: snap.stream_options.clone(),
                         };
                         match {
-                            let _progress = crate::events::CompactionProgressGuard::new(
-                                &self.bus, &self.lane, false,
-                            );
+                            let _progress = self.compaction_progress(&run_id, false).await;
                             self.compact_prepared(&run_id, false, &prep, &llm_opts)
                                 .await
                         } {
@@ -6291,29 +6459,6 @@ impl AgentHarness {
             let path = self.branch_path_oldest_first(None).await?;
             build_session_context_owned(path, &build_opts)
         };
-        let mut system_prompt = Self::compose_prompt(
-            snap.system_prompt.as_deref(),
-            snap.client_prompt_append.as_deref(),
-            &snap.resources,
-            &snap.active_tool_names,
-        );
-        if snap.live_prompts {
-            discovery::append_prompt(
-                &mut system_prompt,
-                snap.tools.iter().filter(|t| {
-                    !discovery::deferred(t)
-                        && snap.active_tool_names.contains(&t.tool.schema().name)
-                }),
-            );
-        }
-        let mut tools = Self::active_tools(&snap.tools, &snap.active_tool_names);
-        let discovery = discovery::prepare(
-            &mut tools,
-            &snap.tools,
-            &snap.active_tool_names,
-            snap.live_prompts,
-        );
-
         let mut agent_context = AgentContext {
             system_prompt,
             messages: ctx.messages,
@@ -6472,6 +6617,7 @@ impl AgentHarness {
             .into_iter()
             .map(|tool| {
                 Arc::new(crate::tool_execution::ToolExecutionBarrier {
+                    late_binding: None,
                     tool,
                     harness: self.clone(),
                     settle: Arc::clone(&settle_state),
@@ -6504,11 +6650,15 @@ impl AgentHarness {
                 let compacted = Arc::clone(&compacted_this_run);
                 let compaction_error = Arc::clone(&context_write_error);
                 let rejection = Arc::clone(&summary_rejection);
-                if enabled && model.context_window > 0 && provider.is_some() {
+                if enabled && provider.is_some() {
                     let cut_for_hook = Arc::clone(&post_compaction_cut);
                     Some(Arc::new(move |ctx: ShouldStopAfterTurnContext<'_>| -> BoxFuture<'static, Option<rpi_agent::AgentLoopTurnUpdate>> {
                         let tokens = estimate_usage(&ctx.context.messages).tokens;
-                        if !should_compact(tokens, model.context_window as i64, &settings) {
+                        if !should_compact_request(
+                            &ctx.context.messages, &ctx.context.system_prompt, &ctx.context.tools,
+                            tokens, model.context_window as i64, &settings,
+                            model.request_byte_limit(),
+                        ) {
                             return Box::pin(async { None });
                         }
                         let harness = harness.clone();
@@ -6536,10 +6686,10 @@ impl AgentHarness {
                                 base: crate::session::types::EntryBase { entry_type: "message".into(), id: format!("runtime-{i}"), seq: i as u64 + 1, parent_id: None, timestamp: i as i64 },
                                 message: message.clone(), terminate: None,
                             })).collect();
-                            let prep = match prepare_compaction(&entries, settings) { Ok(Some(p)) => p, _ => return None };
+                            let prep = match prepare_with_budget(&entries, settings, model.request_byte_limit()) { Ok(Some(p)) => p, _ => return None };
                             let opts = CompactionLlmOptions { provider, model: model.clone(), api_key: None, signal: compaction_signal.clone(), thinking_level: None, retry: None, custom_instructions: None, stream_options };
                             let result = {
-                                let _progress = crate::events::CompactionProgressGuard::new(&harness.bus, &harness.lane, false);
+                                let _progress = harness.compaction_progress(&compaction_run_id, false).await;
                                 match harness.extension_summary(&compaction_run_id,false,&prep,&opts).await {
                                     Ok(Some(result)) => result,
                                     Ok(None) => compact(&prep,&opts).await.ok()?,
@@ -6715,7 +6865,7 @@ impl AgentHarness {
                 && !self.has_exact_resources()
                 && hooks.has_execution_hook("agent_before_settle")
         });
-        let mut boundary_continued = false;
+        let mut continuations_used = 0u32;
         let result = loop {
             // An attempt owns its history. A retry reloads the durable branch
             // below, so retaining a deep copy of these messages is unnecessary.
@@ -6724,7 +6874,7 @@ impl AgentHarness {
                 messages: std::mem::take(&mut agent_context.messages),
                 tools: agent_context.tools.clone(),
             };
-            if retry_attempt > 0 || boundary_continued {
+            if retry_attempt > 0 || continuations_used > 0 {
                 if let Some(run) = &discovery {
                     run.restore(&mut attempt_context);
                 }
@@ -6853,9 +7003,8 @@ impl AgentHarness {
                         settle_state
                             .release_pending_agent_end(frame_recorder.as_ref())
                             .await;
-                        let allow_continue = !from_assistant
-                            && !boundary_continued
-                            && last.stop_reason == StopReason::Stop;
+                        let allow_continue =
+                            !from_assistant && last.stop_reason == StopReason::Stop;
                         let outcome = if last.stop_reason == StopReason::Error {
                             "error"
                         } else {
@@ -6868,11 +7017,12 @@ impl AgentHarness {
                                 outcome,
                                 &signal,
                                 allow_continue,
+                                continuations_used,
                                 hooks,
                             )
                             .await?
                         {
-                            boundary_continued = true;
+                            continuations_used += 1;
                             settle_state.set_attempt(retry_attempt);
                             post_compaction_cut.store(0, Ordering::Release);
                             agent_context.messages = context;
@@ -7237,7 +7387,7 @@ impl AgentHarness {
                 leaf_id: source_leaf.unwrap_or_default(),
             }
         } else {
-            match prepare_compaction(&path, snap.compaction) {
+            match prepare_with_budget(&path, snap.compaction, snap.model.request_byte_limit()) {
                 Ok(None) => CompactionOutcome::Declined {
                     leaf_id: source_leaf.unwrap_or_default(),
                 },
@@ -7284,9 +7434,7 @@ impl AgentHarness {
                         stream_options: snap.stream_options.clone(),
                     };
                     match {
-                        let _progress = crate::events::CompactionProgressGuard::new(
-                            &self.bus, &self.lane, true,
-                        );
+                        let _progress = self.compaction_progress(&run_id, true).await;
                         self.compact_prepared(&run_id, true, &prep, &llm_opts).await
                     } {
                         Ok(result) => {
@@ -10273,6 +10421,32 @@ mod compaction_tests {
             .unwrap();
         let ids: Vec<_> = path.iter().map(Entry::id).collect();
         assert_eq!(ids, [previous.id(), first.as_str(), second.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn request_size_hint_stays_with_the_rejecting_api_and_endpoint() {
+        let original = Model::new(
+            "same",
+            "Same",
+            rpi_ai::Api::OpenaiCompletions,
+            "demo",
+            "https://first.example",
+        );
+        let harness = AgentHarness::create(AgentHarnessOptions {
+            model: original.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        harness.remember_request_size(&original, 10_000);
+        assert_eq!(harness.request_size_hint(&original), Some(8_000));
+        let mut other = original.clone();
+        other.api = rpi_ai::Api::OpenaiResponses;
+        assert_eq!(harness.request_size_hint(&other), None);
+        other = original.clone();
+        other.base_url = "https://second.example".into();
+        assert_eq!(harness.request_size_hint(&other), None);
+        assert_eq!(harness.request_size_hint(&original), Some(8_000));
     }
 
     #[tokio::test]

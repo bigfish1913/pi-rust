@@ -7,13 +7,39 @@
 配置会执行，不代表远端最新一次运行已经通过。默认 CI 不读取真实用户会话、不使用真实
 模型凭据，也不会替换安装产物或重启线上服务。
 
+### PR CI
+
+代码 PR 先执行最低版本和稳定版编译，再启动平台、扩展兼容及资源检查。`main` 的代码 PR 处于草稿或提交已与基线分叉时只做预检，`Release PR validation (preflight)` 不能满足受保护检查。转为就绪并同步 `main` 后才会完整验证。无法确认分叉时保留完整验证。同一 PR 的新 CI 会取消过期运行。推送、定时与手动 CI 互不取消。参见[串行同步](releasing.md#serial-pr-updates)。离线测试使用 `python3 -B scripts/test_pr_merge_queue.py`。
+
+Code PRs run minimum-version and stable compiler checks before the platform, extension compatibility and resource jobs. Draft or diverged code PRs targeting `main` get `Release PR validation (preflight)`, which cannot satisfy the required check. Mark the PR ready and sync `main` for complete validation. An unavailable comparison retains full coverage. A new PR CI run cancels superseded runs of that PR. Pushes, scheduled runs and manual CI remain independent. See [Serial PR updates](releasing.md#serial-pr-updates). Run `python3 -B scripts/test_pr_merge_queue.py` offline.
+
+- 纯文档 PR 省去平台启动、官方扩展兼容性和资源基准。范围限于工作流列出的根目录文档和 `docs/` 下的 Markdown。`docs/rpi-tool/`、`docs/extensions/tool-program.md`、变更日志、可执行文件、符号链接和混合改动走完整验证。父提交不匹配走完整验证，分类任务失败会阻止合并。推送、定时和手动运行保留完整检查。
+- 普通文档 PR 仍实际执行 Linux 和 Windows 的 `Cargo check`、`Cargo test`（含内嵌文档同步）和 `Release PR validation`。汇总检查只接受预定的三组跳过，取消或失败无法通过。原有自动化 PR 例外不变。
+- `CI` 和 `Native tool program checks` 的 PR 运行结束后，恢复工作流核对开放 PR 的来源仓库、分支和当前提交。仅当所有异常验证任务都未分配机器、没有执行步骤且 GitHub 明确报告托管执行器分配失败时，才允许自动重试。单项重跑该任务及下游，多项完整重跑一次。最多在第 1、2 次运行后各重试一次。真实测试失败、普通人工取消和过期提交不会触发。持续故障需人工查看 Actions 日志。
+- 离线验证可运行 `python3 -B scripts/test_workflow_infrastructure.py` 和 `python3 -B scripts/test_ci_transient_recovery.py`。
+
+- A documentation PR skips platform startup, official extension compatibility and resource benchmarks when its entire merge diff contains regular Markdown files on the root allowlist or under `docs/`. Embedded sources in `docs/rpi-tool/`, `docs/extensions/tool-program.md`, the root changelog, executable files, symlinks and mixed changes get full checks. Unexpected parents select full validation. A failed classifier blocks merging. Pushes, scheduled and manual runs retain full coverage.
+- Ordinary documentation PRs still run both Linux and Windows `Cargo check` jobs, `Cargo test` including embedded documentation sync, and `Release PR validation`. The aggregate accepts only the three planned skips. Failures and cancellations block it. Existing automation PR exceptions are unchanged.
+- After `CI` or `Native tool program checks` completes for a PR, recovery checks the open PR’s source repository, branch and current commit. Every affected validation job must have no assigned runner, zero steps and an explicit GitHub hosted runner allocation failure. One affected job reruns with its dependents. Multiple affected jobs trigger a single full rerun. Only attempts 1 and 2 can each trigger one retry. Test failures, ordinary user cancellations and stale commits do not qualify. Inspect persistent failures in Actions.
+- Run `python3 -B scripts/test_workflow_infrastructure.py` and `python3 -B scripts/test_ci_transient_recovery.py` offline.
+
+#### macOS 官方扩展兼容性 / macOS official extension compatibility
+
+为减少 macOS ARM64 排队，普通 `main` PR 只有在合并差异完全落入 `ci.yml` 的限定范围时，才省去 `Official extension compatibility (macos-15)`。范围包括列出的队列、重试和 README 工具，已有协议转换、上下文压缩模块及相关测试的修改，可同时含普通文档。Linux 和 Windows 的官方扩展检查、两种 macOS 启动检查和最终汇总仍须通过。纯文档和预检沿用上面的规则。
+
+未知路径、构建依赖、插件 SDK、动态加载、安装器和 CI 主工作流均保留三平台扩展检查。分类器还会检查修改前后的 Rust 文件，若发现平台条件编译或原生接口标记就保留 macOS。路径和源码标记是保守的筛选依据，不能替代 ABI 审查。主线推送、预览分支、定时、手动和发布验证不使用这项裁剪。
+
+To reduce macOS ARM64 queueing, ordinary PRs to `main` omit `Official extension compatibility (macos-15)` only when every change in the merge diff qualifies. The allowlist in `ci.yml` covers selected queue, retry and README tooling and edits to existing protocol conversion, context compaction and test files. Ordinary docs may accompany them. Both Linux and Windows compatibility jobs, both macOS startup checks and the aggregate must still pass. Documentation-only and preflight rules above are unchanged.
+
+Unknown paths, build dependencies, the plugin SDK, dynamic loading, the installer and the CI workflow retain the three-platform matrix. The classifier also checks both revisions of eligible Rust files for platform conditions and native interface markers. These checks support ABI review but cannot prove platform independence. Main pushes, preview branches, scheduled runs, manual runs and release validation keep their existing coverage.
+
 ### 已接入默认 CI
 
 | 场景组 | 本地入口 / 主要测试 | CI 位置与边界 |
 | --- | --- | --- |
 | Rust 基础、文档与默认功能回归 | `task test` / `cargo test --workspace --locked` | Ubuntu `test`；包含默认 feature 下的单元、集成和 doc tests，ignored/条件提前返回不等于实际覆盖。 |
 | macOS regular 主屏历史回看、后台计时/输出及命令完整性 | `cargo test -p rpi-tui --test main_screen_scroll_up --locked`；[修复语义与验收步骤](../debugging/macos-iterm2-scrollback.md) | PR #237 已修复计时刷新、历史区光标与强制重绘路径，保留既有历史重排测试；默认 workspace 会执行。虚拟终端不代替真实 iTerm2 视觉验证。 |
-| MSRV、跨平台编译与格式 | Rust 1.88 `cargo check`、stable all-targets、`cargo fmt --all -- --check` | `msrv` / `check` 覆盖 Linux、Windows；格式在 `test`，编译检查不能代替运行测试。 |
+| MSRV、跨平台编译与格式 | Rust 1.101 `cargo check`、stable all-targets、`cargo fmt --all -- --check` | `msrv` / `check` 覆盖 Linux、Windows；格式在 `test`，编译检查不能代替运行测试。 |
 | 会话恢复、消息顺序、工具重放、半截 JSONL、cwd | `task test:recovery` | 已含于 `test` 的 workspace 测试，无须重复执行同一组 Rust tests。 |
 | 冷帧/冷消息、分页、fork、progress 升级与完整性 | `rpi-harness` 的 JSONL、branch queries、storage contract 等测试 | `test` 默认 Rust 测试；主要是语义/I/O 契约，不代替全进程耗时门禁。 |
 | 资源选择、重绑定、saved-session 读取及隔离 | CLI `resource_selection`、`resource_management`、`saved_session_read`，harness 对应测试 | `test` 默认 Rust 测试；只读与写入入口分别覆盖。 |

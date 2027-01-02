@@ -751,6 +751,17 @@ async fn stream_assistant_response(
         messages: llm_messages,
         tools,
     };
+    if let Some(hooks) = config
+        .provider_hooks
+        .as_ref()
+        .filter(|h| h.has_execution_hook("prepare_loadout"))
+    {
+        if let Some(project) =
+            emit.project_tool_declarations(&context.tools, &mut llm_context.tools, hooks)
+        {
+            project.await;
+        }
+    }
     if let Some(started) = context_build_started {
         diagnostics.context_build_ns = AssistantRequestDiagnostics::elapsed_ns(started);
     }
@@ -769,14 +780,16 @@ async fn stream_assistant_response(
     let projection = provider_cache
         .has_result_directives
         .then(|| crate::tool_result_context::Projection::apply(&mut llm_context.messages));
-    let mut response = stream_fn.open(&config.model, &llm_context, &opts).await;
-    if cache_enabled {
-        if let Some(projection) = projection {
-            projection.restore(&mut llm_context.messages);
-        }
-        provider_cache.source_len = context.messages.len();
-        provider_cache.restore_messages(std::mem::take(&mut llm_context.messages));
-    }
+    let hinted = emit
+        .request_size_hint(&config.model)
+        .and_then(|limit| rpi_ai::request_budget::smaller_request(&llm_context, limit));
+    let outgoing = hinted.as_ref().unwrap_or(&llm_context);
+    let mut response = stream_fn.open(&config.model, outgoing, &opts).await;
+    let mut rejected_bytes = None;
+    // Keep the projection available until we know whether the transport
+    // rejected the request before producing output. Never cache a reduced view.
+    let source_len = context.messages.len();
+    let mut may_resize = true;
     if let Some(started) = stream_open_started {
         diagnostics.stream_open_ns = AssistantRequestDiagnostics::elapsed_ns(started);
         diagnostics.stream_started = Some(Instant::now());
@@ -804,7 +817,28 @@ async fn stream_assistant_response(
                 first_poll = false;
             }
         }
+        if let AssistantMessageEvent::Error { error, .. } = &event {
+            if may_resize
+                && !opts.signal.is_cancelled()
+                && rpi_ai::request_budget::size_rejection(error)
+            {
+                if let Some(smaller) = rpi_ai::request_budget::smaller_request(outgoing, 0) {
+                    rejected_bytes = Some(rpi_ai::request_budget::json_bytes(outgoing));
+                    may_resize = false;
+                    drop(response);
+                    response = stream_fn.open(&config.model, &smaller, &opts).await;
+                    continue;
+                }
+            }
+        }
+        // Some plugin providers announce an empty Start before HTTP headers.
+        // Keep a single message lifecycle even if the second stream does too.
+        if !matches!(&event, AssistantMessageEvent::Start { partial } if partial.content.is_empty())
+        {
+            may_resize = false;
+        }
         match &event {
+            AssistantMessageEvent::Start { .. } if added_partial => continue,
             AssistantMessageEvent::Start { partial } => {
                 let am = AgentMessage::Assistant(Box::new((**partial).clone()));
                 context.messages.push(am.clone());
@@ -862,10 +896,30 @@ async fn stream_assistant_response(
         }
     }
 
+    if cache_enabled {
+        if let Some(projection) = projection {
+            projection.restore(&mut llm_context.messages);
+        }
+        provider_cache.source_len = source_len;
+        provider_cache.restore_messages(std::mem::take(&mut llm_context.messages));
+    }
     // Both terminal events and streams with only a retained result settle here.
-    let final_message = response.result().await.map_err(|_| {
+    let mut final_message = response.result().await.map_err(|_| {
         AgentError::Provider("assistant-message event stream ended without a terminal event".into())
     })?;
+    if let Some(bytes) = rejected_bytes {
+        if matches!(
+            final_message.stop_reason,
+            StopReason::Stop | StopReason::ToolUse
+        ) {
+            emit.remember_request_size(&config.model, bytes);
+        }
+    }
+    if rpi_ai::request_budget::size_rejection(&final_message) {
+        // Do not send a second overflow retry through token-based compaction.
+        // Keep the provider's response body (which may echo inputs) out of logs.
+        final_message.error_message = Some(rpi_ai::request_budget::SIZE_ADVICE.to_owned());
+    }
     // MessageStart and the provider callback describe the original response.
     // Publish one edited final value to MessageEnd, history and the caller.
     if !added_partial {
