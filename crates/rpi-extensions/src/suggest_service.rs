@@ -6,7 +6,7 @@
 //! everything that gap needs, so the TUI layer stays pure UI (param-region
 //! detection, narrowing, popup semantics):
 //!
-//! - **one worker thread per session** owns all FFI calls; requests arrive on
+//! - **one worker per session, started on first use**, schedules FFI calls; requests arrive on
 //!   a bounded channel and are dropped (never queued up) when the worker is
 //!   busy;
 //! - **at most one in-flight call per command** (review #4): while a
@@ -102,7 +102,7 @@ struct Inner {
 /// service with an empty cache for free.
 pub struct SuggestService {
     inner: Arc<Inner>,
-    submit: Mutex<mpsc::SyncSender<Call>>,
+    submit: Mutex<Option<mpsc::SyncSender<Call>>>,
     /// Refresh window per command (frame age above this re-triggers a call).
     ttl: Duration,
 }
@@ -114,7 +114,7 @@ impl Default for SuggestService {
 }
 
 impl SuggestService {
-    /// Spawn the worker thread with the default refresh window. The
+    /// Create an idle service with the default refresh window. The
     /// keepalive travels with each request (see [`Call`]), not with the
     /// worker itself.
     pub fn new() -> Self {
@@ -123,31 +123,40 @@ impl SuggestService {
 
     /// [`Self::new`] with a configurable refresh window.
     pub fn with_ttl(ttl: Duration) -> Self {
-        let (sender, receiver) = mpsc::sync_channel::<Call>(FFI_CHANNEL_CAPACITY);
-        let inner = Arc::new(Inner {
-            cache: Mutex::new(HashMap::new()),
-            in_flight: Mutex::new(HashSet::new()),
-        });
-        let worker_inner = Arc::clone(&inner);
-        std::thread::Builder::new()
-            .name("ext-suggest-worker".into())
-            .spawn(move || worker_loop(worker_inner, receiver))
-            .expect("spawn ext-suggest-worker");
         Self {
-            inner,
-            submit: Mutex::new(sender),
+            inner: Arc::new(Inner {
+                cache: Mutex::new(HashMap::new()),
+                in_flight: Mutex::new(HashSet::new()),
+            }),
+            submit: Mutex::new(None),
             ttl,
         }
     }
 
+    fn spawn_worker(inner: Arc<Inner>) -> std::io::Result<mpsc::SyncSender<Call>> {
+        let (sender, receiver) = mpsc::sync_channel(FFI_CHANNEL_CAPACITY);
+        std::thread::Builder::new()
+            .name("ext-suggest-worker".into())
+            .spawn(move || worker_loop(inner, receiver))?;
+        Ok(sender)
+    }
+
     /// Submit the background refresh for `command`'s suggester when the
-    /// cached frame is missing or older than the refresh window. **Never
-    /// blocks and never spawns more than one call per command** (per-command
-    /// slot, review #4); the cached frame keeps rendering meanwhile.
+    /// cached frame is missing or older than the refresh window. The first
+    /// refresh starts a worker. Never wait for a callback or queue capacity.
     pub fn refresh_if_needed(
         &self,
         suggester: &ArgumentSuggester,
         keepalive: Arc<PluginKeepalive>,
+    ) {
+        self.refresh_with(suggester, keepalive, Self::spawn_worker);
+    }
+
+    fn refresh_with(
+        &self,
+        suggester: &ArgumentSuggester,
+        keepalive: Arc<PluginKeepalive>,
+        spawn: impl FnOnce(Arc<Inner>) -> std::io::Result<mpsc::SyncSender<Call>>,
     ) {
         {
             let map = self.inner.cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -171,15 +180,18 @@ impl SuggestService {
             suggester: suggester.clone(),
             keepalive,
         };
-        if self
-            .submit
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .try_send(request)
-            .is_err()
-        {
-            // Worker gone (service dropped) or channel full: release the slot
-            // so a later refresh isn't refused forever.
+        // Serialize first use under the existing queue lock. Publish only a
+        // successful spawn so a transient failure can be retried next time.
+        let queued = {
+            let mut submit = self.submit.lock().unwrap_or_else(|p| p.into_inner());
+            if submit.is_none() {
+                *submit = spawn(Arc::clone(&self.inner)).ok();
+            }
+            submit
+                .as_ref()
+                .is_some_and(|tx| tx.try_send(request).is_ok())
+        };
+        if !queued {
             self.inner
                 .in_flight
                 .lock()
@@ -699,6 +711,55 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("frame {value:?} never landed for {command:?}");
+    }
+
+    #[test]
+    fn idle_service_retries_after_worker_creation_failure() {
+        let _serial = COUNT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let service = SuggestService::new();
+        assert!(service.submit.lock().unwrap().is_none());
+        assert_eq!(Arc::strong_count(&service.inner), 1);
+        let suggester = suggester_for(fast_handler);
+        service.refresh_with(&suggester, PluginKeepalive::empty(), |_| {
+            Err(std::io::Error::other("simulated thread limit"))
+        });
+        assert!(service.inner.in_flight.lock().unwrap().is_empty());
+        assert!(service.submit.lock().unwrap().is_none());
+        service.refresh_if_needed(&suggester, PluginKeepalive::empty());
+        assert_eq!(wait_for(&service, "msg", 2).len(), 2);
+    }
+
+    #[test]
+    fn concurrent_first_requests_share_one_worker_that_exits_on_drop() {
+        let _serial = COUNT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let service = SuggestService::new();
+        let starts = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for n in 0..4 {
+                let mut suggester = suggester_for(fast_handler);
+                suggester.command = format!("msg{n}");
+                let (service, starts, barrier) = (&service, &starts, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    service.refresh_with(&suggester, PluginKeepalive::empty(), |inner| {
+                        starts.fetch_add(1, Ordering::SeqCst);
+                        SuggestService::spawn_worker(inner)
+                    });
+                });
+            }
+        });
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        for n in 0..4 {
+            wait_for(&service, &format!("msg{n}"), 2);
+        }
+        let inner = Arc::downgrade(&service.inner);
+        drop(service);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while inner.upgrade().is_some() {
+            assert!(Instant::now() < deadline, "worker retained its session");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
