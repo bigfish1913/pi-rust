@@ -221,6 +221,8 @@ ANTHROPIC_AUTH_TOKEN=token
 --token <token>         远程认证 token（也支持环境变量 RPI_SERVER_TOKEN）
 ```
 
+内置 HTTP 模型请求在收到响应头前超时或已建立的连接中断时，按会话重试策略处理。单纯的连接被拒绝不会触发这类重试。
+
 `rpi --exclude-skills mail,goal --exclude-skills=resume` 会从本次会话的系统提示词和技能命令中移除指定技能。名称区分大小写，须完整匹配，未找到的名称会被忽略。正常发现并去重后才执行过滤，包括通过 `--skill` 添加的技能。重载时会再次过滤。工具、扩展、提示模板和上下文文件仍按原规则加载。`--no-skills` 会跳过全部技能发现。`--exclude-skills` 与 RPC 精确资源选择参数 `--resource-config`、`--resource-transition` 互斥。
 
 按名称查找已保存的会话时，优先匹配完整会话 ID。会话 ID 前缀或文件名片段必须只匹配一场会话。若匹配到多场，请传入准确的 JSONL 文件路径。相对路径以启动目录为基准。`--session` 的文件须位于配置的会话目录下，`--fork` 也可以读取该目录之外的会话文件。
