@@ -101,6 +101,10 @@ An enqueue cancelled while waiting does not commit its snapshot to the aborted
 result. Metadata-only frames can use `producer.commit_metadata(&message)`;
 this preserves the last queued content.
 
+Chat Completions combines adjacent tool argument fragments for the same wire index. A preview is emitted at 256 bytes, on the next fragment after 40 ms, or at a channel or terminal boundary. Consumers should concatenate deltas by content index. Final validation uses the original argument bytes.
+
+Chat Completions 合并同一工具索引的相邻参数片段。累积到 256 字节、距上次刷新 40 毫秒后收到新片段、切换通道或结束流时会发送预览。消费端按内容索引拼接增量，最终校验使用原始参数。
+
 ## Testing without a network
 
 The `faux` provider scripts exact turns, so a test pins the model's behaviour

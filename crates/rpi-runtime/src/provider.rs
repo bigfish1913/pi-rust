@@ -143,14 +143,26 @@ pub enum ResolveError {
     Config(#[from] config::ConfigError),
 }
 
+// One entry per registry, shared only by its built-in protocol factories.
+// A process-global map would retain proxy credentials past the owning host.
+#[derive(Default)]
+struct HttpClientPool(std::sync::Mutex<Option<PooledClient>>);
+
+struct PooledClient {
+    env: Arc<std::collections::HashMap<String, String>>,
+    timeout: i64,
+    client: Arc<reqwest::Client>,
+}
+
 /// Validate configured endpoints and build a client whose proxy routing uses
 /// each request URL, including NO_PROXY and scheme-specific proxy settings.
 fn provider_http_client(
+    pool: &HttpClientPool,
     models: &[Model],
     default_base_url: &str,
     settings: &RuntimeSettings,
     values: &dyn ValueSource,
-) -> Result<reqwest::Client, ResolveError> {
+) -> Result<Arc<reqwest::Client>, ResolveError> {
     // Explicit entries prevent proxy lookup from falling back to process env.
     // Disable reqwest's own implicit system proxy discovery as well.
     let env: std::collections::HashMap<String, String> = [
@@ -174,7 +186,6 @@ fn provider_http_client(
         )
     })
     .collect();
-    let builder = reqwest::Client::builder().no_proxy();
     // A redirect can leave the configured NO_PROXY hosts. Validate both proxy
     // routes independently of those hosts, unless every URL is explicitly
     // bypassed. Callback errors must not silently become direct connections.
@@ -212,20 +223,36 @@ fn provider_http_client(
         rpi_ai::http::resolve_http_proxy_url_for_target(target, Some(&env))
             .map_err(|_| ResolveError::HttpConfiguration)?;
     }
-    let mut builder = builder.proxy(reqwest::Proxy::custom(move |url| {
-        rpi_ai::http::resolve_http_proxy_url_for_target(url.as_str(), Some(&env))
-            .ok()
-            .flatten()
-    }));
     let timeout = settings
         .http_idle_timeout_ms
         .unwrap_or(rpi_ai::http::DEFAULT_HTTP_IDLE_TIMEOUT_MS);
-    builder = builder.pool_idle_timeout(if timeout > 0 {
-        Some(std::time::Duration::from_millis(timeout as u64))
-    } else {
-        None
+    // Endpoints must pass validation on every resolution, including hits.
+    // Serialize cold builds within this registry only, never across hosts.
+    let mut slot = pool.0.lock().map_err(|_| ResolveError::HttpConfiguration)?;
+    if let Some(cached) = slot.as_ref() {
+        if cached.timeout == timeout && *cached.env == env {
+            return Ok(cached.client.clone());
+        }
+    }
+    let env = Arc::new(env);
+    let policy = env.clone();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .proxy(reqwest::Proxy::custom(move |url| {
+            rpi_ai::http::resolve_http_proxy_url_for_target(url.as_str(), Some(&policy))
+                .ok()
+                .flatten()
+        }))
+        .pool_idle_timeout((timeout > 0).then(|| std::time::Duration::from_millis(timeout as u64)))
+        .build()
+        .map(Arc::new)
+        .map_err(|_| ResolveError::HttpConfiguration)?;
+    *slot = Some(PooledClient {
+        env,
+        timeout,
+        client: client.clone(),
     });
-    builder.build().map_err(|_| ResolveError::HttpConfiguration)
+    Ok(client)
 }
 
 pub(crate) fn resolve_with_factories(
