@@ -634,7 +634,7 @@ fn is_terminal_provider_error(message: &str) -> bool {
     })
 }
 
-/// Classify provider HTTP statuses and typed SSE body read failures. Use
+/// Classify HTTP statuses, pre-header transport and SSE body read failures. Use
 /// transient text heuristics for unstructured errors. Quota, billing, and
 /// explicit terminal provider errors take precedence over retryable statuses.
 pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
@@ -668,6 +668,7 @@ pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
         return false;
     }
     if let Some(retryable) = rpi_ai::AiError::http_status_retryability(msg)
+        .or_else(|| rpi_ai::AiError::http_transport_retryability(msg))
         .or_else(|| rpi_ai::AiError::sse_body_retryability(msg))
     {
         return retryable;
@@ -1498,6 +1499,63 @@ mod tests {
             is_retryable_assistant_error(&error(timed_out)),
             "{timed_out}"
         );
+    }
+
+    #[test]
+    fn pre_header_transport_errors_use_flags_after_terminal_checks() {
+        let mut message = AssistantMessage::empty(rpi_ai::types::Api::Faux, "p", "m", 0);
+        message.stop_reason = StopReason::Error;
+        for (flags, detail, retryable) in [
+            (
+                "connect=false, timed_out=true, request=true, body=false",
+                "error sending request",
+                true,
+            ),
+            (
+                "connect=false, timed_out=false, request=true, body=false",
+                "error sending request",
+                true,
+            ),
+            (
+                "connect=false, timed_out=false, request=true, body=false",
+                "error sending request; io_kind=ConnectionReset, os_error=Some(104)",
+                true,
+            ),
+            (
+                "connect=true, timed_out=true, request=true, body=false",
+                "error sending request",
+                true,
+            ),
+            (
+                "connect=true, timed_out=false, request=true, body=false",
+                "error sending request",
+                false,
+            ),
+            (
+                "connect=false, timed_out=false, request=false, body=false",
+                "error building request",
+                false,
+            ),
+            (
+                "connect=false, timed_out=false, request=true, body=true",
+                "error reading body",
+                false,
+            ),
+            (
+                "connect=false, timed_out=true, request=true, body=false",
+                "insufficient_quota",
+                false,
+            ),
+            (
+                "connect=false, timed_out=maybe, request=true, body=false",
+                "error sending request",
+                false,
+            ),
+        ] {
+            let text = format!("http error: http transport error ({flags}): {detail}");
+            message.error_message = Some(text.clone());
+            assert_eq!(is_retryable_assistant_error(&message), retryable, "{text}");
+        }
     }
 
     #[test]

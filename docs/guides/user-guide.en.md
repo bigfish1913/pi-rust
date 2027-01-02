@@ -157,6 +157,8 @@ Frequently used global options:
 --connect <host:port>  connect a remote TUI client
 ```
 
+The session retry policy covers built-in HTTP model requests that time out or lose an established connection before response headers arrive. A refused connection alone does not trigger this retry.
+
 `rpi --exclude-skills mail,goal --exclude-skills=resume` removes those skills from the system prompt and skill commands for this launch. Names are exact and case-sensitive. The filter runs after normal discovery and deduplication, including paths added with `--skill`, and applies again on reload. Unknown names have no effect. Tools, extensions, templates and context files keep their normal discovery rules. `--no-skills` skips discovery entirely. Exact RPC resource selection (`--resource-config` or `--resource-transition`) conflicts with this flag.
 
 When looking up a saved session by name, an exact session ID takes precedence over file name matches. An ID prefix or file name fragment must identify a single session. If several sessions match, pass the exact JSONL file path. An explicit path is resolved relative to the launch directory. For `--session`, the file must be under the configured session directory. `--fork` also accepts a session file outside that directory.

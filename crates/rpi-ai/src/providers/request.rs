@@ -200,7 +200,7 @@ fn transport_error(error: reqwest::Error) -> crate::AiError {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     async fn http_error_fixture(
         status: u16,
@@ -370,6 +370,10 @@ mod tests {
             .unwrap_err();
         assert!(error.is_retryable());
         let text = error.to_string();
+        assert_eq!(
+            crate::AiError::http_transport_retryability(&text),
+            Some(false)
+        );
         assert!(text.contains("connect=true"), "{text}");
         assert!(text.contains("io_kind=ConnectionRefused"), "{text}");
         assert!(text.contains("os_error=Some("), "{text}");
@@ -406,8 +410,35 @@ mod tests {
         server.abort();
         let _ = server.await;
         assert!(error.is_retryable());
+        assert_eq!(
+            crate::AiError::http_transport_retryability(&error.to_string()),
+            Some(true)
+        );
         assert!(error.to_string().contains("timed_out=true"), "{error}");
         assert!(!error.to_string().contains(&address.to_string()), "{error}");
+    }
+
+    #[tokio::test]
+    async fn server_closing_before_headers_is_retryable_after_formatting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request =
+            PreparedJsonRequest::new(client.post(format!("http://{address}/")), &()).unwrap();
+        let error = request
+            .send(None, crate::request_budget::max_request_bytes())
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert_eq!(
+            crate::AiError::http_transport_retryability(&error.to_string()),
+            Some(true)
+        );
     }
 
     struct Counted<'a>(&'a AtomicUsize);
