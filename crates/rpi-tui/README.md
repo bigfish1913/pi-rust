@@ -43,6 +43,10 @@ Built on `crossterm`; no async runtime required.
 
 The CLI exposes the choice as `--tui-mode regular|fullscreen`.
 
+On Unix, `ProcessTerminal` checks stdout, stderr and stdin for a complete character grid before falling back to crossterm. A zero row or column count during resize leaves the previous valid dimensions intact.
+
+在 Unix 上，`ProcessTerminal` 依次查询标准输出、标准错误和标准输入，均无有效尺寸时才回退到 crossterm。调整窗口时若行数或列数为零，保留上次有效尺寸。
+
 ## Rendering model
 
 A component returns the lines it wants drawn at a given width:
