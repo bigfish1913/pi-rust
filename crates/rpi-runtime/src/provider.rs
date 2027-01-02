@@ -143,14 +143,26 @@ pub enum ResolveError {
     Config(#[from] config::ConfigError),
 }
 
+// One entry per registry, shared only by its built-in protocol factories.
+// A process-global map would retain proxy credentials past the owning host.
+#[derive(Default)]
+struct HttpClientPool(std::sync::Mutex<Option<PooledClient>>);
+
+struct PooledClient {
+    env: Arc<std::collections::HashMap<String, String>>,
+    timeout: i64,
+    client: Arc<reqwest::Client>,
+}
+
 /// Validate configured endpoints and build a client whose proxy routing uses
 /// each request URL, including NO_PROXY and scheme-specific proxy settings.
 fn provider_http_client(
+    pool: &HttpClientPool,
     models: &[Model],
     default_base_url: &str,
     settings: &RuntimeSettings,
     values: &dyn ValueSource,
-) -> Result<reqwest::Client, ResolveError> {
+) -> Result<Arc<reqwest::Client>, ResolveError> {
     // Explicit entries prevent proxy lookup from falling back to process env.
     // Disable reqwest's own implicit system proxy discovery as well.
     let env: std::collections::HashMap<String, String> = [
@@ -174,8 +186,6 @@ fn provider_http_client(
         )
     })
     .collect();
-    #[cfg(not(unix))]
-    let builder = reqwest::Client::builder().no_proxy();
     // A redirect can leave the configured NO_PROXY hosts. Validate both proxy
     // routes independently of those hosts, unless every URL is explicitly
     // bypassed. Callback errors must not silently become direct connections.
@@ -216,69 +226,33 @@ fn provider_http_client(
     let timeout = settings
         .http_idle_timeout_ms
         .unwrap_or(rpi_ai::http::DEFAULT_HTTP_IDLE_TIMEOUT_MS);
-    // Reuse one reqwest::Client per (proxy policy, pool idle timeout). Building a
-    // fresh client per session re-loads hundreds of CA trust anchors and builds
-    // a separate rustls config/session cache (~350+ KiB per session), which
-    // dominates per-session memory in a multi-session shared Host. Sharing the
-    // client also shares HTTP keep-alive / TLS connection pools.
-    #[cfg(unix)]
-    {
-        #[derive(Clone, PartialEq, Eq, Hash)]
-        struct ClientKey {
-            env: Vec<(String, String)>,
-            timeout: u64,
+    // Endpoints must pass validation on every resolution, including hits.
+    // Serialize cold builds within this registry only, never across hosts.
+    let mut slot = pool.0.lock().map_err(|_| ResolveError::HttpConfiguration)?;
+    if let Some(cached) = slot.as_ref() {
+        if cached.timeout == timeout && *cached.env == env {
+            return Ok(cached.client.clone());
         }
-        static CLIENTS: std::sync::OnceLock<
-            std::sync::Mutex<Vec<(ClientKey, reqwest::Client)>>,
-        > = std::sync::OnceLock::new();
-        let mut env_entries: Vec<(String, String)> =
-            env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        env_entries.sort();
-        let key = ClientKey { env: env_entries, timeout: timeout as u64 };
-        let cache = CLIENTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
-        if let Ok(guard) = cache.lock() {
-            if let Some((_, client)) = guard.iter().find(|(k, _)| *k == key) {
-                return Ok(client.clone());
-            }
-        }
-        let builder = reqwest::Client::builder()
-            .no_proxy()
-            .proxy(reqwest::Proxy::custom({
-                let env = env.clone();
-                move |url| {
-                    rpi_ai::http::resolve_http_proxy_url_for_target(url.as_str(), Some(&env))
-                        .ok()
-                        .flatten()
-                }
-            }))
-            .pool_idle_timeout(if timeout > 0 {
-                Some(std::time::Duration::from_millis(timeout as u64))
-            } else {
-                None
-            });
-        let client = builder.build().map_err(|_| ResolveError::HttpConfiguration)?;
-        if let Ok(mut guard) = cache.lock() {
-            if guard.len() >= 32 {
-                guard.clear();
-            }
-            guard.push((key, client.clone()));
-        }
-        return Ok(client);
     }
-    #[cfg(not(unix))]
-    {
-        let mut builder = builder.proxy(reqwest::Proxy::custom(move |url| {
-            rpi_ai::http::resolve_http_proxy_url_for_target(url.as_str(), Some(&env))
+    let env = Arc::new(env);
+    let policy = env.clone();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .proxy(reqwest::Proxy::custom(move |url| {
+            rpi_ai::http::resolve_http_proxy_url_for_target(url.as_str(), Some(&policy))
                 .ok()
                 .flatten()
-        }));
-        builder = builder.pool_idle_timeout(if timeout > 0 {
-            Some(std::time::Duration::from_millis(timeout as u64))
-        } else {
-            None
-        });
-        builder.build().map_err(|_| ResolveError::HttpConfiguration)
-    }
+        }))
+        .pool_idle_timeout((timeout > 0).then(|| std::time::Duration::from_millis(timeout as u64)))
+        .build()
+        .map(Arc::new)
+        .map_err(|_| ResolveError::HttpConfiguration)?;
+    *slot = Some(PooledClient {
+        env,
+        timeout,
+        client: client.clone(),
+    });
+    Ok(client)
 }
 
 pub(crate) fn resolve_with_factories(
@@ -333,7 +307,7 @@ pub(crate) fn resolve_with_factories(
         .env(ANTHROPIC_BASE_URL_ENV)
         .filter(|value| !value.is_empty());
 
-    // ---- Catalog: built-in + ~/.rpi/models.json (merged, reusing the
+    // ---- Catalog: built-in + ~/.rpi/agent/models.json (merged, reusing the
     // already-loaded config) ----
     let mut catalog = build_catalog(&models_cfg, &factories.manifests, values);
 
@@ -531,7 +505,7 @@ pub(crate) fn resolve_with_factories(
             // (3) Saved default from settings, when the provider is anthropic
             // (or absent — v1 is anthropic-only) OR names a configured
             // models.json gateway (config-namespacing: the saved
-            // `defaultProvider` id matches a `~/.rpi/models.json` provider
+            // `defaultProvider` id matches a `~/.rpi/agent/models.json` provider
             // key), and the saved model is authed. Without the gateway arm a
             // copied pi settings.json (`defaultProvider:
             // "cc-switch-deep-seek-copy-2"`) is ignored and the default falls
@@ -773,8 +747,10 @@ pub(crate) fn resolve_with_factories(
     }
     let mut snapshot_catalog: Vec<_> = full_catalog.iter().map(binding::descriptor).collect();
     snapshot_catalog.sort_by(|a, b| {
-        cmp_ascii_case_insensitive(&a.provider, &b.provider)
-            .then_with(|| cmp_ascii_case_insensitive(&a.id, &b.id))
+        a.provider
+            .to_ascii_lowercase()
+            .cmp(&b.provider.to_ascii_lowercase())
+            .then_with(|| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()))
     });
     // Explicit capabilities can promote even the default medium request to max.
     // Surface the fallback without changing what a provider declares it accepts.
@@ -866,17 +842,15 @@ fn build_runtime(
 /// Credential-free descriptors for the selected provider. Authentication was
 /// already checked before the common factory created its execution binding.
 pub fn available_catalog(resolved: &ResolvedModel) -> Vec<Model> {
-    let selected_api = &resolved.model.api;
     let selected_provider = &resolved.model.provider;
     let mut seen = std::collections::HashSet::new();
     resolved
         .provider
         .models()
         .iter()
-        // A provider snapshot is expected to be homogeneous, but extension
-        // and gateway providers can expose a broader catalog. The selector
-        // must only offer models the current lane can actually route to.
-        .filter(|m| m.api == *selected_api && m.provider == *selected_provider)
+        // One provider id may route models across multiple wire APIs; the
+        // selected runtime already holds only authenticated routes.
+        .filter(|m| m.provider == *selected_provider)
         .filter(|m| seen.insert((m.api.clone(), m.provider.clone(), m.id.clone())))
         .cloned()
         .collect()
@@ -914,8 +888,10 @@ pub(crate) fn execution_catalog_with_diagnostics(
     let warnings = config::model_compat_warnings(cfg);
     let mut catalog = build_catalog(cfg, manifests, values);
     catalog.sort_by(|a, b| {
-        cmp_ascii_case_insensitive(&a.provider, &b.provider)
-            .then_with(|| cmp_ascii_case_insensitive(&a.id, &b.id))
+        a.provider
+            .to_ascii_lowercase()
+            .cmp(&b.provider.to_ascii_lowercase())
+            .then_with(|| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()))
     });
     (catalog, warnings)
 }
@@ -927,25 +903,39 @@ fn apply_manifest_defaults(
     for manifest in manifests {
         // Give package ids their own configuration namespace. User configuration
         // overrides package defaults; no credentials are stored by declarations.
+        let first_chat = manifest
+            .models
+            .iter()
+            .find(|model| model.model_type == rpi_ai::model::ModelType::Chat);
         if !models_cfg.providers.contains_key(&manifest.id) {
-            let first = manifest.models.first();
             let config = serde_json::from_value(serde_json::json!({
-                "api": first.map(|model| model.api.as_str()),
-                "baseUrl": first.map(|model| model.base_url.as_str()), "models":[]
+                "api": first_chat.map(|model| model.api.as_str()),
+                "models":[]
             }))
             .expect("provider config defaults");
             models_cfg.providers.insert(manifest.id.clone(), config);
         }
-        if let (Some(default), Some(config)) = (
-            manifest.models.first(),
-            models_cfg.providers.get_mut(&manifest.id),
-        ) {
-            config
+        if let (Some(default), Some(config)) =
+            (first_chat, models_cfg.providers.get_mut(&manifest.id))
+        {
+            let api = config
                 .api
                 .get_or_insert_with(|| default.api.as_str().to_string());
-            config
-                .base_url
-                .get_or_insert_with(|| default.base_url.clone());
+            // A package endpoint is a default for user-defined models only.
+            // Storing it on the provider would redirect every declared route.
+            if config.base_url.is_none() {
+                let route = manifest
+                    .models
+                    .iter()
+                    .find(|model| {
+                        model.model_type == rpi_ai::model::ModelType::Chat
+                            && model.api.as_str() == api
+                    })
+                    .unwrap_or(default);
+                for model in &mut config.models {
+                    model.base_url.get_or_insert_with(|| route.base_url.clone());
+                }
+            }
         }
     }
 }
@@ -986,6 +976,9 @@ fn build_catalog(
     for manifest in manifests {
         let config = cfg.providers.get(&manifest.id);
         for mut model in manifest.models.clone() {
+            if model.model_type != rpi_ai::model::ModelType::Chat {
+                continue;
+            }
             if let Some(base) = config.and_then(|config| config.base_url.as_ref()) {
                 model.base_url = base.clone();
             }
@@ -995,14 +988,22 @@ fn build_catalog(
                     &crate::values::resolve_headers(headers, None, values),
                 );
             }
-            catalog.push(model);
+            if let Some(existing) = catalog.iter_mut().find(|candidate| {
+                candidate.api == model.api
+                    && candidate.provider == model.provider
+                    && candidate.id == model.id
+            }) {
+                *existing = model;
+            } else {
+                catalog.push(model);
+            }
         }
     }
     merge_user_catalog(&mut catalog, cfg, values);
     catalog
 }
 
-/// Merge `~/.rpi/models.json` providers into the built-in catalog. Models from
+/// Merge `~/.rpi/agent/models.json` providers into the built-in catalog. Models from
 /// the same runtime provider and API replace entries with the same id; models
 /// with the same id under different OpenAI-compatible providers remain
 /// distinct so `provider/id` can select the intended endpoint.
@@ -1065,7 +1066,14 @@ fn resolve_anthropic_credentials_with(
 ) -> AnthropicCredentials {
     let mut provider_ids = vec![DEFAULT_PROVIDER_ID.to_string()];
     for (provider_id, provider_cfg) in &cfg.providers {
-        if config::provider_is_anthropic_compatible(provider_cfg)
+        let has_anthropic_route = manifests.iter().any(|manifest| {
+            manifest.id == *provider_id
+                && manifest
+                    .models
+                    .iter()
+                    .any(|model| model.api == rpi_ai::Api::AnthropicMessages)
+        });
+        if (config::provider_is_anthropic_compatible(provider_cfg) || has_anthropic_route)
             && !provider_ids.iter().any(|known| known == provider_id)
         {
             provider_ids.push(provider_id.clone());
@@ -1157,7 +1165,13 @@ fn resolve_openai_credentials_with(
         );
         // Anthropic keys are represented by their own map, preserving bearer vs
         // x-api-key semantics. Anonymous declarations apply to every protocol.
-        if provider_cfg.is_some_and(config::provider_is_anthropic_compatible) {
+        let has_other_route = manifest.is_some_and(|manifest| {
+            manifest
+                .models
+                .iter()
+                .any(|model| model.api != rpi_ai::Api::AnthropicMessages)
+        });
+        if provider_cfg.is_some_and(config::provider_is_anthropic_compatible) && !has_other_route {
             if matches!(
                 resolved.source,
                 crate::credentials::CredentialSource::Anonymous
@@ -1560,12 +1574,3 @@ fn pick_default_model(
 
 #[cfg(test)]
 mod tests;
-
-
-/// Allocation-free ASCII case-insensitive comparison matching
-/// `a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())`.
-fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
-    a.bytes()
-        .map(|b| b.to_ascii_lowercase())
-        .cmp(b.bytes().map(|b| b.to_ascii_lowercase()))
-}

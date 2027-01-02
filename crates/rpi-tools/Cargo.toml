@@ -49,7 +49,6 @@ unicode-normalization = "0.1"
 memchr = { workspace = true }
 # Shell output that is not UTF-8: the Windows console code page (GBK etc.).
 encoding_rs = "0.8"
-codepage = "0.1"
 regex = { workspace = true }
 # Image processing (resize, convert, EXIF). Image's default features minus
 # `avif` and `rayon`: rpi never encodes AVIF, and the AVIF encoder stack
@@ -68,6 +67,7 @@ default = []
 webp = ["image/webp"]
 
 [target.'cfg(windows)'.dependencies]
+codepage = "0.1"
 # Already locked transitively; safe file-identity handles let receipts share one
 # reader across appends while still detecting atomic pathname replacement.
 same-file = "1.0.6"

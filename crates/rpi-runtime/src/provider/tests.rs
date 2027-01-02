@@ -51,6 +51,104 @@ fn catalog_and_resolution_return_compat_diagnostics_without_writing_stderr() {
 }
 
 #[test]
+fn manifest_models_replace_matching_builtin_entries_and_keep_metadata() {
+    let original = super::builtin_catalog()
+        .into_iter()
+        .find(|model| model.provider == "anthropic")
+        .expect("built-in anthropic model");
+    let mut replacement = original.clone();
+    replacement.name = "Overridden Name".into();
+    replacement.label = Some("preset".into());
+    replacement.rank = Some(-1);
+    replacement.input_limits = Some(rpi_ai::model::ModelInputLimits {
+        max_request_bytes: Some(4096),
+        ..Default::default()
+    });
+    replacement.prompt_cache = Some(rpi_ai::model::ModelPromptCache {
+        short: Some(300),
+        long: Some(3600),
+    });
+    replacement.sampling_params_by_thinking_level = Some(std::collections::BTreeMap::from([(
+        rpi_ai::ThinkingLevel::High,
+        serde_json::from_value(serde_json::json!({"temperature": 0.7})).unwrap(),
+    )]));
+    let declaration = crate::ProviderDeclaration {
+        id: replacement.provider.clone(),
+        models: vec![replacement.clone()],
+        api_key_env: None,
+        requires_auth: true,
+    };
+    let catalog = super::build_catalog(
+        &config::ModelsConfig::default(),
+        &[declaration],
+        &crate::test_host::TestValues,
+    );
+    let matching: Vec<_> = catalog
+        .iter()
+        .filter(|model| {
+            model.api == original.api
+                && model.provider == original.provider
+                && model.id == original.id
+        })
+        .collect();
+    assert_eq!(matching.len(), 1);
+    assert_eq!(matching[0].name, "Overridden Name");
+    assert_eq!(matching[0].label.as_deref(), Some("preset"));
+    assert_eq!(matching[0].rank, Some(-1));
+    assert_eq!(
+        matching[0].input_limits.as_ref().unwrap().max_request_bytes,
+        Some(4096)
+    );
+    assert_eq!(matching[0].prompt_cache.as_ref().unwrap().long, Some(3600));
+    assert_eq!(
+        matching[0]
+            .resolved_sampling_params(rpi_ai::ThinkingLevel::High)
+            .unwrap()["temperature"],
+        serde_json::json!(0.7)
+    );
+}
+
+#[test]
+fn non_chat_manifest_models_stay_out_of_the_chat_catalog() {
+    let mut image = Model::new(
+        "image",
+        "Image",
+        rpi_ai::Api::Other("openrouter-images".into()),
+        "pkg",
+        "https://example.test/v1",
+    );
+    image.model_type = rpi_ai::model::ModelType::Image;
+    image.output = Some(vec![
+        rpi_ai::ImageOutputModality::Text,
+        rpi_ai::ImageOutputModality::Image,
+    ]);
+    let chat = Model::new(
+        "chat",
+        "Chat",
+        rpi_ai::Api::OpenaiCompletions,
+        "pkg",
+        "https://example.test/v1",
+    );
+    let declaration = crate::ProviderDeclaration {
+        id: "pkg".into(),
+        models: vec![image, chat],
+        api_key_env: None,
+        requires_auth: false,
+    };
+    let catalog = super::build_catalog(
+        &config::ModelsConfig::default(),
+        &[declaration],
+        &crate::test_host::TestValues,
+    );
+    assert!(catalog
+        .iter()
+        .any(|model| model.provider == "pkg" && model.id == "chat"));
+    assert!(!catalog
+        .iter()
+        .any(|model| model.provider == "pkg" && model.id == "image"));
+}
+
+#[test]
 fn extension_api_defaults_are_resolved_before_compat_diagnostics() {
     let mut cfg: config::ModelsConfig = serde_json::from_value(serde_json::json!({
         "providers": {"proxy": {"models": [{"id":"custom", "compat": {
@@ -88,6 +186,57 @@ fn extension_api_defaults_are_resolved_before_compat_diagnostics() {
         panic!("extension protocol must retain model overrides");
     };
     assert_eq!(compat.requires_reasoning_content, Some(true));
+}
+
+#[test]
+fn package_endpoints_are_per_route_unless_explicitly_overridden() {
+    let manifest = crate::ProviderDeclaration {
+        id: "proxy".into(),
+        models: vec![
+            Model::new(
+                "a",
+                "A",
+                rpi_ai::Api::AnthropicMessages,
+                "proxy",
+                "https://a.example",
+            ),
+            Model::new(
+                "b",
+                "B",
+                rpi_ai::Api::OpenaiCompletions,
+                "proxy",
+                "https://b.example",
+            ),
+        ],
+        api_key_env: None,
+        requires_auth: false,
+    };
+    for base in [None, Some("https://override.example")] {
+        let cfg = serde_json::from_value(serde_json::json!({"providers":{"proxy":{
+            "api":"openai-completions", "baseUrl":base,
+            "models":[{"id":"c"},{"id":"d","baseUrl":"https://d.example"}]
+        }}}))
+        .unwrap();
+        let (catalog, _) = super::catalog_with_diagnostics(
+            cfg,
+            std::slice::from_ref(&manifest),
+            &crate::test_host::TestValues,
+        );
+        let urls: Vec<_> = catalog
+            .iter()
+            .filter(|model| model.provider == "proxy")
+            .map(|model| model.base_url.as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                base.unwrap_or("https://a.example"),
+                base.unwrap_or("https://b.example"),
+                base.unwrap_or("https://b.example"),
+                "https://d.example"
+            ]
+        );
+    }
 }
 
 async fn capture_responses_request(listener: &tokio::net::TcpListener) -> serde_json::Value {
@@ -2360,4 +2509,97 @@ fn available_catalog_keeps_all_models_on_provider_key_path() {
     let catalog = available_catalog(&r);
     assert_eq!(catalog.len(), r.provider.models().len());
     assert!(catalog.iter().any(|m| m.id == DEFAULT_MODEL_ID));
+}
+
+#[test]
+fn user_catalog_keeps_non_chat_entries_out_of_chat_resolution() {
+    let cfg:config::ModelsConfig=serde_json::from_value(serde_json::json!({"providers":{"fixture":{"api":"openai-completions","models":[{"id":"chat"},{"id":"draw","type":"image"},{"id":"classify","type":"classifier"}]}}})).unwrap();
+    let (cat, _) = super::catalog_with_diagnostics(cfg.clone(), &[], &crate::test_host::TestValues);
+    let ids: Vec<_> = cat
+        .iter()
+        .filter(|m| m.provider == "fixture")
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["chat"]);
+    let mut image = Model::new(
+        "draw",
+        "image",
+        rpi_ai::Api::OpenaiCompletions,
+        "fixture",
+        "https://example.test",
+    );
+    image.model_type = rpi_ai::model::ModelType::Image;
+    let mut decl = crate::ProviderDeclaration {
+        id: "fixture".into(),
+        models: vec![image],
+        api_key_env: None,
+        requires_auth: false,
+    };
+    let mut defaults = config::ModelsConfig::default();
+    super::apply_manifest_defaults(&mut defaults, std::slice::from_ref(&decl));
+    assert!(defaults.providers["fixture"].api.is_none());
+    decl.models[0].model_type = rpi_ai::model::ModelType::Chat;
+    decl.models[0].name = "original chat".into();
+    let catalog = super::build_catalog(&cfg, &[decl], &crate::test_host::TestValues);
+    assert_eq!(
+        catalog
+            .iter()
+            .find(|m| m.provider == "fixture" && m.id == "draw")
+            .unwrap()
+            .name,
+        "original chat"
+    );
+}
+
+#[test]
+fn concurrent_first_resolutions_share_only_their_registry_and_policy() {
+    let pool = HttpClientPool::default();
+    let barrier = std::sync::Barrier::new(6);
+    let settings = RuntimeSettings::default();
+    let env = BTreeMap::new();
+    let get =
+        |pool: &HttpClientPool, settings: &RuntimeSettings, values: &BTreeMap<String, String>| {
+            provider_http_client(pool, &[], "https://example.invalid", settings, values).unwrap()
+        };
+    let clients: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    get(&pool, &settings, &env)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert!(clients
+        .iter()
+        .all(|client| Arc::ptr_eq(client, &clients[0])));
+    assert!(!Arc::ptr_eq(
+        &clients[0],
+        &get(&HttpClientPool::default(), &settings, &env)
+    ));
+    let bad = BTreeMap::from([("HTTPS_PROXY".into(), "socks5://invalid.test".into())]);
+    assert!(provider_http_client(&pool, &[], "https://example.invalid", &settings, &bad).is_err());
+    assert!(provider_http_client(&pool, &[], "bad url", &settings, &env).is_err());
+    assert!(Arc::ptr_eq(&clients[0], &get(&pool, &settings, &env)));
+    let mut proxy = BTreeMap::from([("HTTPS_PROXY".into(), "http://proxy.invalid".into())]);
+    let proxied = get(&pool, &settings, &proxy);
+    assert!(!Arc::ptr_eq(&clients[0], &proxied));
+    proxy.insert("NO_PROXY".into(), "example.invalid".into());
+    let bypass = get(&pool, &settings, &proxy);
+    assert!(!Arc::ptr_eq(&proxied, &bypass));
+    let changed = RuntimeSettings {
+        http_idle_timeout_ms: Some(5),
+        ..settings
+    };
+    let short = get(&pool, &changed, &proxy);
+    assert!(!Arc::ptr_eq(&bypass, &short));
+    assert_eq!(Arc::strong_count(&bypass), 1, "old policy evicted");
+    drop(pool);
+    assert_eq!(
+        Arc::strong_count(&short),
+        1,
+        "registry released the last cached policy"
+    );
 }

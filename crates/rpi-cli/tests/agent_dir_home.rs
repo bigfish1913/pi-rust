@@ -275,3 +275,260 @@ async fn builds_two_explicit_homes_in_one_process() {
         .iter()
         .any(|skill| skill.name == "skill-process"));
 }
+
+#[cfg(unix)]
+#[test]
+fn legacy_config_can_retry_before_resource_leases_create_the_agent_home() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".rpi");
+    let agent = root.join("agent");
+    let auth = root.join("auth.json");
+    let models = root.join("models.json");
+    let original = r#"{"openai":{"type":"api_key","key":"fixture-private-key"}}"#;
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(&auth, original).unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_rpi"))
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("TMPDIR", home.path())
+            .env("RPI_OFFLINE", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        for bytes in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains("fixture-private"));
+        }
+        output
+    };
+    let list = ["--no-extensions", "--no-approve", "--list-models"];
+    let failed = run(&list);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("migration incomplete"));
+    assert!(!agent.exists());
+    assert_eq!(std::fs::read_to_string(&auth).unwrap(), original);
+    std::fs::remove_dir(&models).unwrap();
+    let check = run(&["auth", "check", "--provider", "openai", "--json"]);
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let status: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(status["source"], "auth.json");
+    assert!(run(&list).status.success());
+    let migrated = agent.join("auth.json");
+    assert!(!auth.exists());
+    assert_eq!(std::fs::read_to_string(&migrated).unwrap(), original);
+    assert_eq!(
+        migrated.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+// On Unix the child process can use an isolated OS home via HOME. Windows
+// resolves the profile via Known Folders, so never test against its real user.
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_agent_skills_follow_rpc_precedence_reload_and_isolation() {
+    use serde_json::{json, Value};
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let cwd = root.join("workspace");
+    let agent = root.join(".rpi/agent");
+    let shared = root.join(".agents/skills");
+    let relocated = root.join("other");
+    let skill = |dir: &Path, name: &str, description: &str| {
+        let path = dir.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\nBody\n"),
+        )
+        .unwrap();
+    };
+    skill(&cwd.join(".agents/skills"), "unexpected", "project agents");
+    skill(&cwd.join(".rpi/skills"), "local", "project");
+    skill(&shared, "common", "shared");
+    write_home(&agent, "alpha", "test", "Fixture");
+    write_home(&relocated, "beta", "test", "Fixture");
+    set_trust(&agent, &cwd, true);
+    set_trust(&relocated, &cwd, false);
+
+    async fn inventory(root: &Path, flags: &[&str], relocated: bool) -> Value {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rpi"));
+        command
+            .env_clear()
+            .env("HOME", root)
+            .current_dir(root.join("workspace"))
+            .args(flags)
+            .args(["--offline", "--mode", "rpc", "--no-session"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if relocated {
+            command.env(config::CONFIG_DIR_ENV, root.join("other"));
+        }
+        let mut child = command.spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(b"{\"id\":1,\"type\":\"get_context_inventory\",\"group\":\"skills\"}\n\
+            {\"id\":2,\"type\":\"reload_resources\"}\n\
+            {\"id\":3,\"type\":\"get_context_inventory\",\"group\":\"skills\",\"forCompletion\":true}\n\
+            {\"type\":\"stop\"}\n").await.unwrap();
+        let output =
+            tokio::time::timeout(std::time::Duration::from_secs(15), child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let messages: Vec<Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let reply = |id: u64| messages.iter().find(|v| v["id"] == id).unwrap();
+        let skills = |id| {
+            let mut items = json!({});
+            for row in reply(id)["data"]["items"].as_array().unwrap() {
+                items[row["name"].as_str().unwrap()] = row["description"].clone();
+            }
+            items
+        };
+        if !flags.contains(&"--resource-config") && !flags.starts_with(&["run", "package"]) {
+            assert_eq!(reply(2)["data"]["hadErrors"], false);
+            if !root.join(".agents/skills/skill-alpha").exists() {
+                assert_eq!(reply(2)["data"]["hadWarnings"], false, "{}", reply(2));
+            }
+        }
+        assert_eq!(skills(1), skills(3));
+        skills(1)
+    }
+
+    // An explicit CLI file must beat only the shared fallback, including on reload.
+    skill(&cwd.join("custom"), "common", "explicit");
+    skill(&shared, "skill-alpha", "shadowed");
+    assert_eq!(
+        inventory(&root, &["--skill", "custom/common/SKILL.md"], false).await,
+        json!({"local":"project","skill-alpha":"alpha skill","common":"explicit"})
+    );
+    assert_eq!(
+        inventory(&root, &[], false).await,
+        json!({"local":"project","skill-alpha":"alpha skill","common":"shared"})
+    );
+    assert_eq!(
+        inventory(&root, &["--project-only"], false).await,
+        json!({"local":"project"})
+    );
+    assert_eq!(
+        inventory(&root, &["--package-only", "--no-approve"], false).await,
+        json!({})
+    );
+    assert_eq!(
+        inventory(
+            &root,
+            &[
+                "--project-only",
+                "--no-approve",
+                "--skill",
+                "custom/common/SKILL.md"
+            ],
+            false
+        )
+        .await,
+        json!({"common":"explicit"})
+    );
+    assert_eq!(inventory(&root, &["--no-skills"], false).await, json!({}));
+    assert_eq!(
+        inventory(&root, &[], true).await,
+        json!({"skill-beta":"beta skill"})
+    );
+    // An Agent package uses its own exact selection even while an ordinary
+    // session on the same profile is discovering shared Skills.
+    let bundle = root.join("bundle");
+    skill(&bundle.join("skills"), "inside", "package");
+    std::fs::write(
+        bundle.join("rpi-package.json"),
+        json!({
+            "schema_version":1,"name":"demo","version":"1.0.0",
+            "agent":{"instructions":[],"tools":["read"]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let imported = tokio::process::Command::new(env!("CARGO_BIN_EXE_rpi"))
+        .env_clear()
+        .env("HOME", &root)
+        .current_dir(&cwd)
+        .args(["import", "package", "demo", "--path"])
+        .arg(&bundle)
+        .args(["--scope", "global", "--version", "1.0.0"])
+        .output()
+        .await
+        .unwrap();
+    assert!(imported.status.success(), "{imported:?}");
+    let (package, ordinary) = tokio::join!(
+        inventory(&root, &["run", "package", "demo"], false),
+        inventory(&root, &[], false)
+    );
+    assert_eq!(package, json!({"inside":"package"}));
+    assert_eq!(
+        ordinary,
+        json!({"local":"project","skill-alpha":"alpha skill","common":"shared"})
+    );
+    set_trust(&agent, &cwd, false);
+    assert_eq!(
+        inventory(&root, &["--project-only"], false).await,
+        json!({})
+    );
+    assert_eq!(
+        inventory(&root, &[], false).await,
+        json!({"skill-alpha":"alpha skill","common":"shared"})
+    );
+    set_trust(&agent, &cwd, true);
+    std::fs::remove_dir_all(agent.join("skills")).unwrap();
+    std::fs::remove_dir_all(shared.join("skill-alpha")).unwrap();
+    std::fs::write(
+        cwd.join("selection.json"),
+        json!({"version":1,"tools":{"mode":"none"}}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        inventory(&root, &["--resource-config", "selection.json"], false).await,
+        json!({})
+    );
+    assert_eq!(
+        inventory(&root, &["--exclude-skills", "common"], false).await,
+        json!({"local":"project"})
+    );
+    let expected = json!({"local":"project", "common":"shared"});
+    assert_eq!(inventory(&root, &[], false).await, expected);
+    let project_settings = cwd.join(".rpi/settings.json");
+    std::fs::write(&project_settings, json!({"skillDirs":[shared]}).to_string()).unwrap();
+    assert_eq!(inventory(&root, &[], false).await, expected);
+    std::fs::remove_file(project_settings).unwrap();
+    std::os::unix::fs::symlink(&shared, cwd.join("alias")).unwrap();
+    assert_eq!(
+        inventory(&root, &["--skill", "alias"], false).await,
+        expected
+    );
+    std::os::unix::fs::symlink(&shared, agent.join("skills")).unwrap();
+    assert_eq!(inventory(&root, &[], false).await, expected);
+    std::fs::remove_file(agent.join("skills")).unwrap();
+    let settings_path = agent.join("settings.json");
+    let mut settings: Value =
+        serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+    settings["skillDirs"] = json!([shared]);
+    std::fs::write(settings_path, settings.to_string()).unwrap();
+    assert_eq!(inventory(&root, &[], false).await, expected);
+}

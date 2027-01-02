@@ -111,6 +111,19 @@ pub async fn run() -> i32 {
     code
 }
 
+// Resource leases create agent/ and would prevent a failed migration from
+// retrying. Run before those leases on both the auth and regular paths.
+fn prepare_config_layout() -> Result<(), i32> {
+    if let Err(error) = crate::config::migrate_legacy_layout() {
+        eprintln!(
+            "error: legacy config migration incomplete ({error}). \
+             Check ~/.rpi/ and ~/.rpi/agent/ before retrying."
+        );
+        return Err(EXIT_RUNTIME);
+    }
+    Ok(())
+}
+
 async fn run_inner() -> i32 {
     let startup = StartupSpan::start(Phase::StartupToHarness);
     // argv[0] is the program name; skip it (TS `main(args)` receives the same,
@@ -277,6 +290,9 @@ async fn run_inner() -> i32 {
                     eprintln!("error: {error}");
                 }
                 return EXIT_USAGE;
+            }
+            if let Err(code) = prepare_config_layout() {
+                return code;
             }
             let trusted = crate::session::resolve_project_trust(&args, &cwd);
             let _resource_leases = match crate::resource_management::host_leases(&cwd) {
@@ -447,10 +463,9 @@ async fn run_inner() -> i32 {
     } else {
         None
     };
-    // ---- Legacy-layout migration (flat ~/.rpi → ~/.rpi/agent/) ----
-    // Best-effort; never blocks startup. Skipped when RPI_CODING_AGENT_DIR is
-    // set (an explicit override is its own layout).
-    let _ = crate::config::migrate_legacy_layout();
+    if let Err(code) = prepare_config_layout() {
+        return code;
+    }
     crate::timings::time("config migrated", crate::timings::TimingNamespace::Main);
 
     if let Some(code) = export_if_requested(&parsed) {
@@ -1023,6 +1038,7 @@ fn can_auto_select_tui(parsed: &Args, argv: &[String], stdin_tty: bool, stdout_t
             | "--tools"
             | "-t"
             | "--exclude-tools"
+            | "--exclude-skills"
             | "-xt" => {
                 if inline.is_none()
                     && !args
@@ -1494,7 +1510,7 @@ pub(crate) fn resolve_error_message(e: &ResolveError) -> String {
             format!("error: {e}\n\nProvide credentials via one of: {hint}.")
         }
         ResolveError::Config(_) => format!(
-            "error: {e}\n\nCheck ~/.rpi/auth.json / ~/.rpi/models.json (set RPI_CODING_AGENT_DIR to relocate)."
+            "error: {e}\n\nCheck ~/.rpi/agent/auth.json / ~/.rpi/agent/models.json (set RPI_CODING_AGENT_DIR to relocate)."
         ),
         _ => format!("error: {e}"),
     }
@@ -1581,6 +1597,7 @@ mod tests {
         for args in [
             vec![],
             vec!["--resume", "--tui-mode=regular"],
+            vec!["--exclude-skills", "mail,goal", "--exclude-skills=review"],
             vec!["--continue", "--model", "test-model", "--no-approve"],
         ] {
             let argv: Vec<_> = args.into_iter().map(str::to_owned).collect();

@@ -1028,3 +1028,33 @@ fn rollback_window_never_invents_a_physical_line_boundary() {
 mod live_null_tests;
 #[path = "storage/saved_read_tests.rs"]
 mod saved_read_tests;
+
+#[tokio::test]
+async fn wrong_body_descriptor_type_never_reads_the_message_payload() {
+    use crate::session::Session;
+    use crate::tool_program_body::{read_body_page, BodyPageQuery, MAX_PAGE_BYTES};
+    let fs = MemoryFs::new(Mode::Stable);
+    let storage = create(fs.clone()).await;
+    let id = format!("tpbody-{}-commit", uuid::Uuid::new_v4());
+    storage
+        .append_entry(large_message(&id), "main")
+        .await
+        .unwrap();
+    storage
+        .state
+        .lock()
+        .await
+        .assert_cold_shared(std::slice::from_ref(&id));
+    let session = Session::new(Arc::new(storage), None);
+    let reader = fs.reader("/history.jsonl");
+    reader.max_range.store(0, Ordering::Relaxed);
+    let query = BodyPageQuery {
+        descriptor_id: id,
+        leaf_id: None,
+        cursor: None,
+        limit: 1,
+        max_bytes: MAX_PAGE_BYTES,
+    };
+    assert!(read_body_page(&session, "main", &query).await.is_err());
+    assert_eq!(reader.max_range.load(Ordering::Relaxed), 0);
+}

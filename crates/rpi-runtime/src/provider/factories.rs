@@ -18,7 +18,10 @@ trait ProviderFactory: Send + Sync {
     ) -> Result<Arc<dyn Provider>, ResolveError>;
 }
 
-struct ProtocolFactory(rpi_ai::Api);
+struct ProtocolFactory {
+    api: rpi_ai::Api,
+    http: Arc<HttpClientPool>,
+}
 impl ProviderFactory for ProtocolFactory {
     fn create(
         &self,
@@ -28,13 +31,14 @@ impl ProviderFactory for ProtocolFactory {
         settings: &crate::RuntimeSettings,
         values: &dyn ValueSource,
     ) -> Result<Arc<dyn Provider>, ResolveError> {
-        let fallback = if self.0 == rpi_ai::Api::AnthropicMessages {
+        let fallback = if self.api == rpi_ai::Api::AnthropicMessages {
             "https://api.anthropic.com"
         } else {
             "https://api.openai.com/v1"
         };
-        let http = provider_http_client(&models, fallback, settings, values)?;
-        let provider: Arc<dyn Provider> = match self.0 {
+        let client = provider_http_client(&self.http, &models, fallback, settings, values)?;
+        let http = client.as_ref().clone();
+        let provider: Arc<dyn Provider> = match self.api {
             rpi_ai::Api::AnthropicMessages => Arc::new(
                 AnthropicProvider::with_models_without_env_api_key(None, http, models),
             ),
@@ -84,6 +88,7 @@ pub struct RuntimeFactories {
 
 impl Default for RuntimeFactories {
     fn default() -> Self {
+        let http = Arc::new(HttpClientPool::default());
         let protocols = [
             rpi_ai::Api::AnthropicMessages,
             rpi_ai::Api::OpenaiCompletions,
@@ -93,7 +98,10 @@ impl Default for RuntimeFactories {
         .map(|api| {
             (
                 api.as_str().to_string(),
-                Arc::new(ProtocolFactory(api)) as Arc<dyn ProviderFactory>,
+                Arc::new(ProtocolFactory {
+                    api,
+                    http: http.clone(),
+                }) as Arc<dyn ProviderFactory>,
             )
         })
         .collect();
@@ -665,6 +673,50 @@ mod tests {
             assert_eq!(result.stop_reason, StopReason::Error);
         }
         assert_eq!(calls.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn only_three_protocols_are_builtin_and_custom_protocols_require_registration() {
+        let mut factories = RuntimeFactories::default();
+        assert_eq!(
+            factories
+                .protocols
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "anthropic-messages",
+                "openai-completions",
+                "openai-responses"
+            ]
+        );
+        let api = Api::Other("example-protocol".into());
+        let resolve = |factories: &RuntimeFactories, id: &str| {
+            factories.configure(
+                id,
+                &api,
+                vec![Model::new(
+                    "chat",
+                    "Chat",
+                    api.clone(),
+                    id,
+                    "https://example.invalid",
+                )],
+                RequestAuth::None,
+                &crate::RuntimeSettings::default(),
+                &BTreeMap::<String, String>::new(),
+            )
+        };
+        assert!(matches!(
+            resolve(&factories, "recording"),
+            Err(ResolveError::UnsupportedApi { .. })
+        ));
+        factories.register(Arc::new(RecordingProvider(Calls::default())), api.clone());
+        assert!(resolve(&factories, "recording").is_ok());
+        assert!(matches!(
+            resolve(&factories, "other"),
+            Err(ResolveError::UnsupportedApi { .. })
+        ));
     }
 
     #[tokio::test]

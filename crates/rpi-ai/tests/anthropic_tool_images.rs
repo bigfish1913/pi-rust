@@ -1,4 +1,4 @@
-//! Regression coverage for #58 through the ordinary provider HTTP request path.
+//! Regression coverage for #58 and #851 through the ordinary provider HTTP request path.
 #![cfg(feature = "providers")]
 
 use rpi_ai::model::{AnthropicMessagesCompat, StreamingProtocolCompat};
@@ -32,10 +32,19 @@ fn tool(name: &str) -> Tool {
     }
 }
 
+async fn capture_request(content: Vec<Content>, vision: bool, deferred: bool) -> (String, Value) {
+    capture_result(content, vision, deferred, false).await
+}
+
 // Capture the bytes actually POSTed by the provider, without contacting an
 // external service or reading an environment API key. The mock 400 is deliberate:
 // this tests request serialization, not response streaming or a live model.
-async fn capture_request(content: Vec<Content>, vision: bool, deferred: bool) -> (String, Value) {
+async fn capture_result(
+    content: Vec<Content>,
+    vision: bool,
+    deferred: bool,
+    is_error: bool,
+) -> (String, Value) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -128,7 +137,7 @@ async fn capture_request(content: Vec<Content>, vision: bool, deferred: bool) ->
         } else {
             vec![]
         },
-        is_error: false,
+        is_error,
         timestamp: 1,
     };
     let mut context = Context::new(vec![
@@ -281,4 +290,68 @@ async fn deferred_tool_reference_displaces_images_to_siblings_without_data_loss(
     assert_eq!(content[1]["text"], "before");
     assert_eq!(content[2], image_block(PNG, "image/png"));
     assert_eq!(content[3]["text"], "after");
+}
+
+#[tokio::test]
+async fn failed_tool_keeps_error_text_and_moves_images_to_the_same_user_turn() {
+    let (raw, body) = capture_result(
+        vec![
+            Content::text("before"),
+            image(PNG, "image/png"),
+            Content::text("after"),
+            image("anBlZw==", "image/jpeg"),
+        ],
+        true,
+        false,
+        true,
+    )
+    .await;
+    let turn = &body["messages"][1];
+    assert_eq!(turn["role"], "user");
+    let blocks = turn["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(
+        blocks[0],
+        json!({
+            "type": "tool_result", "tool_use_id": "tool_synthetic",
+            "is_error": true, "content": "before\nafter"
+        })
+    );
+    assert_eq!(blocks[1], image_block(PNG, "image/png"));
+    assert_eq!(blocks[2]["type"], "image");
+    assert_eq!(
+        blocks[2]["source"],
+        image_block("anBlZw==", "image/jpeg")["source"]
+    );
+    assert_eq!(raw.matches(PNG).count(), 1);
+    assert_eq!(raw.matches("anBlZw==").count(), 1);
+}
+
+#[tokio::test]
+async fn failed_image_only_result_has_text_even_when_references_are_enabled() {
+    let (_, body) = capture_result(vec![image(PNG, "image/png")], true, true, true).await;
+    let blocks = body["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0]["type"], "tool_result");
+    assert_eq!(blocks[0]["tool_use_id"], "tool_synthetic");
+    assert_eq!(blocks[0]["is_error"], true);
+    assert_eq!(blocks[0]["content"], "Tool failed with image output.");
+    assert_eq!(blocks[1]["type"], "image");
+    assert_eq!(blocks[1]["source"], image_block(PNG, "image/png")["source"]);
+    let tools = body["tools"].as_array().unwrap();
+    let inspect = tools.iter().find(|tool| tool["name"] == "inspect").unwrap();
+    assert_ne!(inspect["defer_loading"], true);
+}
+
+#[tokio::test]
+async fn failed_nonvision_result_keeps_the_omission_text_inside_the_error() {
+    let (raw, body) = capture_result(vec![image(PNG, "image/png")], false, false, true).await;
+    assert!(!raw.contains(PNG));
+    assert_eq!(
+        body["messages"][1]["content"],
+        json!([{
+            "type": "tool_result", "tool_use_id": "tool_synthetic", "is_error": true,
+            "content": "(tool image omitted: model does not support images)"
+        }])
+    );
 }

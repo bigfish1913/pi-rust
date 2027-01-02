@@ -30,7 +30,9 @@ impl AgentHarness {
         {
             path.pop();
         }
-        let Ok(Some(prep)) = prepare_compaction(&path, snap.compaction) else {
+        let Ok(Some(prep)) =
+            prepare_with_budget(&path, snap.compaction, snap.model.request_byte_limit())
+        else {
             return Ok(false);
         };
         if prep.messages_to_summarize.is_empty() && prep.turn_prefix_messages.is_empty() {
@@ -52,7 +54,7 @@ impl AgentHarness {
             custom_instructions: None,
             stream_options: snap.stream_options,
         };
-        let _progress = crate::events::CompactionProgressGuard::new(&self.bus, &self.lane, false);
+        let _progress = self.compaction_progress(run_id, false).await;
         let summary = match self.compact_prepared(run_id, false, &prep, &opts).await {
             Ok(summary) => summary,
             Err(_) => return Ok(false),

@@ -93,11 +93,13 @@ rpi @README.md "给出这个项目的改进建议"
 当多个来源同时存在时，优先级为：
 
 1. `--api-key`
-2. `~/.rpi/auth.json`（由 `rpi auth login` 写入）
+2. `~/.rpi/agent/auth.json`（由 `rpi auth login` 写入）
 3. `~/.rpi/agent/models.json` 中对应 provider 的 `apiKey`
 4. 环境变量
 
-Anthropic 使用 `ANTHROPIC_API_KEY` 或 `ANTHROPIC_AUTH_TOKEN`；OpenAI-compatible provider 使用 `OPENAI_API_KEY`。检查凭据时不会发起网络请求：
+未设置 `RPI_CODING_AGENT_DIR` 且 `~/.rpi/agent/` 尚不存在时，常规启动和 `rpi auth` 会将 `~/.rpi/` 下旧版的 `auth.json`、`models.json` 和可选的 `.setup_done` 一起迁移。源文件必须是普通文件。迁移失败时命令会停止，请检查两个目录并保留旧文件，修正问题后重试。如果新目录已经发布，清理失败时不会回滚或自动覆盖它。
+
+内置 Anthropic 优先读取 `ANTHROPIC_AUTH_TOKEN`，其次读取 `ANTHROPIC_API_KEY`。内置 OpenAI 读取 `OPENAI_API_KEY`。扩展包通过 `apiKeyEnv` 声明环境变量。自定义服务可在 `models.json` 中显式引用变量，仅选择 OpenAI 兼容协议不会继承 `OPENAI_API_KEY`。检查凭据时不会发起网络请求：
 
 ```bash
 rpi auth check
@@ -178,6 +180,7 @@ ANTHROPIC_AUTH_TOKEN=token
 --exclude-tools <list>  禁用指定工具
 --no-tools              禁用所有工具
 --no-builtin-tools      禁用内置工具（read/bash/edit/write/docs）
+--exclude-skills <list> 按名称排除技能，多个名称用逗号分隔
 --no-skills             跳过技能发现
 --no-prompt-templates   跳过 prompt-template 发现
 --no-context-files      跳过 AGENTS.md/CLAUDE.md 发现
@@ -199,6 +202,8 @@ ANTHROPIC_AUTH_TOKEN=token
 --connect <host:port>   远程客户端 TUI（零本地资源）
 --token <token>         远程认证 token（也支持环境变量 RPI_SERVER_TOKEN）
 ```
+
+`rpi --exclude-skills mail,goal --exclude-skills=resume` 会从本次会话的系统提示词和技能命令中移除指定技能。名称区分大小写，须完整匹配，未找到的名称会被忽略。正常发现并去重后才执行过滤，包括通过 `--skill` 添加的技能。重载时会再次过滤。工具、扩展、提示模板和上下文文件仍按原规则加载。`--no-skills` 会跳过全部技能发现。`--exclude-skills` 与 RPC 精确资源选择参数 `--resource-config`、`--resource-transition` 互斥。
 
 按名称查找已保存的会话时，优先匹配完整会话 ID。会话 ID 前缀或文件名片段必须只匹配一场会话。若匹配到多场，请传入准确的 JSONL 文件路径。相对路径以启动目录为基准。`--session` 的文件须位于配置的会话目录下，`--fork` 也可以读取该目录之外的会话文件。
 
@@ -275,6 +280,8 @@ rpi --connect 127.0.0.1:9899
 ## 4. 内置工具
 
 默认工具包含 Pi 的 `read`、`bash`、`edit`、`write`，以及 rpi 自带的只读 `docs` 文档查询工具。Windows 上还会默认注册 `powershell`，它优先使用 `PATH` 里的 `pwsh`，其次是 `%ProgramFiles%\PowerShell\7\pwsh.exe`，最后回退到 Windows PowerShell 5.1；需要固定解释器时把 `RPI_POWERSHELL_PATH` 设为可执行文件路径。`docs` 可以查询使用手册、扩展开发、Agent 项目结构、Rust 调试和架构说明。
+
+默认系统提示词按启用的工具给出建议。用 `read` 查看文件，用 `edit` 在一次调用中完成同一文件的局部修改，用 `write` 新建或完整重写文件。若未启用 `grep`、`find` 或 `ls` 专用工具，提示词会建议用可用的内置 Shell 列目录和搜索文件。模型自行选择工具。同名扩展替换内置工具时，使用扩展自己的指引。
 
 `read` 可用 `offset` 和 `limit` 分页，预览最多返回 2,000 行或 50 KiB。本地大文本按块扫描来计算准确的行数和续读位置，内存只保留有限的预览。可识别的图片仍作为附件读取。
 
@@ -381,7 +388,7 @@ rpi install rpi-todo --version 0.2.0
 rpi install rpi-todo --force # 同版本重装
 ```
 
-对 Rust 扩展，`rpi install <扩展名>` 可直接安装或升级。目标版本已安装时会提示并跳过。同版本重装或降级需要 `--force`。源码构建也遵循这一规则，本地开发修改代码但未更改版本时，使用 `--force` 重装。
+对 Rust 扩展，`rpi install <扩展名>` 可直接安装或升级。目标版本已安装时会跳过完整重装，但会检查并补齐预编译包记录的缺失附属文件。同版本完整重装或降级需要 `--force`。源码构建也遵循这一规则，本地开发修改代码但未更改版本时，使用 `--force` 重装。
 
 安装器从 crates.io 选择最新未撤回的稳定版本，并用包的 `repository` 元数据找到 GitHub 仓库，再读取 `<包名>-v<版本>` Release 中的 `rpi-extension.json`。它按精确目标三元组匹配预编译文件，校验压缩包大小和 SHA-256、解压后的库文件 SHA-256、平台架构及声明的 SDK ABI。库文件名以 manifest 的 `library.path` 为准。同一仓库里的扩展可以独立版本发布。
 
@@ -405,7 +412,7 @@ rpi install rpi-todo --build --version 0.2.0 --force
 
 预编译安装记录包括版本、仓库、目标平台、源码提交、SDK ABI 和校验值；安装与卸载使用同一事务机制。加载时仍会验证实际插件入口与 API 结构大小。系统原生运行库依赖仍由操作系统提供。
 
-包可以在库文件旁附带运行所需的文件，例如 Node 工作进程 `runtime/main.mjs`。压缩包根目录的 `runtime-assets.json` 索引由包的发布构建工具生成，列出每个文件的路径、大小和 SHA-256。安装器先在内存中校验全部内容，再与库文件一起以事务方式写入扩展目录，并记录在安装注册表中。升级会替换这些文件；卸载会连同因此变空的目录一并删除。路径须为相对的 ASCII 普通路径，不得包含 `..`、隐藏组件、`node_modules`、原生库后缀、Windows 设备名（如 `CON`、`NUL`、`COM1`）、以点结尾的组件、符号链接或索引未声明的文件；单文件不超过 128 MiB，展开后的总量不超过 256 MiB，压缩包条目总数不超过 128。没有索引的压缩包只安装库文件。旧版 rpi 不支持此功能：它读取这类压缩包时只安装库文件而不会拒绝，因此发布声明了附属文件的包之前，应先升级 rpi。
+包可以在库文件旁附带运行所需的文件，例如 Node 工作进程 `runtime/main.mjs`。压缩包根目录的 `runtime-assets.json` 索引由包的发布构建工具生成，列出每个文件的路径、大小和 SHA-256。安装器先在内存中校验全部内容，再与库文件一起以事务方式写入扩展目录，并记录在安装注册表中。升级会替换这些文件；卸载会连同因此变空的目录一并删除。扩展前端使用的 `web-assets/` 文件走同一条路径。再次安装同一预编译版本时，安装器只从与原安装记录一致的已验证压缩包中补齐缺失的附属文件，保留已有文件、动态库和注册表。遇到目录、符号链接、无法检查的路径或下载期间安装记录变化时，修复会停止。请先排除路径冲突，再重试。没有附属文件记录的旧安装仍需用 `--force` 完整重装。路径须为相对的 ASCII 普通路径，不得包含 `..`、隐藏组件、`node_modules`、原生库后缀、Windows 设备名（如 `CON`、`NUL`、`COM1`）、以点结尾的组件、符号链接或索引未声明的文件；单文件不超过 128 MiB，展开后的总量不超过 256 MiB，压缩包条目总数不超过 128。没有索引的压缩包只安装库文件。旧版 rpi 不支持此功能：它读取这类压缩包时只安装库文件而不会拒绝，因此发布声明了附属文件的包之前，应先升级 rpi。
 
 本地开发：
 
@@ -498,6 +505,14 @@ while let Some(event) = events.recv().await {
 
 ## 8. 故障排查
 
+### 多轮图片和请求体积限制
+
+在启动宿主前设置环境变量 `RPI_MAX_REQUEST_BYTES`，以正整数字节数指定单次模型请求预算。默认值为 100 MiB（104857600 字节）。未设置、无效或为零时使用默认值。网关限制较小时请相应调低，给协议封装预留空间。
+
+启用自动压缩时，预计请求达到预算的 80% 也会触发压缩，保留的近期历史以一半预算为目标，并保持工具请求和结果配对。关闭自动压缩时仍会检查发送内容。超限时宿主在发送副本中依次省略旧图片、大型工具结果和过长的早期输入，原始记录不变。最新用户输入不截断。
+
+内置 HTTP 提供商会在发送前检查最终 JSON 字节数。插件提供商使用宿主传入的上下文预算，插件自行生成的报文可能包含额外字段。网关在输出前返回 HTTP 413 时，只有能缩小请求才会重试一次。恢复成功后，同一会话通道内针对该供应商、模型、协议和端点的请求会参考这次拒绝的大小。仍超限时，请减小附件或工具输出，执行 `/compact`，或新建会话。
+
 ### 找不到模型或接口报错
 
 运行 `rpi auth check`，确认 provider、`models.json`、环境变量和 `baseUrl`。使用 `--provider` 和完整的 `provider/model` 避免同名模型歧义。接口错误会保留 provider 返回的诊断文本；先检查 endpoint、认证头和模型 ID。
@@ -541,8 +556,8 @@ cargo test --workspace
 发布 crate 时按依赖顺序：
 
 ```text
-rpi-telemetry → rpi-ai → rpi-agent → rpi-tools → rpi-harness →
-rpi-plugin-sdk → rpi-extensions → rpi-tui → rpi-cli
+rpi-telemetry → rpi-ai → rpi-runtime → rpi-agent → rpi-plugin-sdk →
+rpi-extensions → rpi-tools → rpi-durable → rpi-harness → rpi-tui → rpi-cli
 ```
 
 日常贡献无需手动修改版本号。普通改动合并 `main` 并通过 CI 后不会自动准备

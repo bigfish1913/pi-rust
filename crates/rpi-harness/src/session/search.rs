@@ -225,34 +225,46 @@ impl SessionSearch {
         query_lower: &str,
     ) -> Option<SessionSearchHit> {
         let text_lower = text.to_lowercase();
-        if let Some(position) = text_lower.find(query_lower) {
-            // Extract a snippet around the match
-            let snippet = self.extract_snippet(text, position, query_lower.len());
-
-            // Calculate a simple relevance score
-            // More matches = higher score, earlier position = higher score
-            let match_count = text_lower.matches(query_lower).count();
-            let position_factor = 1.0 - (position as f64 / text.len() as f64).min(1.0);
-            let score = (match_count as f64) * (0.5 + 0.5 * position_factor);
-
-            Some(SessionSearchHit {
-                session_id: session_id.to_string(),
-                entry_id: entry_id.to_string(),
-                role: role.to_string(),
-                snippet,
-                match_position: position,
-                score,
-            })
+        let mut matches = text_lower.match_indices(query_lower);
+        let (offset, _) = matches.next()?;
+        let count = 1 + matches.count();
+        // Lowercasing can expand a scalar (İ -> i + combining dot). Map both
+        // edges back to the original scalars, including partial expansions.
+        let (position, end) = if text.is_ascii() {
+            (offset, offset + query_lower.len())
         } else {
-            None
-        }
+            let mut source = text.chars();
+            let mut folded = 0;
+            let mut start = 0;
+            let mut end = 0;
+            while folded < offset + query_lower.len() {
+                let Some(ch) = source.next() else { break };
+                folded += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+                end += 1;
+                if folded <= offset {
+                    start = end;
+                }
+            }
+            (start, end)
+        };
+        let position_factor = 1.0 - position as f64 / text.chars().count().max(1) as f64;
+        Some(SessionSearchHit {
+            session_id: session_id.to_string(),
+            entry_id: entry_id.to_string(),
+            role: role.to_string(),
+            snippet: self.extract_snippet(text, position, end),
+            match_position: position,
+            score: count as f64 * (0.5 + 0.5 * position_factor),
+        })
     }
 
-    /// Extract a snippet of text around the match position.
-    fn extract_snippet(&self, text: &str, position: usize, match_len: usize) -> String {
-        let context_chars = 100; // Show 100 chars before and after
-        let start = position.saturating_sub(context_chars);
-        let end = (position + match_len + context_chars).min(text.len());
+    fn extract_snippet(&self, text: &str, position: usize, end: usize) -> String {
+        let mut chars = text.char_indices();
+        let first = position.saturating_sub(100);
+        let start = chars.nth(first).map_or(text.len(), |(i, _)| i);
+        let end = chars
+            .nth(end + 100 - first - 1)
+            .map_or(text.len(), |(i, _)| i);
 
         let mut snippet = String::new();
         if start > 0 {
@@ -338,6 +350,28 @@ mod tests {
             created_at: 0,
             parent_session_id: None,
         }
+    }
+
+    #[test]
+    fn unicode_snippet_uses_original_characters() {
+        let text = format!("{}Needle{}", "界".repeat(110), "🌍".repeat(105));
+        let hit = SessionSearch
+            .find_match("s", "e", "user", &text, "needle")
+            .unwrap();
+        assert_eq!(hit.match_position, 110);
+        assert_eq!(
+            hit.snippet,
+            format!("...{}Needle{}...", "界".repeat(100), "🌍".repeat(100))
+        );
+    }
+
+    #[test]
+    fn lowercase_expansion_preserves_source_offset() {
+        let hit = SessionSearch
+            .find_match("s", "e", "user", "İx", "x")
+            .unwrap();
+        assert_eq!(hit.match_position, 1);
+        assert_eq!(hit.score, 0.75);
     }
 
     #[tokio::test]

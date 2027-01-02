@@ -228,6 +228,13 @@ fn size<T: Serialize + ?Sized>(v: &T) -> SessionResult<usize> {
     serde_json::to_writer(&mut c, v).map_err(|_| invalid("child encoding failed"))?;
     Ok(c.0)
 }
+// Measure the changing envelope with its array still empty. The brackets
+// are already counted, so only encoded items and commas contribute extra
+// bytes. Keep the final full-page check as a guard against schema changes.
+fn array_bytes<T: Serialize>(previous: usize, item: &T) -> SessionResult<usize> {
+    Ok(previous + usize::from(previous != 0) + size(item)?)
+}
+
 fn budget(limit: usize, bytes: usize) -> SessionResult<()> {
     if !(1..=MAX_COUNT).contains(&limit) || !(1..=MAX_RESPONSE_BYTES).contains(&bytes) {
         return Err(invalid(
@@ -350,9 +357,9 @@ async fn cursor(
     b: &Binding,
     c: Option<&ChildCursor>,
     dir: Direction,
-    child: Option<&str>,
+    begin: Option<&Entry>,
     typ: &str,
-) -> SessionResult<()> {
+) -> SessionResult<Option<u64>> {
     if let Some(c) = c {
         id(&c.session_id)?;
         id(&c.lane)?;
@@ -362,7 +369,7 @@ async fn cursor(
             || c.lane != b.lane
             || Some(&c.leaf_id) != b.leaf.as_ref()
             || c.direction != dir
-            || c.child_id.as_deref() != child
+            || c.child_id.as_deref() != begin.map(Entry::id)
         {
             return Err(invalid("foreign or rebased child cursor"));
         }
@@ -370,19 +377,18 @@ async fn cursor(
         if c.after_seq != entry.seq() {
             return Err(invalid("child cursor sequence mismatch"));
         }
-        if let Some(child) = child {
-            let begin = exact(s, &c.leaf_id, child, Some(BEGIN_CUSTOM_TYPE)).await?;
+        if let Some(begin) = begin {
             if entry.seq() <= begin.seq() {
                 return Err(invalid("phase cursor precedes begin"));
             }
-            native_id(entry.id(), "tpphase-")?;
-            let phase: Phase = parse(&entry, PHASE_CUSTOM_TYPE)?;
-            phase_shape(&phase)?;
+            let phase = parse_phase(&entry)?;
+            // Sparse scans may stop on another child. Its index is unrelated.
+            return Ok((phase.child_id == begin.id()).then_some(phase.index));
         } else {
             begin_authority(s, &c.leaf_id, &entry).await?;
         }
     }
-    Ok(())
+    Ok(None)
 }
 async fn begin_authority(
     s: &Session,
@@ -536,10 +542,19 @@ fn phase_shape(p: &Phase) -> SessionResult<()> {
     }
     Ok(())
 }
-async fn phase_authority(s: &Session, entry: &Entry, begin_entry: &Entry) -> SessionResult<Phase> {
+// Even a different child's phase may become the continuation cursor.
+fn parse_phase(entry: &Entry) -> SessionResult<Phase> {
     native_id(entry.id(), "tpphase-")?;
     let p: Phase = parse(entry, PHASE_CUSTOM_TYPE)?;
     phase_shape(&p)?;
+    Ok(p)
+}
+async fn phase_authority(
+    s: &Session,
+    entry: &Entry,
+    begin_entry: &Entry,
+    p: &Phase,
+) -> SessionResult<()> {
     if p.child_id != begin_entry.id() || entry.seq() <= begin_entry.seq() {
         return Err(invalid("phase does not follow selected begin"));
     }
@@ -552,7 +567,7 @@ async fn phase_authority(s: &Session, entry: &Entry, begin_entry: &Entry) -> Ses
         }
         ancestor(s, &d.descriptor_id, begin_entry.id()).await?;
     }
-    Ok(p)
+    Ok(())
 }
 fn summary(e: &Entry, (b, verification): (Begin, ChildOriginVerification)) -> ChildSummary {
     ChildSummary {
@@ -682,26 +697,30 @@ pub async fn read_child_page(
         )
         .await?;
         let n = entries.len();
+        let mut children = Vec::with_capacity(n);
+        let mut bytes = 0;
         for (i, e) in entries.iter().enumerate() {
             let begin = begin_authority(&s, leaf, e).await?;
-            let previous = page.clone();
-            page.children.push(summary(e, begin));
+            let previous = page.next_cursor.take();
+            let child = summary(e, begin);
+            bytes = array_bytes(bytes, &child)?;
             page.scan_exhausted = n < query.limit && i + 1 == n;
             page.next_cursor = if page.scan_exhausted {
                 None
             } else {
                 Some(b.cursor(query.direction, None, e))
             };
-            if size(&page)? > query.max_bytes {
-                page = previous;
-                if page.children.is_empty() {
+            if size(&page)? + bytes > query.max_bytes {
+                page.next_cursor = previous;
+                if children.is_empty() {
                     return Err(invalid("child item exceeds encoded page budget"));
                 }
                 page.scan_exhausted = false;
-                // Previous cursor identifies exactly the last returned item.
                 break;
             }
+            children.push(child);
         }
+        page.children = children;
     }
     if size(&page)? > query.max_bytes {
         return Err(invalid("child envelope exceeds encoded page budget"));
@@ -726,29 +745,28 @@ pub async fn read_child_phase_page(
             .or_else(|| query.cursor.as_ref().map(|c| c.leaf_id.as_str())),
     )
     .await?;
-    cursor(
-        &s,
-        &b,
-        query.cursor.as_ref(),
-        query.direction,
-        Some(&query.child_id),
-        PHASE_CUSTOM_TYPE,
-    )
-    .await?;
     let leaf = b
         .leaf
         .as_deref()
         .ok_or_else(|| invalid("child unavailable on empty lane"))?;
     let begin_entry = exact(&s, leaf, &query.child_id, Some(BEGIN_CUSTOM_TYPE)).await?;
+    let mut last_index = cursor(
+        &s,
+        &b,
+        query.cursor.as_ref(),
+        query.direction,
+        Some(&begin_entry),
+        PHASE_CUSTOM_TYPE,
+    )
+    .await?;
     begin_authority(&s, leaf, &begin_entry).await?;
-    let mut scan_cursor = query.cursor.clone();
     // Ascending scans start at begin; no earlier phase can belong to this child.
-    let mut entries = candidates(
+    let entries = candidates(
         &s,
         leaf,
         PHASE_CUSTOM_TYPE,
         query.direction,
-        scan_cursor.as_ref(),
+        query.cursor.as_ref(),
         MAX_PHASE_CANDIDATES,
         Some(&begin_entry),
     )
@@ -763,13 +781,13 @@ pub async fn read_child_phase_page(
         scan_exhausted: n == 0,
         state: ChildState::Unknown,
     };
-    let mut last_index = None;
-    for (i, e) in entries.drain(..).enumerate() {
-        let p: Phase = parse(&e, PHASE_CUSTOM_TYPE)?;
-        phase_shape(&p)?;
-        let previous = page.clone();
-        if p.child_id == query.child_id {
-            let p = phase_authority(&s, &e, &begin_entry).await?;
+    let mut phases = Vec::new();
+    let mut bytes = 0;
+    for (i, e) in entries.into_iter().enumerate() {
+        let p = parse_phase(&e)?;
+        let previous = page.next_cursor.take();
+        let candidate = if p.child_id == query.child_id {
+            phase_authority(&s, &e, &begin_entry, &p).await?;
             if last_index.is_some_and(|last| match query.direction {
                 Direction::OldestFirst => p.index <= last,
                 Direction::NewestFirst => p.index >= last,
@@ -777,28 +795,33 @@ pub async fn read_child_phase_page(
                 return Err(invalid("nonmonotonic child phase index"));
             }
             last_index = Some(p.index);
-            page.phases.push(phase(&e, p));
-        }
+            let item = phase(&e, p);
+            bytes = array_bytes(bytes, &item)?;
+            Some(item)
+        } else {
+            None
+        };
         page.scanned += 1;
         page.scan_exhausted = i + 1 == n && n < MAX_PHASE_CANDIDATES;
-        scan_cursor = Some(b.cursor(query.direction, Some(&query.child_id), &e));
-        page.next_cursor = if page.scan_exhausted {
-            None
-        } else {
-            scan_cursor.clone()
-        };
-        if size(&page)? > query.max_bytes {
-            page = previous;
-            if page.phases.is_empty() {
+        page.next_cursor =
+            (!page.scan_exhausted).then(|| b.cursor(query.direction, Some(&query.child_id), &e));
+        if size(&page)? + bytes > query.max_bytes {
+            if phases.is_empty() {
                 return Err(invalid("child phase/envelope exceeds encoded page budget"));
             }
+            page.scanned -= 1;
+            page.next_cursor = previous;
             page.scan_exhausted = false;
             break;
         }
-        if page.phases.len() == query.limit {
-            break;
+        if let Some(item) = candidate {
+            phases.push(item);
+            if phases.len() == query.limit {
+                break;
+            }
         }
     }
+    page.phases = phases;
     if size(&page)? > query.max_bytes {
         return Err(invalid("child phase envelope exceeds encoded page budget"));
     }
@@ -855,7 +878,8 @@ pub async fn read_child_body_page(
     let begin_entry = exact(&s, leaf, &query.child_id, Some(BEGIN_CUSTOM_TYPE)).await?;
     begin_authority(&s, leaf, &begin_entry).await?;
     let phase_entry = exact(&s, leaf, &query.phase_entry_id, Some(PHASE_CUSTOM_TYPE)).await?;
-    let phase = phase_authority(&s, &phase_entry, &begin_entry).await?;
+    let phase = parse_phase(&phase_entry)?;
+    phase_authority(&s, &phase_entry, &begin_entry, &phase).await?;
     let descriptor = phase
         .descriptor
         .ok_or_else(|| invalid("closed phase has no body"))?;
@@ -1056,6 +1080,18 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn incremental_page_bytes_match_serialized_arrays() {
+        let mut items = Vec::new();
+        let mut bytes = 0;
+        for index in 0..MAX_COUNT {
+            let item = json!({"index":index,"value":"\"\\\n猫".repeat(index)});
+            bytes = array_bytes(bytes, &item).unwrap();
+            items.push(item);
+            assert_eq!(bytes + 2, serde_json::to_vec(&items).unwrap().len());
+        }
     }
 
     #[tokio::test]
@@ -1298,6 +1334,46 @@ mod tests {
         one.cursor = p.next_cursor;
         assert!(read_child_page(&s, "main", &one).await.is_err());
         drop(a);
+    }
+
+    #[tokio::test]
+    async fn phase_cursor_detects_repeated_index_across_pages() {
+        let s = memory();
+        let j = setup(&s).await;
+        let a = begin(&j, "a", "root-call", json!({})).await;
+        a.close(None).await.unwrap();
+        raw(&s, format!("tpphase-{}", Uuid::new_v4()), PHASE_CUSTOM_TYPE,
+            json!({"version":1,"childId":a.id(),"index":1,"phase":"closed","failed":false,"interrupted":false})).await;
+        for direction in [Direction::OldestFirst, Direction::NewestFirst] {
+            let mut query = pq(a.id());
+            query.direction = direction;
+            assert!(read_child_phase_page(&s, "main", &query).await.is_err());
+            query.limit = if direction == Direction::OldestFirst {
+                2
+            } else {
+                1
+            };
+            let page = read_child_phase_page(&s, "main", &query).await.unwrap();
+            assert_eq!(page.phases.last().unwrap().index, 1);
+            query.cursor = page.next_cursor;
+            assert!(
+                read_child_phase_page(&s, "main", &query).await.is_err(),
+                "{direction:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unrelated_phase_cannot_supply_an_unusable_cursor_id() {
+        let s = memory();
+        let j = setup(&s).await;
+        let a = begin(&j, "a", "root-call", json!({})).await;
+        let other = format!("tpchild-{}", Uuid::new_v4());
+        raw(&s,"wrong-prefix".into(),PHASE_CUSTOM_TYPE,
+            json!({"version":1,"childId":other,"index":1,"phase":"closed","failed":false,"interrupted":false})).await;
+        assert!(read_child_phase_page(&s, "main", &pq(a.id()))
+            .await
+            .is_err());
     }
 
     #[tokio::test]

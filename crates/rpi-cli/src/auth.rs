@@ -6,7 +6,7 @@
 //! commands. Packages own provider-specific policy and OAuth implementations.
 //!
 //! - `rpi auth login`  — legacy API-key prompt (no echo, via `rpassword`) for
-//!   the default provider and persist it to `~/.rpi/auth.json`.
+//!   the default provider and persist it to `~/.rpi/agent/auth.json`.
 //!   Mirrors the upstream `/login` TUI's `type:"secret"` prompt + `modify`.
 //! - `rpi auth check`  — local-only probe of `auth.json`, models.json and the
 //!   provider's declared policy; reports `ready`/`not_ready` (no network call — the upstream
@@ -495,11 +495,7 @@ fn detect_credential(
     let store = read_auth()?;
     let models = config::load_models_config()?;
     let manifests = snapshot.map_or_else(Vec::new, |snapshot| {
-        snapshot
-            .providers()
-            .iter()
-            .filter_map(|provider| snapshot.provider_manifest(&provider.provider_id).cloned())
-            .collect()
+        crate::provider::manifests_from_snapshot(snapshot)
     });
     Ok(crate::credentials::status(provider, &models, &store, &manifests).source)
 }

@@ -10,11 +10,12 @@
 [![downloads](https://img.shields.io/crates/d/rpi-cli.svg)](https://crates.io/crates/rpi-cli)
 [![docs.rs](https://docs.rs/rpi-cli/badge.svg)](https://docs.rs/rpi-cli)
 [![license](https://img.shields.io/crates/l/rpi-cli.svg)](#license)
-[![MSRV](https://img.shields.io/badge/MSRV-1.88-blue.svg)](#install)
+[![MSRV](https://img.shields.io/badge/MSRV-1.101-blue.svg)](#install)
 [![CI](https://github.com/bigfish1913/pi-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/bigfish1913/pi-rust/actions/workflows/ci.yml)
 [![GitHub stars](https://img.shields.io/github/stars/bigfish1913/pi-rust?style=flat)](https://github.com/bigfish1913/pi-rust/stargazers)
 [![Latest release](https://img.shields.io/github/v/release/bigfish1913/pi-rust)](https://github.com/bigfish1913/pi-rust/releases/latest)
 [![Best of Agent Harnesses](https://img.shields.io/badge/%F0%9F%8F%86_Best_of-Agent_Harnesses-5ac4bf)](https://github.com/RyanAlberts/best-of-Agent-Harnesses)
+[![pi-rust on Trendshift](https://img.shields.io/badge/Trendshift-pi--rust-2563eb)](https://trendshift.io/repositories/254956)
 
 `rpi` is a library-first coding-agent runtime written in Rust, plus a terminal
 agent built on top of it. Eleven composable crates span provider adapters, a
@@ -123,7 +124,7 @@ The npm installer downloads the matching GitHub Release binary and verifies both
 archive and executable SHA-256 checksums pinned in the package. It supports macOS
 (x64/ARM64), Windows (x64), and Linux (x64 glibc/musl and ARM64 glibc).
 
-**From crates.io** (requires Rust 1.88+):
+**From crates.io** (requires Rust 1.101+):
 
 ```bash
 cargo install rpi-cli
@@ -279,6 +280,12 @@ Use `--stream-idle-timeout 0` to disable the idle timer. You can also set
 takes precedence. `httpIdleTimeout` only expires unused pooled connections and
 does not control an active response.
 
+The host implements three HTTP protocols, `anthropic-messages`, `openai-completions`
+and `openai-responses`. Extensions register and implement other protocols.
+These three protocols replay prior reasoning only when the provider, API and model ID
+all match. After a switch the next request keeps visible replies and tool interactions
+and omits other models' thinking and reasoning signatures. The transcript is unchanged.
+
 For providers with `"api": "openai-completions"`, put compatibility flags in
 each model's `compat` object in `~/.rpi/agent/models.json`, for example:
 
@@ -348,12 +355,12 @@ Eleven workspace crates, one shared version. Dependency direction is one-way
 and enforced in review:
 
 ```
-rpi-telemetry → rpi-ai → rpi-agent → rpi-tools → rpi-harness
-                    ↘ rpi-runtime
+rpi-ai → rpi-agent → rpi-tools → rpi-harness
 ```
 
-Six crates sit outside that chain:
+Seven other crates complete the workspace.
 
+- `rpi-telemetry` provides standalone span and event contracts.
 - `rpi-durable` provides backend-independent checkpoint validation and progress
   projection for `rpi-harness`; it has no `rpi-*` dependencies. It is a native
   library, distinct from the workflow extension of the same name.
@@ -361,10 +368,9 @@ Six crates sit outside that chain:
 - `rpi-runtime` depends on `rpi-ai` and provides embeddable model catalogs,
   credential resolution and execution bindings. See the
   [runtime guide](docs/architecture/reusable-runtime.md).
-- `rpi-plugin-sdk` is a leaf too (it has no `rpi-*` deps), but it is not only
-  the host's plugin contract: `rpi-tools` also reads its env-var names, so the
-  host and its plugins cannot disagree about the strings they exchange across
-  the ABI. That edge is names-only — nothing is linked or called.
+- `rpi-plugin-sdk` defines the host ABI and the environment names shared with
+  `rpi-tools`. Its default features require no other `rpi-*` crates. The
+  optional `provider` feature depends on `rpi-ai`.
 - `rpi-extensions` is `rpi-plugin-sdk` plus `rpi-ai`/`rpi-agent`, since it hosts
   plugins that run tools.
 - `rpi-cli` brings together the TUI, the harness and the plugin loader, with
@@ -381,7 +387,7 @@ Six crates sit outside that chain:
 | [`rpi-harness`](https://crates.io/crates/rpi-harness) | Session tree, JSONL persistence, compaction, crash recovery, the run loop |
 | [`rpi-tui`](https://crates.io/crates/rpi-tui) | Terminal UI primitives: components, layout, editor, transcript rendering |
 | [`rpi-cli`](https://crates.io/crates/rpi-cli) | The `rpi` binary: TUI, one-shot and JSON modes, config, plugin loading |
-| [`rpi-plugin-sdk`](https://crates.io/crates/rpi-plugin-sdk) | The stable `#[repr(C)]` ABI contract for plugins. No `rpi-*` deps; only `serde_json`, behind a default `json` feature that can be turned off |
+| [`rpi-plugin-sdk`](https://crates.io/crates/rpi-plugin-sdk) | Stable `#[repr(C)]` plugin ABI. The `json` feature is enabled by default and provider helpers are optional |
 | [`rpi-extensions`](https://crates.io/crates/rpi-extensions) | Host-side plugin loader and the async-across-ABI tool bridge |
 
 Every crate has its own README and docs.rs page. The `crates/rpi-*`
@@ -632,9 +638,9 @@ machine. See [`docs/remote/user-guide.md`](docs/remote/user-guide.md).
 
 | | |
 | --- | --- |
-| Current release | **[1.5.0](https://github.com/bigfish1913/pi-rust/releases)** (eleven workspace crates, one shared version) |
+| Current release | **[1.6.1](https://github.com/bigfish1913/pi-rust/releases)** (eleven workspace crates, one shared version) |
 | Stability | `rpi-ai`, `rpi-agent`, `rpi-tools`, `rpi-harness`, `rpi-plugin-sdk` are the intended stable surface |
-| MSRV | 1.88 |
+| MSRV | 1.101 |
 | Platforms | Linux (GNU and musl), macOS, Windows (CI runs the suite on Linux) |
 | Binary release targets | Linux (x86_64 GNU/musl, aarch64 GNU), macOS (Intel/Apple silicon), Windows (x86_64) |
 
@@ -711,7 +717,7 @@ Join us to ask questions, share ideas and try early builds.
 <table>
   <tr>
     <td align="center" width="50%">
-      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-26"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-26" width="230" alt="WeChat group QR code"></a><br>
+      <a href="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-30"><img src="https://assets.bigfisharc.cn/images/support/weixin.png?date=2026-12-30" width="230" alt="WeChat group QR code"></a><br>
       <sub><b>WeChat</b> — Scan to join</sub>
     </td>
     <td align="center" width="50%">
@@ -722,12 +728,14 @@ Join us to ask questions, share ideas and try early builds.
 </table>
 
 <sub>The <a href=".github/workflows/readme-images.yml">README image refresh workflow</a>
-updates the WeChat image URL daily (UTC+8) to keep the cached image current.
+refreshes the WeChat image URL on Mondays (UTC+8), deferring scheduled refreshes while PRs are queued.
 Please open an issue if the group invitation expires.</sub>
 
 ## Star history
 
 [![Star History Chart](https://api.star-history.com/svg?repos=bigfish1913/pi-rust,pi-rust/rpi-extension&type=Date)](https://www.star-history.com/#bigfish1913/pi-rust&pi-rust/rpi-extension&Date)
+
+[View pi-rust on Trendshift](https://trendshift.io/repositories/254956) for daily stars, forks, and merged pull requests.
 
 ## Contributors
 

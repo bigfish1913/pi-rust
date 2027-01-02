@@ -91,19 +91,34 @@ pub enum ExecutionEvent {
         pending_resume: bool,
     },
     SessionProgress(AgentEvent),
+    /// Summary generation started or stopped inside this execution. Every start
+    /// is followed by its stop on success, failure, unwind and cancellation,
+    /// unless the transport itself fails.
+    CompactionProgress {
+        identity: ExecutionIdentity,
+        run_id: String,
+        manual: bool,
+        active: bool,
+    },
     Barrier(oneshot::Sender<()>),
 }
 
 // Progress holds a separate budget until it leaves the queue. Two slots remain
 // available for Started/Released even when a synchronous tool floods updates.
-struct QueuedEvent {
-    event: ExecutionEvent,
-    presentation: Option<Value>,
+struct Room {
+    _slot: OwnedSemaphorePermit,
     _progress: Option<OwnedSemaphorePermit>,
 }
 
+struct QueuedEvent {
+    event: ExecutionEvent,
+    presentation: Option<Value>,
+    // Held until the reader takes the event, including a compaction stop.
+    _room: Room,
+}
+
 impl QueuedEvent {
-    fn new(event: ExecutionEvent, progress: Option<OwnedSemaphorePermit>) -> Self {
+    fn new(event: ExecutionEvent, room: Room) -> Self {
         // Project after acquiring capacity, so dropped updates do no rendering work.
         let presentation = match &event {
             ExecutionEvent::Progress { event, .. } => {
@@ -114,7 +129,7 @@ impl QueuedEvent {
         Self {
             event,
             presentation,
-            _progress: progress,
+            _room: room,
         }
     }
 }
@@ -145,7 +160,11 @@ impl ExecutionReceiver {
 
 #[derive(Clone)]
 pub struct ExecutionObserver {
+    // Ordinary traffic and outstanding compaction stops each have a separate
+    // bound. Both travel through the same FIFO to preserve release ordering.
     sender: mpsc::Sender<QueuedEvent>,
+    stops: Arc<Semaphore>,
+    slots: Arc<Semaphore>,
     progress: Arc<Semaphore>,
     dropped_progress: Arc<AtomicU64>,
     failed: CancellationToken,
@@ -156,10 +175,12 @@ impl ExecutionObserver {
             capacity >= 3,
             "execution queue needs two lifecycle slots plus progress"
         );
-        let (sender, receiver) = mpsc::channel(capacity);
+        let (sender, receiver) = mpsc::channel(capacity * 2);
         (
             Self {
                 sender,
+                stops: Arc::new(Semaphore::new(capacity)),
+                slots: Arc::new(Semaphore::new(capacity)),
                 progress: Arc::new(Semaphore::new(capacity.saturating_sub(2))),
                 dropped_progress: Default::default(),
                 failed,
@@ -176,7 +197,9 @@ impl ExecutionObserver {
     fn is_progress(event: &ExecutionEvent) -> bool {
         matches!(
             event,
-            ExecutionEvent::Progress { .. } | ExecutionEvent::SessionProgress(_)
+            ExecutionEvent::Progress { .. }
+                | ExecutionEvent::SessionProgress(_)
+                | ExecutionEvent::CompactionProgress { .. }
         )
     }
     fn is_tool_partial(event: &ExecutionEvent) -> bool {
@@ -206,32 +229,85 @@ impl ExecutionObserver {
         } else {
             None
         };
-        if self
-            .sender
-            .try_send(QueuedEvent::new(event, progress))
-            .is_err()
-        {
+        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+            self.failed.cancel();
+            return;
+        };
+        let room = Room {
+            _slot: slot,
+            _progress: progress,
+        };
+        self.enqueue(event, room);
+    }
+    fn enqueue(&self, event: ExecutionEvent, room: Room) {
+        if self.sender.try_send(QueuedEvent::new(event, room)).is_err() {
             self.failed.cancel();
         }
     }
-    async fn send(&self, event: ExecutionEvent) {
-        let progress = if Self::is_progress(&event) {
-            tokio::select! {
-                biased;
-                _ = self.failed.cancelled() => return,
-                _ = self.sender.closed() => { self.failed.cancel(); return; },
-                permit = self.progress.clone().acquire_owned() => Some(permit.expect("progress budget stays open")),
-            }
-        } else {
-            None
+    /// Wait for queue room. `None` means the transport failed or closed.
+    async fn reserve(&self, progress: bool) -> Option<Room> {
+        let reserve = async {
+            let progress = if progress {
+                Some(self.progress.clone().acquire_owned().await.ok()?)
+            } else {
+                None
+            };
+            let slot = self.slots.clone().acquire_owned().await.ok()?;
+            Some(Room {
+                _slot: slot,
+                _progress: progress,
+            })
         };
-        tokio::select! {
+        let room = tokio::select! {
             biased;
-            _ = self.failed.cancelled() => {},
-            sent = self.sender.send(QueuedEvent::new(event, progress)) => {
-                if sent.is_err() { self.failed.cancel(); }
-            }
+            _ = self.failed.cancelled() => return None,
+            _ = self.sender.closed() => None,
+            room = reserve => room,
+        };
+        if room.is_none() {
+            self.failed.cancel();
         }
+        room
+    }
+    async fn send(&self, event: ExecutionEvent) {
+        if let Some(room) = self.reserve(Self::is_progress(&event)).await {
+            self.enqueue(event, room);
+        }
+    }
+    /// Report a compaction start. Waiting for room applies backpressure, so a
+    /// slow reader is not a transport failure. Nothing awaits after the start is
+    /// queued: a caller dropped here leaves either no event or a span that sends
+    /// the stop.
+    ///
+    /// Reserve a stop separately from normal progress. Once a start is read,
+    /// another lane can start even on a three-slot queue. A stalled reader
+    /// backpressures new spans when all stop permits are outstanding.
+    pub(crate) async fn compaction_started(
+        &self,
+        identity: ExecutionIdentity,
+        run_id: String,
+        manual: bool,
+    ) -> Option<CompactionSpan> {
+        let stop_slot = tokio::select! {
+            biased;
+            _ = self.failed.cancelled() => return None,
+            _ = self.sender.closed() => { self.failed.cancel(); return None; },
+            permit = self.stops.clone().acquire_owned() => permit.ok()?,
+        };
+        let room = self.reserve(true).await?;
+        let event = |active| ExecutionEvent::CompactionProgress {
+            identity: identity.clone(),
+            run_id: run_id.clone(),
+            manual,
+            active,
+        };
+        let stop = Room {
+            _slot: stop_slot,
+            _progress: None,
+        };
+        let span = CompactionSpan(Some((self.clone(), event(false), stop)));
+        self.enqueue(event(true), room);
+        Some(span)
     }
     pub async fn flush(&self) {
         let (done, drained) = oneshot::channel();
@@ -248,6 +324,16 @@ impl ExecutionObserver {
             identity: None,
             run_id: String::new(),
         })
+    }
+}
+
+/// Queues the compaction stop when dropped.
+pub(crate) struct CompactionSpan(Option<(ExecutionObserver, ExecutionEvent, Room)>);
+impl Drop for CompactionSpan {
+    fn drop(&mut self) {
+        if let Some((observer, stop, room)) = self.0.take() {
+            observer.enqueue(stop, room);
+        }
     }
 }
 

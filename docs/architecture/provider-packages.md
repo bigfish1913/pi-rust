@@ -73,7 +73,13 @@ serde_json::json!({
 ```
 
 每个模型的 `provider` 必须等于声明的 `id`，声明必须由同一个插件的实际 provider 注册支持。
-同名 provider 按加载顺序保留第一个，其目录也随该实现一起保留。声明可以早于或晚于 provider 注册。
+provider ID 归首个实现它的插件所有：该插件可按不同 `api_style` 注册多条路由（同一组合按加载顺序
+保留第一个），因此一个 provider ID 可以同时提供多种 wire API 的模型。其他插件不能再向该 ID 追加
+路由，也不能覆盖目录与认证策略；声明必须与 provider 注册属于同一插件，不拼接其他插件的声明。
+声明可以早于或晚于 provider 注册。
+同一 ID 的各协议共用该 ID 的认证来源，各模型保留声明中的 `baseUrl`。在 `models.json` 中显式填写
+provider 的 `baseUrl` 会覆盖全部协议的声明端点，单个自定义模型的 `baseUrl` 优先级更高。
+切换协议后执行 `/reload`，新协议使用自己的配置，启动时的 `--api-key` 与 `--base-url` 仅适用于原 provider 和原协议。
 没有目录声明的旧插件仍可配合 `models.json` 工作。
 
 ## Factory 与执行绑定
@@ -98,8 +104,16 @@ factory 负责提供协议实现，不读取环境变量、不决定凭据优先
 调用者传入的模型必须匹配已注册的 provider / API / model ID，不能通过改写描述中的端点或请求头重定向已绑定凭据。
 每次请求的 `SimpleStreamOptions` 仍可以按既有规则提供显式 API key 或额外请求头。
 
-涉及 provider package 的 `/reload` 会重新解析配置并构建新的执行绑定，随后替换 provider 实例和公开目录；
-凭据不再通过当前模型的 headers 传递。仅内置 provider 的会话保留既有的资源重载行为。
+原生插件可调用 `ReloadModels`（动作 31），传入 `{}`，返回 `{"models": 数量}`。数量为当前通过认证的模型总数。
+宿主重新读取 `models.json` 和认证配置，使用当前已加载的扩展重建执行绑定。扩展实例和事件监听器保持有效，
+RPC `get_available_models` 和 `set_model` 随即使用更新后的目录。当前模型的 provider、API 和 ID 必须精确匹配。
+并发切换模型时，宿主会按最新选择重新解析，最多尝试八次。配置无效、当前模型消失或尝试耗尽时保留原绑定。
+会话正在重载或退出时，动作会返回错误，以免插件回调等待自身完成。精确资源配置仍需重启。
+
+`/reload` 和 RPC `reload_resources` 会读取当前会话的 `models.json`。使用 provider package、
+首次重载已有配置文件或文件内容变化时，宿主重新构建执行绑定，更新模型目录和当前模型描述。
+解析失败或原模型已移除时，重载会返回错误并保留当前绑定。修正文件后可以直接重试。
+宿主只为变更检测保存文件摘要，当前模型的 headers 不携带凭据。
 当前 package 被移除时，重载会在切换前失败并保留旧会话，避免把同名配置静默转交给另一个协议实现。
 完整重载仍包含多个对象的更新，单一代次快照的原子切换属于后续生命周期改进。
 
@@ -155,7 +169,11 @@ rpi auth check --provider openrouter --extension /path/to/provider.dll --json
 环境变量：安装统一的 `rpi-providers`（其中分别声明 `apiKeyEnv`），或在 models.json 显式填写 `apiKey: "$VENDOR_API_KEY"`。
 已有 auth.json 和显式 apiKey 配置无需迁移，package 默认模型由其目录提供。
 
-涉及 provider package 的 `/reload` 重新绑定 fresh plugin runtime、私有执行配置和公开模型目录，同时更新 `/model` 选择器和插件的 `set_model`。
+插件的 `SetModel` 优先按 `provider/id` 匹配，模型 ID 本身可以包含 `/`。若仅大小写有差异的组合指向不同端点，需要精确指定大小写。未匹配到组合时，仍按原规则查找完整 ID 和子串。
+原生 `SetModel`（动作 6）接受 `{"modelAndThinking":{"model":"demo/vendor/large","level":"high"}}`。
+宿主按目标模型验证思考等级，验证通过后同时更新两项会话设置。失败时两项都保持原值。支持供应商自定义等级。
+组合请求不要同时传顶层 `model`。旧宿主会拒绝嵌套形式，原有 `{"model":"demo/vendor/large"}` 仍然有效。
+RPC `set_model` 继续使用独立的 `provider` 和 `modelId` 字段。
 `/provider` 每次打开时读取重载后的 package 声明。
 如果当前模型所属的 package 消失或无法重新解析，reload 返回错误并保留原会话，先切换模型再移除该 package。
 取消立即结束宿主请求；插件桥接会取消自己的网络任务，DLL 引用保持到同步请求真正退出。

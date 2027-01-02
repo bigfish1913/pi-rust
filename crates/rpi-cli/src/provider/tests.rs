@@ -748,3 +748,250 @@ mod package_oauth_refresh {
         ));
     }
 }
+
+mod multi_api_provider {
+    use super::*;
+    use rpi_extensions::{
+        ExtensionRegistry, ExtensionSession, PluginKeepalive, RegisteredProvider,
+    };
+    use rpi_plugin_sdk::{callbacks::free_string, StbString, StbStringRef};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    static REQUESTS: std::sync::Mutex<Vec<serde_json::Value>> = std::sync::Mutex::new(Vec::new());
+
+    fn record(request: StbStringRef) {
+        // SAFETY: the host keeps this request alive until the callback returns.
+        let body = serde_json::from_str(unsafe { request.as_str() }).unwrap_or_default();
+        REQUESTS.lock().unwrap().push(body);
+    }
+
+    fn reply(out: *mut StbString, api: &str, model: &str, text: &str) {
+        let body = json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": text}],
+            "api": api,
+            "provider": "acme",
+            "model": model,
+            "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0,
+                "totalTokens": 0, "cost": {"input": 0.0, "output": 0.0,
+                "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.0}},
+            "stopReason": "stop",
+            "timestamp": 0,
+        });
+        // SAFETY: the host passes an exclusive output slot for this call.
+        unsafe { *out = StbString::from_string(body.to_string()) };
+    }
+
+    extern "C" fn anthropic_provider(
+        request: StbStringRef,
+        out: *mut StbString,
+        _: *mut std::ffi::c_void,
+    ) -> i32 {
+        record(request);
+        reply(out, "anthropic-messages", "claude-model", "anthropic route");
+        0
+    }
+
+    extern "C" fn completions_provider(
+        request: StbStringRef,
+        out: *mut StbString,
+        _: *mut std::ffi::c_void,
+    ) -> i32 {
+        record(request);
+        reply(
+            out,
+            "openai-completions",
+            "openai-model",
+            "completions route",
+        );
+        0
+    }
+
+    fn session(reverse: bool, requires_auth: bool) -> ExtensionSession {
+        let mut registry = ExtensionRegistry::new();
+        let mut models = [
+            Model::new(
+                "claude-model",
+                "Claude",
+                rpi_ai::Api::AnthropicMessages,
+                "acme",
+                "https://anthropic.example",
+            ),
+            Model::new(
+                "openai-model",
+                "OpenAI",
+                rpi_ai::Api::OpenaiCompletions,
+                "acme",
+                "https://completions.example",
+            ),
+        ];
+        if reverse {
+            models.reverse();
+        }
+        assert!(registry.apply_declaration_json(
+            &json!({"providers": [{"id": "acme", "requiresAuth": requires_auth, "models": models}]})
+                .to_string()
+        ));
+        for (style, request_fn) in [
+            (
+                "anthropic-messages",
+                anthropic_provider as rpi_plugin_sdk::ProviderRequestFn,
+            ),
+            (
+                "openai-completions",
+                completions_provider as rpi_plugin_sdk::ProviderRequestFn,
+            ),
+        ] {
+            assert!(!registry.register_provider(RegisteredProvider {
+                provider_id: "acme".into(),
+                base_url: "http://127.0.0.1:9".into(),
+                api_style: style.into(),
+                request_fn,
+                stream_fn: None,
+                plugin_free_string: free_string,
+                user_data: std::ptr::null_mut(),
+            }));
+        }
+        ExtensionSession::from_parts(
+            Arc::new(registry.snapshot()),
+            PluginKeepalive::empty(),
+            vec![],
+            None,
+        )
+    }
+
+    fn resolve(session: &ExtensionSession, model: &str) -> ResolvedModel {
+        let args = crate::args::Args {
+            provider: Some("acme".into()),
+            model: Some(model.into()),
+            ..Default::default()
+        };
+        let cwd = tempfile::tempdir().unwrap();
+        resolve_with_extensions(
+            &crate::config::AgentHome::process(),
+            &args,
+            cwd.path(),
+            false,
+            session,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_provider_id_routes_models_by_api_style() {
+        let _env = TestEnv::new();
+        let session = session(false, false);
+        assert_eq!(manifests_from_session(&session).len(), 1);
+
+        let anthropic = resolve(&session, "claude-model");
+        let mut ids: Vec<_> = available_catalog(&anthropic)
+            .into_iter()
+            .map(|model| model.id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["claude-model", "openai-model"]);
+        let message = anthropic
+            .provider
+            .stream_simple(
+                &anthropic.model,
+                &rpi_ai::Context::default(),
+                &rpi_ai::SimpleStreamOptions::default(),
+            )
+            .await
+            .result()
+            .await
+            .unwrap();
+        assert_eq!(
+            rpi_ai::types::Content::text_only(&message.content, ""),
+            "anthropic route"
+        );
+
+        let completions = resolve(&session, "openai-model");
+        let message = completions
+            .provider
+            .stream_simple(
+                &completions.model,
+                &rpi_ai::Context::default(),
+                &rpi_ai::SimpleStreamOptions::default(),
+            )
+            .await
+            .result()
+            .await
+            .unwrap();
+        assert_eq!(
+            rpi_ai::types::Content::text_only(&message.content, ""),
+            "completions route"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn authenticated_routes_keep_their_own_endpoints_in_either_order() {
+        let _env = TestEnv::new();
+        std::fs::write(
+            config::models_path().unwrap(),
+            r#"{"providers":{"acme":{"apiKey":"fixture-key"}}}"#,
+        )
+        .unwrap();
+        for reverse in [false, true] {
+            let session = session(reverse, true);
+            let resolved = resolve(&session, "claude-model");
+            let models = available_catalog(&resolved);
+            assert_eq!(models.len(), 2);
+            for model in models {
+                let endpoint = match model.id.as_str() {
+                    "claude-model" => "https://anthropic.example",
+                    "openai-model" => "https://completions.example",
+                    _ => panic!("unexpected model"),
+                };
+                assert_eq!(model.base_url, endpoint);
+                assert!(model.headers.is_none());
+                REQUESTS.lock().unwrap().clear();
+                let message = resolved
+                    .provider
+                    .stream_simple(
+                        &model,
+                        &rpi_ai::Context::default(),
+                        &rpi_ai::SimpleStreamOptions::default(),
+                    )
+                    .await
+                    .result()
+                    .await
+                    .unwrap();
+                assert_eq!(message.api, model.api);
+                let requests = REQUESTS.lock().unwrap();
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0]["model"]["baseUrl"], endpoint);
+                assert_eq!(requests[0]["options"]["apiKey"], "fixture-key");
+            }
+        }
+    }
+}
+
+#[test]
+fn ordered_provider_environment_names_keep_legacy_field_type() {
+    let names = ["FIRST_KEY".to_string(), "SECOND_KEY".to_string()];
+    let mut values =
+        std::collections::BTreeMap::from([("SECOND_KEY".to_owned(), "second".to_owned())]);
+    assert_eq!(
+        super::select_env_name(&names, &values).as_deref(),
+        Some("SECOND_KEY")
+    );
+    values.insert("FIRST_KEY".into(), "  ".into());
+    assert_eq!(
+        super::select_env_name(&names, &values).as_deref(),
+        Some("SECOND_KEY")
+    );
+    values.insert("FIRST_KEY".into(), "first".into());
+    assert_eq!(
+        super::select_env_name(&names, &values).as_deref(),
+        Some("FIRST_KEY")
+    );
+    let manifest = rpi_extensions::ProviderManifest {
+        id: "p".into(),
+        models: vec![],
+        api_key_env: Some(String::from("FIRST_KEY")),
+        requires_auth: true,
+    };
+    assert_eq!(manifest.api_key_env.as_deref(), Some("FIRST_KEY"));
+}

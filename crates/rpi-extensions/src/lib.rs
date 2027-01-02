@@ -65,10 +65,10 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use rpi_plugin_sdk::{
-    BeforeAgentStartFn, EventHandlerFn, EventTag, FreeStringFn, OAuthRequestControlFn,
-    OAuthRequestFn, ProviderRequestFn, ProviderStreamRequestFn, RenderFn, ResourcesDiscoverFn,
-    RuntimeActionFn, StablePluginEvent, StableToolSchema, StbString, StbStringRef, ToolCancelFn,
-    ToolDestroyFn, ToolExecuteFn, ToolPollFn,
+    BeforeAgentStartFn, EventHandlerFn, EventTag, FreeStringFn, ImagesRequestFn,
+    OAuthRequestControlFn, OAuthRequestFn, ProviderRequestFn, ProviderStreamRequestFn, RenderFn,
+    ResourcesDiscoverFn, RuntimeActionFn, StablePluginEvent, StableToolSchema, StbString,
+    StbStringRef, ToolCancelFn, ToolDestroyFn, ToolExecuteFn, ToolPollFn,
 };
 use thiserror::Error;
 
@@ -115,7 +115,8 @@ pub use tool_result_transform::{
 };
 mod panel;
 pub use panel::{
-    ExtensionPanel, FooterVisibility, PanelAnchor, PanelHighlight, PanelHighlightColor, PanelLayout,
+    ComponentColor, ComponentHighlight, ComponentPanel, ExtensionPanel, FooterVisibility,
+    PanelAnchor, PanelHighlight, PanelHighlightColor, PanelLayout,
 };
 pub use tool::{PluginToolAdapter, PluginToolHandle, ToolCallContext};
 pub use translate::{
@@ -130,14 +131,19 @@ mod editor_text;
 mod event_log;
 mod execution_hook;
 mod grant_path;
-pub use execution_hook::ToolOutcomeGrant;
+mod images;
+pub use execution_hook::{
+    ContinuationGrant, ContinuationPolicy, LoadoutGrant, ToolDiscoveryGrant, ToolOutcomeGrant,
+};
 mod plugin_events;
 mod plugin_services;
 pub use plugin_events::PluginEventRoute;
 pub use plugin_services::PluginServiceRoute;
 mod live_commands;
+mod live_provider_catalog;
 mod live_tools;
 pub use live_commands::{LiveCommand, LiveCommandGrant};
+pub use live_provider_catalog::ProviderCatalogGrant;
 mod loader;
 mod oauth;
 mod prompt_transform;
@@ -404,6 +410,8 @@ impl HostApi {
             unregister_plugin_service: Some(plugin_services::unregister),
             register_live_command_handler: Some(live_commands::register),
             edit_live_commands: Some(live_commands::edit),
+            update_provider_catalog: Some(trampoline_update_provider_catalog),
+            register_images_provider: Some(trampoline_register_images_provider),
             runtime_action: runtime_action_fn,
             dispatch_event: Some(trampoline_dispatch_event),
             user_data: ud,
@@ -716,6 +724,40 @@ extern "C" fn trampoline_unregister_tool_live(token: i32, host_handle: *mut c_vo
     })
 }
 
+extern "C" fn trampoline_update_provider_catalog(
+    provider_id: StbStringRef,
+    models_json: StbStringRef,
+    host_handle: *mut c_void,
+) -> i32 {
+    rpi_plugin_sdk::guard_or(rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_INVALID, || {
+        if host_handle.is_null() {
+            return rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_UNAVAILABLE;
+        }
+        if provider_id.ptr.is_null() || models_json.ptr.is_null() {
+            return rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_INVALID;
+        }
+        if provider_id.len > 256 {
+            return rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_INVALID;
+        }
+        if models_json.len > live_provider_catalog::MAX_LIVE_PROVIDER_CATALOG_BYTES {
+            return rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_CAPACITY;
+        }
+        let Some(bridge) = ActionBridge::resolve_handle(host_handle as usize) else {
+            return rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_UNAVAILABLE;
+        };
+        let Some((owner, _)) = bridge.event_owner() else {
+            return rpi_plugin_sdk::UPDATE_PROVIDER_CATALOG_UNAVAILABLE;
+        };
+        // SAFETY: both inputs are borrowed for this synchronous call only.
+        let provider_id = unsafe { provider_id.as_str() };
+        let bytes =
+            unsafe { std::slice::from_raw_parts(models_json.ptr.cast::<u8>(), models_json.len) };
+        bridge
+            .live_provider_catalogs()
+            .update(owner, provider_id, bytes)
+    })
+}
+
 extern "C" fn trampoline_register_tool_prompt(
     name: StbStringRef,
     metadata_json: StbStringRef,
@@ -940,6 +982,43 @@ extern "C" fn trampoline_register_provider(
         0
     } else {
         -1
+    }
+}
+
+extern "C" fn trampoline_register_images_provider(
+    api_style: StbStringRef,
+    request_fn: ImagesRequestFn,
+    plugin_free_string: FreeStringFn,
+    user_data: *mut c_void,
+) -> i32 {
+    if !current_api_present()
+        || api_style.len == 0
+        || api_style.len > 128
+        || api_style.ptr.is_null()
+    {
+        return -1;
+    }
+    // SAFETY: the registration call lends this bounded byte slice for the call.
+    let raw = unsafe { std::slice::from_raw_parts(api_style.ptr.cast::<u8>(), api_style.len) };
+    let Ok(id) = std::str::from_utf8(raw) else {
+        return -1;
+    };
+    if !id
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        || id == rpi_ai::images::ImagesApi::OpenrouterImages.as_str()
+    {
+        return -1;
+    }
+    let record = crate::registry::RegisteredImagesProvider {
+        api_style: id.to_owned(),
+        request_fn,
+        plugin_free_string,
+        user_data,
+    };
+    match with_current_api(|api| api.with_registry(|reg| reg.register_images_provider(record))) {
+        Some(Some(false)) => 0,
+        _ => -1,
     }
 }
 
@@ -1399,6 +1478,31 @@ mod current_api_tests {
         assert_eq!(calls.begins.load(Ordering::SeqCst), 2);
         assert!(!owner.finish_shutdown());
         assert_eq!(calls.finishes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn image_registration_requires_a_current_supported_host_and_unique_api() {
+        extern "C" fn callback(_: StbStringRef, _: *mut StbString, _: *mut c_void) -> i32 {
+            1
+        }
+        let owner = api("image");
+        let table = owner.build_vtable();
+        let register = |v, name| rpi_plugin_sdk::register_images_provider(v, name, callback);
+        assert_ne!(register(&table, "demo-images"), 0);
+        let _scope = enter_current_api(&owner);
+        let mut short = table;
+        short.struct_size -= std::mem::size_of_val(&table.register_images_provider) as u32;
+        assert_ne!(register(&short, "demo-images"), 0);
+        for invalid in ["", "a b", "openrouter-images"] {
+            assert_ne!(register(&table, invalid), 0);
+        }
+        assert_eq!(register(&table, "demo-images"), 0);
+        assert_ne!(register(&table, "demo-images"), 0);
+        let registry = owner.take_registry().unwrap();
+        assert_eq!(
+            registry.registration_inventory().image_providers,
+            ["demo-images"]
+        );
     }
 
     #[test]
